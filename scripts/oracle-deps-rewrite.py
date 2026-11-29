@@ -61,6 +61,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from decimal import Decimal
 
 DEFAULT_SHA = "ee75001ee44a9b793602d1549e5e977c4562a5fe"
 MONO_URL = "https://github.com/kotoba-lang/kotoba"
@@ -287,8 +288,8 @@ def _looks_like_float(s):
     return False
 
 
-class _BadInt(EdnParseError):
-    """A digit-led token clojure.edn rejects as a malformed integer."""
+class _BadNum(EdnParseError):
+    """A digit-led token clojure.edn rejects as a malformed number."""
 
 
 _HEX_DIGITS = "0123456789abcdefABCDEF"
@@ -297,20 +298,23 @@ _ALNUM_ASCII = ("0123456789abcdefghijklmnopqrstuvwxyz"
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
 
-def _parse_integer(text):
-    """Value of a Clojure integer literal, or None when not integer-shaped.
+def _parse_number(text):
+    """("int"|"dec", value) for a Clojure numeric literal, else None.
 
-    The single parse behind validity (read_token turns _BadInt into
+    The single parse behind validity (read_token turns _BadNum into
     EdnParseError) and comparison (_atom_sort_key equates equal values:
-    010N with 8, 0x10N with 16). Returns None for bare signs, non-digit
-    starts and legacy float shapes (digits.digits, digits., exponents:
-    unchanged handling). Matches bb/JVM clojure.edn observably: optional
-    sign; decimal, 0-octal, 0x-hex, Nr-radix (2-36, no leading-zero radix,
-    no N suffix — with an explicit radix N is an ordinary digit when in
-    range, so 24r1n is 47); one trailing uppercase N (BigInt, same value)
-    except with an explicit radix; lowercase n never. Anything else
-    digit-led (08N, 1NN, 10n, 1N2, 1a, 12abc, 1r, 02r101, 9lives, 1M5)
-    raises _BadInt.
+    010N with 8, 0x10N with 16, 1.50M with 1.5M). Returns None for bare
+    signs, non-digit starts and legacy float shapes (digits.digits,
+    digits., exponents: unchanged handling). Matches bb/JVM clojure.edn
+    observably. Integers: optional sign; decimal, 0-octal, 0x-hex,
+    Nr-radix (2-36, no leading-zero radix, no N suffix — with an explicit
+    radix N is an ordinary digit when in range, so 24r1n is 47); one
+    trailing uppercase N (BigInt, same value) except with an explicit
+    radix; lowercase n never. BigDecimals: optional sign with a decimal
+    body (leading zeros allowed: 010M is 10, not octal), optional fraction
+    (1.M) and exponent (1e3M, 1.5e-3M), one trailing uppercase M. Anything
+    else digit-led (08N, 1NN, 10n, 1N2, 1a, 12abc, 1r, 02r101, 9lives, 1M5,
+    1MM, 1m, 1NM, 0x1M, 2r11M) raises _BadNum.
     """
     s = text
     if s[:1] in ("+", "-"):
@@ -324,7 +328,8 @@ def _parse_integer(text):
         return None
     # Explicit radix digits[rR]digits (leading-zero radix is invalid: 02r101
     # fails, so a leading 0 never opens a radix form). Strict: N is only a
-    # digit here, never a suffix (2r101N fails under radix 2).
+    # digit here, never a suffix (2r101N fails under radix 2), and M is
+    # only a digit when in range (2r11M fails under radix 2).
     if s[0] != "0":
         i = 0
         while i < len(s) and s[i] in "0123456789":
@@ -333,22 +338,30 @@ def _parse_integer(text):
             radix = int(s[:i])
             digits = s[i + 1:]
             if radix < 2 or radix > 36 or not digits:
-                raise _BadInt(text)
+                raise _BadNum(text)
             for c in digits:
                 if c not in _ALNUM_ASCII:
-                    raise _BadInt(text)
+                    raise _BadNum(text)
             try:
-                return sign * int(digits, radix)
+                return ("int", sign * int(digits, radix))
             except ValueError:
-                raise _BadInt(text)
-    # Hex 0x...: strict; one trailing N allowed.
+                raise _BadNum(text)
+    # Hex 0x...: strict; one trailing N allowed, M never (0x1M fails).
     if s[:2] in ("0x", "0X"):
         digits = s[2:]
         if digits.endswith("N"):
             digits = digits[:-1]
         if not digits or any(c not in _HEX_DIGITS for c in digits):
-            raise _BadInt(text)
-        return sign * int(digits, 16)
+            raise _BadNum(text)
+        return ("int", sign * int(digits, 16))
+    # BigDecimal bodyM: decimal body (leading zeros are decimal here, so
+    # 010M is 10), optional fraction and exponent; single uppercase M.
+    if s.endswith("M"):
+        body = s[:-1]
+        if body and (all(c in "0123456789" for c in body)
+                     or _looks_like_float(body)):
+            return ("dec", Decimal(text[:-1]))
+        raise _BadNum(text)
     # Legacy float shapes keep legacy handling (never a new rejection:
     # every shape sheltered here is accepted by clojure.edn).
     if _looks_like_float(s):
@@ -357,18 +370,18 @@ def _parse_integer(text):
     if len(s) > 1 and s[0] == "0":
         digits = s[:-1] if s.endswith("N") else s
         if not digits or any(c not in _OCT_DIGITS for c in digits):
-            raise _BadInt(text)
-        return sign * int(digits, 8)
+            raise _BadNum(text)
+        return ("int", sign * int(digits, 8))
     # Decimal: digits with at most one trailing N. Any other N/n or junk
     # is malformed, matching the reader (1NN, 10n, 1N2, 1a, 12abc fail).
     if "N" in s or "n" in s:
         if (s.endswith("N") and len(s) > 1
                 and all(c in "0123456789" for c in s[:-1])):
-            return sign * int(s[:-1])
-        raise _BadInt(text)
+            return ("int", sign * int(s[:-1]))
+        raise _BadNum(text)
     if all(c in "0123456789" for c in s):
-        return sign * int(s)
-    raise _BadInt(text)
+        return ("int", sign * int(s))
+    raise _BadNum(text)
 
 
 class _Parser:
@@ -668,10 +681,10 @@ class _Parser:
         if word in ("true", "false", "nil"):
             return EdnAtom(word, start, self.pos)
         try:
-            ival = _parse_integer(word)
-        except _BadInt:
+            num = _parse_number(word)
+        except _BadNum:
             self.fail("invalid number: %s" % word)
-        if ival is not None or _is_number(word):
+        if num is not None or _is_number(word):
             return EdnAtom(word, start, self.pos)
         return EdnSymbol(word, start, self.pos)
 
@@ -724,18 +737,23 @@ def expand_key(name, ns):
 def _atom_sort_key(text):
     # Type-tagged so Python's `True == 1` / `1 == 1.0` never collapse
     # distinct EDN keys (bb/JVM keep `{1 1, 1.0 2}` and `{true 1, 1 2}`).
-    # Integers use the same parse as validity, so 010N equates 8 and
-    # 0x10N equates 16 (bb/JVM reject `{8 :a 010N :b}` as a duplicate key).
+    # Numbers use the same parse as validity, so 010N equates 8, 0x10N
+    # equates 16 and 1.50M equates 1.5M (bb/JVM reject `{8 :a 010N :b}`);
+    # ints, BigDecimals and doubles stay distinct classes, as the reader
+    # does (`{1M :a 1 :b}` and `{1.5M :a 1.5 :b}` are distinct in both).
     if text == "true":
         return ("bool", True)
     if text == "false":
         return ("bool", False)
     if text == "nil":
         return ("nil", None)
+    # Raises _BadNum on malformed numbers; unreachable after read_token
+    # validation, and a clean EdnParseError even if ever reached.
+    num = _parse_number(text)
+    if num is not None:
+        return num
     if _is_number(text):
-        if "." in text:
-            return ("float", float(text))
-        return ("int", _parse_integer(text))
+        return ("float", float(text))
     return ("char", text)
 
 

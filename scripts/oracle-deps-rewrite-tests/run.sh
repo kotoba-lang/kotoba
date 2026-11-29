@@ -612,6 +612,69 @@ python3 "$SCRIPT" --check "$HERE/cases/44-bad-octal/deps.edn" > "$TMP/44c" 2>&1
 [ "$?" != 0 ] || fail "44-bad-octal check: exit 0, want non-zero"
 echo "ok: 44-bad-octal (rewrite and check both non-zero, untouched)"
 
+# 45: `16` and `0x10N` (hex 16) are the same map key: rejected before
+# any write in both modes.
+cp "$HERE/cases/45-hex-dup/deps.edn" "$TMP/45.edn"
+md5_before=$(md5 -q "$TMP/45.edn" 2>/dev/null || md5sum "$TMP/45.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/45.edn" \
+  > "$TMP/45.stdout" 2>&1
+[ "$?" != 0 ] || fail "45-hex-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/45.stdout" || fail "45-hex-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/45.edn" 2>/dev/null || md5sum "$TMP/45.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "45-hex-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/45-hex-dup/deps.edn" > "$TMP/45c" 2>&1
+[ "$?" != 0 ] || fail "45-hex-dup check: exit 0, want non-zero"
+echo "ok: 45-hex-dup (rewrite and check both non-zero, untouched)"
+
+# 46: `5` and `2r101` (radix 5) are the same map key: rejected before any
+# write in both modes.
+cp "$HERE/cases/46-radix-dup/deps.edn" "$TMP/46.edn"
+md5_before=$(md5 -q "$TMP/46.edn" 2>/dev/null || md5sum "$TMP/46.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/46.edn" \
+  > "$TMP/46.stdout" 2>&1
+[ "$?" != 0 ] || fail "46-radix-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/46.stdout" || fail "46-radix-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/46.edn" 2>/dev/null || md5sum "$TMP/46.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "46-radix-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/46-radix-dup/deps.edn" > "$TMP/46c" 2>&1
+[ "$?" != 0 ] || fail "46-radix-dup check: exit 0, want non-zero"
+echo "ok: 46-radix-dup (rewrite and check both non-zero, untouched)"
+
+# 47: the same numeric equivalences nested in a set (`16` with `0x10N`,
+# `5` with `2r101`) are duplicate set elements: rejected before any write
+# in both modes.
+cp "$HERE/cases/47-num-set-dup/deps.edn" "$TMP/47.edn"
+md5_before=$(md5 -q "$TMP/47.edn" 2>/dev/null || md5sum "$TMP/47.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/47.edn" \
+  > "$TMP/47.stdout" 2>&1
+[ "$?" != 0 ] || fail "47-num-set-dup: exit 0, want non-zero"
+grep -q "duplicate set element" "$TMP/47.stdout" || fail "47-num-set-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/47.edn" 2>/dev/null || md5sum "$TMP/47.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "47-num-set-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/47-num-set-dup/deps.edn" > "$TMP/47c" 2>&1
+[ "$?" != 0 ] || fail "47-num-set-dup check: exit 0, want non-zero"
+echo "ok: 47-num-set-dup (rewrite and check both non-zero, untouched)"
+
+# 48: `{:threshold 1.25M}` (BigDecimal) is a valid value: the notation is
+# kept byte-identical while the dead pin is rewritten normally.
+# --check 1 -> rewrite 0 -> re-run 2 -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/48-decimal-valid/deps.edn" > "$TMP/48c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/48c1"; fail "48-decimal-valid check dirty: want exit 1"; }
+cp "$HERE/cases/48-decimal-valid/deps.edn" "$TMP/48.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/48.edn" \
+  > "$TMP/48.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/48.stdout"; fail "48-decimal-valid: want exit 0"; }
+diff -u "$HERE/cases/48-decimal-valid/expected.edn" "$TMP/48.edn" \
+  || fail "48-decimal-valid: output differs from expected.edn"
+grep -F ':threshold 1.25M' "$TMP/48.edn" > /dev/null \
+  || fail "48-decimal-valid: threshold notation was changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/48.edn" \
+  > "$TMP/48b.stdout" 2>&1
+[ "$?" = 2 ] || fail "48-decimal-valid re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/48.edn" > "$TMP/48c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/48c2"; fail "48-decimal-valid check clean: want exit 0"; }
+echo "ok: 48-decimal-valid (check 1, rewrite 0, idempotent 2, check 0)"
+
 # bb oracle: every new valid EDN file reads cleanly under Babashka.
 for f in 28-ns-coord/deps.edn 28-ns-coord/expected.edn \
          29-ns-depmaps/deps.edn 29-ns-depmaps/expected.edn \
@@ -619,7 +682,8 @@ for f in 28-ns-coord/deps.edn 28-ns-coord/expected.edn \
          34-nested-discard/deps.edn 35-crlf/deps.edn 35-crlf/expected.edn \
          36-underscore-keys/deps.edn 36-underscore-keys/expected.edn \
          41-ns-underscore-valid/deps.edn 41-ns-underscore-valid/expected.edn \
-         42-octal-valid/deps.edn 42-octal-valid/expected.edn; do
+         42-octal-valid/deps.edn 42-octal-valid/expected.edn \
+         48-decimal-valid/deps.edn 48-decimal-valid/expected.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 || fail "bb cannot read new valid fixture $f"
 done
@@ -632,7 +696,8 @@ for f in 07-malformed/deps.edn 26-malformed-string/deps.edn \
          31-dup-expanded/deps.edn 32-dup-set/deps.edn \
          37-dup-vec-list-map/deps.edn 38-dup-vec-list-set/deps.edn \
          39-dup-int-bigint/deps.edn 40-dup-string-escape/deps.edn \
-         43-octal-dup/deps.edn 44-bad-octal/deps.edn; do
+         43-octal-dup/deps.edn 44-bad-octal/deps.edn \
+         45-hex-dup/deps.edn 46-radix-dup/deps.edn 47-num-set-dup/deps.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 && fail "bb unexpectedly reads invalid fixture $f"
 done
