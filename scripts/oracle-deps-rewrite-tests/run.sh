@@ -565,13 +565,61 @@ python3 "$SCRIPT" --check "$TMP/41.edn" > "$TMP/41c2" 2>&1
 [ "$?" = 0 ] || { cat "$TMP/41c2"; fail "41-ns-underscore-valid check clean: want exit 0"; }
 echo "ok: 41-ns-underscore-valid (check 1, rewrite 0, idempotent 2, check 0)"
 
+# 42: `10` and `010N` (octal 8) are distinct keys, so the dead pin is
+# rewritten normally. --check 1 -> rewrite 0 -> re-run 2 -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/42-octal-valid/deps.edn" > "$TMP/42c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/42c1"; fail "42-octal-valid check dirty: want exit 1"; }
+cp "$HERE/cases/42-octal-valid/deps.edn" "$TMP/42.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/42.edn" \
+  > "$TMP/42.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/42.stdout"; fail "42-octal-valid: want exit 0"; }
+diff -u "$HERE/cases/42-octal-valid/expected.edn" "$TMP/42.edn" \
+  || fail "42-octal-valid: output differs from expected.edn"
+grep -F '{10 :a 010N :b}' "$TMP/42.edn" > /dev/null \
+  || fail "42-octal-valid: option keys were changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/42.edn" \
+  > "$TMP/42b.stdout" 2>&1
+[ "$?" = 2 ] || fail "42-octal-valid re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/42.edn" > "$TMP/42c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/42c2"; fail "42-octal-valid check clean: want exit 0"; }
+echo "ok: 42-octal-valid (check 1, rewrite 0, idempotent 2, check 0)"
+
+# 43: `8` and `010N` (octal 8) are the same map key: rejected before any
+# write in both modes.
+cp "$HERE/cases/43-octal-dup/deps.edn" "$TMP/43.edn"
+md5_before=$(md5 -q "$TMP/43.edn" 2>/dev/null || md5sum "$TMP/43.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/43.edn" \
+  > "$TMP/43.stdout" 2>&1
+[ "$?" != 0 ] || fail "43-octal-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/43.stdout" || fail "43-octal-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/43.edn" 2>/dev/null || md5sum "$TMP/43.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "43-octal-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/43-octal-dup/deps.edn" > "$TMP/43c" 2>&1
+[ "$?" != 0 ] || fail "43-octal-dup check: exit 0, want non-zero"
+echo "ok: 43-octal-dup (rewrite and check both non-zero, untouched)"
+
+# 44: `08N` is not a valid integer (bad octal digit): rejected before any
+# write in both modes.
+cp "$HERE/cases/44-bad-octal/deps.edn" "$TMP/44.edn"
+md5_before=$(md5 -q "$TMP/44.edn" 2>/dev/null || md5sum "$TMP/44.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/44.edn" \
+  > "$TMP/44.stdout" 2>&1
+[ "$?" != 0 ] || fail "44-bad-octal: exit 0, want non-zero"
+grep -q "invalid number" "$TMP/44.stdout" || fail "44-bad-octal: no invalid-number report"
+md5_after=$(md5 -q "$TMP/44.edn" 2>/dev/null || md5sum "$TMP/44.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "44-bad-octal: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/44-bad-octal/deps.edn" > "$TMP/44c" 2>&1
+[ "$?" != 0 ] || fail "44-bad-octal check: exit 0, want non-zero"
+echo "ok: 44-bad-octal (rewrite and check both non-zero, untouched)"
+
 # bb oracle: every new valid EDN file reads cleanly under Babashka.
 for f in 28-ns-coord/deps.edn 28-ns-coord/expected.edn \
          29-ns-depmaps/deps.edn 29-ns-depmaps/expected.edn \
          33-distinct-keys/deps.edn 33-distinct-keys/expected.edn \
          34-nested-discard/deps.edn 35-crlf/deps.edn 35-crlf/expected.edn \
          36-underscore-keys/deps.edn 36-underscore-keys/expected.edn \
-         41-ns-underscore-valid/deps.edn 41-ns-underscore-valid/expected.edn; do
+         41-ns-underscore-valid/deps.edn 41-ns-underscore-valid/expected.edn \
+         42-octal-valid/deps.edn 42-octal-valid/expected.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 || fail "bb cannot read new valid fixture $f"
 done
@@ -583,7 +631,8 @@ for f in 07-malformed/deps.edn 26-malformed-string/deps.edn \
          27-malformed-oddmap/deps.edn 30-dup-key/deps.edn \
          31-dup-expanded/deps.edn 32-dup-set/deps.edn \
          37-dup-vec-list-map/deps.edn 38-dup-vec-list-set/deps.edn \
-         39-dup-int-bigint/deps.edn 40-dup-string-escape/deps.edn; do
+         39-dup-int-bigint/deps.edn 40-dup-string-escape/deps.edn \
+         43-octal-dup/deps.edn 44-bad-octal/deps.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 && fail "bb unexpectedly reads invalid fixture $f"
 done

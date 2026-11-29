@@ -256,6 +256,121 @@ def _is_number(text):
     return False
 
 
+def _looks_like_float(s):
+    """Legacy float shapes, kept on the pre-existing handling path.
+
+    digits.digits and digits. stay float atoms; exponent floats (1e3,
+    1.e3, 1.5e-3) stay symbols. Every shape here is accepted by
+    clojure.edn (bb/JVM verified), so sheltering them never newly
+    rejects a valid input; other digit-led junk falls through to the
+    strict integer error below.
+    """
+    i = 0
+    while i < len(s) and s[i] in "0123456789":
+        i += 1
+    if i == 0:
+        return False
+    if i < len(s) and s[i] == ".":
+        i += 1
+        while i < len(s) and s[i] in "0123456789":
+            i += 1
+        if i == len(s):
+            return True
+    if i < len(s) and s[i] in "eE":
+        i += 1
+        if i < len(s) and s[i] in "+-":
+            i += 1
+        j = i
+        while j < len(s) and s[j] in "0123456789":
+            j += 1
+        return j > i and j == len(s)
+    return False
+
+
+class _BadInt(EdnParseError):
+    """A digit-led token clojure.edn rejects as a malformed integer."""
+
+
+_HEX_DIGITS = "0123456789abcdefABCDEF"
+_OCT_DIGITS = "01234567"
+_ALNUM_ASCII = ("0123456789abcdefghijklmnopqrstuvwxyz"
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def _parse_integer(text):
+    """Value of a Clojure integer literal, or None when not integer-shaped.
+
+    The single parse behind validity (read_token turns _BadInt into
+    EdnParseError) and comparison (_atom_sort_key equates equal values:
+    010N with 8, 0x10N with 16). Returns None for bare signs, non-digit
+    starts and legacy float shapes (digits.digits, digits., exponents:
+    unchanged handling). Matches bb/JVM clojure.edn observably: optional
+    sign; decimal, 0-octal, 0x-hex, Nr-radix (2-36, no leading-zero radix,
+    no N suffix — with an explicit radix N is an ordinary digit when in
+    range, so 24r1n is 47); one trailing uppercase N (BigInt, same value)
+    except with an explicit radix; lowercase n never. Anything else
+    digit-led (08N, 1NN, 10n, 1N2, 1a, 12abc, 1r, 02r101, 9lives, 1M5)
+    raises _BadInt.
+    """
+    s = text
+    if s[:1] in ("+", "-"):
+        if len(s) == 1:
+            return None
+        sign = -1 if s[0] == "-" else 1
+        s = s[1:]
+    else:
+        sign = 1
+    if not s or s[0] not in "0123456789":
+        return None
+    # Explicit radix digits[rR]digits (leading-zero radix is invalid: 02r101
+    # fails, so a leading 0 never opens a radix form). Strict: N is only a
+    # digit here, never a suffix (2r101N fails under radix 2).
+    if s[0] != "0":
+        i = 0
+        while i < len(s) and s[i] in "0123456789":
+            i += 1
+        if i < len(s) and s[i] in "rR":
+            radix = int(s[:i])
+            digits = s[i + 1:]
+            if radix < 2 or radix > 36 or not digits:
+                raise _BadInt(text)
+            for c in digits:
+                if c not in _ALNUM_ASCII:
+                    raise _BadInt(text)
+            try:
+                return sign * int(digits, radix)
+            except ValueError:
+                raise _BadInt(text)
+    # Hex 0x...: strict; one trailing N allowed.
+    if s[:2] in ("0x", "0X"):
+        digits = s[2:]
+        if digits.endswith("N"):
+            digits = digits[:-1]
+        if not digits or any(c not in _HEX_DIGITS for c in digits):
+            raise _BadInt(text)
+        return sign * int(digits, 16)
+    # Legacy float shapes keep legacy handling (never a new rejection:
+    # every shape sheltered here is accepted by clojure.edn).
+    if _looks_like_float(s):
+        return None
+    # Leading 0 with length > 1 is octal; one trailing N allowed.
+    if len(s) > 1 and s[0] == "0":
+        digits = s[:-1] if s.endswith("N") else s
+        if not digits or any(c not in _OCT_DIGITS for c in digits):
+            raise _BadInt(text)
+        return sign * int(digits, 8)
+    # Decimal: digits with at most one trailing N. Any other N/n or junk
+    # is malformed, matching the reader (1NN, 10n, 1N2, 1a, 12abc fail).
+    if "N" in s or "n" in s:
+        if (s.endswith("N") and len(s) > 1
+                and all(c in "0123456789" for c in s[:-1])):
+            return sign * int(s[:-1])
+        raise _BadInt(text)
+    if all(c in "0123456789" for c in s):
+        return sign * int(s)
+    raise _BadInt(text)
+
+
 class _Parser:
     def __init__(self, text):
         self.text = text
@@ -550,7 +665,13 @@ class _Parser:
             if len(word) == 1:
                 self.fail("orphan `:`")
             return EdnKeyword(word, start, self.pos)
-        if word in ("true", "false", "nil") or _is_number(word):
+        if word in ("true", "false", "nil"):
+            return EdnAtom(word, start, self.pos)
+        try:
+            ival = _parse_integer(word)
+        except _BadInt:
+            self.fail("invalid number: %s" % word)
+        if ival is not None or _is_number(word):
             return EdnAtom(word, start, self.pos)
         return EdnSymbol(word, start, self.pos)
 
@@ -603,8 +724,8 @@ def expand_key(name, ns):
 def _atom_sort_key(text):
     # Type-tagged so Python's `True == 1` / `1 == 1.0` never collapse
     # distinct EDN keys (bb/JVM keep `{1 1, 1.0 2}` and `{true 1, 1 2}`).
-    # A trailing-N integer is a BigInt equal to the plain integer
-    # (bb/JVM reject `{1 :a 1N :b}` as a duplicate key).
+    # Integers use the same parse as validity, so 010N equates 8 and
+    # 0x10N equates 16 (bb/JVM reject `{8 :a 010N :b}` as a duplicate key).
     if text == "true":
         return ("bool", True)
     if text == "false":
@@ -614,9 +735,7 @@ def _atom_sort_key(text):
     if _is_number(text):
         if "." in text:
             return ("float", float(text))
-        if text.endswith("N"):
-            return ("int", int(text[:-1]))
-        return ("int", int(text))
+        return ("int", _parse_integer(text))
     return ("char", text)
 
 
