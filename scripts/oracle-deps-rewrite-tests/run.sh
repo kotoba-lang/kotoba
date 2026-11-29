@@ -742,6 +742,86 @@ python3 "$SCRIPT" --check "$TMP/52.edn" > "$TMP/52c2" 2>&1
 [ "$?" = 0 ] || { cat "$TMP/52c2"; fail "52-ratio-keep check clean: want exit 0"; }
 echo "ok: 52-ratio-keep (check 1, rewrite 0, idempotent 2, check 0)"
 
+# 53: `-1.0` and `1.0` are different Double keys, so the dead pin is
+# rewritten normally. --check 1 -> rewrite 0 -> re-run 2 -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/53-neg-keep/deps.edn" > "$TMP/53c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/53c1"; fail "53-neg-keep check dirty: want exit 1"; }
+cp "$HERE/cases/53-neg-keep/deps.edn" "$TMP/53.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/53.edn" \
+  > "$TMP/53.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/53.stdout"; fail "53-neg-keep: want exit 0"; }
+diff -u "$HERE/cases/53-neg-keep/expected.edn" "$TMP/53.edn" \
+  || fail "53-neg-keep: output differs from expected.edn"
+grep -F '{-1.0 :a 1.0 :b}' "$TMP/53.edn" > /dev/null \
+  || fail "53-neg-keep: option keys were changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/53.edn" \
+  > "$TMP/53b.stdout" 2>&1
+[ "$?" = 2 ] || fail "53-neg-keep re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/53.edn" > "$TMP/53c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/53c2"; fail "53-neg-keep check clean: want exit 0"; }
+echo "ok: 53-neg-keep (check 1, rewrite 0, idempotent 2, check 0)"
+
+# 54: `-1e0` and `1.` are different Double keys, so the dead pin is
+# rewritten normally. --check 1 -> rewrite 0 -> re-run 2 -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/54-negexp-keep/deps.edn" > "$TMP/54c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/54c1"; fail "54-negexp-keep check dirty: want exit 1"; }
+cp "$HERE/cases/54-negexp-keep/deps.edn" "$TMP/54.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/54.edn" \
+  > "$TMP/54.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/54.stdout"; fail "54-negexp-keep: want exit 0"; }
+diff -u "$HERE/cases/54-negexp-keep/expected.edn" "$TMP/54.edn" \
+  || fail "54-negexp-keep: output differs from expected.edn"
+grep -F '{-1e0 :a 1. :b}' "$TMP/54.edn" > /dev/null \
+  || fail "54-negexp-keep: option keys were changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/54.edn" \
+  > "$TMP/54b.stdout" 2>&1
+[ "$?" = 2 ] || fail "54-negexp-keep re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/54.edn" > "$TMP/54c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/54c2"; fail "54-negexp-keep check clean: want exit 0"; }
+echo "ok: 54-negexp-keep (check 1, rewrite 0, idempotent 2, check 0)"
+
+# 55: `-1e0` and `-1.0` are the same Double key: rejected before any
+# write in both modes.
+cp "$HERE/cases/55-neg-dup/deps.edn" "$TMP/55.edn"
+md5_before=$(md5 -q "$TMP/55.edn" 2>/dev/null || md5sum "$TMP/55.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/55.edn" \
+  > "$TMP/55.stdout" 2>&1
+[ "$?" != 0 ] || fail "55-neg-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/55.stdout" || fail "55-neg-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/55.edn" 2>/dev/null || md5sum "$TMP/55.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "55-neg-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/55-neg-dup/deps.edn" > "$TMP/55c" 2>&1
+[ "$?" != 0 ] || fail "55-neg-dup check: exit 0, want non-zero"
+echo "ok: 55-neg-dup (rewrite and check both non-zero, untouched)"
+
+# 56: `+1e0` and `1.0` are the same Double key (explicit plus sign):
+# rejected before any write in both modes.
+cp "$HERE/cases/56-plus-dup/deps.edn" "$TMP/56.edn"
+md5_before=$(md5 -q "$TMP/56.edn" 2>/dev/null || md5sum "$TMP/56.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/56.edn" \
+  > "$TMP/56.stdout" 2>&1
+[ "$?" != 0 ] || fail "56-plus-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/56.stdout" || fail "56-plus-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/56.edn" 2>/dev/null || md5sum "$TMP/56.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "56-plus-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/56-plus-dup/deps.edn" > "$TMP/56c" 2>&1
+[ "$?" != 0 ] || fail "56-plus-dup check: exit 0, want non-zero"
+echo "ok: 56-plus-dup (rewrite and check both non-zero, untouched)"
+
+# 57: `0.0` and `-0.0` are the same Double key (signed zero equates):
+# rejected before any write in both modes.
+cp "$HERE/cases/57-zero-dup/deps.edn" "$TMP/57.edn"
+md5_before=$(md5 -q "$TMP/57.edn" 2>/dev/null || md5sum "$TMP/57.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/57.edn" \
+  > "$TMP/57.stdout" 2>&1
+[ "$?" != 0 ] || fail "57-zero-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/57.stdout" || fail "57-zero-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/57.edn" 2>/dev/null || md5sum "$TMP/57.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "57-zero-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/57-zero-dup/deps.edn" > "$TMP/57c" 2>&1
+[ "$?" != 0 ] || fail "57-zero-dup check: exit 0, want non-zero"
+echo "ok: 57-zero-dup (rewrite and check both non-zero, untouched)"
+
 # bb oracle: every new valid EDN file reads cleanly under Babashka.
 for f in 28-ns-coord/deps.edn 28-ns-coord/expected.edn \
          29-ns-depmaps/deps.edn 29-ns-depmaps/expected.edn \
@@ -752,7 +832,9 @@ for f in 28-ns-coord/deps.edn 28-ns-coord/expected.edn \
          42-octal-valid/deps.edn 42-octal-valid/expected.edn \
          48-decimal-valid/deps.edn 48-decimal-valid/expected.edn \
          51-float-keep/deps.edn 51-float-keep/expected.edn \
-         52-ratio-keep/deps.edn 52-ratio-keep/expected.edn; do
+         52-ratio-keep/deps.edn 52-ratio-keep/expected.edn \
+         53-neg-keep/deps.edn 53-neg-keep/expected.edn \
+         54-negexp-keep/deps.edn 54-negexp-keep/expected.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 || fail "bb cannot read new valid fixture $f"
 done
@@ -767,7 +849,8 @@ for f in 07-malformed/deps.edn 26-malformed-string/deps.edn \
          39-dup-int-bigint/deps.edn 40-dup-string-escape/deps.edn \
          43-octal-dup/deps.edn 44-bad-octal/deps.edn \
          45-hex-dup/deps.edn 46-radix-dup/deps.edn 47-num-set-dup/deps.edn \
-         49-float-exp-dup/deps.edn 50-float-dot-dup/deps.edn; do
+         49-float-exp-dup/deps.edn 50-float-dot-dup/deps.edn \
+         55-neg-dup/deps.edn 56-plus-dup/deps.edn 57-zero-dup/deps.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 && fail "bb unexpectedly reads invalid fixture $f"
 done

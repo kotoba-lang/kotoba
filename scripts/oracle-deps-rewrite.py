@@ -286,7 +286,8 @@ def _parse_number(text):
     decimal body (leading zeros allowed: 010M is 10, not octal), optional
     fraction (1.M) and exponent (1e3M, 1.5e-3M), one trailing uppercase M.
     Doubles: digits.digits, digits. and exponent floats (1e3, 1.e3),
-    compared by IEEE-754 value (1e0 equates 1.0). Ratios: decimal
+    compared by IEEE-754 value with the sign kept (1e0 equates 1.0 but
+    not -1.0; -0.0 equates 0.0). Ratios: decimal
     num/den with no inner signs or suffixes (010/2 is 5, decimal parts);
     whole-number ratios reduce to int (4/2 equates 2, 0/5 equates 0).
     Anything else digit-led (08N, 1NN, 10n, 1N2, 1a, 12abc, 1r, 02r101,
@@ -354,9 +355,10 @@ def _parse_number(text):
             return ("ratio", q)
         raise _BadNum(text)
     # Doubles: digits.digits, digits. and exponent floats, compared by
-    # IEEE-754 value (1e0 equates 1.0; 1.0 and 2e0 stay distinct).
+    # IEEE-754 value with the sign kept (1e0 equates 1.0 but not -1.0;
+    # 1.0 and 2e0 stay distinct; -0.0 equates 0.0 like the reader).
     if _looks_like_float(s):
-        return ("float", float(s))
+        return ("float", sign * float(s))
     # Leading 0 with length > 1 is octal; one trailing N allowed.
     if len(s) > 1 and s[0] == "0":
         digits = s[:-1] if s.endswith("N") else s
