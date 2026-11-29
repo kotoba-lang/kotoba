@@ -62,6 +62,7 @@ import subprocess
 import sys
 import tempfile
 from decimal import Decimal
+from fractions import Fraction
 
 DEFAULT_SHA = "ee75001ee44a9b793602d1549e5e977c4562a5fe"
 MONO_URL = "https://github.com/kotoba-lang/kotoba"
@@ -231,40 +232,12 @@ _ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f",
             "n": "\n", "r": "\r", "t": "\t"}
 
 
-def _is_number(text):
-    digits = "0123456789"
-    s = text
-    if s[:1] in ("+", "-") and len(s) > 1:
-        s = s[1:]
-    if not s or s[0] not in digits:
-        return False
-    i = 0
-    while i < len(s) and s[i] in digits:
-        i += 1
-    if i == len(s):
-        return True
-    if s[i] == "N" and i + 1 == len(s):
-        # BigInt suffix on an integer (1N, +1N, 007N); clojure.edn reads it
-        # as an integer, so (= 1 1N). A float never takes N (1.5N is an
-        # invalid number to the reader).
-        return True
-    if s[i] == "." and i + 1 < len(s):
-        j = i + 1
-        while j < len(s) and s[j] in digits:
-            j += 1
-        if j == len(s):
-            return True
-    return False
-
-
 def _looks_like_float(s):
-    """Legacy float shapes, kept on the pre-existing handling path.
+    """Double shapes, parsed to float values for comparison.
 
-    digits.digits and digits. stay float atoms; exponent floats (1e3,
-    1.e3, 1.5e-3) stay symbols. Every shape here is accepted by
-    clojure.edn (bb/JVM verified), so sheltering them never newly
-    rejects a valid input; other digit-led junk falls through to the
-    strict integer error below.
+    digits.digits, digits. and exponent floats (1e3, 1.e3, 1.5e-3) all
+    read as Doubles in clojure.edn (bb/JVM verified: 1e0 equates 1.0),
+    so every shape here parses to a Python float (same IEEE-754 double).
     """
     i = 0
     while i < len(s) and s[i] in "0123456789":
@@ -299,22 +272,25 @@ _ALNUM_ASCII = ("0123456789abcdefghijklmnopqrstuvwxyz"
 
 
 def _parse_number(text):
-    """("int"|"dec", value) for a Clojure numeric literal, else None.
+    """("int"|"dec"|"float"|"ratio", value) for a Clojure number, else None.
 
     The single parse behind validity (read_token turns _BadNum into
     EdnParseError) and comparison (_atom_sort_key equates equal values:
-    010N with 8, 0x10N with 16, 1.50M with 1.5M). Returns None for bare
-    signs, non-digit starts and legacy float shapes (digits.digits,
-    digits., exponents: unchanged handling). Matches bb/JVM clojure.edn
-    observably. Integers: optional sign; decimal, 0-octal, 0x-hex,
-    Nr-radix (2-36, no leading-zero radix, no N suffix — with an explicit
-    radix N is an ordinary digit when in range, so 24r1n is 47); one
-    trailing uppercase N (BigInt, same value) except with an explicit
-    radix; lowercase n never. BigDecimals: optional sign with a decimal
-    body (leading zeros allowed: 010M is 10, not octal), optional fraction
-    (1.M) and exponent (1e3M, 1.5e-3M), one trailing uppercase M. Anything
-    else digit-led (08N, 1NN, 10n, 1N2, 1a, 12abc, 1r, 02r101, 9lives, 1M5,
-    1MM, 1m, 1NM, 0x1M, 2r11M) raises _BadNum.
+    010N with 8, 0x10N with 16, 1.50M with 1.5M, 1e0 with 1.0, 2/4 with
+    1/2). Returns None for bare signs and non-digit starts. Matches
+    bb/JVM clojure.edn observably. Integers: optional sign; decimal,
+    0-octal, 0x-hex, Nr-radix (2-36, no leading-zero radix, no N suffix —
+    with an explicit radix N is an ordinary digit when in range, so 24r1n
+    is 47); one trailing uppercase N (BigInt, same value) except with an
+    explicit radix; lowercase n never. BigDecimals: optional sign with a
+    decimal body (leading zeros allowed: 010M is 10, not octal), optional
+    fraction (1.M) and exponent (1e3M, 1.5e-3M), one trailing uppercase M.
+    Doubles: digits.digits, digits. and exponent floats (1e3, 1.e3),
+    compared by IEEE-754 value (1e0 equates 1.0). Ratios: decimal
+    num/den with no inner signs or suffixes (010/2 is 5, decimal parts);
+    whole-number ratios reduce to int (4/2 equates 2, 0/5 equates 0).
+    Anything else digit-led (08N, 1NN, 10n, 1N2, 1a, 12abc, 1r, 02r101,
+    9lives, 1M5, 1MM, 1m, 1NM, 0x1M, 2r11M, 1/-2, 1/0) raises _BadNum.
     """
     s = text
     if s[:1] in ("+", "-"):
@@ -362,10 +338,25 @@ def _parse_number(text):
                      or _looks_like_float(body)):
             return ("dec", Decimal(text[:-1]))
         raise _BadNum(text)
-    # Legacy float shapes keep legacy handling (never a new rejection:
-    # every shape sheltered here is accepted by clojure.edn).
+    # Ratio num/den: decimal parts only (010/2 is 5), no inner signs or
+    # suffixes; whole-number ratios reduce to int (4/2 equates 2).
+    if "/" in s:
+        parts = s.split("/")
+        if (len(parts) == 2 and parts[0] and parts[1]
+                and all(c in "0123456789" for c in parts[0])
+                and all(c in "0123456789" for c in parts[1])):
+            den = int(parts[1])
+            if den == 0:
+                raise _BadNum(text)
+            q = Fraction(sign * int(parts[0]), den)
+            if q.denominator == 1:
+                return ("int", q.numerator)
+            return ("ratio", q)
+        raise _BadNum(text)
+    # Doubles: digits.digits, digits. and exponent floats, compared by
+    # IEEE-754 value (1e0 equates 1.0; 1.0 and 2e0 stay distinct).
     if _looks_like_float(s):
-        return None
+        return ("float", float(s))
     # Leading 0 with length > 1 is octal; one trailing N allowed.
     if len(s) > 1 and s[0] == "0":
         digits = s[:-1] if s.endswith("N") else s
@@ -570,7 +561,7 @@ class _Parser:
             self.pos += 1
         ns = self.text[ns_start:self.pos]
         if (not ns or "/" in ns or ns.startswith(":")
-                or _is_number(ns) or _is_ns_number(ns)):
+                or _is_ns_number(ns)):
             self.fail("namespaced map must specify a valid namespace")
         # Gap before the map: whitespace and commas only (a `;`-comment or
         # `#_` here is malformed, matching bb/clojure.edn).
@@ -684,7 +675,7 @@ class _Parser:
             num = _parse_number(word)
         except _BadNum:
             self.fail("invalid number: %s" % word)
-        if num is not None or _is_number(word):
+        if num is not None:
             return EdnAtom(word, start, self.pos)
         return EdnSymbol(word, start, self.pos)
 
@@ -738,9 +729,10 @@ def _atom_sort_key(text):
     # Type-tagged so Python's `True == 1` / `1 == 1.0` never collapse
     # distinct EDN keys (bb/JVM keep `{1 1, 1.0 2}` and `{true 1, 1 2}`).
     # Numbers use the same parse as validity, so 010N equates 8, 0x10N
-    # equates 16 and 1.50M equates 1.5M (bb/JVM reject `{8 :a 010N :b}`);
-    # ints, BigDecimals and doubles stay distinct classes, as the reader
-    # does (`{1M :a 1 :b}` and `{1.5M :a 1.5 :b}` are distinct in both).
+    # equates 16, 1.50M equates 1.5M, 1e0 equates 1.0 and 2/4 equates 1/2
+    # (bb/JVM reject `{8 :a 010N :b}`); ints, BigDecimals, doubles and
+    # ratios stay distinct classes except for whole-number ratios, which
+    # reduce to int like the reader (`{4/2 :a 2 :b}` duplicates).
     if text == "true":
         return ("bool", True)
     if text == "false":
@@ -752,8 +744,6 @@ def _atom_sort_key(text):
     num = _parse_number(text)
     if num is not None:
         return num
-    if _is_number(text):
-        return ("float", float(text))
     return ("char", text)
 
 
