@@ -468,11 +468,110 @@ python3 "$SCRIPT" --check "$TMP/35.edn" > "$TMP/35c2" 2>&1
 [ "$?" = 0 ] || { cat "$TMP/35c2"; fail "35-crlf check clean: want exit 0"; }
 echo "ok: 35-crlf (check 1, rewrite 0, idempotent 2, check 0, CRLF kept)"
 
+# 36: `:_/x` vs `:x` and `_/x` vs `x` stay distinct keys in a plain
+# map (no `_` opt-out outside `#:ns{...}`), for keywords and symbols, so
+# the dead pin is rewritten normally. --check 1 -> rewrite 0 -> re-run 2
+# -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/36-underscore-keys/deps.edn" > "$TMP/36c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/36c1"; fail "36-underscore-keys check dirty: want exit 1"; }
+cp "$HERE/cases/36-underscore-keys/deps.edn" "$TMP/36.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/36.edn" \
+  > "$TMP/36.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/36.stdout"; fail "36-underscore-keys: want exit 0"; }
+diff -u "$HERE/cases/36-underscore-keys/expected.edn" "$TMP/36.edn" \
+  || fail "36-underscore-keys: output differs from expected.edn"
+grep -F ':_/x 1 :x 2 _/y 3 y 4' "$TMP/36.edn" > /dev/null \
+  || fail "36-underscore-keys: option keys were changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/36.edn" \
+  > "$TMP/36b.stdout" 2>&1
+[ "$?" = 2 ] || fail "36-underscore-keys re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/36.edn" > "$TMP/36c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/36c2"; fail "36-underscore-keys check clean: want exit 0"; }
+echo "ok: 36-underscore-keys (check 1, rewrite 0, idempotent 2, check 0)"
+
+# 37: same-element vector and list are the same map key: rejected before
+# any write in both modes.
+cp "$HERE/cases/37-dup-vec-list-map/deps.edn" "$TMP/37.edn"
+md5_before=$(md5 -q "$TMP/37.edn" 2>/dev/null || md5sum "$TMP/37.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/37.edn" \
+  > "$TMP/37.stdout" 2>&1
+[ "$?" != 0 ] || fail "37-dup-vec-list-map: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/37.stdout" || fail "37-dup-vec-list-map: no duplicate report"
+md5_after=$(md5 -q "$TMP/37.edn" 2>/dev/null || md5sum "$TMP/37.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "37-dup-vec-list-map: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/37-dup-vec-list-map/deps.edn" > "$TMP/37c" 2>&1
+[ "$?" != 0 ] || fail "37-dup-vec-list-map check: exit 0, want non-zero"
+echo "ok: 37-dup-vec-list-map (rewrite and check both non-zero, untouched)"
+
+# 38: same-element vector and list are the same set element: rejected
+# before any write in both modes.
+cp "$HERE/cases/38-dup-vec-list-set/deps.edn" "$TMP/38.edn"
+md5_before=$(md5 -q "$TMP/38.edn" 2>/dev/null || md5sum "$TMP/38.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/38.edn" \
+  > "$TMP/38.stdout" 2>&1
+[ "$?" != 0 ] || fail "38-dup-vec-list-set: exit 0, want non-zero"
+grep -q "duplicate set element" "$TMP/38.stdout" || fail "38-dup-vec-list-set: no duplicate report"
+md5_after=$(md5 -q "$TMP/38.edn" 2>/dev/null || md5sum "$TMP/38.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "38-dup-vec-list-set: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/38-dup-vec-list-set/deps.edn" > "$TMP/38c" 2>&1
+[ "$?" != 0 ] || fail "38-dup-vec-list-set check: exit 0, want non-zero"
+echo "ok: 38-dup-vec-list-set (rewrite and check both non-zero, untouched)"
+
+# 39: `1` and `1N` (BigInt) are the same map key: rejected before any
+# write in both modes.
+cp "$HERE/cases/39-dup-int-bigint/deps.edn" "$TMP/39.edn"
+md5_before=$(md5 -q "$TMP/39.edn" 2>/dev/null || md5sum "$TMP/39.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/39.edn" \
+  > "$TMP/39.stdout" 2>&1
+[ "$?" != 0 ] || fail "39-dup-int-bigint: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/39.stdout" || fail "39-dup-int-bigint: no duplicate report"
+md5_after=$(md5 -q "$TMP/39.edn" 2>/dev/null || md5sum "$TMP/39.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "39-dup-int-bigint: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/39-dup-int-bigint/deps.edn" > "$TMP/39c" 2>&1
+[ "$?" != 0 ] || fail "39-dup-int-bigint check: exit 0, want non-zero"
+echo "ok: 39-dup-int-bigint (rewrite and check both non-zero, untouched)"
+
+# 40: `"A"` and `"\u0041"` (same string via escape) are the same map key:
+# rejected before any write in both modes.
+cp "$HERE/cases/40-dup-string-escape/deps.edn" "$TMP/40.edn"
+md5_before=$(md5 -q "$TMP/40.edn" 2>/dev/null || md5sum "$TMP/40.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/40.edn" \
+  > "$TMP/40.stdout" 2>&1
+[ "$?" != 0 ] || fail "40-dup-string-escape: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/40.stdout" || fail "40-dup-string-escape: no duplicate report"
+md5_after=$(md5 -q "$TMP/40.edn" 2>/dev/null || md5sum "$TMP/40.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "40-dup-string-escape: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/40-dup-string-escape/deps.edn" > "$TMP/40c" 2>&1
+[ "$?" != 0 ] || fail "40-dup-string-escape check: exit 0, want non-zero"
+echo "ok: 40-dup-string-escape (rewrite and check both non-zero, untouched)"
+
+# 41: inside `#:foo{...}`, `:_/x` still opts out to `:x` while `:x`
+# expands to `:foo/x` (distinct keys), so the dead pin is rewritten
+# normally. --check 1 -> rewrite 0 -> re-run 2 -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/41-ns-underscore-valid/deps.edn" > "$TMP/41c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/41c1"; fail "41-ns-underscore-valid check dirty: want exit 1"; }
+cp "$HERE/cases/41-ns-underscore-valid/deps.edn" "$TMP/41.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/41.edn" \
+  > "$TMP/41.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/41.stdout"; fail "41-ns-underscore-valid: want exit 0"; }
+diff -u "$HERE/cases/41-ns-underscore-valid/expected.edn" "$TMP/41.edn" \
+  || fail "41-ns-underscore-valid: output differs from expected.edn"
+grep -F '#:foo{:_/x 1 :x 2}' "$TMP/41.edn" > /dev/null \
+  || fail "41-ns-underscore-valid: namespaced map was changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/41.edn" \
+  > "$TMP/41b.stdout" 2>&1
+[ "$?" = 2 ] || fail "41-ns-underscore-valid re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/41.edn" > "$TMP/41c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/41c2"; fail "41-ns-underscore-valid check clean: want exit 0"; }
+echo "ok: 41-ns-underscore-valid (check 1, rewrite 0, idempotent 2, check 0)"
+
 # bb oracle: every new valid EDN file reads cleanly under Babashka.
 for f in 28-ns-coord/deps.edn 28-ns-coord/expected.edn \
          29-ns-depmaps/deps.edn 29-ns-depmaps/expected.edn \
          33-distinct-keys/deps.edn 33-distinct-keys/expected.edn \
-         34-nested-discard/deps.edn 35-crlf/deps.edn 35-crlf/expected.edn; do
+         34-nested-discard/deps.edn 35-crlf/deps.edn 35-crlf/expected.edn \
+         36-underscore-keys/deps.edn 36-underscore-keys/expected.edn \
+         41-ns-underscore-valid/deps.edn 41-ns-underscore-valid/expected.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 || fail "bb cannot read new valid fixture $f"
 done
@@ -482,7 +581,9 @@ echo "ok: bb reads all new valid fixtures"
 # discards are rejected by Babashka too (exit non-zero, like the script).
 for f in 07-malformed/deps.edn 26-malformed-string/deps.edn \
          27-malformed-oddmap/deps.edn 30-dup-key/deps.edn \
-         31-dup-expanded/deps.edn 32-dup-set/deps.edn; do
+         31-dup-expanded/deps.edn 32-dup-set/deps.edn \
+         37-dup-vec-list-map/deps.edn 38-dup-vec-list-set/deps.edn \
+         39-dup-int-bigint/deps.edn 40-dup-string-escape/deps.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 && fail "bb unexpectedly reads invalid fixture $f"
 done

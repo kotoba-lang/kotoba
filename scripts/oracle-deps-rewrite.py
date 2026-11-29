@@ -242,6 +242,11 @@ def _is_number(text):
         i += 1
     if i == len(s):
         return True
+    if s[i] == "N" and i + 1 == len(s):
+        # BigInt suffix on an integer (1N, +1N, 007N); clojure.edn reads it
+        # as an integer, so (= 1 1N). A float never takes N (1.5N is an
+        # invalid number to the reader).
+        return True
     if s[i] == "." and i + 1 < len(s):
         j = i + 1
         while j < len(s) and s[j] in digits:
@@ -571,22 +576,25 @@ def _is_ns_number(ns):
 def expand_key(name, ns):
     """Expanded `:ns/k` or `ns/k` for a direct key of a `#:ns{...}` map.
 
-    Unqualified keys gain the namespace; `:_/k` and `_/k` stay unqualified
-    `:k`/`k`; already-qualified keys keep their namespace; map values are
-    never passed through here. Matches bb/clojure.edn observably.
+    Unqualified keys gain the namespace; already-qualified keys keep their
+    namespace; map values are never passed through here. `:_/k` and `_/k`
+    stay unqualified (`:k`/`k`) only when ns is given (inside a `#:ns{...}`
+    map, where `_` opts out of the namespace); in a plain map (ns None)
+    `:_/k` keeps its `_` namespace and is distinct from `:k`.
+    Matches bb/JVM clojure.edn observably.
     """
     if name.startswith(":"):
         rest = name[1:]
         if "/" in rest:
             head = rest.split("/", 1)[0]
-            if head == "_":
+            if head == "_" and ns is not None:
                 return ":" + rest.split("/", 1)[1]
             return name
         return ":" + ns + "/" + rest if ns is not None else name
     else:
         if "/" in name:
             head = name.split("/", 1)[0]
-            if head == "_":
+            if head == "_" and ns is not None:
                 return name.split("/", 1)[1]
             return name
         return ns + "/" + name if ns is not None else name
@@ -594,7 +602,9 @@ def expand_key(name, ns):
 
 def _atom_sort_key(text):
     # Type-tagged so Python's `True == 1` / `1 == 1.0` never collapse
-    # distinct EDN keys (bb keeps `{1 1, 1.0 2}` and `{true 1, 1 2}`).
+    # distinct EDN keys (bb/JVM keep `{1 1, 1.0 2}` and `{true 1, 1 2}`).
+    # A trailing-N integer is a BigInt equal to the plain integer
+    # (bb/JVM reject `{1 :a 1N :b}` as a duplicate key).
     if text == "true":
         return ("bool", True)
     if text == "false":
@@ -604,6 +614,8 @@ def _atom_sort_key(text):
     if _is_number(text):
         if "." in text:
             return ("float", float(text))
+        if text.endswith("N"):
+            return ("int", int(text[:-1]))
         return ("int", int(text))
     return ("char", text)
 
@@ -618,10 +630,11 @@ def _edn_sort_key(node, ns=None):
         return ("str", node.value)
     if isinstance(node, EdnAtom):
         return _atom_sort_key(node.text)
-    if isinstance(node, EdnVec):
-        return ("vec", tuple(_edn_sort_key(i) for i in node.items))
-    if isinstance(node, EdnList):
-        return ("list", tuple(_edn_sort_key(i) for i in node.items))
+    if isinstance(node, (EdnVec, EdnList)):
+        # One tag for both: clojure.edn treats sequential collections by
+        # value, so [1] and (1) are the same map key / set element
+        # (bb/JVM reject `{[1] :a (1) :b}` and `#{[1] (1)}` as duplicates).
+        return ("seq", tuple(_edn_sort_key(i) for i in node.items))
     if isinstance(node, EdnSet):
         return ("set", frozenset(_edn_sort_key(i) for i in node.items))
     if isinstance(node, EdnMap):
