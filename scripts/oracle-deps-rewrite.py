@@ -440,11 +440,13 @@ def _parse_inst(text):
     -MM, optional -DD, optional T time (HH, optional :mm, optional :ss
     with leap 60 only at minute 59, optional fraction of any length
     truncated to millis) and optional zone (Z or +-HH:MM, allowed after
-    any date or time part); no signs, no padding shortcuts. Day counts
-    follow the hybrid calendar bb/JVM observably use: the cutover gap
-    1582-10-05..14 rolls forward 10 days, earlier dates count Julian
-    days, later dates proleptic Gregorian days. Anything else raises
-    EdnParseError.
+    any date or time part); a bare zone right after the year or
+    year-month is an offset, not a month/day (2024-05:00 and
+    2024-01-05:00 both shift 2024-01-01). No signs, no padding shortcuts.
+    Day counts follow the hybrid calendar bb/JVM observably use: the
+    cutover gap 1582-10-05..14 rolls forward 10 days, earlier dates count
+    Julian days, later dates proleptic Gregorian days. Anything else
+    raises EdnParseError.
     """
     digs = "0123456789"
 
@@ -461,6 +463,20 @@ def _parse_inst(text):
     year = int(text[0:4])
     mon = day = 1
     rest = text[4:]
+    off = 0
+
+    def take_bare_zone(s):
+        # A bare zone right after the year (or year-month) is an offset,
+        # not a month/day: 2024-05:00 and 2024-01-05:00 both shift
+        # 2024-01-01. Returns (offset, rest).
+        if len(s) == 6 and s[0] in "+-" and s[3] == ":":
+            oh, om = num2(s[1:3]), num2(s[4:6])
+            if oh > 23 or om > 59:
+                bad()
+            return (oh * 3600 + om * 60) * (1 if s[0] == "+" else -1), ""
+        return 0, s
+
+    off, rest = take_bare_zone(rest)
     # Optional -MM, then optional -DD; each dash needs two digits.
     if rest[:1] == "-":
         if len(rest) < 3:
@@ -469,6 +485,7 @@ def _parse_inst(text):
         if not 1 <= mon <= 12:
             bad()
         rest = rest[3:]
+        off, rest = take_bare_zone(rest)
         if rest[:1] == "-":
             if len(rest) < 3:
                 bad()
@@ -478,7 +495,7 @@ def _parse_inst(text):
     dim = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
     if not 1 <= day <= dim[mon - 1]:
         bad()
-    hh = mm = ss = ms = off = 0
+    hh = mm = ss = ms = 0
     # Optional T time: HH, optional :mm, optional :ss with optional
     # fraction; anything else here must start a zone or end the string.
     if rest[:1] == "T":

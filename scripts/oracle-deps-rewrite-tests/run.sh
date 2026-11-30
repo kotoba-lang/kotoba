@@ -1034,6 +1034,134 @@ python3 "$SCRIPT" --check "$HERE/cases/70-uuid-bad/deps.edn" > "$TMP/70c" 2>&1
 [ "$?" != 0 ] || fail "70-uuid-bad check: exit 0, want non-zero"
 echo "ok: 70-uuid-bad (rewrite and check both non-zero, untouched)"
 
+# 71: a year-plus-offset instant and midnight are different instants,
+# so the dead pin is rewritten normally. --check 1 -> rewrite 0 ->
+# re-run 2 -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/71-inst-zone-year-keep/deps.edn" > "$TMP/71c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/71c1"; fail "71-inst-zone-year-keep check dirty: want exit 1"; }
+cp "$HERE/cases/71-inst-zone-year-keep/deps.edn" "$TMP/71.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/71.edn" \
+  > "$TMP/71.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/71.stdout"; fail "71-inst-zone-year-keep: want exit 0"; }
+diff -u "$HERE/cases/71-inst-zone-year-keep/expected.edn" "$TMP/71.edn" \
+  || fail "71-inst-zone-year-keep: output differs from expected.edn"
+grep -F '#inst "2024-05:00" :a' "$TMP/71.edn" > /dev/null \
+  || fail "71-inst-zone-year-keep: tag notation was changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/71.edn" \
+  > "$TMP/71b.stdout" 2>&1
+[ "$?" = 2 ] || fail "71-inst-zone-year-keep re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/71.edn" > "$TMP/71c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/71c2"; fail "71-inst-zone-year-keep check clean: want exit 0"; }
+echo "ok: 71-inst-zone-year-keep (check 1, rewrite 0, idempotent 2, check 0)"
+
+# 72: a month-plus-offset instant and midnight are different instants,
+# so the dead pin is rewritten normally. --check 1 -> rewrite 0 ->
+# re-run 2 -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/72-inst-zone-month-keep/deps.edn" > "$TMP/72c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/72c1"; fail "72-inst-zone-month-keep check dirty: want exit 1"; }
+cp "$HERE/cases/72-inst-zone-month-keep/deps.edn" "$TMP/72.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/72.edn" \
+  > "$TMP/72.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/72.stdout"; fail "72-inst-zone-month-keep: want exit 0"; }
+diff -u "$HERE/cases/72-inst-zone-month-keep/expected.edn" "$TMP/72.edn" \
+  || fail "72-inst-zone-month-keep: output differs from expected.edn"
+grep -F '#inst "2024-01-05:00" :a' "$TMP/72.edn" > /dev/null \
+  || fail "72-inst-zone-month-keep: tag notation was changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/72.edn" \
+  > "$TMP/72b.stdout" 2>&1
+[ "$?" = 2 ] || fail "72-inst-zone-month-keep re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/72.edn" > "$TMP/72c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/72c2"; fail "72-inst-zone-month-keep check clean: want exit 0"; }
+echo "ok: 72-inst-zone-month-keep (check 1, rewrite 0, idempotent 2, check 0)"
+
+# 73: a year-plus-offset instant and its full UTC notation are the same
+# key: rejected before any write in both modes.
+cp "$HERE/cases/73-inst-zone-year-dup/deps.edn" "$TMP/73.edn"
+md5_before=$(md5 -q "$TMP/73.edn" 2>/dev/null || md5sum "$TMP/73.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/73.edn" \
+  > "$TMP/73.stdout" 2>&1
+[ "$?" != 0 ] || fail "73-inst-zone-year-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/73.stdout" || fail "73-inst-zone-year-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/73.edn" 2>/dev/null || md5sum "$TMP/73.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "73-inst-zone-year-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/73-inst-zone-year-dup/deps.edn" > "$TMP/73c" 2>&1
+[ "$?" != 0 ] || fail "73-inst-zone-year-dup check: exit 0, want non-zero"
+echo "ok: 73-inst-zone-year-dup (rewrite and check both non-zero, untouched)"
+
+# 74: a month-plus-offset instant and its full UTC notation are the same
+# key: rejected before any write in both modes.
+cp "$HERE/cases/74-inst-zone-month-dup/deps.edn" "$TMP/74.edn"
+md5_before=$(md5 -q "$TMP/74.edn" 2>/dev/null || md5sum "$TMP/74.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/74.edn" \
+  > "$TMP/74.stdout" 2>&1
+[ "$?" != 0 ] || fail "74-inst-zone-month-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/74.stdout" || fail "74-inst-zone-month-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/74.edn" 2>/dev/null || md5sum "$TMP/74.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "74-inst-zone-month-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/74-inst-zone-month-dup/deps.edn" > "$TMP/74c" 2>&1
+[ "$?" != 0 ] || fail "74-inst-zone-month-dup check: exit 0, want non-zero"
+echo "ok: 74-inst-zone-month-dup (rewrite and check both non-zero, untouched)"
+
+# 75: a year-plus-positive-offset instant and midnight are different
+# instants, so the dead pin is rewritten normally. --check 1 -> rewrite 0
+# -> re-run 2 -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/75-inst-zone-plus-keep/deps.edn" > "$TMP/75c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/75c1"; fail "75-inst-zone-plus-keep check dirty: want exit 1"; }
+cp "$HERE/cases/75-inst-zone-plus-keep/deps.edn" "$TMP/75.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/75.edn" \
+  > "$TMP/75.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/75.stdout"; fail "75-inst-zone-plus-keep: want exit 0"; }
+diff -u "$HERE/cases/75-inst-zone-plus-keep/expected.edn" "$TMP/75.edn" \
+  || fail "75-inst-zone-plus-keep: output differs from expected.edn"
+grep -F '#inst "2024+05:00" :a' "$TMP/75.edn" > /dev/null \
+  || fail "75-inst-zone-plus-keep: tag notation was changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/75.edn" \
+  > "$TMP/75b.stdout" 2>&1
+[ "$?" = 2 ] || fail "75-inst-zone-plus-keep re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/75.edn" > "$TMP/75c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/75c2"; fail "75-inst-zone-plus-keep check clean: want exit 0"; }
+echo "ok: 75-inst-zone-plus-keep (check 1, rewrite 0, idempotent 2, check 0)"
+
+# 76: a full date with a negative offset and midnight UTC are different
+# instants, so the dead pin is rewritten normally. --check 1 -> rewrite 0
+# -> re-run 2 -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/76-inst-zone-neg-keep/deps.edn" > "$TMP/76c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/76c1"; fail "76-inst-zone-neg-keep check dirty: want exit 1"; }
+cp "$HERE/cases/76-inst-zone-neg-keep/deps.edn" "$TMP/76.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/76.edn" \
+  > "$TMP/76.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/76.stdout"; fail "76-inst-zone-neg-keep: want exit 0"; }
+diff -u "$HERE/cases/76-inst-zone-neg-keep/expected.edn" "$TMP/76.edn" \
+  || fail "76-inst-zone-neg-keep: output differs from expected.edn"
+grep -F '#inst "2024-01-01T00:00:00-05:00" :a' "$TMP/76.edn" > /dev/null \
+  || fail "76-inst-zone-neg-keep: tag notation was changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/76.edn" \
+  > "$TMP/76b.stdout" 2>&1
+[ "$?" = 2 ] || fail "76-inst-zone-neg-keep re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/76.edn" > "$TMP/76c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/76c2"; fail "76-inst-zone-neg-keep check clean: want exit 0"; }
+echo "ok: 76-inst-zone-neg-keep (check 1, rewrite 0, idempotent 2, check 0)"
+
+# 77: a full time with a positive offset and midnight UTC are different
+# instants, so the dead pin is rewritten normally. --check 1 -> rewrite 0
+# -> re-run 2 -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/77-inst-zone-pos-keep/deps.edn" > "$TMP/77c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/77c1"; fail "77-inst-zone-pos-keep check dirty: want exit 1"; }
+cp "$HERE/cases/77-inst-zone-pos-keep/deps.edn" "$TMP/77.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/77.edn" \
+  > "$TMP/77.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/77.stdout"; fail "77-inst-zone-pos-keep: want exit 0"; }
+diff -u "$HERE/cases/77-inst-zone-pos-keep/expected.edn" "$TMP/77.edn" \
+  || fail "77-inst-zone-pos-keep: output differs from expected.edn"
+grep -F '#inst "2024-01-01T05:00:00+01:00" :a' "$TMP/77.edn" > /dev/null \
+  || fail "77-inst-zone-pos-keep: tag notation was changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/77.edn" \
+  > "$TMP/77b.stdout" 2>&1
+[ "$?" = 2 ] || fail "77-inst-zone-pos-keep re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/77.edn" > "$TMP/77c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/77c2"; fail "77-inst-zone-pos-keep check clean: want exit 0"; }
+echo "ok: 77-inst-zone-pos-keep (check 1, rewrite 0, idempotent 2, check 0)"
+
 # bb oracle: every new valid EDN file reads cleanly under Babashka.
 for f in 28-ns-coord/deps.edn 28-ns-coord/expected.edn \
          29-ns-depmaps/deps.edn 29-ns-depmaps/expected.edn \
@@ -1051,7 +1179,12 @@ for f in 28-ns-coord/deps.edn 28-ns-coord/expected.edn \
          61-inst-keep/deps.edn 61-inst-keep/expected.edn \
          63-meta-ns-keep/deps.edn 63-meta-ns-keep/expected.edn \
          64-inst-partial-keep/deps.edn 64-inst-partial-keep/expected.edn \
-         65-inst-partial-keep2/deps.edn 65-inst-partial-keep2/expected.edn; do
+         65-inst-partial-keep2/deps.edn 65-inst-partial-keep2/expected.edn \
+         71-inst-zone-year-keep/deps.edn 71-inst-zone-year-keep/expected.edn \
+         72-inst-zone-month-keep/deps.edn 72-inst-zone-month-keep/expected.edn \
+         75-inst-zone-plus-keep/deps.edn 75-inst-zone-plus-keep/expected.edn \
+         76-inst-zone-neg-keep/deps.edn 76-inst-zone-neg-keep/expected.edn \
+         77-inst-zone-pos-keep/deps.edn 77-inst-zone-pos-keep/expected.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 || fail "bb cannot read new valid fixture $f"
 done
@@ -1070,7 +1203,8 @@ for f in 07-malformed/deps.edn 26-malformed-string/deps.edn \
          55-neg-dup/deps.edn 56-plus-dup/deps.edn 57-zero-dup/deps.edn \
          58-uuid-dup/deps.edn 60-inst-dup/deps.edn 62-meta-ns-dup/deps.edn \
          66-inst-partial-dup/deps.edn 67-inst-hour-dup/deps.edn \
-         68-uuid-plus-dup/deps.edn 69-inst-bad/deps.edn 70-uuid-bad/deps.edn; do
+         68-uuid-plus-dup/deps.edn 69-inst-bad/deps.edn 70-uuid-bad/deps.edn \
+         73-inst-zone-year-dup/deps.edn 74-inst-zone-month-dup/deps.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 && fail "bb unexpectedly reads invalid fixture $f"
 done
