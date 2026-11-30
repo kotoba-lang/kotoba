@@ -923,6 +923,117 @@ python3 "$SCRIPT" --check "$TMP/63.edn" > "$TMP/63c2" 2>&1
 [ "$?" = 0 ] || { cat "$TMP/63c2"; fail "63-meta-ns-keep check clean: want exit 0"; }
 echo "ok: 63-meta-ns-keep (check 1, rewrite 0, idempotent 2, check 0)"
 
+# 64: year-only and hour-only instants are different instants, so the
+# dead pin is rewritten normally. --check 1 -> rewrite 0 -> re-run 2
+# -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/64-inst-partial-keep/deps.edn" > "$TMP/64c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/64c1"; fail "64-inst-partial-keep check dirty: want exit 1"; }
+cp "$HERE/cases/64-inst-partial-keep/deps.edn" "$TMP/64.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/64.edn" \
+  > "$TMP/64.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/64.stdout"; fail "64-inst-partial-keep: want exit 0"; }
+diff -u "$HERE/cases/64-inst-partial-keep/expected.edn" "$TMP/64.edn" \
+  || fail "64-inst-partial-keep: output differs from expected.edn"
+grep -F '#inst "2024" :a' "$TMP/64.edn" > /dev/null \
+  || fail "64-inst-partial-keep: tag notation was changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/64.edn" \
+  > "$TMP/64b.stdout" 2>&1
+[ "$?" = 2 ] || fail "64-inst-partial-keep re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/64.edn" > "$TMP/64c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/64c2"; fail "64-inst-partial-keep check clean: want exit 0"; }
+echo "ok: 64-inst-partial-keep (check 1, rewrite 0, idempotent 2, check 0)"
+
+# 65: year-month and date-Z instants are different instants, so the dead
+# pin is rewritten normally. --check 1 -> rewrite 0 -> re-run 2
+# -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/65-inst-partial-keep2/deps.edn" > "$TMP/65c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/65c1"; fail "65-inst-partial-keep2 check dirty: want exit 1"; }
+cp "$HERE/cases/65-inst-partial-keep2/deps.edn" "$TMP/65.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/65.edn" \
+  > "$TMP/65.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/65.stdout"; fail "65-inst-partial-keep2: want exit 0"; }
+diff -u "$HERE/cases/65-inst-partial-keep2/expected.edn" "$TMP/65.edn" \
+  || fail "65-inst-partial-keep2: output differs from expected.edn"
+grep -F '#inst "2024-06" :a' "$TMP/65.edn" > /dev/null \
+  || fail "65-inst-partial-keep2: tag notation was changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/65.edn" \
+  > "$TMP/65b.stdout" 2>&1
+[ "$?" = 2 ] || fail "65-inst-partial-keep2 re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/65.edn" > "$TMP/65c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/65c2"; fail "65-inst-partial-keep2 check clean: want exit 0"; }
+echo "ok: 65-inst-partial-keep2 (check 1, rewrite 0, idempotent 2, check 0)"
+
+# 66: a year-only instant and its full midnight notation are the same
+# key: rejected before any write in both modes.
+cp "$HERE/cases/66-inst-partial-dup/deps.edn" "$TMP/66.edn"
+md5_before=$(md5 -q "$TMP/66.edn" 2>/dev/null || md5sum "$TMP/66.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/66.edn" \
+  > "$TMP/66.stdout" 2>&1
+[ "$?" != 0 ] || fail "66-inst-partial-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/66.stdout" || fail "66-inst-partial-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/66.edn" 2>/dev/null || md5sum "$TMP/66.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "66-inst-partial-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/66-inst-partial-dup/deps.edn" > "$TMP/66c" 2>&1
+[ "$?" != 0 ] || fail "66-inst-partial-dup check: exit 0, want non-zero"
+echo "ok: 66-inst-partial-dup (rewrite and check both non-zero, untouched)"
+
+# 67: an hour-only instant and its full notation are the same key:
+# rejected before any write in both modes.
+cp "$HERE/cases/67-inst-hour-dup/deps.edn" "$TMP/67.edn"
+md5_before=$(md5 -q "$TMP/67.edn" 2>/dev/null || md5sum "$TMP/67.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/67.edn" \
+  > "$TMP/67.stdout" 2>&1
+[ "$?" != 0 ] || fail "67-inst-hour-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/67.stdout" || fail "67-inst-hour-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/67.edn" 2>/dev/null || md5sum "$TMP/67.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "67-inst-hour-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/67-inst-hour-dup/deps.edn" > "$TMP/67c" 2>&1
+[ "$?" != 0 ] || fail "67-inst-hour-dup check: exit 0, want non-zero"
+echo "ok: 67-inst-hour-dup (rewrite and check both non-zero, untouched)"
+
+# 68: a +-signed UUID group reads as the plain value, so it collides
+# with the equivalent standard notation: rejected before any write in
+# both modes.
+cp "$HERE/cases/68-uuid-plus-dup/deps.edn" "$TMP/68.edn"
+md5_before=$(md5 -q "$TMP/68.edn" 2>/dev/null || md5sum "$TMP/68.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/68.edn" \
+  > "$TMP/68.stdout" 2>&1
+[ "$?" != 0 ] || fail "68-uuid-plus-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/68.stdout" || fail "68-uuid-plus-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/68.edn" 2>/dev/null || md5sum "$TMP/68.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "68-uuid-plus-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/68-uuid-plus-dup/deps.edn" > "$TMP/68c" 2>&1
+[ "$?" != 0 ] || fail "68-uuid-plus-dup check: exit 0, want non-zero"
+echo "ok: 68-uuid-plus-dup (rewrite and check both non-zero, untouched)"
+
+# 69: a malformed instant (month 13) is rejected before any write in
+# both modes.
+cp "$HERE/cases/69-inst-bad/deps.edn" "$TMP/69.edn"
+md5_before=$(md5 -q "$TMP/69.edn" 2>/dev/null || md5sum "$TMP/69.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/69.edn" \
+  > "$TMP/69.stdout" 2>&1
+[ "$?" != 0 ] || fail "69-inst-bad: exit 0, want non-zero"
+grep -q "invalid instant" "$TMP/69.stdout" || fail "69-inst-bad: no invalid-instant report"
+md5_after=$(md5 -q "$TMP/69.edn" 2>/dev/null || md5sum "$TMP/69.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "69-inst-bad: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/69-inst-bad/deps.edn" > "$TMP/69c" 2>&1
+[ "$?" != 0 ] || fail "69-inst-bad check: exit 0, want non-zero"
+echo "ok: 69-inst-bad (rewrite and check both non-zero, untouched)"
+
+# 70: a malformed UUID (doubled sign) is rejected before any write in
+# both modes.
+cp "$HERE/cases/70-uuid-bad/deps.edn" "$TMP/70.edn"
+md5_before=$(md5 -q "$TMP/70.edn" 2>/dev/null || md5sum "$TMP/70.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/70.edn" \
+  > "$TMP/70.stdout" 2>&1
+[ "$?" != 0 ] || fail "70-uuid-bad: exit 0, want non-zero"
+grep -q "invalid uuid" "$TMP/70.stdout" || fail "70-uuid-bad: no invalid-uuid report"
+md5_after=$(md5 -q "$TMP/70.edn" 2>/dev/null || md5sum "$TMP/70.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "70-uuid-bad: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/70-uuid-bad/deps.edn" > "$TMP/70c" 2>&1
+[ "$?" != 0 ] || fail "70-uuid-bad check: exit 0, want non-zero"
+echo "ok: 70-uuid-bad (rewrite and check both non-zero, untouched)"
+
 # bb oracle: every new valid EDN file reads cleanly under Babashka.
 for f in 28-ns-coord/deps.edn 28-ns-coord/expected.edn \
          29-ns-depmaps/deps.edn 29-ns-depmaps/expected.edn \
@@ -938,7 +1049,9 @@ for f in 28-ns-coord/deps.edn 28-ns-coord/expected.edn \
          54-negexp-keep/deps.edn 54-negexp-keep/expected.edn \
          59-uuid-keep/deps.edn 59-uuid-keep/expected.edn \
          61-inst-keep/deps.edn 61-inst-keep/expected.edn \
-         63-meta-ns-keep/deps.edn 63-meta-ns-keep/expected.edn; do
+         63-meta-ns-keep/deps.edn 63-meta-ns-keep/expected.edn \
+         64-inst-partial-keep/deps.edn 64-inst-partial-keep/expected.edn \
+         65-inst-partial-keep2/deps.edn 65-inst-partial-keep2/expected.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 || fail "bb cannot read new valid fixture $f"
 done
@@ -955,7 +1068,9 @@ for f in 07-malformed/deps.edn 26-malformed-string/deps.edn \
          45-hex-dup/deps.edn 46-radix-dup/deps.edn 47-num-set-dup/deps.edn \
          49-float-exp-dup/deps.edn 50-float-dot-dup/deps.edn \
          55-neg-dup/deps.edn 56-plus-dup/deps.edn 57-zero-dup/deps.edn \
-         58-uuid-dup/deps.edn 60-inst-dup/deps.edn 62-meta-ns-dup/deps.edn; do
+         58-uuid-dup/deps.edn 60-inst-dup/deps.edn 62-meta-ns-dup/deps.edn \
+         66-inst-partial-dup/deps.edn 67-inst-hour-dup/deps.edn \
+         68-uuid-plus-dup/deps.edn 69-inst-bad/deps.edn 70-uuid-bad/deps.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 && fail "bb unexpectedly reads invalid fixture $f"
 done

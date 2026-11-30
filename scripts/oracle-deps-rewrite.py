@@ -381,10 +381,11 @@ def _parse_uuid(text):
     """(msb, lsb) value of a #uuid string.
 
     The single parse behind validity and comparison: short groups are
-    zero-padded, case is insignificant, over-long input and non-hex or
-    missing components are rejected — matching bb/JVM clojure.edn
-    observably (including its <= 36 character limit and Java long
-    wrap-around on wide-but-fitting groups). Raises EdnParseError.
+    zero-padded, case is insignificant, one leading + per group is
+    accepted (1-1-1-1-+1 reads as all-ones); over-long input and non-hex,
+    empty or missing components are rejected — matching bb/JVM
+    clojure.edn observably (including its <= 36 character limit and Java
+    long wrap-around on wide-but-fitting groups). Raises EdnParseError.
     """
     if len(text) > 36:
         raise EdnParseError("invalid uuid: %s" % text)
@@ -393,6 +394,8 @@ def _parse_uuid(text):
         raise EdnParseError("invalid uuid: %s" % text)
     vals = []
     for part in parts:
+        if part[:1] == "+":
+            part = part[1:]
         if not part or any(c not in _HEX_DIGITS for c in part):
             raise EdnParseError("invalid uuid: %s" % text)
         val = int(part, 16)
@@ -417,15 +420,31 @@ def _days_from_civil(year, month, day):
     return era * 146097 + doe - 719468
 
 
+def _days_from_civil_julian(year, month, day):
+    """Days since 1970-01-01 counting Julian days (every 4th year leap).
+
+    Used for pre-cutover instants, matching the hybrid calendar that
+    bb/JVM clojure.edn observably follows (0000-01-01 counts -719530).
+    """
+    a = (14 - month) // 12
+    y = year + 4800 - a
+    m = month + 12 * a - 3
+    jdn = day + (153 * m + 2) // 5 + 365 * y + y // 4 - 32083
+    return jdn - 2440588
+
+
 def _parse_inst(text):
     """Epoch milliseconds of a #inst string.
 
-    The single parse behind validity and comparison: YYYY-MM-DD with an
-    optional T time (HH:mm, optional :ss with leap 60 only at minute 59,
-    optional fraction of any length truncated to millis) and optional
-    zone (Z or +-HH:MM); year 0000 reads as 0001; no signs, no padding
-    shortcuts. Anything else raises EdnParseError — matching bb/JVM
-    clojure.edn observably.
+    The single parse behind validity and comparison: a year, optional
+    -MM, optional -DD, optional T time (HH, optional :mm, optional :ss
+    with leap 60 only at minute 59, optional fraction of any length
+    truncated to millis) and optional zone (Z or +-HH:MM, allowed after
+    any date or time part); no signs, no padding shortcuts. Day counts
+    follow the hybrid calendar bb/JVM observably use: the cutover gap
+    1582-10-05..14 rolls forward 10 days, earlier dates count Julian
+    days, later dates proleptic Gregorian days. Anything else raises
+    EdnParseError.
     """
     digs = "0123456789"
 
@@ -437,60 +456,85 @@ def _parse_inst(text):
             bad()
         return (ord(part[0]) - 48) * 10 + (ord(part[1]) - 48)
 
-    if len(text) < 10 or text[4] != "-" or text[7] != "-":
+    if len(text) < 4 or any(c not in digs for c in text[0:4]):
         bad()
-    if any(c not in digs for c in text[0:4] + text[5:7] + text[8:10]):
-        bad()
-    year, mon, day = int(text[0:4]), int(text[5:7]), int(text[8:10])
-    if year == 0:
-        year = 1
-    if not 1 <= mon <= 12:
-        bad()
+    year = int(text[0:4])
+    mon = day = 1
+    rest = text[4:]
+    # Optional -MM, then optional -DD; each dash needs two digits.
+    if rest[:1] == "-":
+        if len(rest) < 3:
+            bad()
+        mon = num2(rest[1:3])
+        if not 1 <= mon <= 12:
+            bad()
+        rest = rest[3:]
+        if rest[:1] == "-":
+            if len(rest) < 3:
+                bad()
+            day = num2(rest[1:3])
+            rest = rest[3:]
     leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
     dim = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
     if not 1 <= day <= dim[mon - 1]:
         bad()
     hh = mm = ss = ms = off = 0
-    rest = text[10:]
-    if rest:
-        if len(rest) < 6 or rest[0] != "T" or rest[3] != ":":
+    # Optional T time: HH, optional :mm, optional :ss with optional
+    # fraction; anything else here must start a zone or end the string.
+    if rest[:1] == "T":
+        if len(rest) < 3:
             bad()
-        hh, mm = num2(rest[1:3]), num2(rest[4:6])
-        if hh > 23 or mm > 59:
+        hh = num2(rest[1:3])
+        if hh > 23:
             bad()
-        rest = rest[6:]
+        rest = rest[3:]
         if rest[:1] == ":":
             if len(rest) < 3:
                 bad()
-            ss = num2(rest[1:3])
-            if ss > (60 if mm == 59 else 59):
+            mm = num2(rest[1:3])
+            if mm > 59:
                 bad()
             rest = rest[3:]
-            if rest[:1] == ".":
-                j = 1
-                while j < len(rest) and rest[j] in digs:
-                    j += 1
-                frac = rest[1:j]
-                if not frac:
+            if rest[:1] == ":":
+                if len(rest) < 3:
                     bad()
-                ms = int((frac + "000")[:3])
-                rest = rest[j:]
-        if rest:
-            if rest[0] == "Z":
-                rest = rest[1:]
-            elif rest[0] in "+-":
-                if len(rest) != 6 or rest[3] != ":":
+                ss = num2(rest[1:3])
+                if ss > (60 if mm == 59 else 59):
                     bad()
-                oh, om = num2(rest[1:3]), num2(rest[4:6])
-                if oh > 23 or om > 59:
-                    bad()
-                off = (oh * 3600 + om * 60) * (1 if rest[0] == "+" else -1)
-                rest = rest[6:]
-            else:
+                rest = rest[3:]
+                if rest[:1] == ".":
+                    j = 1
+                    while j < len(rest) and rest[j] in digs:
+                        j += 1
+                    frac = rest[1:j]
+                    if not frac:
+                        bad()
+                    ms = int((frac + "000")[:3])
+                    rest = rest[j:]
+    elif rest and rest[0] not in "Z+-":
+        bad()
+    # Optional zone after any date or time part.
+    if rest:
+        if rest == "Z":
+            rest = ""
+        elif rest[0] in "+-" and len(rest) == 6 and rest[3] == ":":
+            oh, om = num2(rest[1:3]), num2(rest[4:6])
+            if oh > 23 or om > 59:
                 bad()
-        if rest:
+            off = (oh * 3600 + om * 60) * (1 if rest[0] == "+" else -1)
+            rest = ""
+        else:
             bad()
-    days = _days_from_civil(year, mon, day)
+    if rest:
+        bad()
+    if (year, mon, day) < (1582, 10, 15):
+        if (year, mon, day) >= (1582, 10, 5):
+            day += 10
+            days = _days_from_civil(year, mon, day)
+        else:
+            days = _days_from_civil_julian(year, mon, day)
+    else:
+        days = _days_from_civil(year, mon, day)
     return ((days * 86400 + hh * 3600 + mm * 60 + ss - off) * 1000 + ms)
 
 
