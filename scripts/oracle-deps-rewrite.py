@@ -377,6 +377,123 @@ def _parse_number(text):
     raise _BadNum(text)
 
 
+def _parse_uuid(text):
+    """(msb, lsb) value of a #uuid string.
+
+    The single parse behind validity and comparison: short groups are
+    zero-padded, case is insignificant, over-long input and non-hex or
+    missing components are rejected — matching bb/JVM clojure.edn
+    observably (including its <= 36 character limit and Java long
+    wrap-around on wide-but-fitting groups). Raises EdnParseError.
+    """
+    if len(text) > 36:
+        raise EdnParseError("invalid uuid: %s" % text)
+    parts = text.split("-")
+    if len(parts) != 5:
+        raise EdnParseError("invalid uuid: %s" % text)
+    vals = []
+    for part in parts:
+        if not part or any(c not in _HEX_DIGITS for c in part):
+            raise EdnParseError("invalid uuid: %s" % text)
+        val = int(part, 16)
+        if val > 0x7FFFFFFFFFFFFFFF:
+            raise EdnParseError("invalid uuid: %s" % text)
+        vals.append(val)
+    mask = 0xFFFFFFFFFFFFFFFF
+    msb = vals[0]
+    msb = ((msb << 16) | vals[1]) & mask
+    msb = ((msb << 16) | vals[2]) & mask
+    lsb = ((vals[3] << 48) | vals[4]) & mask
+    return (msb, lsb)
+
+
+def _days_from_civil(year, month, day):
+    """Days since 1970-01-01 for a proleptic Gregorian date."""
+    y = year - (1 if month <= 2 else 0)
+    era = (y // 400) if y >= 0 else ((y - 399) // 400)
+    yoe = y - era * 400
+    doy = (153 * (month + (-3 if month > 2 else 9)) + 2) // 5 + day - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+
+def _parse_inst(text):
+    """Epoch milliseconds of a #inst string.
+
+    The single parse behind validity and comparison: YYYY-MM-DD with an
+    optional T time (HH:mm, optional :ss with leap 60 only at minute 59,
+    optional fraction of any length truncated to millis) and optional
+    zone (Z or +-HH:MM); year 0000 reads as 0001; no signs, no padding
+    shortcuts. Anything else raises EdnParseError — matching bb/JVM
+    clojure.edn observably.
+    """
+    digs = "0123456789"
+
+    def bad():
+        raise EdnParseError("invalid instant: %s" % text)
+
+    def num2(part):
+        if len(part) != 2 or part[0] not in digs or part[1] not in digs:
+            bad()
+        return (ord(part[0]) - 48) * 10 + (ord(part[1]) - 48)
+
+    if len(text) < 10 or text[4] != "-" or text[7] != "-":
+        bad()
+    if any(c not in digs for c in text[0:4] + text[5:7] + text[8:10]):
+        bad()
+    year, mon, day = int(text[0:4]), int(text[5:7]), int(text[8:10])
+    if year == 0:
+        year = 1
+    if not 1 <= mon <= 12:
+        bad()
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    dim = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if not 1 <= day <= dim[mon - 1]:
+        bad()
+    hh = mm = ss = ms = off = 0
+    rest = text[10:]
+    if rest:
+        if len(rest) < 6 or rest[0] != "T" or rest[3] != ":":
+            bad()
+        hh, mm = num2(rest[1:3]), num2(rest[4:6])
+        if hh > 23 or mm > 59:
+            bad()
+        rest = rest[6:]
+        if rest[:1] == ":":
+            if len(rest) < 3:
+                bad()
+            ss = num2(rest[1:3])
+            if ss > (60 if mm == 59 else 59):
+                bad()
+            rest = rest[3:]
+            if rest[:1] == ".":
+                j = 1
+                while j < len(rest) and rest[j] in digs:
+                    j += 1
+                frac = rest[1:j]
+                if not frac:
+                    bad()
+                ms = int((frac + "000")[:3])
+                rest = rest[j:]
+        if rest:
+            if rest[0] == "Z":
+                rest = rest[1:]
+            elif rest[0] in "+-":
+                if len(rest) != 6 or rest[3] != ":":
+                    bad()
+                oh, om = num2(rest[1:3]), num2(rest[4:6])
+                if oh > 23 or om > 59:
+                    bad()
+                off = (oh * 3600 + om * 60) * (1 if rest[0] == "+" else -1)
+                rest = rest[6:]
+            else:
+                bad()
+        if rest:
+            bad()
+    days = _days_from_civil(year, mon, day)
+    return ((days * 86400 + hh * 3600 + mm * 60 + ss - off) * 1000 + ms)
+
+
 class _Parser:
     def __init__(self, text):
         self.text = text
@@ -771,20 +888,30 @@ def _edn_sort_key(node, ns=None):
                                   _edn_sort_key(v))
                                  for k, v in node.entries))
     if isinstance(node, EdnTagged):
+        if node.tag == "uuid" and isinstance(node.form, EdnString):
+            return ("uuid", _parse_uuid(node.form.value))
+        if node.tag == "inst" and isinstance(node.form, EdnString):
+            return ("inst", _parse_inst(node.form.value))
+        if node.tag in ("uuid", "inst"):
+            raise EdnParseError("invalid #%s literal" % node.tag)
         return ("tagged", node.tag, _edn_sort_key(node.form))
     if isinstance(node, EdnMeta):
-        # Metadata does not affect equality; compare the bare form.
-        return _edn_sort_key(node.form)
+        # Metadata does not affect equality; compare the bare form, still
+        # qualified by an enclosing namespaced map (so #:demo{^:tag key :a
+        # demo/key :b} duplicates like the reader).
+        return _edn_sort_key(node.form, ns)
     raise EdnParseError("cannot compare key of unknown type")
 
 
 def _check_no_dups(forms):
     """Reject duplicate map keys (namespace-expanded) and set elements.
 
-    Matches bb/clojure.edn: every map counts, `#_`-discarded forms are
-    already gone, and an odd form count already failed in the reader.
-    Raises EdnParseError before any write, so both --check and rewrite
-    leave the input file byte-identical.
+    Also validates every #uuid/#inst literal by semantic value (in keys,
+    values and sets alike), so malformed ones fail here rather than
+    slipping through a value position. Matches bb/clojure.edn: every map
+    counts, `#_`-discarded forms are already gone, and an odd form count
+    already failed in the reader. Raises EdnParseError before any write,
+    so both --check and rewrite leave the input file byte-identical.
     """
     def walk(node):
         if isinstance(node, EdnMap):
@@ -807,6 +934,14 @@ def _check_no_dups(forms):
             for item in node.items:
                 walk(item)
         elif isinstance(node, EdnTagged):
+            if node.tag == "uuid":
+                if not isinstance(node.form, EdnString):
+                    raise EdnParseError("invalid #uuid literal")
+                _parse_uuid(node.form.value)
+            elif node.tag == "inst":
+                if not isinstance(node.form, EdnString):
+                    raise EdnParseError("invalid #inst literal")
+                _parse_inst(node.form.value)
             walk(node.form)
         elif isinstance(node, EdnMeta):
             walk(node.meta)

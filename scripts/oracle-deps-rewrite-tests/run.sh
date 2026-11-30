@@ -822,6 +822,107 @@ python3 "$SCRIPT" --check "$HERE/cases/57-zero-dup/deps.edn" > "$TMP/57c" 2>&1
 [ "$?" != 0 ] || fail "57-zero-dup check: exit 0, want non-zero"
 echo "ok: 57-zero-dup (rewrite and check both non-zero, untouched)"
 
+# 58: same-UUID keys in different cases are the same key: rejected
+# before any write in both modes.
+cp "$HERE/cases/58-uuid-dup/deps.edn" "$TMP/58.edn"
+md5_before=$(md5 -q "$TMP/58.edn" 2>/dev/null || md5sum "$TMP/58.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/58.edn" \
+  > "$TMP/58.stdout" 2>&1
+[ "$?" != 0 ] || fail "58-uuid-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/58.stdout" || fail "58-uuid-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/58.edn" 2>/dev/null || md5sum "$TMP/58.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "58-uuid-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/58-uuid-dup/deps.edn" > "$TMP/58c" 2>&1
+[ "$?" != 0 ] || fail "58-uuid-dup check: exit 0, want non-zero"
+echo "ok: 58-uuid-dup (rewrite and check both non-zero, untouched)"
+
+# 59: different UUIDs are distinct keys, so the dead pin is rewritten
+# normally. --check 1 -> rewrite 0 -> re-run 2 -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/59-uuid-keep/deps.edn" > "$TMP/59c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/59c1"; fail "59-uuid-keep check dirty: want exit 1"; }
+cp "$HERE/cases/59-uuid-keep/deps.edn" "$TMP/59.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/59.edn" \
+  > "$TMP/59.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/59.stdout"; fail "59-uuid-keep: want exit 0"; }
+diff -u "$HERE/cases/59-uuid-keep/expected.edn" "$TMP/59.edn" \
+  || fail "59-uuid-keep: output differs from expected.edn"
+grep -F '#uuid "550e8400-e29b-41d4-a716-446655440000" :a' "$TMP/59.edn" > /dev/null \
+  || fail "59-uuid-keep: tag notation was changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/59.edn" \
+  > "$TMP/59b.stdout" 2>&1
+[ "$?" = 2 ] || fail "59-uuid-keep re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/59.edn" > "$TMP/59c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/59c2"; fail "59-uuid-keep check clean: want exit 0"; }
+echo "ok: 59-uuid-keep (check 1, rewrite 0, idempotent 2, check 0)"
+
+# 60: `#inst` values for the same instant in UTC and +01:00 offset are the
+# same key: rejected before any write in both modes.
+cp "$HERE/cases/60-inst-dup/deps.edn" "$TMP/60.edn"
+md5_before=$(md5 -q "$TMP/60.edn" 2>/dev/null || md5sum "$TMP/60.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/60.edn" \
+  > "$TMP/60.stdout" 2>&1
+[ "$?" != 0 ] || fail "60-inst-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/60.stdout" || fail "60-inst-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/60.edn" 2>/dev/null || md5sum "$TMP/60.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "60-inst-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/60-inst-dup/deps.edn" > "$TMP/60c" 2>&1
+[ "$?" != 0 ] || fail "60-inst-dup check: exit 0, want non-zero"
+echo "ok: 60-inst-dup (rewrite and check both non-zero, untouched)"
+
+# 61: different instants are distinct keys, so the dead pin is rewritten
+# normally. --check 1 -> rewrite 0 -> re-run 2 -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/61-inst-keep/deps.edn" > "$TMP/61c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/61c1"; fail "61-inst-keep check dirty: want exit 1"; }
+cp "$HERE/cases/61-inst-keep/deps.edn" "$TMP/61.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/61.edn" \
+  > "$TMP/61.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/61.stdout"; fail "61-inst-keep: want exit 0"; }
+diff -u "$HERE/cases/61-inst-keep/expected.edn" "$TMP/61.edn" \
+  || fail "61-inst-keep: output differs from expected.edn"
+grep -F '#inst "2024-01-01T00:00:00Z" :a' "$TMP/61.edn" > /dev/null \
+  || fail "61-inst-keep: tag notation was changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/61.edn" \
+  > "$TMP/61b.stdout" 2>&1
+[ "$?" = 2 ] || fail "61-inst-keep re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/61.edn" > "$TMP/61c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/61c2"; fail "61-inst-keep check clean: want exit 0"; }
+echo "ok: 61-inst-keep (check 1, rewrite 0, idempotent 2, check 0)"
+
+# 62: a metadata-attached key inside `#:demo{...}` is namespace-expanded
+# like a bare key, so `^:tag key` collides with `demo/key`: rejected
+# before any write in both modes.
+cp "$HERE/cases/62-meta-ns-dup/deps.edn" "$TMP/62.edn"
+md5_before=$(md5 -q "$TMP/62.edn" 2>/dev/null || md5sum "$TMP/62.edn" | cut -d' ' -f1)
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/62.edn" \
+  > "$TMP/62.stdout" 2>&1
+[ "$?" != 0 ] || fail "62-meta-ns-dup: exit 0, want non-zero"
+grep -q "duplicate map key" "$TMP/62.stdout" || fail "62-meta-ns-dup: no duplicate report"
+md5_after=$(md5 -q "$TMP/62.edn" 2>/dev/null || md5sum "$TMP/62.edn" | cut -d' ' -f1)
+[ "$md5_before" = "$md5_after" ] || fail "62-meta-ns-dup: file was modified"
+python3 "$SCRIPT" --check "$HERE/cases/62-meta-ns-dup/deps.edn" > "$TMP/62c" 2>&1
+[ "$?" != 0 ] || fail "62-meta-ns-dup check: exit 0, want non-zero"
+echo "ok: 62-meta-ns-dup (rewrite and check both non-zero, untouched)"
+
+# 63: `^:tag key` expands to `demo/key`, distinct from `demo/other`, so
+# the dead pin is rewritten normally. --check 1 -> rewrite 0 -> re-run 2
+# -> --check 0.
+python3 "$SCRIPT" --check "$HERE/cases/63-meta-ns-keep/deps.edn" > "$TMP/63c1" 2>&1
+[ "$?" = 1 ] || { cat "$TMP/63c1"; fail "63-meta-ns-keep check dirty: want exit 1"; }
+cp "$HERE/cases/63-meta-ns-keep/deps.edn" "$TMP/63.edn"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/63.edn" \
+  > "$TMP/63.stdout" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/63.stdout"; fail "63-meta-ns-keep: want exit 0"; }
+diff -u "$HERE/cases/63-meta-ns-keep/expected.edn" "$TMP/63.edn" \
+  || fail "63-meta-ns-keep: output differs from expected.edn"
+grep -F '#:demo{^:tag key :a demo/other :b}' "$TMP/63.edn" > /dev/null \
+  || fail "63-meta-ns-keep: namespaced map was changed"
+python3 "$SCRIPT" --sha "$SHA" --kotoba-repo "$KOTO" "$TMP/63.edn" \
+  > "$TMP/63b.stdout" 2>&1
+[ "$?" = 2 ] || fail "63-meta-ns-keep re-run: want exit 2"
+python3 "$SCRIPT" --check "$TMP/63.edn" > "$TMP/63c2" 2>&1
+[ "$?" = 0 ] || { cat "$TMP/63c2"; fail "63-meta-ns-keep check clean: want exit 0"; }
+echo "ok: 63-meta-ns-keep (check 1, rewrite 0, idempotent 2, check 0)"
+
 # bb oracle: every new valid EDN file reads cleanly under Babashka.
 for f in 28-ns-coord/deps.edn 28-ns-coord/expected.edn \
          29-ns-depmaps/deps.edn 29-ns-depmaps/expected.edn \
@@ -834,7 +935,10 @@ for f in 28-ns-coord/deps.edn 28-ns-coord/expected.edn \
          51-float-keep/deps.edn 51-float-keep/expected.edn \
          52-ratio-keep/deps.edn 52-ratio-keep/expected.edn \
          53-neg-keep/deps.edn 53-neg-keep/expected.edn \
-         54-negexp-keep/deps.edn 54-negexp-keep/expected.edn; do
+         54-negexp-keep/deps.edn 54-negexp-keep/expected.edn \
+         59-uuid-keep/deps.edn 59-uuid-keep/expected.edn \
+         61-inst-keep/deps.edn 61-inst-keep/expected.edn \
+         63-meta-ns-keep/deps.edn 63-meta-ns-keep/expected.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 || fail "bb cannot read new valid fixture $f"
 done
@@ -850,7 +954,8 @@ for f in 07-malformed/deps.edn 26-malformed-string/deps.edn \
          43-octal-dup/deps.edn 44-bad-octal/deps.edn \
          45-hex-dup/deps.edn 46-radix-dup/deps.edn 47-num-set-dup/deps.edn \
          49-float-exp-dup/deps.edn 50-float-dot-dup/deps.edn \
-         55-neg-dup/deps.edn 56-plus-dup/deps.edn 57-zero-dup/deps.edn; do
+         55-neg-dup/deps.edn 56-plus-dup/deps.edn 57-zero-dup/deps.edn \
+         58-uuid-dup/deps.edn 60-inst-dup/deps.edn 62-meta-ns-dup/deps.edn; do
   bb -e "(clojure.edn/read-string (slurp \"$HERE/cases/$f\"))" \
     > /dev/null 2>&1 && fail "bb unexpectedly reads invalid fixture $f"
 done
