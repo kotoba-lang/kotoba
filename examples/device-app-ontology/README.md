@@ -1,5 +1,8 @@
 # Device and installed-app ontology v0.1
 
+See the [generated Java, Python and TypeScript SDKs](sdk/README.md) for
+the versioned local wire and client examples.
+
 [KOTOBA-1000](https://linear.app/kotobalabs/issue/KOTOBA-1000) tracks this
 synthetic, read-only prototype for Kanji #448. Awai OS agreed to use the
 Kotoba repository as the source of truth for the shared fixture. KotobaSpec
