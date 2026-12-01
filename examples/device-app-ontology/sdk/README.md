@@ -124,3 +124,42 @@ Distribute `generated/typescript/index.js` and `index.d.ts` from the
 output directory with the wire contract. The [TypeScript example](test/example.ts)
 imports and calls `DeviceAppClient.installedApps(DeviceId, ScopeId, SnapshotBasis)`.
 Its runtime uses Node built-ins only.
+
+## Kanji #454 local HTTP compatibility
+
+Run the loopback test after building the native executable:
+
+```sh
+PYTHONPATH="$sdk/generated/python" PYTHONDONTWRITEBYTECODE=1 python3 "$sdk/test/check-http.py" --native "$scratch/native/query.native"
+```
+
+The stub binds an ephemeral port on `127.0.0.1`. The test seeds two synthetic
+ontologies with the successful native reads and compares their HTTP responses
+against the shared fixture. The native client remains the query implementation.
+
+All paths below are under `/api/v2/ontologies`. Path segments are
+percent-encoded, including a slash within an inventory key.
+
+| GET path | Checked response |
+| --- | --- |
+| Collection root | `data` contains both snapshot ontology names |
+| `/{ontology}` | Ontology metadata with `apiName` |
+| `/{ontology}/objectTypes` | `data` contains the inventory and app types |
+| `/{ontology}/objectTypes/deviceInventory` | Metadata with `primaryKey: "id"` |
+| `/{ontology}/objects/installedApp` | `data` exposes installed-app primary keys |
+| `/{ontology}/objects/deviceInventory/{device/scope}` | Inventory object with `__primaryKey` |
+| `/{ontology}/objects/deviceInventory/{device/scope}/links/installedApps` | `data` contains the native rows and provenance in order |
+
+The six successful fixture cases each map to a linked-object read. These
+include both empty inventories, scope isolation and the second snapshot.
+The unobserved case has no inventory object in the HTTP projection and the
+stub returns HTTP 404 with `NOT_FOUND` / `ObjectNotFound`. The two swapped-CID
+controls are native wire tests because GET requests use an already staged
+snapshot. The stub also exercises a 405 write refusal. Both errors have
+`errorCode`, `errorName`, `errorInstanceId` and `parameters`.
+
+These are stub results. They cover the HTTP paths, local JSON shapes and test
+projection. Pagination, selectors, authentication, and real Yataverse
+execution need separate evidence. [Foundry v2 objects](https://www.palantir.com/docs/foundry/api/ontologies-v2-resources/ontology-objects/list-objects) ·
+[Linked objects](https://www.palantir.com/docs/foundry/api/ontologies-v2-resources/linked-objects/list-linked-objects) ·
+[Foundry error envelope](https://www.palantir.com/docs/foundry/api/general/overview/errors).
