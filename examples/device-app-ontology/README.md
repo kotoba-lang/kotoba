@@ -120,8 +120,13 @@ license on 2026-12-01. Reuse of any row or upstream artifact requires its own
 rights and attribution check. The public Yataverse application's Apache-2.0
 license covers its application source. That license alone does not establish
 rights to Collector data. This example references those approaches and uses
-newly authored synthetic inventory throughout. [Energy repository at
+newly authored synthetic inventory throughout. Yataverse documents public
+synthetic CAR test packs suitable for local storage-format tests. The public
+seeded ontology graph is a wire-format example and has no device/scope
+inventory contract. [Energy repository at
 f588e0f](https://github.com/cloud-itonami/app-itonami-global-energy-datoms/tree/f588e0f1d4f3d662868adebb5a3698def016a543) ·
 [Legislation source lock at
 ac3932a](https://github.com/cloud-itonami/app-itonami-global-legislation-datoms/blob/ac3932ab1ee34730f4c6e07170dcf34b0433626a/sources.lock.edn) ·
-[Yataverse application license](https://github.com/network-awai/app-itonami-yataverse/blob/main/LICENSE).
+[Yataverse application license](https://github.com/network-awai/app-itonami-yataverse/blob/e267fbe7e79529d7bc4e4add62cfea5394340909/LICENSE) ·
+[Synthetic CAR fixture record](https://github.com/network-awai/app-itonami-yataverse/blob/e267fbe7e79529d7bc4e4add62cfea5394340909/test/fixtures/README.md) ·
+[Seeded graph example](https://github.com/network-awai/app-itonami-yataverse/blob/e267fbe7e79529d7bc4e4add62cfea5394340909/test/fixtures/ontology-graph-v1.json).

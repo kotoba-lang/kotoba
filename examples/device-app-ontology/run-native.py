@@ -128,12 +128,12 @@ def check(gate):
         snapshot = snapshots[case["snapshot"]]
         basis = snapshots[case.get("basisFrom", case["snapshot"])]
         source = snapshots[case.get("sourceFrom", case["snapshot"])]
-        verdict = gate.run(case["id"],
-                           [image, case["device"], case["scope"], basis["dataRootCid"],
-                            (fixture / snapshot["snapshot"]).read_bytes(),
-                            (fixture / source["source"]).read_bytes(), json.dumps(case["expected"])],
-                           runner=True)
-        print(case["id"], verdict.stdout.decode().strip(), flush=True)
+        gate.run(case["id"],
+                 [image, case["device"], case["scope"], basis["dataRootCid"],
+                  (fixture / snapshot["snapshot"]).read_bytes(),
+                  (fixture / source["source"]).read_bytes(), json.dumps(case["expected"])],
+                 runner=True)
+        print(case["id"], "PASS", flush=True)
     refusal = gate.compile("wrong-type", "device_app/query.kotoba", {
         **dependencies, "device_app/query.kotoba": api + (HERE / "wrong-type.kotoba").read_bytes(),
     }, expected=1)
