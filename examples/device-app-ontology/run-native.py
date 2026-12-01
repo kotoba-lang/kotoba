@@ -2,6 +2,7 @@
 """Stage source and fixture bytes and observe the Kotoba prototype."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -108,6 +109,20 @@ def main():
         os.close(gate.fd)
 
 
+def check_orphan_release(gate, image, fixture, initial):
+    snapshot = json.loads((fixture / initial["snapshot"]).read_bytes())
+    inventory = snapshot["inventories"][0]
+    del snapshot["appReleases"][inventory["installations"][0]["releaseCid"]]
+    data = json.dumps(snapshot).encode()
+    # Give the mutated snapshot a new raw CID so the query reaches the relation check.
+    cid_bytes = bytes.fromhex("01551220") + hashlib.sha256(data).digest()
+    root = "b" + base64.b32encode(cid_bytes).decode().lower().rstrip("=")
+    gate.run("orphan-release", [image, inventory["device"], inventory["scope"], root, data,
+                                (fixture / initial["source"]).read_bytes(),
+                                '{"error":"invalid-relation"}'], runner=True)
+    print("orphan-release PASS", flush=True)
+
+
 def check(gate):
     generator = gate.compile("generator", "generate_api.kotoba", {
         "generate_api.kotoba": (HERE / "generate-api.kotoba").read_bytes(),
@@ -134,6 +149,7 @@ def check(gate):
                   (fixture / source["source"]).read_bytes(), json.dumps(case["expected"])],
                  runner=True)
         print(case["id"], "PASS", flush=True)
+    check_orphan_release(gate, image, fixture, snapshots["initial"])
     refusal = gate.compile("wrong-type", "device_app/query.kotoba", {
         **dependencies, "device_app/query.kotoba": api + (HERE / "wrong-type.kotoba").read_bytes(),
     }, expected=1)
@@ -142,7 +158,7 @@ def check(gate):
     print("wrong-type", refusal.stderr.decode().strip(), flush=True)
     print(f"compiler-sha256 {sha(gate.compiler.read_bytes())}")
     print(f"generated-api-sha256 {sha(generated)}")
-    print(f"PASS_NATIVE_DEVICE_APP_ONTOLOGY ({len(manifest['cases'])} fixture cases)")
+    print(f"PASS_NATIVE_DEVICE_APP_ONTOLOGY ({len(manifest['cases'])} shared cases and one orphan-release control)")
 
 
 if __name__ == "__main__":

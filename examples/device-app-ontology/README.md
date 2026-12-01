@@ -70,8 +70,10 @@ inputs and stages fixture bytes. The native executable generates the API and
 compares the query results to the fixture expectations. The success marker
 covers nine runs, including scope isolation, same-name devices, a confirmed
 empty scope, update and removal, an unobserved scope, and swapped snapshot
-and source blocks. A separate compiler check requires E2104 for a ScopeId
-passed where DeviceId is expected. The outputs, source locks and generated
+and source blocks. A local mutation checks that an orphaned release is
+refused even when the mutated snapshot has a matching CID. A separate
+compiler check requires E2104 for a ScopeId passed where DeviceId is
+expected. The outputs, source locks and generated
 source are kept under the evidence directory. The native programs have argv
 and stdout access and a PATH without hosted runtimes. Query execution makes
 no external calls.
