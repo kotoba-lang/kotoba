@@ -125,6 +125,61 @@ output directory with the wire contract. The [TypeScript example](test/example.t
 imports and calls `DeviceAppClient.installedApps(DeviceId, ScopeId, SnapshotBasis)`.
 Its runtime uses Node built-ins only.
 
+## Kanji #456 ontology-as-code
+
+The same generator verifies the v0.1 snapshot and source CIDs, observes the
+fixture property types and foreign keys, and produces two byte-stable files:
+
+- [device-app-v0.1.mts](generated/ontology/device-app-v0.1.mts) exports the
+  model and `buildDeviceAppOntology()`, which runs Maker locally.
+- [device-app-v0.1.json](generated/ontology/device-app-v0.1.json) is the same
+  model in a format Yataverse can read without Maker. `apiName` is the
+  unqualified projection name. `makerApiName` is the name emitted by Maker
+  under the `kotoba.deviceapp` namespace.
+
+| Type API name | Primary key | Key type |
+| --- | --- | --- |
+| `device` | `deviceId` | string |
+| `installation` | `installationId` | string |
+| `appRelease` | `releaseCid` | string |
+| `app` | `appId` | string |
+
+| Source | Forward link | Target | Multiplicity | Backing key |
+| --- | --- | --- | --- | --- |
+| `device` | `hasInstallation` | `installation` | one to many | `installation.deviceId` |
+| `installation` | `usesRelease` | `appRelease` | many to one | `installation.releaseCid` |
+| `appRelease` | `releaseOf` | `app` | many to one | `appRelease.appId` |
+
+The JSON lists each reverse link, scalar property type and snapshot root.
+`definitionCid` is an optional string in the v0.1 projection. The fixture
+rebases the active release by changing the Installation's release foreign
+key between roots while its primary key stays stable. The source snapshot
+continues to own runtime inventory and provenance.
+
+From the repository root, use Node 22.15 and the locked development tools:
+
+```sh
+sdk=examples/device-app-ontology/sdk
+python3 "$sdk/generate.py"
+python3 "$sdk/generate.py" --check
+npm --prefix "$sdk" ci --ignore-scripts --no-audit --no-fund
+npm --prefix "$sdk" run check:ontology
+```
+
+The check type-checks the local `.mts` files and uses official
+`@osdk/maker@0.94.0` to validate and convert the definitions to ontology IR.
+It compares the API names, primary keys, title properties, scalar types,
+both link directions, cardinality and foreign-key mappings against the
+generated JSON, and verifies the IR has no actions. The dedicated TypeScript
+configuration skips checking dependency declaration internals, which pull
+in Blueprint's React declarations. It still checks the adapter against
+Maker's API types. The runtime test rejects fetch calls. This evidence
+covers local model validation and conversion with the synthetic fixture.
+Foundry deployment, authentication, datasource provisioning and live
+cardinality enforcement are outside this check. Maker is a development
+dependency. Kotoba's native query and generated SDK wire are unchanged.
+[Official Maker README](https://github.com/palantir/osdk-ts/blob/main/packages/maker/README.md).
+
 ## Kanji #454 local HTTP compatibility
 
 Run the loopback test after building the native executable:

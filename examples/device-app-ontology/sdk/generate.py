@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 from string import Template
 
+from ontology_code import OUTPUT_DIR, ontology_model
+
 HERE = Path(__file__).resolve().parent
 PACKAGE = "org.kotoba.deviceapp.v01"
 OUTPUTS = {
@@ -106,6 +108,15 @@ def render(language, records, query, wire):
     ).encode("utf-8")
 
 
+def write_generated(path, data, check):
+    if check:
+        if not path.is_file() or path.read_bytes() != data:
+            raise SystemExit(f"regenerate stale binding: {path.relative_to(HERE)}")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
@@ -125,15 +136,13 @@ def main():
     args_fields = [item for label, name in query["arguments"] for item in flatten(records, NAMES[name], label + ".")]
     if args_fields != wire["arguments"] or flatten(records, "InstalledApp") != wire["row"]:
         raise ValueError("native schema does not match wire field order")
+    model = ontology_model(schema, fixture, wire, HERE.parent / "fixture")
+    model_dir = HERE / OUTPUT_DIR
+    module = Template((HERE / "templates/ontology.mts.in").read_text()).substitute(model=model.rstrip())
+    write_generated(model_dir / "device-app-v0.1.mts", module.encode("utf-8"), args.check)
+    write_generated(model_dir / "device-app-v0.1.json", model.encode("utf-8"), args.check)
     for language, relative in OUTPUTS.items():
-        path = HERE / "generated" / relative
-        data = render(language, records, query, wire)
-        if args.check:
-            if not path.is_file() or path.read_bytes() != data:
-                raise SystemExit(f"regenerate stale binding: {relative}")
-        else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+        write_generated(HERE / "generated" / relative, render(language, records, query, wire), args.check)
     print("PASS_DEVICE_APP_SDK_GENERATION")
 
 
