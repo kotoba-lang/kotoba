@@ -12,7 +12,9 @@
   pin). The refusals below pin that seeing through the comparison does not
   weaken linearity: two moves, a dropped move, an unmarked comparison and a
   linear result that is not the one direct move are all still refused."
-  (:require #?(:clj  [kotoba.test :refer [deftest is testing]]
+  (:require #?(:clj [clojure.java.io :as io]
+               :cljs ["node:path" :as path])
+            #?(:clj  [kotoba.test :refer [deftest is testing]]
                :cljs [cljs.test :refer [deftest is testing] :include-macros true])
             [kotoba.compiler.frontend.closure-types :as closure-types]
             [kotoba.compiler.kotoba-reader :as kotoba-reader]
@@ -111,11 +113,13 @@
 ;; this library's own reader, which selects the `:kotoba` branch of every
 ;; `#?(...)` exactly as the selfhost frontend does. The writer (desugar) and the
 ;; reader (closure-types) must name one sentinel; they named -4294967296 and -7.
-(def ^:private sema-src "lib/kotoba.kotobaSema/src/kotoba/compiler/frontend/")
+(def ^:private sema-src
+  #?(:clj "kotoba/compiler/frontend/"
+     :cljs (path/resolve (path/dirname *file*) "../../../src/kotoba/compiler/frontend")))
 
 (defn- kotoba-defn [file fname]
-  (let [source #?(:clj (slurp (str sema-src file))
-                  :cljs (.readFileSync (js/require "node:fs") (str sema-src file) "utf8"))]
+  (let [source #?(:clj (slurp (io/resource (str sema-src file)))
+                  :cljs (.readFileSync (js/require "node:fs") (path/join sema-src file) "utf8"))]
     (some (fn [form] (when (and (seq? form) (contains? '#{defn defn-} (first form)) (= fname (second form))) form))
           (kotoba-reader/read-forms source))))
 
