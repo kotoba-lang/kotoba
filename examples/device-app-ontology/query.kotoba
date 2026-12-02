@@ -1,0 +1,140 @@
+
+(defn- raw-cid [bytes :string] :string
+  (cid/cidv1 85 (sha256/digest-hex (vector-i64-from-bytes (string-to-utf8 bytes)))))
+
+(defn- find-inventory [rows :document device :string scope :string] :i64
+  (loop [i 0 found -1]
+    (if (= i (document-count rows)) found
+      (let [row (wire/at rows i)]
+        (if (and (string=? (wire/field-text row "device") device)
+                 (string=? (wire/field-text row "scope") scope))
+          (if (= found -1) (recur (+ i 1) i) -2)
+          (recur (+ i 1) found))))))
+
+(defn- installation-id [device :string scope :string app :string] :string
+  (string-concat device (string-concat "/" (string-concat scope (string-concat "/" app)))))
+
+(defn- valid-relations?
+  [rows :document lock :document snapshot :document device :string scope :string]
+  :bool
+  (if (or (not (wire/bounded-vector? rows 8)) (not= (document-kind lock) :map)
+          (not= (document-count rows) (document-count lock)))
+    false
+    (loop [i 0 seen (document-map)]
+      (if (= i (document-count rows)) true
+        (let [row (wire/at rows i)
+              id (wire/field-text row "id")
+              app (wire/field-text row "appId")
+              release (wire/field-text row "releaseCid")
+              app-data (wire/get-field (wire/get-field snapshot "apps") app)
+              descriptor (wire/get-field (wire/get-field snapshot "appReleases") release)]
+          (if (and (not (string=? app "")) (cid/cid-valid? release)
+                   (string=? id (installation-id device scope app))
+                   (not (option-or (document-bool-value (wire/get-field seen app)) false))
+                   (string=? release (wire/field-text lock id))
+                   (not (string=? (wire/field-text app-data "issuer") ""))
+                   (string=? app (wire/field-text descriptor "appId"))
+                   (cid/cid-valid? (wire/field-text descriptor "manifestCid"))
+                   (cid/cid-valid? (wire/field-text descriptor "bundleCid"))
+                   (not (string=? (wire/field-text descriptor "displayVersion") "")))
+            (recur (+ i 1) (document-assoc seen (document-string app) (document-bool true)))
+            false))))))
+
+;; For one device/scope there is at most one active release per app.
+;; With at most eight rows, a bounded selection pass suffices for output order.
+(defn- next-app [rows :document previous :string] :document
+  (loop [i 0 best (document-null)]
+    (if (= i (document-count rows)) best
+      (let [row (wire/at rows i)
+            app (wire/field-text row "appId")]
+        (recur (+ i 1)
+          (if (and (> (string-compare app previous) 0)
+                   (or (= (document-kind best) :null)
+                       (< (string-compare app (wire/field-text best "appId")) 0)))
+            row best))))))
+
+(defn- installed-list
+  [rows :document provenance [:ref :device-app/provenance]] [:list [:ref :device-app/installed-app]]
+  (loop [i 0 previous "" out (typed-list-new [:list [:ref :device-app/installed-app]])]
+    (if (= i (document-count rows)) out
+      (let [row (next-app rows previous)
+            app (wire/field-text row "appId")]
+        (recur (+ i 1) app
+          (typed-list-conj [:list [:ref :device-app/installed-app]] out
+            (record [:ref :device-app/installed-app] app (wire/field-text row "releaseCid")
+              (wire/field-text row "id") provenance)))))))
+
+(defn- refuse [reason :keyword] [:result [:list [:ref :device-app/installed-app]] :keyword]
+  (result-err-of [:result [:list [:ref :device-app/installed-app]] :keyword] reason))
+
+(defn- read-inventory
+  [snapshot :document source :document device :string scope :string root :string]
+  [:result [:list [:ref :device-app/installed-app]] :keyword]
+  (let [inventories (wire/get-field snapshot "inventories")
+        assertions (wire/get-field source "assertions")]
+    (if (not (and (wire/bounded-vector? inventories 8) (wire/bounded-vector? assertions 8)))
+      (refuse :invalid-inventory)
+      (let [i (find-inventory inventories device scope)]
+        (cond
+          (= i -1) (refuse :unobserved)
+          (= i -2) (refuse :invalid-inventory)
+          :else
+          (let [inventory (wire/at inventories i)
+                index (option-or (document-i64-value (wire/get-field inventory "assertionIndex")) -1)
+                assertion (wire/at assertions index)
+                issuer (wire/field-text (wire/get-field (wire/get-field snapshot "devices") device) "issuer")
+                installs (wire/get-field inventory "installations")]
+            (cond
+              (or (string=? issuer "")
+                  (not (string=? issuer (wire/field-text assertion "issuer")))
+                  (not (string=? device (wire/field-text assertion "device")))
+                  (not (string=? scope (wire/field-text assertion "scope"))))
+              (refuse :provenance-mismatch)
+              (not (option-or (document-bool-value (wire/get-field assertion "complete")) false))
+              (refuse :incomplete)
+              (not (valid-relations? installs (wire/get-field assertion "installLock") snapshot device scope))
+              (refuse :invalid-relation)
+              :else
+              (result-ok-of [:result [:list [:ref :device-app/installed-app]] :keyword]
+                (installed-list installs
+                  (record [:ref :device-app/provenance] (wire/field-text snapshot "sourceBlockCid")
+                    (string-concat "/assertions/" (string-from-i64 index)) issuer device scope root))))))))))
+
+(defn- query-source
+  [snapshot :document source :string device :string scope :string root :string]
+  [:result [:list [:ref :device-app/installed-app]] :keyword]
+  (cond
+    (not (and (string=? (wire/field-text snapshot "schemaVersion") (schema-version))
+              (string=? (wire/field-text snapshot "mappingVersion") (mapping-version))
+              (string=? (wire/field-text snapshot "vocabularyVersion") (vocabulary-version))))
+    (refuse :unknown-version)
+    (not (string=? (raw-cid source) (wire/field-text snapshot "sourceBlockCid")))
+    (refuse :provenance-mismatch)
+    :else
+    (let [decoded (json/decode source)]
+      (if (result-ok?-of [:result :document :document] decoded)
+        (read-inventory snapshot
+          (result-value-of [:result :document :document] decoded (document-null))
+          device scope root)
+        (refuse :invalid-inventory)))))
+
+(defn- query-installed-apps
+  [device [:ref :device-app/device-id] scope [:ref :device-app/scope-id] basis [:ref :device-app/snapshot-basis]]
+  [:result [:list [:ref :device-app/installed-app]] :keyword]
+  (let [root (record-get [:ref :device-app/snapshot-basis] basis :root)
+        raw (record-get [:ref :device-app/snapshot-basis] basis :snapshot)
+        source (record-get [:ref :device-app/snapshot-basis] basis :source)
+        id (record-get [:ref :device-app/device-id] device :value)
+        slot (record-get [:ref :device-app/scope-id] scope :value)]
+    (cond
+      (or (> (string-byte-length raw) 8192) (> (string-byte-length source) 8192)
+          (= (string-byte-length id) 0) (> (string-byte-length id) 128)
+          (= (string-byte-length slot) 0) (> (string-byte-length slot) 128))
+      (refuse :invalid-inventory)
+      (not (string=? (raw-cid raw) root)) (refuse :basis-mismatch)
+      :else
+      (let [decoded (json/decode raw)]
+        (if (result-ok?-of [:result :document :document] decoded)
+          (query-source (result-value-of [:result :document :document] decoded (document-null))
+            source id slot root)
+          (refuse :invalid-inventory))))))
