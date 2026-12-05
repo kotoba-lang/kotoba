@@ -61,6 +61,8 @@ const REQUESTS = [
   ['install-ui-numeric-order', { 'request-id': 'req-install-0002', selector: sel(INSTALL), app: { ...APP, version: '0.9.12' },
     args: { ...INSTALL_ARGS, 'check-request-id': 'req-check-0002', version: '0.10.0', url: 'https://github.com/example-org/example-app/releases/download/v0.10.0/ExampleApp.app.tar.gz', signature: sigFile(KEY_ID, { alg: 0x64, trailingNewline: true }) },
     requester: UI, 'created-at': 1764900120000 }],
+  // A second install request for the same check: the ledger lets one check's offer be installed once.
+  ['install-ui-same-check', { 'request-id': 'req-install-0003', selector: sel(INSTALL), app: APP, args: INSTALL_ARGS, requester: UI, 'created-at': 1764900130000 }],
 ];
 const base: any = Object.fromEntries(REQUESTS);
 const pendingCheck = { ...CHECK, endpoint: { ...CHECK.endpoint, 'publisher-key': PENDING_KEY } };
@@ -72,6 +74,8 @@ const REFUSALS: any[] = [
   ['check-from-agent', { ...base['check-ui'], requester: AGENT }, 'update-requires-ui'],
   ['check-from-pane', { ...base['check-ui'], requester: PANE }, 'update-requires-ui'],
   ['install-from-agent', { ...base['install-ui'], requester: AGENT }, 'update-requires-ui'],
+  ['install-from-pane', { ...base['install-ui'], requester: PANE }, 'update-requires-ui'],
+  ['install-unattributed', { ...base['install-ui'], requester: { channel: 'cli-unattributed', label: '名前のわからないプログラムから' } }, 'update-requires-ui'],
   ['requester-human', { ...base['check-ui'], requester: { channel: 'human', label: 'me' } }, 'invalid-requester'],
   ['request-id-short', { ...base['check-ui'], 'request-id': 'r1' }, 'invalid-request-id'],
   ['request-extra-key', { ...base['check-ui'], host: {} }, 'invalid-request'],
@@ -145,6 +149,9 @@ const DESCRIPTOR_REFUSALS: any[] = [
   ['unknown-platform', checkWith({ platforms: ['darwin-universal'] }), 'invalid-update-platforms'],
   ['package-id-upper-case', checkWith({ 'package-id': 'Org.Example.App' }), 'invalid-update-package-id'],
   ['operations-disagree-on-key', withOps([CHECK, { ...INSTALL, endpoint: { ...INSTALL.endpoint, 'publisher-key': PENDING_KEY } }]), 'update-operations-disagree'],
+  ['operations-disagree-on-platforms', withOps([CHECK, { ...INSTALL, endpoint: { ...INSTALL.endpoint, platforms: ['darwin-aarch64', 'darwin-x86_64'] } }]), 'update-operations-disagree'],
+  ['manifest-origin-is-app-origin', withOps(OPS), 'service-origin-is-app-origin', ['https://github.com']],
+  ['redirect-origin-is-app-origin', withOps(OPS), 'service-origin-is-app-origin', ['https://objects.githubusercontent.com']],
   ['operations-disagree-on-package', withOps([CHECK, { ...INSTALL, endpoint: { ...INSTALL.endpoint, 'package-id': 'org.example.other' } }]), 'update-operations-disagree'],
 ];
 
@@ -165,15 +172,22 @@ export function buildVectors(m: any) {
     if (got !== error) throw new Error(`refusal ${name}: expected ${error}, got ${got}`);
     return { name, operation: OPS.includes(operation) ? sel(operation) : operation, request, error };
   });
-  const descriptorRefusals = DESCRIPTOR_REFUSALS.map(([name, descriptor, error]: any) => {
-    const problems = m.clientRuntimeProblems(descriptor, CAPABILITIES, []);
+  // `app-origins` are the app's own origins (empty unless given): a release service may not be one of them.
+  const descriptorRefusals = DESCRIPTOR_REFUSALS.map(([name, descriptor, error, appOrigins = []]: any) => {
+    const problems = m.clientRuntimeProblems(descriptor, CAPABILITIES, appOrigins);
     if (!problems.some((p: any) => p.error === error)) throw new Error(`descriptor refusal ${name}: expected ${error}, got ${JSON.stringify(problems)}`);
-    return { name, descriptor, error };
+    return { name, descriptor, error, ...(appOrigins.length ? { 'app-origins': appOrigins } : {}) };
   });
+  if (m.clientRuntimeProblems(DESCRIPTOR, CAPABILITIES, []).length) throw new Error('the vector descriptor must be valid');
   const p = Object.fromEntries(plans.map((v: any) => [v.name, v]));
   const id = (v: any) => v.request['request-id'];
   const approved = (v: any, extra = {}) => ({ 'request-id': id(v), decision: 'approved', plan: v.plan, 'op-digest': v['op-digest'], 'local-authentication': 'not-required', ...extra });
-  const check = p['check-ui']; const install = p['install-ui'];
+  const check = p['check-ui']; const install = p['install-ui']; const again = p['install-ui-same-check'];
+  const OFFER = { version: INSTALL_ARGS.version, url: INSTALL_ARGS.url, signature: INSTALL_ARGS.signature };
+  const checked = (at = 0): any[] => [['open', at, id(check), { 'op-digest': check['op-digest'] }], ['decide', at + 1000, id(check), approved(check)],
+    ['consume', at + 2000, id(check), check['op-digest']], ['recordUpdateCheck', at + 3000, id(check), OFFER]];
+  const installSteps = (v: any, at: number): any[] => [['open', at, id(v), { 'op-digest': v['op-digest'] }], ['decide', at + 1000, id(v), approved(v)],
+    ['consume', at + 2000, id(v), v['op-digest']]];
   const sequences = [
     ['check-approve-consume-once', [['open', 0, id(check), { 'op-digest': check['op-digest'] }], ['decide', 1000, id(check), approved(check)],
       ['consume', 2000, id(check), check['op-digest']], ['consume', 2100, id(check), check['op-digest']]]],
@@ -181,8 +195,25 @@ export function buildVectors(m: any) {
       ['decide', 1000, id(install), { 'request-id': id(install), decision: 'denied', plan: install.plan, 'op-digest': install['op-digest'] }], ['consume', 1100, id(install), install['op-digest']]]],
     ['check-approval-does-not-start-install', [['open', 0, id(check), { 'op-digest': check['op-digest'] }], ['decide', 1000, id(check), approved(check)],
       ['consume', 1100, id(check), install['op-digest']], ['consume', 1200, id(check), check['op-digest']]]],
-    ['install-approve-consume-once', [['open', 0, id(install), { 'op-digest': install['op-digest'] }], ['decide', 1000, id(install), approved(install)],
-      ['consume', 1500, id(install), install['op-digest']], ['consume', 1600, id(install), install['op-digest']]]],
+    // The install plan must name a consumed check whose manifest offered exactly this version, URL and signature.
+    ['install-after-check-consume-once', [...checked(), ...installSteps(install, 10000), ['consume', 12100, id(install), install['op-digest']]]],
+    ['install-without-check', [['open', 0, id(install), { 'op-digest': install['op-digest'] }], ['decide', 1000, id(install), approved(install)],
+      ['consume', 1100, id(install), install['op-digest']]]],
+    ['install-before-offer-recorded', [...checked().slice(0, 3), ...installSteps(install, 10000)]],
+    ['install-other-signature-than-offered', [...checked().slice(0, 3), ['recordUpdateCheck', 3000, id(check), { ...OFFER, signature: sigFile(KEY_ID, { alg: 0x64 }) }],
+      ...installSteps(install, 10000)]],
+    ['install-other-url-than-offered', [...checked().slice(0, 3), ['recordUpdateCheck', 3000, id(check), { ...OFFER, url: ASSET.replace('ExampleApp', 'Other') }],
+      ...installSteps(install, 10000)]],
+    ['one-check-installs-once', [...checked(), ...installSteps(install, 10000), ...installSteps(again, 20000)]],
+    // Two install approvals for one check: only the first consume installs.
+    ['two-approvals-one-install', [...checked(), ['open', 10000, id(install), { 'op-digest': install['op-digest'] }], ['open', 10100, id(again), { 'op-digest': again['op-digest'] }],
+      ['decide', 11000, id(install), approved(install)], ['decide', 11100, id(again), approved(again)],
+      ['consume', 12000, id(install), install['op-digest']], ['consume', 12100, id(again), again['op-digest']]]],
+    ['check-offer-expires', [...checked(), ...installSteps(install, 2000 + 1800001)]],
+    ['record-needs-a-consumed-check', [['recordUpdateCheck', 0, id(check), OFFER], ['open', 100, id(check), { 'op-digest': check['op-digest'] }],
+      ['recordUpdateCheck', 200, id(check), OFFER], ['decide', 1000, id(check), approved(check)], ['recordUpdateCheck', 1100, id(check), OFFER]]],
+    ['record-once', [...checked(), ['recordUpdateCheck', 3100, id(check), OFFER]]],
+    ['record-only-the-offer', [...checked().slice(0, 3), ['recordUpdateCheck', 3000, id(check), { ...OFFER, notes: 'x' }], ['recordUpdateCheck', 3100, id(check), OFFER]]],
   ];
   const ledger = sequences.map(([name, steps]: any) => {
     let clock = 0;

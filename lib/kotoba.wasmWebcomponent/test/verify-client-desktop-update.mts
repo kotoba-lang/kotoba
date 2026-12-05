@@ -57,6 +57,9 @@ check(() => {
   const install = byName['install-ui'].update;
   assert.deepEqual([install['current-version'], install['target-version'], install['check-request-id'], install.install], ['0.1.0', '0.2.0', 'req-check-0001', 'replace-and-relaunch']);
   assert.equal(install.artifact['key-id'], install['publisher-key']['key-id']);
+  // Same-origin redirects of the download stay under the declared prefix, so the plan carries it.
+  assert.equal(install.artifact['path-prefix'], DESCRIPTOR.operations[1].endpoint['artifact-path-prefix']);
+  assert.ok(install.artifact.url.startsWith(`${DESCRIPTOR.operations[1].endpoint['artifact-origin']}${install.artifact['path-prefix']}`));
   assert.equal(byName['install-ui-numeric-order'].update['target-version'], '0.10.0', 'versions compare as numbers');
   // Release notes are remote text: they are never in a plan or on a card.
   for (const v of vectors.plans) assert.ok(!/notes/.test(v.plan));
@@ -81,7 +84,7 @@ check(() => {
   assert.deepEqual(m.clientRuntimeProblems(DESCRIPTOR, CAPABILITIES, []), []);
   assert.equal(m.clientRuntimeConnectSrc(DESCRIPTOR, CAPABILITIES, [], []), "connect-src 'none'", 'host update origins never enter the page connect-src');
   for (const v of vectors['descriptor-refusals']) {
-    assert.ok(m.clientRuntimeProblems(v.descriptor, CAPABILITIES, []).some((p: any) => p.error === v.error), v.name);
+    assert.ok(m.clientRuntimeProblems(v.descriptor, CAPABILITIES, v['app-origins'] ?? []).some((p: any) => p.error === v.error), v.name);
   }
   // The release service may not be the app's own origin.
   assert.ok(m.clientRuntimeProblems(DESCRIPTOR, CAPABILITIES, ['https://github.com']).some((p: any) => p.error === 'service-origin-is-app-origin'));
@@ -173,6 +176,12 @@ check(() => assert.equal(surface.operations.length, 2));
   assert.deepEqual([unpinned.decision, unpinned.error], ['refused', 'update-key-not-pinned']); assert.equal(dialog.open, false);
   checks++;
 }
+// The install card says that the new version replaces this gate (its permissions, operations and key).
+check(() => {
+  assert.ok(byName['install-ui'].card.ja.paragraphs.some((p: string) => p.includes('許可') && p.includes('鍵も新しい版')));
+  assert.ok(byName['install-ui'].card.en.paragraphs.some((p: string) => p.includes('may change the permissions')));
+  assert.ok(!byName['check-ui'].card.en.paragraphs.some((p: string) => p.includes('may change the permissions')));
+});
 // The native-panel fallback text is the same canonical text.
 check(() => {
   for (const v of vectors.plans) {
