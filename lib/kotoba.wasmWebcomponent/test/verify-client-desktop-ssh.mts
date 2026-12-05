@@ -201,6 +201,17 @@ for (const seq of vectors.ledger) {
   });
 }
 check(() => {
+  // A finished entry is swept after both windows; its id is then unknown and still cannot run.
+  let clock = 0; const v = byName['session-ui-dns-host']; const w = byName['exec-ui-no-params'];
+  const ledger: any = m.createClientDesktopApprovalLedger({ now: () => clock });
+  ledger.open(v.request['request-id'], { 'op-digest': v['op-digest'] });
+  ledger.decide(v.request['request-id'], { 'request-id': v.request['request-id'], decision: 'approved', plan: v.plan, 'op-digest': v['op-digest'] });
+  assert.equal(ledger.consume(v.request['request-id'], v['op-digest']).ok, true);
+  clock = 200000; ledger.open(w.request['request-id'], { 'op-digest': w['op-digest'] });
+  assert.equal(ledger.consume(v.request['request-id'], v['op-digest']).error, 'unknown-request');
+  assert.equal(ledger.consume(w.request['request-id'], w['op-digest']).error, 'not-decided', 'the pending entry is kept');
+});
+check(() => {
   const ledger: any = m.createClientDesktopApprovalLedger();
   assert.deepEqual(Object.keys(ledger).sort(), ['consume', 'decide', 'end', 'open'], 'no export, list or restore');
 });

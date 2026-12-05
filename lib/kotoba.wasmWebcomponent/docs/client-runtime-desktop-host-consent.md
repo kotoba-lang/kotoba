@@ -32,7 +32,9 @@ endpoint: { transport: 'ssh', host: 'user-selected', action: 'exec', 'max-respon
 
 - **User-chosen hosts.** `host` has one value, `'user-selected'`, like `recipient: 'user-selected-app'`. The app
   never names a host. At run time the host passes a **host record** the person created in the host's own UI
-  (`clientSshHostRecordProblems`): `id`, `label`, `host-name` (a DNS name or IP literal, never starting with `-`),
+  (`clientSshHostRecordProblems`): `id`, `label`, `host-name` (a DNS name whose last label starts with a letter, or an IPv4 dotted-quad or IPv6
+  literal; never starting with `-`; forms such as `127.1`, `0` or `0x7f000001` are refused because resolvers read
+  them as addresses),
   `port`, `user`, `host-keys` (pinned `SHA256:` fingerprints), `pin-source` (`fetched-compared`,
   `fetched-unverified`, `copied-known-hosts`) and `added-by: 'person'`, the host's attestation that no app, agent or
   CLI created it. Every action but `host-key-fetch` needs at least one pinned key; `host-key-fetch` needs none
@@ -41,11 +43,13 @@ endpoint: { transport: 'ssh', host: 'user-selected', action: 'exec', 'max-respon
   operation is one of four declared actions. `exec` runs only declared command templates: `argv[0]` is a fixed
   program, other elements are fixed literals (no quotes, spaces or shell syntax) or `:name` placeholders, and every
   placeholder is constrained by an `enum` of literals or a `charset` rule (`path-params` style). No value may start
-  with `-`. A free-text argument is refused as `unbounded-ssh-command`, so an unbounded remote command (Syachi S6
+  with `-`. `argv[0]` may not start with `-` or `.` and may not be a program that runs another program or code
+  from its arguments (shells, `env`, `sudo`, `xargs`, `ssh`, interpreters, `find`, …: `indirect-ssh-program`), so a
+  constrained argument cannot become any command. That list is not exhaustive; the card shows the exact line. A free-text argument is refused as `unbounded-ssh-command`, so an unbounded remote command (Syachi S6
   with any argv) stays outside the canonical profile.
 - **Actions.** `host-key-fetch` (S4), `session` (S5, an interactive shell), `exec` (S6 with templates),
-  `forward-local` (S8: `127.0.0.1:<local>` to `localhost:<target>` on the host; target ports are declared, the local
-  port is chosen by the host and is at least 1024). Not expressible: `-D`, `-R`, agent forwarding, X11, `ProxyJump`,
+  `forward-local` (S8: `127.0.0.1:<local>` to `localhost:<target>` on the host; target ports are declared; the local
+  port, at least 1024, is in the request the host builds, and the host picks it itself, never from the caller). Not expressible: `-D`, `-R`, agent forwarding, X11, `ProxyJump`,
   SFTP. SFTP listing and transfer (Syachi S7, S9, S10) need their own bounded declaration later.
 - **Operation rules.** `ssh` operations need `target: 'desktop-tauri'` (`ssh-requires-desktop-target`), take no
   `scope` (the scope is per host and printed on the card: `ssh-scope-is-per-host`), no HTTP options, and a
@@ -73,11 +77,13 @@ host sends:
 The plan holds the request id and time, the selector, the action, the host record with its scope, the resolved
 command (`argv` and the POSIX single-quoted `line` OpenSSH sends), the forward tuple, the limits, the lifetime
 (`once`, or `connection` for `session` and `forward-local`), the data categories, the disclosure, the requester and
-`local-authentication` (`required` for every channel but `ui`). There is no `human` channel: a person's consent
+`local-authentication` (`required` for every channel but `ui`). The card prints the channel in fixed wording and
+the host's label after it in quotes, because the label can carry caller-chosen text such as a worktree name. There is no `human` channel: a person's consent
 comes only from the card.
 
 `clientDesktopPlanDigest(plan)` gives `{ json, digest }`: `json` is the canonical JSON (keys sorted by UTF-16 code
-units, no whitespace, strings escaped as `JSON.stringify` does) and `digest` is `sha256:` plus the lowercase hex
+units, no whitespace, strings escaped as `JSON.stringify` does, no Unicode normalization; text with a lone
+surrogate is refused before it gets here) and `digest` is `sha256:` plus the lowercase hex
 SHA-256 of the UTF-8 bytes of `kotoba.desktop-consent.plan.v1`, a line feed, and `json`. The request id and time are
 in the plan, so two requests for the same thing never share a digest.
 
@@ -102,11 +108,14 @@ in the plan, so two requests for the same thing never share a digest.
    decision is final. A pending request expires after 120 s.
 5. **Run.** Right before it spawns, the host recomputes the digest of the plan it will run and calls `consume`.
    It must start within 10 s of the approval. It succeeds once. A different digest burns the approval. The host
-   writes its audit row, then runs exactly the plan's argv. `end` closes a session or forward approval when the
+   writes its audit row, then runs exactly the plan. For `exec` the host passes `plan.command.line` to OpenSSH as
+   one argument after the destination and `--`; it never passes the argv words separately, because OpenSSH would
+   join them with spaces, unquoted, for the remote shell. `end` closes a session or forward approval when the
    connection closes; reconnecting is a new request.
 
 `createClientDesktopApprovalLedger` is the reference implementation of step 4 and 5 and has no export, list or
-restore. The vectors replay it step by step.
+restore. A finished entry stays as a tombstone until both windows have passed and is then dropped; an id unknown to
+the ledger can neither be decided nor consumed. The vectors replay it step by step.
 
 ## Adapter duties (what a host such as Syachi implements)
 
@@ -117,7 +126,7 @@ A host adapter reproduces the vectors in its own language and does only this:
 - Implement the ledger rules so that every `ledger` step gives its `expect`.
 - Derive the requester from the channel; never accept a requester, `human`, or an approval from a caller.
 - Return only outcomes to the page and the CLI: never the plan digest as a credential, never an approval id.
-- Spawn nothing without a successful `consume`. Run exactly the consumed plan's argv, under the forced OpenSSH
+- Spawn nothing without a successful `consume`. Run exactly the consumed plan (`command.line` as one argument), under the forced OpenSSH
   options of the Syachi design (section 8.1). The canonical profile does not cover those options.
 - Run LocalAuthentication for every plan whose `local-authentication` is `required` (below).
 
