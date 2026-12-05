@@ -271,6 +271,156 @@ runs nothing without a consumed approval. So the desktop card uses the enforcing
 operations. The page's own network egress stays under the existing profile rule. **This reading is for the owner
 to confirm** (JUN-1575); it does not change the rule for page-originated sending.
 
+## Host self-update (`transport: 'https'`, JUN-1602)
+
+Tracking: [JUN-1602](https://linear.app/kotobalabs/issue/JUN-1602) (parent JUN-1601, Syachi updater). Source:
+`src/kotoba-client-runtime.js`, section "JUN-1602". Vectors: `test/vectors/desktop-host-update-v1.json`, built by
+`test/desktop-host-update-vectors.mts`. Tests: `node test/verify-client-desktop-update.mts`.
+
+**Why it is needed.** Downloading an application artifact is an external operation (contract). The standing-update
+exception covers apps a trusted host installed (the Itonami Store case), not the host updating itself. So a desktop
+host that checks for, downloads and installs its own new version does each step as a host-executed operation under
+this profile: a declared operation, a frozen plan, the canonical card, the in-memory ledger, used once.
+
+```js
+{ capability: 'app-update/check', service: 'github-releases', operation: 'check-update', consent: 'each-operation', disclosure, 'data-categories',
+  endpoint: { transport: 'https', action: 'app-update-check',
+    manifest: 'https://github.com/OWNER/REPO/releases/latest/download/latest.json',
+    'redirect-origins': ['https://objects.githubusercontent.com', 'https://release-assets.githubusercontent.com'],
+    'max-response-bytes': 65536, 'timeout-ms': 30000,
+    'package-id': 'network.itonami.syachi', platforms: ['darwin-aarch64'],
+    'publisher-key': { format: 'minisign', 'public-key': 'RW…' } } }
+{ capability: 'app-update/install', service: 'github-releases', operation: 'install-update', consent: 'each-operation', disclosure, 'data-categories',
+  endpoint: { transport: 'https', action: 'app-update-install',
+    'artifact-origin': 'https://github.com', 'artifact-path-prefix': '/OWNER/REPO/releases/download/',
+    'redirect-origins': [ …the same… ], 'max-response-bytes': 268435456, 'timeout-ms': 1800000,
+    'package-id': 'network.itonami.syachi', platforms: ['darwin-aarch64'], 'publisher-key': { … the same … } } }
+```
+
+**Declaration rules** (`clientAppUpdateEndpointProblems`, plus the per-operation and descriptor rules):
+
+- `target: 'desktop-tauri'` only (`update-requires-desktop-target`); no `scope` (`update-scope-not-allowed`), no page
+  options such as an operation-level `redirect-origins`, `artifact` or body keys (`update-operation-has-page-options`);
+  `disclosure.frequency: 'one-time'` (`update-frequency-must-be-one-time`). Nothing about an update is standing.
+- **One fixed manifest URL.** The check reads exactly `manifest`: no template (`{{current_version}}`), query or
+  fragment, ending in `.json` (`invalid-update-manifest`).
+- **Bounded artifact URLs.** The install accepts only a URL on `artifact-origin` whose path starts with
+  `artifact-path-prefix`, a directory of at least one segment (`invalid-update-artifact-origin`).
+- **Update URLs are read as strings**, so every adapter reads them alike: `https://`, a lower-case public DNS name
+  with two or more labels whose last label starts with a letter (never an IP literal, `localhost` or a local-network
+  name), no port or user info, then a path of `[A-Za-z0-9._~/-]` without `.`, `..` or empty segments. No query,
+  fragment or percent escapes.
+- **Redirects.** `redirect-origins` lists at most 4 exact origins under the same host rule; no wildcard
+  (`invalid-update-redirect-origins`). This is the contract's redirect rule: both requests are GET with no
+  caller-chosen query. The host follows a redirect only to a declared origin or to the request's own origin, checks the
+  final origin, and refuses any other. For the install, a redirect to the request's own origin must also keep the path
+  under `artifact-path-prefix` (the plan carries it as `update.artifact['path-prefix']`), so a same-origin redirect
+  cannot reach another repository's assets. The check's same-origin redirects are not bounded by a path (GitHub sends
+  `releases/latest/download/…` to the tagged release's path); the manifest's offer is bound later by the install plan. GitHub release downloads redirect to `objects.githubusercontent.com` or
+  `release-assets.githubusercontent.com`.
+- Limits: manifest at most 1 MiB and 60 s; artifact at most 2 GiB and 1 h.
+- `package-id` is a reverse-DNS id (the macOS bundle identifier / Tauri `identifier`); `platforms` are Tauri updater
+  keys (`darwin-aarch64`, …).
+- **A pinned publisher key.** `publisher-key` is `{ format: 'minisign', 'public-key' }`, the base64 line of the
+  minisign `.pub` file (`RW…`, 42 bytes: `Ed`, key id, key). Before the publisher has a key, the app may declare
+  `{ format: 'minisign', status: 'pending' }`: the descriptor is valid, and every plan is refused with
+  `update-key-not-pinned`, so nothing connects. The key lives in the descriptor; the host must use exactly this key
+  to verify, never one from elsewhere.
+- Every update operation of one descriptor names the same package, platforms and key (`update-operations-disagree`).
+- Update origins never enter the page `connect-src`, the release service may not be an app origin
+  (`service-origin-is-app-origin`), and the page broker refuses these operations
+  (`app update operations are run by the desktop host`).
+
+**Requests and plans.** The host builds the request itself:
+
+```js
+{ 'request-id', selector, created-at,
+  app: { 'package-id': <its own bundle id>, version: <its own version>, platform: <its own target> },   // host-derived
+  args: {},                                                                                         // check
+  args: { 'check-request-id', version, url, signature },                                            // install, from the manifest
+  requester: { channel: 'ui', label } }
+```
+
+- **Only the app window starts an update** (`update-requires-ui`): a command-line client or an agent can never
+  request one, so LocalAuthentication is never needed and the plan says `not-required`.
+- Versions are `MAJOR.MINOR.PATCH`, digits only, no leading zeros, compared as numbers (`0.10.0` is above
+  `0.9.12`). Pre-release and build suffixes are refused (`invalid-app`, `invalid-version`): adapters would otherwise
+  need SemVer precedence rules they might read differently.
+- Install: the target version must be strictly higher than the running one (`not-newer`); the URL must be declared
+  (`artifact-url-not-declared`); the signature must be a minisign signature (`invalid-signature`: strict base64 of the
+  four-line `.sig` file, algorithm `Ed` or prehashed `ED`) whose key id is the pinned key's (`signer-mismatch`).
+  `check-request-id` names the check this manifest came from and differs from the request's own id. **The ledger
+  enforces the link:** consuming an `app-update-check` approval opens a slot for that check; the host records what the
+  manifest offered with `recordUpdateCheck(check-id, { version, url, signature })`, once, within
+  `CLIENT_APP_UPDATE_CHECK_MS` (30 minutes) of the consume; an install plan is approved and consumed only for an unused
+  slot holding exactly its `target-version`, `artifact.url` and `artifact.signature` (`update-check-mismatch`,
+  `update-check-expired`). The first consumed install uses the slot: one check installs at most once.
+- **Release notes are never in a plan or on a card.** They are remote text that could imitate the card's wording.
+
+The plan has the common fields (`schema`, request id and time, selector, `transport: 'https'`, `action`, `limits`,
+`lifetime: 'once'`, data categories, disclosure, requester, `local-authentication: 'not-required'`) and an `update`
+object: `package-id`, `platform`, `current-version`, `publisher-key: { format, key-id }`, `redirect-origins`, and
+`manifest` (check) or `check-request-id`, `target-version`, `artifact: { url, signature, key-id, path-prefix }` and
+`install: 'replace-and-relaunch'` (install). The digest rule and the ledger are the ones above, unchanged.
+
+**Two approvals, not one.** The check and the install are separate operations with separate cards, for three
+reasons. (1) What the install card must show (the target version, the exact artifact URL, the signer) is not known
+until the check has run; one approval up front would approve an artifact nobody has seen, which is what the
+contract's operation-specific approval rules out. (2) The two send different data to different places: the check
+reaches one manifest URL; the install reaches the asset origin and its redirect, and its effect (replacing the app
+and restarting it) is of a different kind. (3) A person who only wants to know whether there is a new version can
+check without agreeing to install. A check approval cannot start an install (vector
+`check-approval-does-not-start-install`); denial of either sends nothing further.
+
+**Host duties** (what an adapter such as Syachi does around the plan):
+
+1. Check: after `consume`, GET exactly `plan.update.manifest`, following redirects only to declared origins, reading at
+   most `max-response-bytes` within `timeout-ms`. From the manifest take only `version` and
+   `platforms[<platform>].{url, signature}`; build the install request from them and the check's request id.
+   Show a newer version only as "available"; nothing is downloaded yet.
+2. Install: after `consume`, GET exactly `plan.update.artifact.url` under the same redirect rule (same-origin
+   redirects under `artifact['path-prefix']`) and byte limit, then verify the downloaded bytes against **exactly
+   `plan.update.artifact.signature`**, the signature the person approved, with the descriptor's pinned key: the
+   signature over the bytes and the global signature over its trusted comment must both verify, and the key id must be
+   `plan.update.artifact.key-id`. Never verify with a `.sig` fetched afresh, one from the manifest again, or any other
+   signature from the same key: a release asset replaced after the approval (same version, re-signed) must not
+   install. Signers bind the version into the trusted comment (`tauri signer sign --app-version`), and the host
+   requires the signed version to equal `plan.update['target-version']`. A Tauri `latest.json` itself is not signed: its `version` is only a claim. So
+   **before installing, the host also reads the package id and version from inside the signed artifact** (for a
+   macOS `.app.tar.gz`, `Contents/Info.plist` `CFBundleIdentifier` and `CFBundleShortVersionString`) and installs only
+   if they equal `plan.update['package-id']` and `plan.update['target-version']`. That stops an altered manifest from
+   presenting an older signed build as a newer one. Any failure installs nothing.
+3. Then replace the app and relaunch it. Log each step where the person can see it.
+4. Never check on a timer or at launch: each check starts from the person's own action in the app window.
+
+**Card (draft wording, ja/en; vectors carry the full text).** Check: 「Syachi が、新しい版があるかを確かめようとしています」,
+recipient and country, the manifest URL, the redirect origins, 「操作: 新しい版があるかを確かめます。ダウンロードもインストールもしません。」,
+package and platform, current version, the pinned key id, data, purpose, requester, lifetime; then
+「確かめるだけです。新しい版が見つかっても、ダウンロードとインストールの前にもう一度たずねます。」, 「許可しない場合、接続しません。この許可は今回の 1 回だけです。保存しません。」
+and the foreign-transfer line. Install: 「… が、新しい版をダウンロードしてインストールしようとしています」, the artifact URL, the
+version change, the key id, the download size limit, and 「署名が固定された鍵と合わない場合、版が上がらない場合、パッケージが違う場合は、インストールしません。」
+「新しい版は、このアプリが求める許可や、接続する先と操作を変えることがあります。この確認画面と、署名を確かめる鍵も新しい版のものに替わります。」
+「インストールすると、このアプリは終了して、新しい版で起動し直します。保存していない作業は失われることがあります。」 English text is in
+`CLIENT_CONSENT_TEXT.en`. Like the rest, it is a draft for Legal.
+
+**Open questions for the owner.**
+
+1. **Signature instead of a digest.** Contract line 39 asks a downloaded artifact to pin an immutable revision and
+   verify a digest where the source provides one. Here the release service provides no digest the app could know in
+   advance; the plan instead pins the exact minisign signature (over the bytes and the trusted comment with the
+   version) from a key pinned in the descriptor, and the ledger binds it to the check's offer. Does a pinned
+   signature satisfy line 39, or should a SHA-256 of the artifact also be carried (for example in a signed manifest)?
+2. **A self-update replaces the consent gate.** Installing replaces the app's descriptor, its publisher key, its
+   declared operations and this card: after the update, the new version decides what it asks for. The install card now
+   says so (「新しい版は、このアプリが求める許可や、接続する先と操作を変えることがあります。…」), but it cannot show what will
+   change, because the new descriptor is not known before the download. Whether a key rotation or a new operation
+   needs more than this (for example showing the new descriptor before relaunch) is the owner's decision.
+
+**Not covered.** Automatic or scheduled checks (that would be a standing approval for the host itself, which the
+contract does not provide; the owner would have to extend the standing-update exception), pre-release channels,
+delta updates, rollback, a signed manifest format, and Windows and Linux installers (the platform keys are accepted,
+the host duties above are written for macOS).
+
 ## Contract
 
 Owner decision 1 chose this route. The proposed contract wording that names host-executed desktop operations is a
@@ -279,6 +429,6 @@ separate pull request for the owner; it is not merged without his approval.
 ## Not covered
 
 A `native-process` endpoint for local agent CLIs (Syachi `agent continue` and local `agent launch`, its D2-D4),
-SFTP rename, delete, chmod and recursive transfer, ProxyJump,
+SFTP rename, delete, chmod and recursive transfer, ProxyJump, automatic host self-update (see "Host self-update"),
 bounded batch consent for repeated reads (AWAI-3276), and any Windows or Linux desktop host. The wording is the
 draft `CLIENT_CONSENT_TEXT` and needs Legal like the rest of it.
