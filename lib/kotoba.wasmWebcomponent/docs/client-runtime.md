@@ -198,6 +198,21 @@ approved payload: it must not pick, prefill or remember a receiver. Choosing an
 app in that picker is the user's own step and is not a second approval by this
 runtime.
 
+## Desktop host consent and `ssh` (JUN-1575)
+
+Details, flow, adapter duties and vectors: [client-runtime-desktop-host-consent.md](client-runtime-desktop-host-consent.md).
+
+- `target: 'desktop-tauri'` is a desktop app whose trusted host is a native process; only it may declare
+  host-executed operations. `target: 'browser'` is unchanged.
+- `endpoint: {transport: 'ssh', host: 'user-selected', action}` with `action` one of `host-key-fetch`, `session`,
+  `exec` (declared command templates whose every placeholder is constrained) and `forward-local` (declared target
+  ports). The app never names a host: the host passes a record the person added, with a pinned host key. No
+  `scope`, no HTTP options, `frequency: 'one-time'`; never in `connect-src`; the page broker refuses it.
+- The host builds a frozen plan (`clientDesktopOperationPlan`) and its digest (`clientDesktopPlanDigest`), shows
+  the canonical modal in its consent window (`createClientDesktopConsentSurface`) or the same text in a native panel
+  (`clientDesktopConsentCard`), and runs only a plan its in-memory ledger consumed once
+  (`createClientDesktopApprovalLedger`). Requests from a CLI or an agent also need a fresh LocalAuthentication.
+
 ## Artifact admission and guest boundary
 
 `artifact: {revision: '<40 lowercase hex Git SHA>', sha256: '<64 lowercase hex>',
