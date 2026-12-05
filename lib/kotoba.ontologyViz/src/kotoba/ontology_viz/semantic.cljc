@@ -1506,41 +1506,36 @@
   snapshot-wide `stats`, `joins`, `coverage`, and standard 3 `layers` from the
   visibility-authorized population."
   [graph yv-graph params]
-  (let [has-projection? (or (some? (if (contains? params :activeLayers) (:activeLayers params) (get params "activeLayers")))
-                            (some? (if (contains? params :layers) (:layers params) (get params "layers")))
-                            (some? (:kinds params))
-                            (not (str/blank? (:query params)))
-                            (some? (if (contains? params :maxNodes) (:maxNodes params) (get params "maxNodes")))
-                            (some? (if (contains? params :includeRdfSubjects) (:includeRdfSubjects params) (get params "includeRdfSubjects"))))]
-    (if-not has-projection?
+  (let [projected (apply-graph-filters graph params true)]
+    (if (= projected graph)
       graph
-      (let [projected (apply-graph-filters graph params true)
-            kept-ids (set (map :id (:nodes projected)))
-            auth-edges (vec (filter #(and (contains? kept-ids (:source %))
-                                          (contains? kept-ids (:target %)))
-                                    (:edges graph)))
-            pop-total (count (:nodes graph))
+      (let [kept-ids (set (map :id (:nodes projected)))
+            auth-edges (filterv #(and (contains? kept-ids (:source %))
+                                     (contains? kept-ids (:target %)))
+                                (:edges graph))
             truncated? (or (boolean (get-in graph [:basis :truncated]))
-                           (< (count (:nodes projected)) pop-total)
-                           (boolean (get-in graph [:basis :edges-truncated])))]
+                           (< (count (:nodes projected)) (count (:nodes graph)))
+                           (boolean (get-in graph [:basis :edges-truncated])))
+            preserved-layers (get-in graph [:basis :yataverse-layers])
+            has-rdf? (some #(= "rdf" (:layer %)) (:nodes projected))]
         (-> projected
-            ;; Preserve visibility-authorized snapshot-wide joins, join edge
-            ;; metadata, stats, coverage, and standard layer definitions
-            ;; matching Yataverse ontology-viz.mjs:546-606.
-            (assoc :edges auth-edges
-                   :joins (:joins graph))
-            (update :basis (fn [b]
-                             (cond-> (assoc b
-                                            :truncated truncated?
-                                            :stats (:stats yv-graph)
-                                            :coverage (:coverage yv-graph)
-                                            :edge-count (count auth-edges)
-                                            :join-count (count (:joins graph))
-                                            :graph-cid-verification :absent)
-                               (get-in graph [:basis :yataverse-layers])
-                               (assoc :yataverse-layers (get-in graph [:basis :yataverse-layers]))
-                               (get-in graph [:basis :snapshot-schema])
-                               (assoc :snapshot-schema (get-in graph [:basis :snapshot-schema]))))))))))
+            ;; Preserve the authorized snapshot summaries and join metadata.
+            (assoc :edges auth-edges :joins (:joins graph))
+            (update :basis
+                    (fn [b]
+                      (cond-> (-> b
+                                  (dissoc :graph-cid)
+                                  (assoc :graph-cid-verification :absent
+                                         :truncated truncated?
+                                         :stats (:stats yv-graph)
+                                         :coverage (:coverage yv-graph)
+                                         :edge-count (count auth-edges)
+                                         :join-count (count (:joins graph))))
+                        preserved-layers
+                        (assoc :yataverse-layers
+                               (if has-rdf?
+                                 preserved-layers
+                                 (filterv #(not= "rdf-subject" (:id %)) preserved-layers)))))))))))
 
 (defn invoke-yataverse
   "Yataverse PR #83 operation adapter: accepts a Kotoba `ontology.graph/v1` OR

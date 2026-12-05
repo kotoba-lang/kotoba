@@ -1,7 +1,8 @@
 (ns kotoba.ontology-viz.yataverse-test
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [kotoba.ontology-viz :as ov]))
+            [kotoba.ontology-viz :as ov]
+            [kotoba.ontology-viz.semantic :as sem]))
 
 (defn- refusal-reason [f]
   (try
@@ -678,3 +679,44 @@
         (is (= (get wire "stats") (:stats result)))
         (is (= (get wire "coverage") (:coverage result)))
         (is (true? (:truncated result)))))))
+
+(deftest verified-empty-rdf-layer-roundtrip-test
+  (let [body (-> yataverse-pr83-fixture
+                 (dissoc "graphCid")
+                 (update "layers" conj {"id" "rdf-subject" "label" "RDF Subjects"
+                                        "order" 3 "nodeCount" 0})
+                 (assoc-in ["meta" "layerCount"] 4))
+        cid (:cid (ov/encode-ontology-graph-dag-cbor body))
+        graph (ov/<-yataverse-graph (assoc body "graphCid" cid))
+        exported (ov/->yataverse-graph graph)]
+    (is (= "bafyreib77bt7trsx5wdhvghvu7a4cxpj2icad3mo64cs6aanod3tetmdou" cid))
+    (is (= {:graph-cid cid :graph-cid-verification :verified}
+           (select-keys (:basis graph) [:graph-cid :graph-cid-verification])))
+    (is (= cid (:graphCid exported)))
+    (is (= 4 (get-in exported [:meta :layerCount])))
+    (is (= {:id "rdf-subject" :label "RDF Subjects" :order 3 :nodeCount 0}
+           (last (:layers exported))))))
+
+(deftest yataverse-projection-cid-basis-invariants-test
+  (let [fixture yataverse-pr83-fixture
+        original-cid (get fixture "graphCid")
+        render-basis (fn [graph _]
+                       (ov/render-svg graph)
+                       (select-keys (:basis graph) [:graph-cid :graph-cid-verification]))
+        view (fn [params]
+               (:result (sem/invoke-yataverse fixture "ontology.view"
+                                             (assoc params :format "html")
+                                             {:render-html-fn render-basis})))]
+    (testing "Nonbinding bounds and RDF inclusion preserve the verified graph"
+      (doseq [params [{:maxNodes 100} {:includeRdfSubjects true}]]
+        (let [result (view params)]
+          (is (= {:graph-cid original-cid :graph-cid-verification :verified} (:html result)))
+          (is (= original-cid (get-in result [:viewModel :graph :graphCid]))))))
+    (testing "Filtering, truncation, and same-count transforms clear the old verification"
+      (doseq [[params n] [[{:activeLayers []} 0] [{:maxNodes 4} 4]
+                          [{:activeLayers ["connector" "object-type" "fact"]} 9]]]
+        (let [result (view params)
+              wire (get-in result [:viewModel :graph])]
+          (is (= {:graph-cid-verification :absent} (:html result)))
+          (is (= n (:nodeCount wire)))
+          (is (= (:graphCid wire) (:cid (ov/encode-ontology-graph-dag-cbor wire)))))))))
