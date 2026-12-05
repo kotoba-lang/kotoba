@@ -218,8 +218,11 @@ where data would be lost.
 
 `cbpr-guideline-pins.edn` records only the CBPR+/HVPS+ rule source names and
 versions as metadata (entry `:name`, `:uri`, `:version`, `:sha256`, `:scope`,
-`:messages`); body text is not stored. Guideline text, SWIFT documents and
-samples are not vendored in this repo. O3 (ADR 0042) must decide scope before
+`:messages`). `:recorded` dates the metadata entry, and `:retrieved nil`
+records that the guidelines were never retrieved. The optional
+`:additional-locators` lists other places where the existing checker emits
+the same rule ID. Guideline text, SWIFT documents and samples are not
+vendored in this repo. O3 (ADR 0042) must decide scope before
 any fixture use. `check.sh` does NOT process this file; it is an L1 evidence
 run only. The rule IDs in it come from
 `lib/kotoba.kotobaIso20022/kotoba_iso20022/conformance.py` and are append-only
