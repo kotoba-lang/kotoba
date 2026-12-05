@@ -59,6 +59,52 @@ check(() => {
   assert.equal(fwd.lifetime, 'connection');
 });
 
+// JUN-1597: SFTP and agent-launch plan shapes.
+check(() => {
+  const plan = (name: string) => JSON.parse(vectors.plans.find((v: any) => v.name === name).plan);
+  const list = plan('sftp-list-agent');
+  assert.deepEqual(list.transfer, { direction: 'list', 'remote-path': '/srv/app/logs' });
+  assert.deepEqual(list.limits, { 'max-entries': 1000, 'timeout-ms': 30000 }); assert.equal(list.lifetime, 'once'); assert.equal(list.command, null);
+  const put = plan('sftp-upload-pane');
+  assert.equal(put.transfer['total-bytes'], put.transfer.files.reduce((n: number, f: any) => n + f.size, 0));
+  assert.equal(put.transfer['file-count'], 2); assert.equal(put['local-authentication'], 'required');
+  // The digest covers the whole manifest: any change to a name, size or SHA-256 is another plan.
+  const v = vectors.plans.find((x: any) => x.name === 'sftp-upload-pane');
+  for (const change of [(p: any) => { p.transfer.files[1].sha256 = '0'.repeat(64); }, (p: any) => { p.transfer.files[0].size = 2; }, (p: any) => { p.transfer.files[0].name = 'notes.txt'; }, (p: any) => { p.transfer['remote-directory'] = '/tmp'; }]) {
+    const other = JSON.parse(v.plan); change(other);
+    assert.notEqual(m.clientDesktopPlanDigest(other).digest, v['op-digest']);
+  }
+  const get = plan('sftp-download-ui');
+  assert.deepEqual(get.transfer.destination, { worktree: 'wt-app-main', label: 'app-main' }, 'a worktree id, never a raw path');
+  assert.equal(get.transfer['listing-request-id'], 'req-sftp-list-0001');
+  const agent = plan('agent-launch-ui-cwd');
+  assert.deepEqual(agent.agent, { id: 'claude-code', argv: ['claude'], cwd: 'app', line: "cd -- 'app' && 'claude'" });
+  assert.equal(agent.lifetime, 'connection'); assert.equal(agent.command, null);
+  assert.equal(plan('agent-launch-agent-home').agent.line, "'claude'");
+  // Plans of the earlier actions carry no transfer or agent key, so their bytes are unchanged.
+  for (const name of ['session-ui-dns-host', 'exec-agent-enum-path', 'forward-pane', 'host-key-fetch-ui']) assert.ok(!('transfer' in plan(name)) && !('agent' in plan(name)), name);
+  // Agent cards carry the egress disclosure and the foreign-transfer line; SFTP cards keep the not-covered line.
+  const card = vectors.plans.find((x: any) => x.name === 'agent-launch-ui-cwd').card;
+  assert.ok(card.ja.paragraphs.some((p: string) => p.includes('Anthropic') && p.includes('制限できません')));
+  assert.ok(card.ja.paragraphs.some((p: string) => p.includes('日本の外')));
+  assert.ok(card.en.paragraphs.some((p: string) => p.includes('cannot limit')));
+  assert.ok(!card.ja.paragraphs.includes(m.CLIENT_CONSENT_TEXT.ja.sshNotCovered));
+  assert.ok(vectors.plans.find((x: any) => x.name === 'sftp-download-ui').card.ja.paragraphs.includes(m.CLIENT_CONSENT_TEXT.ja.sshNotCovered));
+});
+check(() => {
+  for (const v of vectors['sftp-names']) assert.equal(m.clientSftpRemoteNameProblem(v.name, { use: v.use }), v.error, `${v.use} ${JSON.stringify(v.name)}`);
+  assert.throws(() => m.clientSftpRemoteNameProblem('a', { use: 'other' }), TypeError);
+  const list = JSON.parse(vectors.plans.find((v: any) => v.name === 'sftp-list-agent').plan);
+  assert.deepEqual(m.clientSftpListingProblems(list, ['a', 'b c', '資料']), []);
+  assert.deepEqual(m.clientSftpListingProblems(list, Array.from({ length: 1001 }, (_, i) => `f${i}`)), ['sftp-listing-too-long']);
+  assert.deepEqual(m.clientSftpListingProblems(list, ['a', '../b']), ['invalid-sftp-listing-name']);
+  assert.deepEqual(m.clientSftpListingProblems(list, ['a', 'a']), ['duplicate-sftp-listing-name']);
+  assert.throws(() => m.clientSftpListingProblems(JSON.parse(vectors.plans[0].plan), []), (e: any) => e.code === 'invalid-plan');
+  assert.equal(m.clientSftpRemotePathProblem('/srv/app'), null);
+  assert.equal(m.clientSftpRemotePathProblem('/srv/a..b'), null, 'only a .. component is refused');
+  assert.equal(m.clientSftpRemotePathProblem('x'.repeat(1025)), 'invalid-sftp-path');
+});
+
 // 3. Descriptor rules.
 check(() => {
   assert.deepEqual(m.clientRuntimeProblems(DESCRIPTOR, CAPABILITIES, []), []);
