@@ -1,6 +1,7 @@
 # Desktop host consent and the `ssh` endpoint kind
 
-Tracking: [JUN-1575](https://linear.app/kotobalabs/issue/JUN-1575) (Syachi SSH/CLI design PR 5).
+Tracking: [JUN-1575](https://linear.app/kotobalabs/issue/JUN-1575) (Syachi SSH/CLI design PR 5); SFTP and remote
+agent launch: [JUN-1597](https://linear.app/kotobalabs/issue/JUN-1597).
 Requirements: cloud-itonami/app-itonami-syachi `docs/design/ssh-hosts-and-cli-consent.md`, sections 6, 9, 11 and 13
 and its review notes. Owner decision 1 = (a), 2026-12-05: the canonical runtime gains this profile first, and
 Syachi ships only an adapter.
@@ -28,6 +29,13 @@ endpoint: { transport: 'ssh', host: 'user-selected', action: 'exec', 'max-respon
     { id: 'git-status', argv: ['git', '-C', ':repo', 'status', '--porcelain=v1'], 'arg-params': { repo: { enum: ['/srv/app'] } } },
     { id: 'git-log', argv: ['git', '-C', '/srv/app', 'log', '-n', ':count'], 'arg-params': { count: { charset: 'digits', 'min-length': 1, 'max-length': 3 } } },
   ] }
+endpoint: { transport: 'ssh', host: 'user-selected', action: 'sftp-list', 'max-entries': 1000, 'timeout-ms': 30000 }
+endpoint: { transport: 'ssh', host: 'user-selected', action: 'sftp-upload', 'max-files': 16, 'max-total-bytes': 104857600, 'timeout-ms': 600000 }
+endpoint: { transport: 'ssh', host: 'user-selected', action: 'sftp-download', 'max-files': 16, 'max-total-bytes': 104857600, 'timeout-ms': 600000 }
+endpoint: { transport: 'ssh', host: 'user-selected', action: 'agent-launch',
+  agents: [
+    { id: 'claude-code', argv: ['claude'], cwd: ':repo', 'arg-params': { repo: { charset: 'lower-alnum-dash', 'min-length': 1, 'max-length': 64 } } },
+  ] }
 ```
 
 - **User-chosen hosts.** `host` has one value, `'user-selected'`, like `recipient: 'user-selected-app'`. The app
@@ -40,7 +48,7 @@ endpoint: { transport: 'ssh', host: 'user-selected', action: 'exec', 'max-respon
   CLI created it. Every action but `host-key-fetch` needs at least one pinned key; `host-key-fetch` needs none
   (`pin-source: 'none'`). There is no trust on first use.
 - **Not a generic rail.** The destination is only ever a record the person added, with a pinned key, and the
-  operation is one of four declared actions. `exec` runs only declared command templates: `argv[0]` is a fixed
+  operation is one of eight declared actions. `exec` runs only declared command templates: `argv[0]` is a fixed
   program, other elements are fixed literals (no quotes, spaces or shell syntax) or `:name` placeholders, and every
   placeholder is constrained by an `enum` of literals or a `charset` rule (`path-params` style). No value may start
   with `-`. `argv[0]` may not start with `-` or `.` and may not be a program that runs another program or code
@@ -49,8 +57,9 @@ endpoint: { transport: 'ssh', host: 'user-selected', action: 'exec', 'max-respon
   with any argv) stays outside the canonical profile.
 - **Actions.** `host-key-fetch` (S4), `session` (S5, an interactive shell), `exec` (S6 with templates),
   `forward-local` (S8: `127.0.0.1:<local>` to `localhost:<target>` on the host; target ports are declared; the local
-  port, at least 1024, is in the request the host builds, and the host picks it itself, never from the caller). Not expressible: `-D`, `-R`, agent forwarding, X11, `ProxyJump`,
-  SFTP. SFTP listing and transfer (Syachi S7, S9, S10) need their own bounded declaration later.
+  port, at least 1024, is in the request the host builds, and the host picks it itself, never from the caller),
+  `sftp-list`, `sftp-upload` and `sftp-download` (S7, S9, S10, below) and `agent-launch` (S11, below). Not
+  expressible: `-D`, `-R`, agent forwarding, X11, `ProxyJump`, SFTP rename, delete or chmod, recursive transfer.
 - **Operation rules.** `ssh` operations need `target: 'desktop-tauri'` (`ssh-requires-desktop-target`), take no
   `scope` (the scope is per host and printed on the card: `ssh-scope-is-per-host`), no HTTP options, and a
   complete `disclosure` with `frequency: 'one-time'`: the approval is never saved, even when the connection lasts.
@@ -59,6 +68,81 @@ endpoint: { transport: 'ssh', host: 'user-selected', action: 'exec', 'max-respon
 - **Scope.** `clientSshHostScope(hostName)` reads the literal form only: no DNS lookup before approval. An IP
   literal gets its class (`loopback`, `private`, `cgnat`, `link-local`, `public`), a `.local` style name gets
   `lan-name`, any other DNS name is `unknown`.
+
+## SFTP: `sftp-list`, `sftp-upload`, `sftp-download`
+
+The host runs these through `sftp-server` only (system `sftp` with the same forced options), never through a
+remote shell. Each is one approval for one request (`lifetime: 'once'`), and the operation's disclosure says what
+leaves the device or comes back: the file names (and the path) for a listing, the file contents and names for a
+transfer, with `frequency: 'one-time'`.
+
+- **Remote paths** (`clientSftpRemotePathProblem`): the path the person chose, 1-1024 UTF-8 bytes, absolute or
+  relative to the remote home. Refused (`invalid-sftp-path`): anything `plainWords` refuses (control, bidi-override
+  and zero-width characters, lone surrogates, leading or trailing space), a `..` component, a leading `-`, and the
+  characters `"`, `'`, `\`, `*`, `?`, `[`, `]` (the host passes the path to `sftp` in double quotes, and `sftp`
+  expands globs).
+- **`sftp-list`** takes `args: { path }`: one remote path per approval. Its `max-entries` (1-1000) and
+  `timeout-ms` (up to 3600000) are declared. The plan has `transfer: { direction: 'list', 'remote-path' }` and
+  `limits: { 'max-entries', 'timeout-ms' }`. The host checks what came back with
+  `clientSftpListingProblems(plan, names)`: more entries than `max-entries` (`sftp-listing-too-long`), a duplicate,
+  or a name that `clientSftpRemoteNameProblem(name, { use: 'listing' })` refuses: empty, over 255 UTF-8 bytes, `.`
+  or `..`, a `/`, NUL, C0 or C1 control, DEL, bidi-override or zero-width character, or a lone surrogate
+  (`invalid-sftp-listing-name`). The host refuses the listing or drops the name; it never joins, repairs or
+  shortens a name. The `sftp-names` vectors list both kinds of name.
+- **`sftp-upload`** takes `args: { 'remote-directory', files: [{ name, size, sha256 }] }`: the manifest. Names
+  follow the transfer rule (`clientSftpRemoteNameProblem(name)`: the listing rule plus no leading `-` and no quote,
+  backslash or glob character; `invalid-sftp-name`), sizes are non-negative safe integers, SHA-256 is lowercase
+  hex (`invalid-sftp-manifest`), names are unique (`duplicate-sftp-name`), the count is 1 to the declared
+  `max-files` (at most 256; `sftp-too-many-files`), and the total is at most the declared `max-total-bytes` (at most
+  4 GiB; `sftp-over-size-limit`). The plan has `transfer: { direction: 'upload', 'remote-directory', files,
+  'file-count', 'total-bytes' }`; the digest covers the whole manifest, so any change to a name, size, hash or the
+  directory is another plan. The card shows the count, the total and the directory; names, sizes and SHA-256 are
+  behind 詳細を見る. The local source paths are not in the plan; the host keeps them with the request.
+- **`sftp-download`** takes `args: { 'remote-directory', names, 'expected-total-bytes', 'listing-request-id',
+  destination: { worktree, label } }`. The names follow the transfer rule and come from an earlier listing, whose
+  request id the plan records. `expected-total-bytes` is 1 to `max-total-bytes`. The destination is a worktree the
+  host stores, by id (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`) and the host's label; a raw local path is refused
+  (`invalid-sftp-destination`). The plan has `transfer: { direction: 'download', 'remote-directory', names,
+  'file-count', 'expected-total-bytes', 'listing-request-id', destination }`.
+
+Host duties for SFTP (not covered by the plan, checked by the host before and while it runs):
+
+- Upload: hash every local file right before the transfer and refuse the whole request, before connecting, if any
+  name, size or SHA-256 differs from the consumed plan. Do not follow a local symlink.
+- Download: accept only names that the cited listing returned for the same host and directory. Resolve the worktree
+  id from the host's own store and check the real path of each target is inside it (realpath prefix). Never follow
+  or create a symlink, never overwrite an existing local file, write to a temporary file and rename it, and stop
+  and remove the partial file as soon as the received total exceeds `expected-total-bytes`.
+- Listing: run `ls` over SFTP, never a remote shell, and apply `clientSftpListingProblems` before anything is shown
+  or handed to a caller.
+
+## Remote agent launch: `agent-launch`
+
+**Decision: its own action.** Remote agent launch (Syachi S11) does not fit `session` or `exec`:
+
+- a `session` approval opens a shell the person drives; an agent the app starts acts on its own and sends prompts,
+  code and output to its inference provider, so the owner requires its own card, and a `session` approval must
+  never cover it. With its own action it has its own selector, plan and digest: a request resolved against the
+  session operation is refused (`selector-mismatch`), and a session approval consumed with an agent plan's digest
+  is burned (ledger vector `session-approval-does-not-start-agent`);
+- an `exec` plan runs once with bounded output and says that what the host sends elsewhere is not covered; an
+  agent runs interactively for the connection, and what it sends elsewhere is exactly what its card must disclose.
+
+`agents` declares 1-8 templates `{ id, argv, 'arg-params'?, cwd? }` with the `exec` template rules (fixed
+`argv[0]`, no shells or interpreters, every placeholder an enum or charset, `unbounded-ssh-command` for a free-text
+argument such as a prompt). `cwd` is an optional working directory: a literal (no `..` component, no leading `-`)
+or a constrained placeholder (`invalid-ssh-agent`). The request is `args: { agent, params? }`. The plan has
+`agent: { id, argv, cwd, line }`, where `line` is `cd -- '<cwd>' && '<argv0>' …` (or the quoted argv alone), and
+`lifetime: 'connection'`. The host passes `plan.agent.line` to OpenSSH as one argument after the destination and
+`--`, in an interactive pane (`-tt`), exactly like `exec`.
+
+The disclosure names the inference provider as the recipient (for example Anthropic, `US`), so its country may not
+be `pending` (`agent-launch-recipient-unconfirmed`); outside Japan it carries `country-name` and
+`foreign-info-url` as every disclosure does, and the card shows the foreign-transfer line. The card replaces the
+"not covered" line with three: the agent sends prompts, the code it reads and command output to that recipient and
+this app cannot limit what it sends; what starts is whatever `argv[0]` the remote PATH and shell settings find,
+unchecked; and this permission starts this agent once, and a shell permission never starts an agent. What the
+person types into their own `session` pane stays the person's act.
 
 ## The plan and its digest
 
@@ -69,14 +153,17 @@ host sends:
 { 'request-id': 'req-exec-0001',            // host-chosen, 8-64 of [A-Za-z0-9_-]
   selector: { capability, service, operation },
   host: <host record>,
-  args: { command: 'git-status', params: { repo: '/srv/app' } },   // exec; {'target-port','local-port'} for forward; {} otherwise
+  args: { command: 'git-status', params: { repo: '/srv/app' } },   // exec; {'target-port','local-port'} for forward;
+                                                                   // see above for sftp-* and agent-launch; {} otherwise
   requester: { channel: 'ui' | 'cli-pane' | 'cli-agent' | 'cli-unattributed', label: '…' },   // host-derived, never from the caller
   'created-at': 1764900001000 }
 ```
 
 The plan holds the request id and time, the selector, the action, the host record with its scope, the resolved
-command (`argv` and the POSIX single-quoted `line` OpenSSH sends), the forward tuple, the limits, the lifetime
-(`once`, or `connection` for `session` and `forward-local`), the data categories, the disclosure, the requester and
+command (`argv` and the POSIX single-quoted `line` OpenSSH sends), the forward tuple, the limits, for the SFTP
+actions `transfer` and for `agent-launch` `agent` (these two keys appear only in those plans, so plans of the
+other actions are unchanged), the lifetime (`once`, or `connection` for `session`, `forward-local` and
+`agent-launch`), the data categories, the disclosure, the requester and
 `local-authentication` (`required` for every channel but `ui`). The card prints the channel in fixed wording and
 the host's label after it in quotes, because the label can carry caller-chosen text such as a worktree name. There is no `human` channel: a person's consent
 comes only from the card.
@@ -126,7 +213,8 @@ A host adapter reproduces the vectors in its own language and does only this:
 - Implement the ledger rules so that every `ledger` step gives its `expect`.
 - Derive the requester from the channel; never accept a requester, `human`, or an approval from a caller.
 - Return only outcomes to the page and the CLI: never the plan digest as a credential, never an approval id.
-- Spawn nothing without a successful `consume`. Run exactly the consumed plan (`command.line` as one argument), under the forced OpenSSH
+- Check SFTP listings with `clientSftpListingProblems` and do the SFTP host duties above.
+- Spawn nothing without a successful `consume`. Run exactly the consumed plan (`command.line` or `agent.line` as one argument), under the forced OpenSSH
   options of the Syachi design (section 8.1). The canonical profile does not cover those options.
 - Run LocalAuthentication for every plan whose `local-authentication` is `required` (below).
 
@@ -190,6 +278,7 @@ separate pull request for the owner; it is not merged without his approval.
 
 ## Not covered
 
-A `native-process` endpoint for local agent CLIs (Syachi `agent continue`, its D2-D4), SFTP operations, ProxyJump,
+A `native-process` endpoint for local agent CLIs (Syachi `agent continue` and local `agent launch`, its D2-D4),
+SFTP rename, delete, chmod and recursive transfer, ProxyJump,
 bounded batch consent for repeated reads (AWAI-3276), and any Windows or Linux desktop host. The wording is the
 draft `CLIENT_CONSENT_TEXT` and needs Legal like the rest of it.
