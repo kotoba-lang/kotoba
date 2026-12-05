@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { buildVectors, serialize, VECTORS_PATH, DESCRIPTOR, CAPABILITIES } from './desktop-host-agent-vectors.mts';
+import { buildVectors, serialize, VECTORS_PATH, DESCRIPTOR, CAPABILITIES, PROMPT_FILE_DESCRIPTOR, PROMPT_FILE_CAPABILITIES } from './desktop-host-agent-vectors.mts';
 import * as sshVectors from './desktop-host-consent-vectors.mts';
 import * as updateVectors from './desktop-host-update-vectors.mts';
 
@@ -53,8 +53,20 @@ for (const v of vectors.plans) {
     assert.ok(!('host' in plan) && !('command' in plan) && !('update' in plan), 'no ssh or update fields in an agent plan');
     assert.equal(plan['local-authentication'], plan.requester.channel === 'ui' ? 'not-required' : 'required', 'LocalAuthentication for cli and agent channels');
     const a = plan.agent;
-    // The prompt is data on stdin, never an argv word; the cwd is a stored id, never a path.
-    if (a.prompt !== null) assert.ok(!a.argv.some((word: string) => word.includes(a.prompt)) && a['prompt-input'] === 'stdin');
+    // The prompt is data on stdin or in a host-written file, never an argv word; the cwd is a stored id, never a path.
+    if (a.prompt !== null) assert.ok(!a.argv.some((word: string) => word.includes(a.prompt)) && ['stdin', 'file'].includes(a['prompt-input']));
+    // JUN-1608: a file plan holds `:prompt-file` once and the prompt's exact byte length and SHA-256; no other plan
+    // holds either, so stdin and terminal plans keep their earlier bytes.
+    const placeholders = a.argv.filter((word: string) => word.includes(':prompt-file'));
+    if (a['prompt-input'] === 'file') {
+      assert.deepEqual(placeholders, [':prompt-file'], `${v.name}: one whole :prompt-file word`);
+      const bytes = Buffer.from(a.prompt, 'utf8');
+      assert.equal(a['prompt-bytes'], bytes.length, `${v.name}: prompt-bytes`);
+      assert.equal(a['prompt-sha256'], `sha256:${createHash('sha256').update(bytes).digest('hex')}`, `${v.name}: prompt-sha256`);
+    } else {
+      assert.equal(placeholders.length, 0);
+      assert.ok(!('prompt-bytes' in a) && !('prompt-sha256' in a), `${v.name}: no prompt-file fields`);
+    }
     assert.ok(!a.cwd.id.includes('/') && !a.cwd.id.startsWith('~'));
     assert.equal(plan.lifetime, plan.action === 'agent-terminal' ? 'process' : 'once');
     assert.equal(plan.disclosure.frequency, 'one-time');
@@ -85,7 +97,7 @@ check(() => {
   assert.deepEqual(m.clientAgentEndpointProblems({ transport: 'ssh' }), ['invalid-agent-endpoint']);
   assert.equal(m.clientAgentPromptProblem('こんにちは\n\tよろしく'), null);
 });
-const opFor = (selector: any) => vectors.descriptor.operations.find((o: any) => o.capability === selector.capability && o.service === selector.service && o.operation === selector.operation);
+const opFor = (selector: any) => [...vectors.descriptor.operations, ...vectors['prompt-file-descriptor'].operations].find((o: any) => o.capability === selector.capability && o.service === selector.service && o.operation === selector.operation);
 for (const v of vectors.refusals) {
   check(() => assert.throws(() => m.clientDesktopOperationPlan(opFor(v.operation), v.request), (e: any) => e.code === v.error, v.name));
 }
@@ -183,6 +195,50 @@ check(() => {
   const line = m.clientDesktopConsentCard(plan, { locale: 'en' }).lines[2];
   assert.equal(line, `Instruction (100 characters): "${'😀'.repeat(80)}…"`);
 });
+
+// 5b. JUN-1608: prompt-file agents.
+check(() => {
+  assert.deepEqual(vectors['prompt-file-descriptor'], JSON.parse(JSON.stringify(PROMPT_FILE_DESCRIPTOR)));
+  assert.deepEqual(m.clientRuntimeProblems(PROMPT_FILE_DESCRIPTOR, PROMPT_FILE_CAPABILITIES, []), []);
+  assert.equal(m.clientRuntimeConnectSrc(PROMPT_FILE_DESCRIPTOR, PROMPT_FILE_CAPABILITIES, [], []), "connect-src 'none'");
+  // The same plan for a stdin agent and a file agent of one provider differs only in how the prompt is passed.
+  const file = JSON.parse(byName['file-new-ui'].plan); const stdin = JSON.parse(byName['file-op-stdin-agent'].plan);
+  assert.equal(file.agent.prompt, stdin.agent.prompt);
+  assert.notEqual(byName['file-new-ui']['op-digest'], byName['file-op-stdin-agent']['op-digest']);
+  assert.notEqual(byName['file-new-ui']['op-digest'], byName['file-new-ui-other-prompt']['op-digest']);
+  // A continue file plan resolves `:conversation` and keeps `:prompt-file` for the host.
+  assert.deepEqual(JSON.parse(byName['file-continue-ui'].plan).agent.argv,
+    ['/opt/example/bin/example-agent', 'exec', '--json', '--session-id', '3f2a9c1e-5b7d-4e8f-9a0b-1c2d3e4f5a6b', '--prompt-file', ':prompt-file']);
+  // The card shows the byte length on its own line; 詳細 has the bytes and the SHA-256. A stdin card has neither.
+  for (const name of ['file-new-ui', 'file-new-agent-home-long-prompt', 'file-continue-ui']) {
+    const plan = JSON.parse(byName[name].plan);
+    assert.ok(byName[name].card.ja.lines.includes(`指示の渡し方: 一時ファイル（${plan.agent['prompt-bytes']} バイト）。:prompt-file はそのファイルの場所に置き換わり、終わったら消します。`), name);
+    assert.ok(byName[name].card.en.lines.some((line: string) => line.startsWith(`Instruction passed as: a temporary file (${plan.agent['prompt-bytes']} bytes)`)), name);
+    const details = m.clientDesktopConsentCard(plan, { locale: 'en' }).details;
+    assert.ok(details.includes(plan.agent['prompt-sha256']) && details.includes('Prompt (temporary file)'), name);
+  }
+  assert.ok(!byName['file-op-stdin-agent'].card.en.lines.some((line: string) => line.includes('temporary file')));
+  // Every agent operation lives together in one desktop descriptor.
+  const mixed = { ...DESCRIPTOR, operations: [...DESCRIPTOR.operations, ...PROMPT_FILE_DESCRIPTOR.operations.filter((o: any) => !DESCRIPTOR.operations.some((d: any) => d.service === o.service && d.operation === o.operation))] };
+  assert.deepEqual(m.clientRuntimeProblems(mixed, CAPABILITIES, []), []);
+});
+{
+  // The consent surface shows a prompt-file card the same way and binds the exact plan.
+  const fileSurface = m.createClientDesktopConsentSurface({ runtime: PROMPT_FILE_DESCRIPTOR, requestedCapabilities: PROMPT_FILE_CAPABILITIES,
+    approvedOperations: PROMPT_FILE_DESCRIPTOR.operations, hostSupportedOperations: PROMPT_FILE_DESCRIPTOR.operations.map((o: any) => [o.capability, o.service, o.operation]),
+    consentHost, app: { name: 'Example' }, decide: (r: any) => decided.push(r) });
+  const v = byName['file-new-ui'];
+  const pending = fileSurface.present(v.request);
+  await Promise.resolve();
+  assert.deepEqual(summary.lines, v.card.ja.lines);
+  now += 600; allow.dispatch('pointerdown', new FakeMouseEvent('pointerdown', true)); allow.dispatch('click', new FakeMouseEvent('click', true));
+  const result = await pending;
+  assert.deepEqual([result.decision, result.plan], ['approved', v.plan]);
+  // A caller-chosen file path is refused before any card.
+  const path = await fileSurface.present({ ...v.request, 'request-id': 'req-file-path-0001', args: { ...v.request.args, 'prompt-file': '/tmp/p' } });
+  assert.deepEqual([path.decision, path.error], ['refused', 'invalid-args']); assert.equal(dialog.open, false);
+  checks++;
+}
 
 // 6. Ledger vectors.
 for (const seq of vectors.ledger) {

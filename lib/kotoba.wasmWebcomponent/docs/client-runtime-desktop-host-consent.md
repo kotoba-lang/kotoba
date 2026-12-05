@@ -425,7 +425,8 @@ the host duties above are written for macOS).
 
 ## Local agent CLI (`transport: 'native-process'`, JUN-1592)
 
-Tracking: [JUN-1592](https://linear.app/kotobalabs/issue/JUN-1592) (Syachi decision 13, deviations D2 to D4). Source:
+Tracking: [JUN-1592](https://linear.app/kotobalabs/issue/JUN-1592) (Syachi decision 13, deviations D2 to D4);
+prompt-file input: [JUN-1608](https://linear.app/kotobalabs/issue/JUN-1608). Source:
 `src/kotoba-client-runtime.js`, section "JUN-1592". Vectors: `test/vectors/desktop-host-agent-v1.json`, built by
 `test/desktop-host-agent-vectors.mts`. Tests: `node test/verify-client-desktop-agent.mts`.
 
@@ -468,9 +469,9 @@ declaration, card and host duties are shared.
   fixed literal (`[A-Za-z0-9._,:=@%+/-]`, no spaces, quotes or shell syntax; `invalid-agent`). There is one
   placeholder, `:conversation`, exactly once and only in `agent-conversation-continue`; any other placeholder is a
   free-form argument and is refused (`unbounded-agent-argv`). Ids are unique (`duplicate-agent`).
-- **The prompt is data, never argv.** `'prompt-input': 'stdin'` is the only value: the host writes the prompt, UTF-8,
-  to the process's standard input and closes it. No template can put a prompt into argv (`:prompt` is
-  `unbounded-agent-argv`), and the host never builds a shell line.
+- **The prompt is data, never argv.** `'prompt-input'` is `stdin` or `file` (JUN-1608, below); any other value is
+  `invalid-agent`. With `stdin` the host writes the prompt, UTF-8, to the process's standard input and closes it.
+  No template can put a prompt into argv (`:prompt` is `unbounded-agent-argv`), and the host never builds a shell line.
 - `cwd-kinds` lists which stored working folders the operation may use: `worktree`, `folder` (`invalid-agent-cwd-kinds`).
 - Limits (conversation actions): `max-prompt-bytes` 1 to 262144, `max-output-bytes` 1 to 16 MiB, `timeout-ms` up to 1 h
   (`invalid-agent-limit`). `agent-terminal` takes none: the person drives the pane.
@@ -489,6 +490,51 @@ declaration, card and host duties are shared.
   (Syachi's agent-continue already shows a card before every turn, JUN-1598). A terminal pane is one approval for the
   pane (`lifetime: 'process'`, like an ssh session's `connection`): what the person types into it is the person's own
   act, as in their own ssh pane, and the card says so.
+
+**Prompt in a file (`'prompt-input': 'file'`, JUN-1608).** Some agent CLIs read the prompt only from a file named
+on the command line (for example `--prompt-file <path>`), not from standard input. Such an agent declares
+`'prompt-input': 'file'`, and its argv holds the fixed word `:prompt-file` exactly once, as a whole word after `argv[0]`:
+
+```js
+agents: [{ id: 'file-agent', argv: ['/opt/example/bin/example-agent', 'exec', '--json', '--prompt-file', ':prompt-file'], 'prompt-input': 'file' }]
+// agent-conversation-continue: both placeholders
+agents: [{ id: 'file-agent', argv: ['/opt/example/bin/example-agent', 'exec', '--json', '--session-id', ':conversation', '--prompt-file', ':prompt-file'], 'prompt-input': 'file' }]
+```
+
+- Declaration rules (`invalid-agent-prompt-file`): a `file` template without `:prompt-file`, with it twice, with it
+  inside another word (`--prompt-file=:prompt-file`) or as `argv[0]`; a `stdin` template that holds `:prompt-file`
+  anywhere (whole word or inside a word); an `agent-terminal` template that holds it (a pane has no prompt). An
+  `agent-terminal` template with `'prompt-input'` stays `invalid-agent`. Every other rule (program, literals,
+  `:conversation`, free placeholders) is the same as for `stdin`.
+- The request is unchanged: the caller gives only the prompt. A path, file name, file content or argv from a caller
+  is refused (`invalid-args`), and the prompt rules and `max-prompt-bytes` are the same.
+- The plan keeps `:prompt-file` in `agent.argv` (the path is chosen by the host after approval, so it is never in
+  the plan or the digest), sets `agent['prompt-input']` to `file`, and adds `agent['prompt-bytes']` (the UTF-8 byte
+  length) and `agent['prompt-sha256']` (`sha256:` + lowercase hex of those bytes) next to the whole `prompt`. The
+  digest therefore covers exactly that prompt passed that way: an approval for a file plan never starts the stdin
+  plan of the same prompt or a file plan of another prompt (ledger vectors `file-approval-does-not-start-stdin`,
+  `stdin-approval-does-not-start-file`, `file-approval-for-one-prompt-not-another`). Stdin and terminal plans have
+  neither key and keep their bytes.
+- The card adds one line after the prompt line: 「指示の渡し方: 一時ファイル（N バイト）。:prompt-file はそのファイルの場所に
+  置き換わり、終わったら消します。」; 詳細 shows the prompt, its byte length and its SHA-256.
+- **Host duties for a file plan** (in addition to the ones below):
+  1. After a successful `consume`, create a new directory for this one run inside a host-private directory (mode
+     0700, owned by the host user, not the shared temporary directory, not inside the working folder or any folder
+     the agent is pointed at), and in it create the prompt file with `open(O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW
+     | O_CLOEXEC, 0600)` under an unpredictable name. If either already exists or is a link, start nothing.
+  2. Write exactly the UTF-8 bytes of `plan.agent.prompt` (no BOM, no added newline), then check that the count is
+     `plan.agent['prompt-bytes']` and the SHA-256 is `plan.agent['prompt-sha256']`; on a mismatch, delete the file and
+     start nothing. Close the write handle before the spawn.
+  3. Replace the one argv word `:prompt-file` with the file's absolute path (the path has no space and never starts
+     with `-`); every other word is passed as the plan says. Start the process with standard input closed (or
+     `/dev/null`), never with the prompt on it.
+  4. Delete the file and its run directory on every exit path: normal exit, error exit, kill at `timeout-ms` or
+     `max-output-bytes`, spawn failure, a check that failed before the spawn, and cancellation. On start, the host
+     removes any run directory a crash left behind. A file or path is never reused for another run, another turn or
+     another agent.
+  5. The path is not shown on the card, not written to the audit row and not sent back to the page or the requester.
+- The research behind this kind (which CLIs take the prompt only from a file) is in JUN-1608. The vectors use a
+  synthetic program; the argv of a real CLI belongs in the app's own declaration, checked against that CLI.
 
 **Requests and plans.** The host builds the request:
 
@@ -516,8 +562,8 @@ declaration, card and host duties are shared.
 The plan has the common fields (`schema`, request id and time, selector, `transport: 'native-process'`, `action`,
 `data-categories`, `disclosure`, `requester`, `local-authentication`), `limits` (`null` for `agent-terminal`),
 `lifetime` (`once`, or `process` for `agent-terminal`) and an `agent` object: `id`, the resolved `argv`,
-`prompt-input` (`stdin` or `none`), `cwd: { kind, id, label }`, `conversation` (or `null`) and the whole `prompt` (or
-`null`). The digest covers the prompt, the agent, the argv and the folder, so an approval for one agent, folder,
+`prompt-input` (`stdin`, `file` or `none`), `cwd: { kind, id, label }`, `conversation` (or `null`) and the whole
+`prompt` (or `null`); a `file` plan also has `prompt-bytes` and `prompt-sha256`. The digest covers the prompt, the agent, the argv and the folder, so an approval for one agent, folder,
 conversation or prompt is never one for another (ledger vectors `approval-for-one-cwd-not-another`,
 `approval-for-one-agent-not-another`, `approval-for-one-provider-not-another`). The digest rule and the ledger are
 the ones above, unchanged; `end` closes a terminal approval when the pane closes.
@@ -539,14 +585,14 @@ foreign-transfer line.
    the host itself found; never take either from a caller. After Allow, rebuild the plan from live state and consume
    with that digest: a changed program, folder, conversation or prompt is another plan and starts nothing.
 2. Spawn `plan.agent.argv` as an argument array with no shell, in that folder. For `stdin`, write exactly
-   `plan.agent.prompt` and close standard input; for a conversation action stop reading after `max-output-bytes` and
+   `plan.agent.prompt` and close standard input; for `file`, follow the prompt-file duties above; for a conversation action stop reading after `max-output-bytes` and
    kill the process after `timeout-ms`.
 3. Start nothing without a successful `consume`; write the audit row first. The card states what the host could tell
    about the endpoint; reading the CLI's configured endpoint (Syachi D4) stays a host duty and does not change the
    declared recipient.
 
 **Not covered.** A standing or per-conversation approval; agent CLIs with free-form arguments, a caller-chosen
-program or environment; a prompt in argv; what the agent sends through its own tools; Windows and Linux hosts.
+program or environment; a prompt in argv; a prompt file the caller names or keeps; what the agent sends through its own tools; Windows and Linux hosts.
 
 ## Contract
 
