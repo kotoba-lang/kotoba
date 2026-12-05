@@ -308,7 +308,10 @@ via `KBB_ENGINE`.
 
 ### worktree cleanup(定例指示, 2026-06-12)
 
-ユーザーが「worktree cleanup」と指示したら、以下の定例手順として実行する:
+ユーザーが「worktree cleanup」と指示したら、以下の定例手順として実行する。
+
+この手順は共有 `~/github/AGENTS.md` の「Worktree garbage collection」に従属する（owner 決定 2026-12-06、JUN-1596）。所有者が不明なもの、dirty または untracked の内容を持つもの、open PR があるもの、merge 済み PR に入っていない先行 commit を持つものは、下の手順 2〜4 の対象にせず、残した理由を報告する。両者が食い違うときは共有の規則が優先する。
+
 
 1. `git fetch --all --prune` → 全 remote/local ブランチと PR 状態(`gh pr list --state all`)を突き合わせる
 2. **PR が無いブランチ**(ローカル main の未 push commit も branch 化して含める)→ 一時 worktree で `origin/main` を merge し衝突解決 → 影響範囲の test/check を実行 → PR 作成 → review → main へ squash merge
