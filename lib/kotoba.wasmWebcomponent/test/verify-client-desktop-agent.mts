@@ -1,0 +1,202 @@
+// JUN-1592: a local agent CLI the desktop host starts (`transport: 'native-process'`: agent-conversation-new,
+// agent-conversation-continue, agent-terminal). Runs against the real runtime with a minimal fake DOM.
+// `node test/verify-client-desktop-agent.mts`
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { buildVectors, serialize, VECTORS_PATH, DESCRIPTOR, CAPABILITIES } from './desktop-host-agent-vectors.mts';
+import * as sshVectors from './desktop-host-consent-vectors.mts';
+import * as updateVectors from './desktop-host-update-vectors.mts';
+
+class FakeMouseEvent { type: string; isTrusted: boolean; currentTarget: unknown; constructor(type: string, trusted: boolean) { this.type = type; this.isTrusted = trusted; } }
+let now = 0;
+class FakeElement {
+  tagName: string; listeners = new Map<string, Function[]>(); isConnected = true; open = false; textContent = ''; disabled = false; lines?: string[];
+  attributes = new Map<string, string>();
+  constructor(tag: string) { this.tagName = tag; }
+  append() {} focus() {}
+  setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+  remove() { this.isConnected = false; }
+  addEventListener(type: string, fn: Function) { this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]); }
+  removeEventListener() {}
+  dispatch(type: string, event: any) { event.currentTarget = this; for (const fn of this.listeners.get(type) ?? []) fn(event); }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+}
+const created: FakeElement[] = [];
+const doc: any = { body: new FakeElement('body'), defaultView: { MouseEvent: FakeMouseEvent, performance: { now: () => now } },
+  createElement(tag: string) { const el = new FakeElement(tag); created.push(el); return el; } };
+(globalThis as any).document = doc;
+let fetchCalls = 0;
+(globalThis as any).fetch = async () => { fetchCalls++; throw new Error('no fetch expected'); };
+
+const m: any = await import('../src/kotoba-client-runtime.js');
+const vectors = JSON.parse(readFileSync(VECTORS_PATH, 'utf8'));
+let checks = 0;
+const check = (fn: () => void) => { fn(); checks++; };
+
+// 1. All three vector files are exactly what the runtime produces now: ssh and update vectors are unchanged.
+check(() => assert.equal(readFileSync(VECTORS_PATH, 'utf8'), serialize(buildVectors(m)), 'agent vectors are up to date (node test/desktop-host-agent-vectors.mts --write)'));
+check(() => assert.equal(readFileSync(sshVectors.VECTORS_PATH, 'utf8'), sshVectors.serialize(sshVectors.buildVectors(m)), 'ssh vectors unchanged'));
+check(() => assert.equal(readFileSync(updateVectors.VECTORS_PATH, 'utf8'), updateVectors.serialize(updateVectors.buildVectors(m)), 'update vectors unchanged'));
+
+// 2. Digest rule with an independent canonical JSON and SHA-256; plan shape.
+const canon = (v: any): string => Array.isArray(v) ? `[${v.map(canon).join(',')}]`
+  : v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(',')}}` : JSON.stringify(v);
+for (const v of vectors.plans) {
+  check(() => {
+    assert.equal(canon(JSON.parse(v.plan)), v.plan, `${v.name}: canonical JSON`);
+    const hex = createHash('sha256').update(`kotoba.desktop-consent.plan.v1\n${v.plan}`, 'utf8').digest('hex');
+    assert.equal(v['op-digest'], `sha256:${hex}`, `${v.name}: digest`);
+    const plan = JSON.parse(v.plan);
+    assert.equal(plan.transport, 'native-process');
+    assert.ok(!('host' in plan) && !('command' in plan) && !('update' in plan), 'no ssh or update fields in an agent plan');
+    assert.equal(plan['local-authentication'], plan.requester.channel === 'ui' ? 'not-required' : 'required', 'LocalAuthentication for cli and agent channels');
+    const a = plan.agent;
+    // The prompt is data on stdin, never an argv word; the cwd is a stored id, never a path.
+    if (a.prompt !== null) assert.ok(!a.argv.some((word: string) => word.includes(a.prompt)) && a['prompt-input'] === 'stdin');
+    assert.ok(!a.cwd.id.includes('/') && !a.cwd.id.startsWith('~'));
+    assert.equal(plan.lifetime, plan.action === 'agent-terminal' ? 'process' : 'once');
+    assert.equal(plan.disclosure.frequency, 'one-time');
+  });
+}
+check(() => {
+  const byName = Object.fromEntries(vectors.plans.map((v: any) => [v.name, JSON.parse(v.plan)]));
+  assert.deepEqual(byName['continue-ui'].agent.argv, ['claude', '-p', '--resume', '3f2a9c1e-5b7d-4e8f-9a0b-1c2d3e4f5a6b', '--output-format', 'stream-json', '--verbose']);
+  assert.equal(byName['terminal-ui'].agent.prompt, null);
+  assert.equal(byName['terminal-ui'].limits, null);
+  assert.notEqual(vectors.plans.find((v: any) => v.name === 'new-ui-worktree')['op-digest'], vectors.plans.find((v: any) => v.name === 'new-ui-other-worktree')['op-digest']);
+});
+
+// 3. Descriptor rules.
+check(() => {
+  assert.deepEqual(m.clientRuntimeProblems(DESCRIPTOR, CAPABILITIES, []), []);
+  assert.equal(m.clientRuntimeConnectSrc(DESCRIPTOR, CAPABILITIES, [], []), "connect-src 'none'", 'agent operations never enter the page connect-src');
+  for (const v of vectors['descriptor-refusals']) assert.ok(m.clientRuntimeProblems(v.descriptor, CAPABILITIES, []).some((p: any) => p.error === v.error), v.name);
+  const { disclosure, ...bare } = DESCRIPTOR.operations[0] as any;
+  assert.ok(m.clientRuntimeProblems({ ...DESCRIPTOR, operations: [bare] }, CAPABILITIES, []).some((p: any) => p.error === 'invalid-disclosure'));
+  assert.ok(m.clientRuntimeProblems(DESCRIPTOR, ['agent/conversation-new'], []).some((p: any) => p.error === 'capability-not-requested'));
+  // A foreign recipient needs the foreign-transfer fields, as every disclosure does.
+  const { 'country-name': _n, ...noForeign } = (DESCRIPTOR.operations[0] as any).disclosure;
+  assert.ok(m.clientRuntimeProblems({ ...DESCRIPTOR, operations: [{ ...DESCRIPTOR.operations[0], disclosure: noForeign }] }, CAPABILITIES, []).some((p: any) => p.error === 'invalid-disclosure'));
+  // ssh, update and agent operations live together in one desktop descriptor.
+  const mixed = { ...sshVectors.DESCRIPTOR, operations: [...sshVectors.DESCRIPTOR.operations, ...updateVectors.DESCRIPTOR.operations, ...DESCRIPTOR.operations] };
+  assert.deepEqual(m.clientRuntimeProblems(mixed, [...sshVectors.CAPABILITIES, ...updateVectors.CAPABILITIES, ...CAPABILITIES], []), []);
+  assert.deepEqual(m.clientAgentEndpointProblems({ transport: 'ssh' }), ['invalid-agent-endpoint']);
+  assert.equal(m.clientAgentPromptProblem('こんにちは\n\tよろしく'), null);
+});
+const opFor = (selector: any) => vectors.descriptor.operations.find((o: any) => o.capability === selector.capability && o.service === selector.service && o.operation === selector.operation);
+for (const v of vectors.refusals) {
+  check(() => assert.throws(() => m.clientDesktopOperationPlan(opFor(v.operation), v.request), (e: any) => e.code === v.error, v.name));
+}
+
+// 4. The page broker never runs an agent operation.
+const consentHost = m.createClientConsentHost({ document: doc });
+const dialog = created.find((el) => el.tagName === 'dialog')!;
+const summary = created.find((el) => el.tagName === 'ul')!;
+const [deny, allow] = created.filter((el) => el.tagName === 'button');
+const selectors = DESCRIPTOR.operations.map((o: any) => [o.capability, o.service, o.operation]);
+{
+  const broker = m.createClientOperationBroker({ runtime: DESCRIPTOR, requestedCapabilities: CAPABILITIES, approvedOperations: DESCRIPTOR.operations,
+    hostSupportedOperations: selectors, consentHost });
+  await assert.rejects(broker.invoke({ capability: 'agent/conversation-new', service: 'anthropic-claude-code', operation: 'new-conversation' }, {}), /desktop host, not the page broker/);
+  assert.equal(dialog.open, false); assert.equal(fetchCalls, 0); checks++;
+}
+
+// 5. The consent surface: the canonical card, deny starts nothing, approve binds the exact plan.
+const decided: any[] = [];
+const surface = m.createClientDesktopConsentSurface({ runtime: DESCRIPTOR, requestedCapabilities: CAPABILITIES, approvedOperations: DESCRIPTOR.operations,
+  hostSupportedOperations: selectors, consentHost, app: { name: 'Example' }, decide: (r: any) => decided.push(r) });
+const byName = Object.fromEntries(vectors.plans.map((v: any) => [v.name, v]));
+check(() => assert.equal(surface.operations.length, DESCRIPTOR.operations.length));
+{
+  const v = byName['continue-ui'];
+  const pending = surface.present(v.request);
+  await Promise.resolve();
+  assert.equal(dialog.open, true);
+  assert.equal(dialog.attributes.get('aria-label'), 'エージェントの起動の確認');
+  assert.deepEqual(summary.lines, v.card.ja.lines, 'the modal shows the card vector lines');
+  assert.deepEqual([deny.textContent, allow.textContent], ['許可しない', '許可する'], 'enforcing choices whatever the page profile');
+  deny.dispatch('click', new FakeMouseEvent('click', true));
+  const result = await pending;
+  assert.equal(result.decision, 'denied');
+  const ledger = m.createClientDesktopApprovalLedger({ now: () => 0 });
+  ledger.open(v.request['request-id'], { 'op-digest': v['op-digest'] });
+  assert.equal(ledger.decide(v.request['request-id'], result).ok, false);
+  assert.equal(ledger.consume(v.request['request-id'], v['op-digest']).ok, false, 'denial starts nothing');
+  checks++;
+}
+{
+  const v = byName['new-ui-worktree'];
+  let clock = 0; const ledger = m.createClientDesktopApprovalLedger({ now: () => clock });
+  const expected = m.clientDesktopPlanDigest(m.clientDesktopOperationPlan(DESCRIPTOR.operations[0], v.request)).digest;
+  assert.equal(expected, v['op-digest']);
+  ledger.open(v.request['request-id'], { 'op-digest': expected });
+  const pending = surface.present(v.request);
+  await Promise.resolve();
+  assert.deepEqual(summary.lines, v.card.ja.lines);
+  now += 600; allow.dispatch('pointerdown', new FakeMouseEvent('pointerdown', true)); allow.dispatch('click', new FakeMouseEvent('click', true));
+  const result = await pending;
+  assert.deepEqual([result.decision, result.plan, result['local-authentication']], ['approved', v.plan, 'not-required']);
+  clock = 1000;
+  assert.deepEqual(ledger.decide(v.request['request-id'], result), { ok: true, 'op-digest': expected });
+  clock = 2000;
+  assert.equal(ledger.consume(v.request['request-id'], expected).ok, true);
+  assert.equal(ledger.consume(v.request['request-id'], expected).error, 'already-consumed', 'one approval, one turn');
+  checks++;
+}
+{
+  // A raw path or a caller-chosen argv is refused before any card.
+  const path = await surface.present({ ...byName['new-ui-worktree'].request, 'request-id': 'req-path-00001', args: { ...byName['new-ui-worktree'].request.args, cwd: '/Users/x/app' } });
+  assert.deepEqual([path.decision, path.error], ['refused', 'invalid-agent-cwd']); assert.equal(dialog.open, false);
+  const argv = await surface.present({ ...byName['new-ui-worktree'].request, 'request-id': 'req-argv-00001', args: { ...byName['new-ui-worktree'].request.args, argv: ['claude'] } });
+  assert.deepEqual([argv.decision, argv.error], ['refused', 'invalid-args']); assert.equal(dialog.open, false);
+  checks++;
+}
+// The card discloses the provider, the data and the program; a continued conversation also resends its history.
+check(() => {
+  const ja = byName['new-ui-worktree'].card.ja;
+  assert.ok(ja.paragraphs.some((p: string) => p.includes('Anthropic') && p.includes('制限できません')));
+  assert.ok(ja.paragraphs.some((p: string) => p.includes('アメリカ合衆国') && p.includes('https://example.com/foreign-transfer/us')), 'foreign-transfer line');
+  assert.ok(!byName['new-pane-jp-provider'].card.ja.paragraphs.some((p: string) => p.includes('日本の外')), 'no foreign line for a provider in Japan');
+  assert.ok(byName['new-pane-jp-provider'].card.ja.paragraphs.some((p: string) => p.includes('Touch ID')), 'LocalAuthentication notice for a pane request');
+  assert.ok(byName['continue-ui'].card.en.paragraphs.some((p: string) => p.includes('earlier messages')));
+  assert.ok(!byName['new-ui-worktree'].card.en.paragraphs.some((p: string) => p.includes('earlier messages')));
+  assert.ok(byName['terminal-ui'].card.en.lines.includes('Lasts: until you close this pane or the agent exits'));
+});
+// The native-panel fallback text is the same canonical text; 詳細 holds the whole prompt and the digest.
+check(() => {
+  for (const v of vectors.plans) {
+    for (const locale of ['ja', 'en']) {
+      const plan = JSON.parse(v.plan);
+      const card = m.clientDesktopConsentCard(plan, { locale, app: { name: 'Example' } });
+      assert.deepEqual({ title: card.title, lines: card.lines, paragraphs: card.paragraphs, deny: card.deny, allow: card.allow }, v.card[locale], `${v.name} ${locale}`);
+      assert.match(card.details, /Plan digest: sha256:[0-9a-f]{64}/);
+      if (plan.agent.prompt !== null) assert.ok(card.details.includes(plan.agent.prompt), `${v.name}: whole prompt in details`);
+    }
+  }
+});
+// The preview counts code points and never splits a surrogate pair.
+check(() => {
+  const v = byName['new-ui-worktree'];
+  const plan = m.clientDesktopOperationPlan(DESCRIPTOR.operations[0], { ...v.request, args: { ...v.request.args, prompt: '😀'.repeat(100) } });
+  const line = m.clientDesktopConsentCard(plan, { locale: 'en' }).lines[2];
+  assert.equal(line, `Instruction (100 characters): "${'😀'.repeat(80)}…"`);
+});
+
+// 6. Ledger vectors.
+for (const seq of vectors.ledger) {
+  check(() => {
+    let clock = 0;
+    const ledger = m.createClientDesktopApprovalLedger({ now: () => clock });
+    for (const step of seq.steps) {
+      clock = step.at;
+      const r = ledger[step.call](step['request-id'], step.arg);
+      const got = r.ok ? { ok: true, ...(step.call === 'decide' ? { 'op-digest': r['op-digest'] } : {}), ...(step.call === 'consume' ? { 'plan-digest': m.clientDesktopPlanDigest(JSON.parse(r.plan)).digest } : {}) } : { ok: false, error: r.error };
+      assert.deepEqual(got, step.expect, `${seq.name}: ${step.call} at ${step.at}`);
+    }
+  });
+}
+
+assert.equal(fetchCalls, 0);
+console.log(`desktop host local agent: ${checks} checks passed`);

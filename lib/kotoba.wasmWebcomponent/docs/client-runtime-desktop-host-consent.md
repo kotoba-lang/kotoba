@@ -1,7 +1,9 @@
 # Desktop host consent and the `ssh` endpoint kind
 
 Tracking: [JUN-1575](https://linear.app/kotobalabs/issue/JUN-1575) (Syachi SSH/CLI design PR 5); SFTP and remote
-agent launch: [JUN-1597](https://linear.app/kotobalabs/issue/JUN-1597).
+agent launch: [JUN-1597](https://linear.app/kotobalabs/issue/JUN-1597); host self-update:
+[JUN-1602](https://linear.app/kotobalabs/issue/JUN-1602); local agent CLI (`native-process`):
+[JUN-1592](https://linear.app/kotobalabs/issue/JUN-1592).
 Requirements: cloud-itonami/app-itonami-syachi `docs/design/ssh-hosts-and-cli-consent.md`, sections 6, 9, 11 and 13
 and its review notes. Owner decision 1 = (a), 2026-12-05: the canonical runtime gains this profile first, and
 Syachi ships only an adapter.
@@ -421,6 +423,131 @@ contract does not provide; the owner would have to extend the standing-update ex
 delta updates, rollback, a signed manifest format, and Windows and Linux installers (the platform keys are accepted,
 the host duties above are written for macOS).
 
+## Local agent CLI (`transport: 'native-process'`, JUN-1592)
+
+Tracking: [JUN-1592](https://linear.app/kotobalabs/issue/JUN-1592) (Syachi decision 13, deviations D2 to D4). Source:
+`src/kotoba-client-runtime.js`, section "JUN-1592". Vectors: `test/vectors/desktop-host-agent-v1.json`, built by
+`test/desktop-host-agent-vectors.mts`. Tests: `node test/verify-client-desktop-agent.mts`.
+
+**Why it is needed.** The desktop host starts a provider's agent CLI on this device (Syachi's menu 「新規 <CLI> チャット」
+and 「新規ホームチャット」, `agent continue`, local `agent launch`). Nothing leaves the device through the host itself, but
+the agent sends the prompt, the files and code it reads and its output to its inference provider. That is an external
+operation under the contract: a fresh approval that names the service, the program, the operation and the data, on the
+canonical card, bound to the plan digest, used once. The app never mints or keeps the approval.
+
+```js
+{ capability: 'agent/conversation-new', service: 'anthropic-claude-code', operation: 'new-conversation', consent: 'each-operation',
+  disclosure: { recipient: 'Anthropic（Claude Code の推論サービス）', country: 'US', countryStatus: 'confirmed', 'country-name': 'アメリカ合衆国',
+    'foreign-info-url': 'https://…', data: [ … ], 'special-care': false, purpose: '…', frequency: 'one-time' },
+  'data-categories': ['prompts', 'files-read', 'agent-output'],
+  endpoint: { transport: 'native-process', action: 'agent-conversation-new',
+    agents: [{ id: 'claude-code', argv: ['claude', '-p', '--output-format', 'stream-json', '--verbose'], 'prompt-input': 'stdin' }],
+    'cwd-kinds': ['worktree', 'folder'], 'max-prompt-bytes': 65536, 'max-output-bytes': 4194304, 'timeout-ms': 600000 } }
+endpoint: { transport: 'native-process', action: 'agent-conversation-continue',
+  agents: [{ id: 'claude-code', argv: ['claude', '-p', '--resume', ':conversation', '--output-format', 'stream-json', '--verbose'], 'prompt-input': 'stdin' }],
+  'cwd-kinds': ['worktree', 'folder'], 'max-prompt-bytes': 65536, 'max-output-bytes': 4194304, 'timeout-ms': 600000 }
+endpoint: { transport: 'native-process', action: 'agent-terminal', agents: [{ id: 'claude-code', argv: ['claude'] }], 'cwd-kinds': ['worktree'] }
+```
+
+**Three actions, three selectors.** `agent-conversation-new` (required now: one new conversation and its first
+prompt), `agent-conversation-continue` (one more turn of a saved conversation) and `agent-terminal` (the agent CLI in a
+terminal pane the person then drives). Each has its own endpoint shape, plan and digest, so an approval for one can
+never start another: a request resolved against another action's operation is refused (`selector-mismatch`), and an
+approval consumed with another plan's digest is burned (ledger vectors `continue-approval-does-not-start-new`,
+`terminal-approval-does-not-start-new`, `ssh-session-approval-does-not-start-new`). The kind is the same, so the
+declaration, card and host duties are shared.
+
+**Declaration rules** (`clientAgentEndpointProblems`, plus the per-operation rules):
+
+- `target: 'desktop-tauri'` only (`agent-requires-desktop-target`); no `scope` (`agent-scope-not-allowed`); no page
+  options (`agent-operation-has-page-options`). The page broker refuses these operations
+  (`agent operations are run by the desktop host`) and they never enter `connect-src`.
+- **A closed set of agents.** `agents` declares 1-8 templates `{ id, argv, 'prompt-input' }` (`agent-terminal`: `{ id,
+  argv }`). `argv[0]` is a fixed program name or absolute path under the `exec` rules: never a shell, `env`, an
+  interpreter or another program that runs code from its arguments (`indirect-agent-program`). Every other word is a
+  fixed literal (`[A-Za-z0-9._,:=@%+/-]`, no spaces, quotes or shell syntax; `invalid-agent`). There is one
+  placeholder, `:conversation`, exactly once and only in `agent-conversation-continue`; any other placeholder is a
+  free-form argument and is refused (`unbounded-agent-argv`). Ids are unique (`duplicate-agent`).
+- **The prompt is data, never argv.** `'prompt-input': 'stdin'` is the only value: the host writes the prompt, UTF-8,
+  to the process's standard input and closes it. No template can put a prompt into argv (`:prompt` is
+  `unbounded-agent-argv`), and the host never builds a shell line.
+- `cwd-kinds` lists which stored working folders the operation may use: `worktree`, `folder` (`invalid-agent-cwd-kinds`).
+- Limits (conversation actions): `max-prompt-bytes` 1 to 262144, `max-output-bytes` 1 to 16 MiB, `timeout-ms` up to 1 h
+  (`invalid-agent-limit`). `agent-terminal` takes none: the person drives the pane.
+- **Disclosure.** The recipient is the inference provider, so its country may not be `pending`
+  (`agent-recipient-unconfirmed`, as for the remote `agent-launch`); outside Japan it carries `country-name` and
+  `foreign-info-url`, and the card shows the foreign-transfer line. One operation names one provider, so an app
+  declares one operation per provider (the vectors: Anthropic, OpenAI and a provider in Japan).
+- **Data categories.** The operation must declare at least `prompts`, `files-read` and `agent-output`; a continued
+  conversation also `conversation-history` (`agent-data-categories-incomplete`). The disclosure's `data` lists say the
+  same in words.
+- **Frequency: `one-time` (`agent-frequency-must-be-one-time`). Decision: one approval per turn, not per
+  conversation.** Every turn sends a new prompt the person has not seen on any earlier card, plus whatever the agent
+  then reads; an approval for a whole conversation would be a standing approval over future prompts and reads, which
+  the contract's fresh, operation-specific approval rules out and which this in-memory, use-once ledger cannot hold.
+  So `agent-conversation-new` covers the first turn, and each later turn is an `agent-conversation-continue` card
+  (Syachi's agent-continue already shows a card before every turn, JUN-1598). A terminal pane is one approval for the
+  pane (`lifetime: 'process'`, like an ssh session's `connection`): what the person types into it is the person's own
+  act, as in their own ssh pane, and the card says so.
+
+**Requests and plans.** The host builds the request:
+
+```js
+{ 'request-id', selector, 'created-at',
+  args: { agent, cwd: { kind: 'worktree' | 'folder', id, label }, prompt },                       // agent-conversation-new
+  args: { agent, cwd, conversation: { id, label }, prompt },                                      // agent-conversation-continue
+  args: { agent, cwd },                                                                           // agent-terminal
+  requester: { channel, label } }                                                                 // host-derived
+```
+
+- `agent` is a declared id; a path, argv, flags or environment from a caller are refused (`undeclared-agent`,
+  `invalid-args`).
+- `cwd` is a worktree or folder **the host stores**, by id (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`, the SFTP destination
+  rule) and the host's label; a raw path, `~` or a string is refused (`invalid-agent-cwd`); a kind the operation did
+  not declare is `agent-cwd-not-declared`. 「新規ホームチャット」 is a `folder` the host stores (for example id `home`).
+- `conversation` is a saved conversation the host stores, by id (`[A-Za-z0-9][A-Za-z0-9_-]{0,127}`, so it never starts
+  with `-` and holds no `/` or space) and label (`invalid-agent-conversation`). The id replaces `:conversation`.
+- `prompt` (`clientAgentPromptProblem`): text with at least one non-space character; tab, CR and LF are allowed; NUL and
+  other C0 and C1 controls (terminal escapes), bidi-override, isolate and zero-width characters (they could make the
+  card show other text than is sent) and lone surrogates are refused (`invalid-agent-prompt`); at most the declared
+  `max-prompt-bytes` UTF-8 bytes (`agent-prompt-too-long`).
+- LocalAuthentication is `required` for every channel but `ui`, exactly as for ssh (Decision 3).
+
+The plan has the common fields (`schema`, request id and time, selector, `transport: 'native-process'`, `action`,
+`data-categories`, `disclosure`, `requester`, `local-authentication`), `limits` (`null` for `agent-terminal`),
+`lifetime` (`once`, or `process` for `agent-terminal`) and an `agent` object: `id`, the resolved `argv`,
+`prompt-input` (`stdin` or `none`), `cwd: { kind, id, label }`, `conversation` (or `null`) and the whole `prompt` (or
+`null`). The digest covers the prompt, the agent, the argv and the folder, so an approval for one agent, folder,
+conversation or prompt is never one for another (ledger vectors `approval-for-one-cwd-not-another`,
+`approval-for-one-agent-not-another`, `approval-for-one-provider-not-another`). The digest rule and the ledger are
+the ones above, unchanged; `end` closes a terminal approval when the pane closes.
+
+**Card (draft wording, ja/en; vectors carry the full text).** Title 「… が、この端末でエージェントを動かそうとしています」;
+the operation with the argv joined by spaces (unambiguous: no word holds a space); the working folder by label; for a
+conversation turn the prompt's length in Unicode code points and its first 80 code points on one line (tab, CR, LF
+and space runs folded to one space; the whole prompt is behind 詳細を見る); recipient and country, data, purpose,
+requester, lifetime. Then: the agent sends the prompt, the files and code it reads and command output to the
+recipient, and this app cannot limit what it sends; for a continued conversation, the earlier messages may be sent
+again; the program is whatever `argv[0]` the host found on this device, unchecked; what the agent sends to other
+services through its tools is not covered; this permission covers this one instruction (or starts this agent once);
+the LocalAuthentication line for non-UI requests; 「許可しない場合、エージェントを起動せず、何も送りません。」; the
+foreign-transfer line.
+
+**Host duties** (what an adapter such as Syachi does around the plan):
+
+1. Resolve `plan.agent.cwd` from the host's own store (worktree or folder id) and `argv[0]` to the installed program
+   the host itself found; never take either from a caller. After Allow, rebuild the plan from live state and consume
+   with that digest: a changed program, folder, conversation or prompt is another plan and starts nothing.
+2. Spawn `plan.agent.argv` as an argument array with no shell, in that folder. For `stdin`, write exactly
+   `plan.agent.prompt` and close standard input; for a conversation action stop reading after `max-output-bytes` and
+   kill the process after `timeout-ms`.
+3. Start nothing without a successful `consume`; write the audit row first. The card states what the host could tell
+   about the endpoint; reading the CLI's configured endpoint (Syachi D4) stays a host duty and does not change the
+   declared recipient.
+
+**Not covered.** A standing or per-conversation approval; agent CLIs with free-form arguments, a caller-chosen
+program or environment; a prompt in argv; what the agent sends through its own tools; Windows and Linux hosts.
+
 ## Contract
 
 Owner decision 1 chose this route. The proposed contract wording that names host-executed desktop operations is a
@@ -428,7 +555,6 @@ separate pull request for the owner; it is not merged without his approval.
 
 ## Not covered
 
-A `native-process` endpoint for local agent CLIs (Syachi `agent continue` and local `agent launch`, its D2-D4),
 SFTP rename, delete, chmod and recursive transfer, ProxyJump, automatic host self-update (see "Host self-update"),
 bounded batch consent for repeated reads (AWAI-3276), and any Windows or Linux desktop host. The wording is the
 draft `CLIENT_CONSENT_TEXT` and needs Legal like the rest of it.
