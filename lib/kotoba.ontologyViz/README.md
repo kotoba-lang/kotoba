@@ -72,6 +72,17 @@ Explicit bidirectional adapters bridge the two contracts without conflating them
   CIDv1 (`0x01 0x71 0x12 0x20`) encoder and strict canonical validator matching
   Yataverse PR #83's `encodeOntologyGraphDagCbor` / `validateDagCbor`
   byte-for-byte.
+- **Projection-scoped vs Snapshot-wide Summary Contract**:
+  - Kotoba native `filter-graph` / `invoke` are **projection-scoped**: `nodes`,
+    `edges`, `layers`, and `joins` reflect the filtered projection.
+  - Yataverse wire adapter `invoke-yataverse` (`ontology.graph` / `ontology.view`)
+    matches merged Yataverse (`1a6273b2`, `src/ontology-viz.mjs:546-606`):
+    `visibility` (`allowedSources` / `jurisdiction`) restricts the authorized
+    population first (recomputing `stats`, `joins`, and `coverage` strictly over
+    authorized facts with zero leak), and display projection (`activeLayers: []`
+    / `maxNodes`) filters `nodes`/`edges` and sets `truncated: true` while
+    preserving snapshot-wide `stats`, `joins`, and `coverage` over the
+    authorized population.
 - **KotobaSpec v1.0.1 two-layer ordering & two-axis verification**:
   - **Arrays (`nodes`/`edges`/`layers`/`joins`)**: input order preserved on
     round-trip; newly projected arrays sort by **UTF-16 code-unit order**

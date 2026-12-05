@@ -1496,6 +1496,52 @@
                    (str "unsupported parameter " (pr-str ks) " for " op)
                    {:operation op :param ks :allowed (vec (sort allowed))}))))))
 
+(defn- apply-yataverse-projection
+  "Apply Yataverse display projection (`:includeRdfSubjects`, `:activeLayers` /
+  `:layers`, `:kinds`, `:query`, `:maxNodes`) on top of the visibility-authorized
+  `graph` & `yv-graph`.
+
+  Matches merged Yataverse `1a6273b2` (`src/ontology-viz.mjs:546-606`):
+  display projection filters `nodes`/`edges` and sets `truncated`, while keeping
+  snapshot-wide `stats`, `joins`, `coverage`, and standard 3 `layers` from the
+  visibility-authorized population."
+  [graph yv-graph params]
+  (let [has-projection? (or (some? (if (contains? params :activeLayers) (:activeLayers params) (get params "activeLayers")))
+                            (some? (if (contains? params :layers) (:layers params) (get params "layers")))
+                            (some? (:kinds params))
+                            (not (str/blank? (:query params)))
+                            (some? (if (contains? params :maxNodes) (:maxNodes params) (get params "maxNodes")))
+                            (some? (if (contains? params :includeRdfSubjects) (:includeRdfSubjects params) (get params "includeRdfSubjects"))))]
+    (if-not has-projection?
+      graph
+      (let [projected (apply-graph-filters graph params true)
+            kept-ids (set (map :id (:nodes projected)))
+            auth-edges (vec (filter #(and (contains? kept-ids (:source %))
+                                          (contains? kept-ids (:target %)))
+                                    (:edges graph)))
+            pop-total (count (:nodes graph))
+            truncated? (or (boolean (get-in graph [:basis :truncated]))
+                           (< (count (:nodes projected)) pop-total)
+                           (boolean (get-in graph [:basis :edges-truncated])))]
+        (-> projected
+            ;; Preserve visibility-authorized snapshot-wide joins, join edge
+            ;; metadata, stats, coverage, and standard layer definitions
+            ;; matching Yataverse ontology-viz.mjs:546-606.
+            (assoc :edges auth-edges
+                   :joins (:joins graph))
+            (update :basis (fn [b]
+                             (cond-> (assoc b
+                                            :truncated truncated?
+                                            :stats (:stats yv-graph)
+                                            :coverage (:coverage yv-graph)
+                                            :edge-count (count auth-edges)
+                                            :join-count (count (:joins graph))
+                                            :graph-cid-verification :absent)
+                               (get-in graph [:basis :yataverse-layers])
+                               (assoc :yataverse-layers (get-in graph [:basis :yataverse-layers]))
+                               (get-in graph [:basis :snapshot-schema])
+                               (assoc :snapshot-schema (get-in graph [:basis :snapshot-schema]))))))))))
+
 (defn invoke-yataverse
   "Yataverse PR #83 operation adapter: accepts a Kotoba `ontology.graph/v1` OR
   Yataverse `yataverse.ontology.graph/v1` graph, enforces `:basisCid` pin,
@@ -1514,8 +1560,8 @@
          result
          (case op
            "ontology.graph"
-           (let [filtered (apply-graph-filters graph params true)]
-             (yv/->yataverse-graph filtered))
+           (let [projected (apply-yataverse-projection graph yv-graph params)]
+             (yv/->yataverse-graph projected))
 
            "ontology.inspect"
            (if (or (:node-id params) (:cid params))
@@ -1533,10 +1579,10 @@
                      (v/fail! :invalid-format
                               (str "expected json|svg|html|all, got: " fmt)
                               {:format fmt :allowed ["json" "svg" "html" "all"]}))
-                 filtered (apply-graph-filters graph params true)
-                 filtered-yv (yv/->yataverse-graph filtered)
+                 projected (apply-yataverse-projection graph yv-graph params)
+                 filtered-yv (yv/->yataverse-graph projected)
                  opts (select-keys params [:title])
-                 inspection (yataverse-graph-inspection filtered filtered-yv)
+                 inspection (yataverse-graph-inspection graph yv-graph)
                  view-model {:basisCid basis-cid
                              :schema yv/yataverse-graph-schema
                              :inspectionScope "graph-only"
@@ -1554,11 +1600,11 @@
                       :semanticSchema yataverse-semantic-schema
                       :viewModel view-model}
                (or (= fmt "svg") (= fmt "all"))
-               (assoc :svg (svg/render-svg filtered opts))
+               (assoc :svg (svg/render-svg projected opts))
 
                (or (= fmt "html") (= fmt "all"))
                (assoc :html (if render-html-fn
-                              (render-html-fn filtered opts)
+                              (render-html-fn projected opts)
                               (v/fail! :renderer-unavailable
                                        "HTML renderer not wired; call kotoba.ontology-viz/invoke-yataverse"
                                        {:format fmt})))))

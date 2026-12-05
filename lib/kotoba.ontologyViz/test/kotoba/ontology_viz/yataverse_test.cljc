@@ -242,14 +242,22 @@
             "explicit activeLayers: null/nil must match omitted (all 9 nodes)")
         (is (= 0 (count (get-in empty-al-g [:result :nodes]))))
         (is (= 0 (count (get-in empty-al-g [:result :edges]))))
-        (is (= 0 (count (get-in empty-al-g [:result :joins])))
-            "activeLayers: [] (0 nodes) must not report stale joins")
-        (is (= 0 (get-in empty-al-g [:result :coverage :totalMatchedJoinRows])))
+        ;; Matches merged Yataverse 1a6273b2 (src/ontology-viz.mjs:546-606):
+        ;; display projection (activeLayers:[] / maxNodes) filters nodes/edges & sets truncated=true
+        ;; while preserving snapshot-wide stats, joins, and coverage over the authorized population!
+        (is (= {"objectTypes" 2 "connectors" 3 "facts" 4 "quads" 34 "joins" 1}
+               (get-in empty-al-g [:result :stats])))
+        (is (= 1 (count (get-in empty-al-g [:result :joins]))))
+        (is (= 2 (get-in empty-al-g [:result :coverage "totalMatchedJoinRows"])))
         (is (true? (get-in empty-al-g [:result :truncated]))
             "activeLayers: [] filtering out all 9 candidates must set truncated=true")
         (is (= 0 (count (get-in empty-al-v [:result :viewModel :graph :nodes]))))
-        (is (= 0 (count (get-in empty-al-v [:result :viewModel :graph :joins]))))
+        (is (= 1 (count (get-in empty-al-v [:result :viewModel :graph :joins]))))
         (is (= 4 (count (get-in capped-g [:result :nodes]))))
+        (is (= 1 (count (get-in capped-g [:result :edges]))))
+        (is (= {"objectTypes" 2 "connectors" 3 "facts" 4 "quads" 34 "joins" 1}
+               (get-in capped-g [:result :stats])))
+        (is (= 2 (get-in capped-g [:result :coverage "totalMatchedJoinRows"])))
         (is (true? (get-in capped-g [:result :truncated])))
         (is (= :invalid-limit (refusal-reason #(ov/invoke-yataverse yataverse-pr83-fixture "ontology.graph" {:maxNodes 0}))))
         (is (= :invalid-limit (refusal-reason #(ov/invoke-yataverse yataverse-pr83-fixture "ontology.graph" {:maxNodes 501}))))
@@ -526,3 +534,92 @@
           (is (= :forbidden-verification-field (refusal-reason #(ov/<-yataverse-graph bad-node-meta))))
           (is (= :forbidden-verification-field (refusal-reason #(ov/encode-ontology-graph-dag-cbor bad-edge-meta))))
           (is (= :forbidden-wire-key (refusal-reason #(ov/encode-ontology-graph-dag-cbor bad-proto)))))))))
+
+(deftest l2-join-ambiguity-cid-reset-and-yataverse-projection-test
+  (testing "Native multi-candidate join ambiguity (:error vs :all) under visibility filtering"
+    (let [make-ambig-graph
+          (fn [on-ambig]
+            (ov/project-graph
+             {:schema {:object-types [{:id :order :label "Order"}
+                                      {:id :region :label "Region"}]}
+              :facts [{:id "o1" :ontology/type :order :ontology/source :s.orders
+                       :jurisdiction "jp" :order/prefix "JP"}
+                      {:id "o2" :ontology/type :order :ontology/source :s.orders
+                       :jurisdiction "us" :order/prefix "US"}
+                      {:id "r1" :ontology/type :region :ontology/source :s.regions
+                       :jurisdiction "jp" :region/code "JP-01"}
+                      {:id "r2" :ontology/type :region :ontology/source :s.regions
+                       :jurisdiction "jp" :region/code "JP-13"}
+                      {:id "r3" :ontology/type :region :ontology/source :s.regions
+                       :jurisdiction "us" :region/code "US-CA"}]
+              :joins [{:id "join:order->region"
+                       :from-type :order
+                       :to-type :region
+                       :from-attr :order/prefix
+                       :to-attr :region/code
+                       :match-rule :prefix
+                       :on-ambiguous on-ambig}]
+              :basis {:root-cid "bafyreiguv25njqmgq3nksfula2pkkflztdcltyrc4jzo3gv4yonfnfa4em"}}))
+          g-all (make-ambig-graph :all)
+          filtered-jp (ov/invoke g-all "ontology.graph" {:jurisdiction "jp"})
+          j-jp (first (:joins filtered-jp))
+          sql-jp (ov/invoke g-all "ontology.query_sql"
+                            {:sql "SELECT id, matched_count, coverage, status FROM joins"
+                             :jurisdiction "jp"})
+          ;; Force :on-ambiguous :error on the normalized join to verify fail-closed re-evaluation
+          g-err-on-filter (assoc-in g-all [:joins 0 :on-ambiguous] :error)]
+      (is (= 1 (:matched-count j-jp)))
+      (is (= 2 (:matched-rows j-jp)))
+      (is (= 1.0 (:coverage j-jp)))
+      (is (= :full (:status j-jp)))
+      (is (= [["JP" "JP-01"] ["JP" "JP-13"]] (:matched-pairs j-jp)))
+      (is (= [{"id" "join:order->region" "matched_count" 1 "coverage" 1.0 "status" "full"}]
+             (:rows sql-jp)))
+      ;; Multi-candidate prefix under :on-ambiguous :error fails closed
+      (is (= :ambiguous-join-match
+             (refusal-reason #(ov/invoke g-err-on-filter "ontology.graph" {:jurisdiction "jp"}))))
+      ;; Unique candidate ("US" -> "US-CA") under :on-ambiguous :error succeeds
+      (let [filtered-us (ov/invoke g-err-on-filter "ontology.graph" {:jurisdiction "us"})
+            j-us (first (:joins filtered-us))]
+        (is (= 1 (:matched-count j-us)))
+        (is (= 1 (:matched-rows j-us)))
+        (is (= [["US" "US-CA"]] (:matched-pairs j-us))))))
+
+  (testing "Same-count transform drops stale graph-cid and resets graph-cid-verification to :absent"
+    (let [kg (ov/<-yataverse-graph yataverse-pr83-fixture)
+          same-vis (ov/invoke kg "ontology.graph" {:allowedSources ["jp.agencies" "jp.geps" "jp.kkj"]})
+          same-layers (ov/invoke kg "ontology.graph" {:layers ["connector" "ontology" "instance"]})
+          same-svg (ov/invoke kg "ontology.view" {:format "svg" :allowedSources ["jp.agencies" "jp.geps" "jp.kkj"]})]
+      (is (= :verified (get-in kg [:basis :graph-cid-verification])))
+      (is (some? (get-in kg [:basis :graph-cid])))
+      (is (= 9 (count (:nodes same-vis))))
+      (is (= 14 (count (:edges same-vis))))
+      (is (nil? (get-in same-vis [:basis :graph-cid])))
+      (is (= :absent (get-in same-vis [:basis :graph-cid-verification])))
+      (is (= 9 (count (:nodes same-layers))))
+      (is (= 14 (count (:edges same-layers))))
+      (is (nil? (get-in same-layers [:basis :graph-cid])))
+      (is (= :absent (get-in same-layers [:basis :graph-cid-verification])))
+      (is (not (str/includes? (:content same-svg) "graph-cid=verified")))))
+
+  (testing "Yataverse display projection preserves visibility-authorized join edge meta & snapshot-wide summaries"
+    (let [conn-obj (:result (ov/invoke-yataverse yataverse-pr83-fixture "ontology.graph"
+                                                 {:activeLayers ["connector" "object-type"]}))
+          join-edge (first (filter #(= "join" (:kind %)) (:edges conn-obj)))
+          vis-then-empty (:result (ov/invoke-yataverse yataverse-pr83-fixture "ontology.graph"
+                                                       {:allowedSources ["jp.agencies"]
+                                                        :activeLayers []}))]
+      (is (= 5 (:nodeCount conn-obj)))
+      (is (= 4 (count (:edges conn-obj))))
+      (is (true? (:truncated conn-obj)))
+      (is (= 2 (get-in join-edge [:meta "matchedRows"])))
+      (is (= 1 (get-in join-edge [:meta "coverageRatio"])))
+      (is (= {"objectTypes" 2 "connectors" 3 "facts" 4 "quads" 34 "joins" 1} (:stats conn-obj)))
+      (is (= 2 (get-in conn-obj [:coverage "totalMatchedJoinRows"])))
+      ;; Visibility restricts population BEFORE display projection; activeLayers:[] never leaks unauthorized sources
+      (is (= 0 (:nodeCount vis-then-empty)))
+      (is (= 0 (count (:edges vis-then-empty))))
+      (is (true? (:truncated vis-then-empty)))
+      (is (= 1 (get-in vis-then-empty [:stats :connectors])))
+      (is (= 2 (get-in vis-then-empty [:stats :facts])))
+      (is (= 0 (get-in vis-then-empty [:coverage :totalMatchedJoinRows]))))))

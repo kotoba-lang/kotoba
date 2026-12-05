@@ -820,6 +820,7 @@
               :matched-pairs (vec (sort matched-pairs))
               :unmatched-values (vec (take 50 (sort unmatched)))
               :excluded-values (vec (take 50 (sort excluded)))}
+       (seq mapping) (assoc :mapping mapping)
        (:description join-spec) (assoc :description (:description join-spec))))))
 
 (defn- project-joins [state joins]

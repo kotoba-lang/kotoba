@@ -149,7 +149,9 @@ body{margin:0;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',
   function publishScreenState(visibleNodeIds, visibleEdgeIds){
     var q = (searchInput && searchInput.value ? searchInput.value : '').trim();
     var enabledLayers = (graph.layers || []).map(function(l){ return l.id; }).filter(function(id){ return !!activeLayers[id]; });
-    var isFiltered = (visibleNodeIds.length !== (graph.nodes || []).length) ||
+    var isFiltered = (q.length > 0) ||
+                     (enabledLayers.length !== (graph.layers || []).length) ||
+                     (visibleNodeIds.length !== (graph.nodes || []).length) ||
                      (visibleEdgeIds.length !== (graph.edges || []).length);
     var graphCidVer = isFiltered
       ? 'absent'
@@ -419,34 +421,75 @@ body{margin:0;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',
       var isNativeValue = !j['join-kind'] && typeof j['from-attr'] === 'string' && j['from-attr'].charAt(0) === ':' &&
                           typeof j['to-attr'] === 'string' && j['to-attr'].charAt(0) === ':';
       if(isNativeValue && matchingEdges.length === 0){
-        var srcVals = Array.from(new Set((ltype ? obsTyped[ltype + '\\u0000' + j['from-attr']] : obsGlobal[j['from-attr']]) || []));
-        var tgtVals = Array.from(new Set((rtype ? obsTyped[rtype + '\\u0000' + j['to-attr']] : obsGlobal[j['to-attr']]) || []));
+        var srcVals = Array.from(new Set((ltype ? obsTyped[ltype + '\\u0000' + j['from-attr']] : obsGlobal[j['from-attr']]) || [])).sort();
+        var tgtVals = Array.from(new Set((rtype ? obsTyped[rtype + '\\u0000' + j['to-attr']] : obsGlobal[j['to-attr']]) || [])).sort();
         var excl = Object.create(null);
-        (j.exclude || []).forEach(function(x){ excl[String(x)] = true; excl[String(x).toUpperCase()] = true; });
+        (j.exclude || []).forEach(function(x){ excl[String(x)] = true; });
         var rule = j['match-rule'] || 'exact';
-        var mapping = j.mapping || {};
-        var matched = 0, unmatched = 0, excluded = 0;
+        var onAmbiguous = j['on-ambiguous'] || 'error';
+        var mapping = Object.assign(Object.create(null), j.mapping || {});
+        var tgtIndex = Object.create(null);
+        tgtVals.forEach(function(ts){
+          var k = rule === 'exact-uppercase' ? ts.toUpperCase() : (rule === 'exact-lowercase' ? ts.toLowerCase() : ts);
+          if(!tgtIndex[k]) tgtIndex[k] = [];
+          tgtIndex[k].push(ts);
+        });
+        var matchedSources = [], matchedPairs = [], unmatched = [], excluded = [];
+        var pairCount = 0;
+        var maxPairs = 5000;
+        var comparisons = 0;
+        var maxComparisons = 50000;
         srcVals.forEach(function(sv){
-          if(excl[sv] || excl[sv.toUpperCase()]){ excluded++; return; }
+          if(excl[sv] || excl[sv.toUpperCase()]){ excluded.push(sv); return; }
           var norm = rule === 'exact-uppercase' ? sv.toUpperCase()
                    : rule === 'exact-lowercase' ? sv.toLowerCase()
                    : rule === 'mapping' ? (mapping[sv] !== undefined ? String(mapping[sv]) : (mapping[sv.toUpperCase()] !== undefined ? String(mapping[sv.toUpperCase()]) : sv))
                    : sv;
-          var hit = tgtVals.some(function(tv){
-            if(rule === 'prefix') return tv.indexOf(norm) === 0 || norm.indexOf(tv) === 0;
-            if(rule === 'exact-uppercase') return tv.toUpperCase() === norm;
-            if(rule === 'exact-lowercase') return tv.toLowerCase() === norm;
-            return tv === norm;
-          });
-          if(hit) matched++; else unmatched++;
+          var candidates;
+          if(rule === 'prefix'){
+            candidates = [];
+            for(var ti = 0; ti < tgtVals.length; ti++){
+              comparisons++;
+              if(comparisons > maxComparisons) throw new Error('max-join-comparisons-exceeded');
+              var tv = tgtVals[ti];
+              if(tv.indexOf(norm) === 0 || norm.indexOf(tv) === 0) candidates.push(tv);
+            }
+          } else {
+            candidates = tgtIndex[norm] || [];
+          }
+          if(candidates.length === 0){
+            unmatched.push(sv);
+          } else if(candidates.length > 1 && onAmbiguous === 'error'){
+            throw new Error('ambiguous-join-match');
+          } else {
+            pairCount += candidates.length;
+            if(pairCount > maxPairs) throw new Error('max-join-pairs-exceeded');
+            matchedSources.push(sv);
+            var room = Math.max(0, 50 - matchedPairs.length);
+            for(var ci = 0; ci < Math.min(room, candidates.length); ci++){
+              matchedPairs.push([sv, candidates[ci]]);
+            }
+          }
         });
-        var elig = srcVals.length - excluded;
-        var cov = elig > 0 ? Math.round((matched / elig) * 10000) / 10000 : null;
-        var st = srcVals.length === 0 ? 'schema-only' : elig === 0 ? 'all-excluded' : matched === elig ? 'full' : matched > 0 ? 'partial' : 'unmatched';
+        matchedPairs.sort(function(a, b){ return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0); });
+        unmatched.sort();
+        excluded.sort();
+        var elig = srcVals.length - excluded.length;
+        var matchN = matchedSources.length;
+        var cov = elig > 0 ? Math.round((matchN / elig) * 10000) / 10000 : null;
+        var st = srcVals.length === 0 ? 'schema-only' : elig === 0 ? 'all-excluded' : matchN === elig ? 'full' : matchN > 0 ? 'partial' : 'unmatched';
         recomputed.push(Object.assign({}, j, {
-          'total-source-count': srcVals.length, 'eligible-count': elig, 'matched-count': matched,
-          'matched-rows': matched, 'unmatched-count': unmatched, 'excluded-count': excluded,
-          coverage: cov, status: st, 'matched-pairs': [], 'unmatched-values': [], 'excluded-values': []
+          'total-source-count': srcVals.length,
+          'eligible-count': elig,
+          'matched-count': matchN,
+          'matched-rows': pairCount,
+          'unmatched-count': unmatched.length,
+          'excluded-count': excluded.length,
+          coverage: cov,
+          status: st,
+          'matched-pairs': matchedPairs,
+          'unmatched-values': unmatched.slice(0, 50),
+          'excluded-values': excluded.slice(0, 50)
         }));
       } else {
         var lcnt = ltype ? (typeCounts[ltype] || 0) : 0;
@@ -544,13 +587,14 @@ body{margin:0;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',
     keptNodes.forEach(function(n){ layerCounts[n.layer] = (layerCounts[n.layer] || 0) + 1; });
     var keptLayers = (graph.layers || []).filter(function(l){ return (layerCounts[l.id] || 0) > 0; })
       .map(function(l){ return Object.assign({}, l, {'node-count': layerCounts[l.id]}); });
-    var changed = keptNodes.length !== (graph.nodes || []).length || rec.edges.length !== (graph.edges || []).length;
+    // Any visibility transformation invalidates the original graphCid verification state,
+    // even when node/edge counts remain equal (e.g. recomputed joins or edge metadata).
     return Object.assign({}, graph, {
       nodes: keptNodes,
       edges: rec.edges,
       joins: rec.joins,
       layers: keptLayers,
-      basis: stripStaleGraphCidBasis(graph.basis, changed)
+      basis: stripStaleGraphCidBasis(graph.basis, true)
     });
   }
 
@@ -565,6 +609,7 @@ body{margin:0;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',
     var kindSet = hasKinds ? Object.create(null) : null;
     if(hasKinds){ p.kinds.forEach(function(k){ kindSet[String(k)] = true; }); }
     var q = (p.query ? String(p.query) : '').trim().toLowerCase();
+    var hasTransform = (g !== graph) || hasLayers || hasKinds || q.length > 0;
     var keptNodes = (g.nodes || []).filter(function(n){
       if(layerSet && !layerSet[n.layer]) return false;
       if(kindSet && !kindSet[n.kind]) return false;
@@ -578,18 +623,19 @@ body{margin:0;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',
     var rawKeptEdges = (g.edges || []).filter(function(e){
       return !!(keptIds[e.source] && keptIds[e.target]);
     });
-    var changedFromOrig = keptNodes.length !== (graph.nodes || []).length || rawKeptEdges.length !== (graph.edges || []).length;
-    var rec = changedFromOrig ? recomputeVisibleJoinsLocal(g.joins, keptNodes, rawKeptEdges) : {joins: g.joins || [], edges: rawKeptEdges};
+    var rec = hasTransform ? recomputeVisibleJoinsLocal(g.joins, keptNodes, rawKeptEdges) : {joins: g.joins || [], edges: rawKeptEdges};
     var layerCounts = Object.create(null);
     keptNodes.forEach(function(n){ layerCounts[n.layer] = (layerCounts[n.layer] || 0) + 1; });
     var keptLayers = (g.layers || []).filter(function(l){ return (layerCounts[l.id] || 0) > 0; })
       .map(function(l){ return Object.assign({}, l, {'node-count': layerCounts[l.id]}); });
+    var contentChanged = hasTransform ||
+      JSON.stringify(keptLayers) !== JSON.stringify(graph.layers || []);
     return {
       nodes: keptNodes,
       edges: rec.edges,
       layers: keptLayers,
       joins: rec.joins,
-      basis: stripStaleGraphCidBasis(g.basis, changedFromOrig),
+      basis: stripStaleGraphCidBasis(g.basis, contentChanged),
       layout: g.layout || {}
     };
   }
