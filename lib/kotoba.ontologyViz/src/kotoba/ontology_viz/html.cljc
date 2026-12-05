@@ -398,14 +398,13 @@ body{margin:0;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',
       var attrs = Object.assign({}, n.attributes || {}, n.meta || {});
       Object.keys(attrs).forEach(function(k){
         var raw = attrs[k];
-        if(raw === null || raw === undefined) return;
         var vals = Array.isArray(raw) ? raw : [raw];
         if(!obsGlobal[k]) obsGlobal[k] = [];
-        vals.forEach(function(v){ obsGlobal[k].push(String(v)); });
+        vals.forEach(function(v){ obsGlobal[k].push(v); });
         if(tp){
           var tk = tp + '\\u0000' + k;
           if(!obsTyped[tk]) obsTyped[tk] = [];
-          vals.forEach(function(v){ obsTyped[tk].push(String(v)); });
+          vals.forEach(function(v){ obsTyped[tk].push(v); });
         }
       });
     });
@@ -421,10 +420,16 @@ body{margin:0;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',
       var isNativeValue = !j['join-kind'] && typeof j['from-attr'] === 'string' && j['from-attr'].charAt(0) === ':' &&
                           typeof j['to-attr'] === 'string' && j['to-attr'].charAt(0) === ':';
       if(isNativeValue && matchingEdges.length === 0){
-        var srcVals = Array.from(new Set((ltype ? obsTyped[ltype + '\\u0000' + j['from-attr']] : obsGlobal[j['from-attr']]) || [])).sort();
-        var tgtVals = Array.from(new Set((rtype ? obsTyped[rtype + '\\u0000' + j['to-attr']] : obsGlobal[j['to-attr']]) || [])).sort();
-        var excl = Object.create(null);
-        (j.exclude || []).forEach(function(x){ excl[String(x)] = true; });
+        // The agent deduplicates typed sources and stringifies unique target spellings.
+        var joinText = function(v){ return v == null ? '' : String(v); };
+        var sourceValues = ltype ? obsTyped[ltype + '\\u0000' + j['from-attr']] : obsGlobal[j['from-attr']];
+        var targetValues = rtype ? obsTyped[rtype + '\\u0000' + j['to-attr']] : obsGlobal[j['to-attr']];
+        var srcVals = Array.from(new Set(sourceValues || [])).sort(function(a, b){
+          var x = joinText(a), y = joinText(b);
+          return x < y ? -1 : x > y ? 1 : 0;
+        });
+        var tgtVals = Array.from(new Set((targetValues || []).map(joinText))).sort();
+        var excl = new Set(j.exclude || []);
         var rule = j['match-rule'] || 'exact';
         var onAmbiguous = j['on-ambiguous'] || 'error';
         var mapping = Object.assign(Object.create(null), j.mapping || {});
@@ -439,8 +444,9 @@ body{margin:0;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',
         var maxPairs = 5000;
         var comparisons = 0;
         var maxComparisons = 50000;
-        srcVals.forEach(function(sv){
-          if(excl[sv] || excl[sv.toUpperCase()]){ excluded.push(sv); return; }
+        srcVals.forEach(function(raw){
+          var sv = joinText(raw);
+          if(excl.has(raw) || excl.has(sv) || excl.has(sv.toUpperCase())){ excluded.push(sv); return; }
           var norm = rule === 'exact-uppercase' ? sv.toUpperCase()
                    : rule === 'exact-lowercase' ? sv.toLowerCase()
                    : rule === 'mapping' ? (mapping[sv] !== undefined ? String(mapping[sv]) : (mapping[sv.toUpperCase()] !== undefined ? String(mapping[sv.toUpperCase()]) : sv))

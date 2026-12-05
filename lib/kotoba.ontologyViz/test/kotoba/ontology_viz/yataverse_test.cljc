@@ -623,3 +623,58 @@
       (is (= 1 (get-in vis-then-empty [:stats :connectors])))
       (is (= 2 (get-in vis-then-empty [:stats :facts])))
       (is (= 0 (get-in vis-then-empty [:coverage :totalMatchedJoinRows]))))))
+
+(defn mixed-join-graph [ambiguity]
+  (-> (ov/project-graph
+       {:schema {:object-types [{:id :left :label "Left"}
+                                {:id :right :label "Right"}]}
+        :facts [{:id "numeric" :ontology/type :left :left/code 1}
+                {:id "string" :ontology/type :left :left/code "1"}
+                {:id "target-number" :ontology/type :right :right/code 1}
+                {:id "target-string" :ontology/type :right :right/code "1"}
+                {:id "target-prefix" :ontology/type :right :right/code "1x"}]
+        :joins [{:from-type :left :to-type :right
+                 :from-attr :left/code :to-attr :right/code
+                 :match-rule :prefix :on-ambiguous :all}]})
+      (update :nodes
+              (fn [nodes]
+                (mapv (fn [node]
+                        (case (:id node)
+                          "entity:numeric" (assoc-in node [:attributes ":left/code"] 1)
+                          "entity:target-number" (assoc-in node [:attributes ":right/code"] 1)
+                          node))
+                      nodes)))
+      (assoc-in [:joins 0 :on-ambiguous] ambiguity)))
+
+(deftest mixed-type-join-observations-test
+  (let [params {:layers ["ontology" "instance"]}
+        graph (mixed-join-graph :all)
+        join-result #(first (:joins (ov/invoke % "ontology.graph" params)))
+        summary (join-result graph)
+        exact (join-result (assoc-in graph [:joins 0 :match-rule] :exact))]
+    (is (= {:matched-count 2 :matched-rows 2 :matched-pairs [["1" "1"] ["1" "1"]]}
+           (select-keys exact [:matched-count :matched-rows :matched-pairs])))
+    (is (= 2 (:matched-count summary)))
+    (is (= 4 (:matched-rows summary)))
+    (is (= [["1" "1"] ["1" "1"] ["1" "1x"] ["1" "1x"]] (:matched-pairs summary)))
+    (is (= :ambiguous-join-match
+           (refusal-reason #(ov/invoke (mixed-join-graph :error) "ontology.graph" params))))))
+
+(deftest yataverse-projection-omits-empty-rdf-layer-test
+  (let [wire (-> yataverse-pr83-fixture
+                 (dissoc "graphCid")
+                 (update "nodes" conj {"id" "rdf:subject" "label" "Subject"
+                                       "kind" "rdf-subject" "layer" "rdf-subject"})
+                 (update "layers" conj {"id" "rdf-subject" "label" "RDF Subjects"
+                                        "order" 3 "nodeCount" 1})
+                 (assoc "nodeCount" 10)
+                 (assoc-in ["meta" "nodeCount"] 10)
+                 (assoc-in ["meta" "layerCount"] 4))]
+    (doseq [[params expected-count] [[{:activeLayers []} 0] [{:maxNodes 4} 4]]]
+      (let [result (:result (ov/invoke-yataverse wire "ontology.graph" params))]
+        (is (= expected-count (:nodeCount result)))
+        (is (= ["connector" "object-type" "fact"] (mapv :id (:layers result))))
+        (is (= 3 (get-in result [:meta :layerCount])))
+        (is (= (get wire "stats") (:stats result)))
+        (is (= (get wire "coverage") (:coverage result)))
+        (is (true? (:truncated result)))))))

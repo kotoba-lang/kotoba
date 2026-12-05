@@ -566,7 +566,11 @@
         layer-counts (frequencies (map :layer yv-nodes))
         yv-layers
         (if-let [preserved (:yataverse-layers basis)]
-          (mapv (fn [l] (assoc l :nodeCount (get layer-counts (:id l) 0))) preserved)
+          (into []
+                (comp (remove #(and (= "rdf-subject" (:id %))
+                                    (zero? (get layer-counts "rdf-subject" 0))))
+                      (map #(assoc % :nodeCount (get layer-counts (:id %) 0))))
+                preserved)
           (let [standard-layers [["connector" "Connectors"]
                                  ["object-type" "Object Types"]
                                  ["fact" "Facts (Provenance-Tagged)"]]
