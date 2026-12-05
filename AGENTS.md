@@ -20,10 +20,16 @@ AWAI-43, AWAI-48 and JUN-290. Workspace architecture and authority rules apply.
 
 ## CDCI
 
-Use Amu selfhost and canonical Kotoba only. Do not restore CLJK/CLJC, NBB,
-KBB, Clojure, JVM/Java, GraalVM, Node or a C compiler/loader as a CI prerequisite
-or fallback. Python scripts may stage/hash bytes and observe native processes;
-they must not implement language resolution, compilation or verdicts.
+The native gate, build and execution path use Amu selfhost and canonical Kotoba
+only. Do not make CLJK/CLJC, NBB, KBB, Clojure, JVM/Java, GraalVM, Node or a C
+compiler/loader a prerequisite or fallback of that path. The earlier ban on
+JVM and nbb anywhere in CI was withdrawn (owner decision 2026-11-17, JUN-290):
+oracle-only jobs and hosted CI tooling follow the language table in
+`com-junkawasaki/root` `AGENTS.md` (2026-11-19, JUN-974). Such jobs may
+orchestrate and inspect native checks, are not required checks, and never
+replace or silently back a native verdict. Python scripts may stage/hash bytes
+and observe native processes; they must not implement language resolution,
+compilation or verdicts.
 
 The 2026-10-24 replacement removes the JVM/Node launcher job and the macOS C
 loader toolchain. Original definitions/scripts are byte-preserved as inert
@@ -63,9 +69,17 @@ reported, not forced to agree.
   `.cljc`-capable language above may run in CI as separate oracle jobs, named and
   reported as oracle. Native build, gates, packaging and runtime do not depend on
   them, nothing falls back to them, and an oracle job is not a required check
-  until the owner decides. Any other CI use of JVM, nbb, Babashka and GraalVM
-  stays banned (JUN-290). The oracle languages that do not read `.cljc` (C,
+  until the owner decides. The workspace-wide ban on JVM and nbb in CI (JUN-290)
+  was withdrawn on 2026-11-17; this repository's CDCI above stays native-only by
+  its own rule. The oracle languages that do not read `.cljc` (C,
   Python, Fennel) run on a developer machine, one-off.
+- Hosted CI tooling (owner decision 2026-11-19, JUN-974; canonical text: the language-by-context table in
+  `com-junkawasaki/root/AGENTS.md`): Basilisp, the JVM family and every other `.cljc`-capable tool, C, Python
+  and Fennel may run as hosted CI tooling in any job, including native-workflow check, gate-support and
+  diagnostic scripts. Such a script may orchestrate or inspect but must not replace a native check; artifacts
+  and gate verdicts are still produced and verified by Kotoba / Amu native tools. These tools are not part of
+  the native compile, build, packaging or runtime closure, and a native result must not silently fall back to
+  them. Hosted-tooling jobs are not required checks until the owner decides.
 - CLJK stays as a reference oracle source and is treated as CLJC-equivalent
   for oracle runs: `#?(:kotoba …)` selects the Kotoba branch, `#?@` is not
   read, and an oracle is handed the source as `.cljc`. The route stays
