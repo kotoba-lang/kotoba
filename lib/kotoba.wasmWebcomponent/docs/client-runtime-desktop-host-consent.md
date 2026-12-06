@@ -3,7 +3,8 @@
 Tracking: [JUN-1575](https://linear.app/kotobalabs/issue/JUN-1575) (Syachi SSH/CLI design PR 5); SFTP and remote
 agent launch: [JUN-1597](https://linear.app/kotobalabs/issue/JUN-1597); host self-update:
 [JUN-1602](https://linear.app/kotobalabs/issue/JUN-1602); local agent CLI (`native-process`):
-[JUN-1592](https://linear.app/kotobalabs/issue/JUN-1592).
+[JUN-1592](https://linear.app/kotobalabs/issue/JUN-1592); scoped grant for continuing a conversation:
+[JUN-1611](https://linear.app/kotobalabs/issue/JUN-1611).
 Requirements: cloud-itonami/app-itonami-syachi `docs/design/ssh-hosts-and-cli-consent.md`, sections 6, 9, 11 and 13
 and its review notes. Owner decision 1 = (a), 2026-12-05: the canonical runtime gains this profile first, and
 Syachi ships only an adapter.
@@ -490,6 +491,8 @@ declaration, card and host duties are shared.
   (Syachi's agent-continue already shows a card before every turn, JUN-1598). A terminal pane is one approval for the
   pane (`lifetime: 'process'`, like an ssh session's `connection`): what the person types into it is the person's own
   act, as in their own ssh pane, and the card says so.
+  JUN-1611 adds one bounded exception for later turns of a saved conversation: the scoped grant below. Each turn still
+  has its own plan, digest and receipt; the grant replaces only the card, within an exact scope.
 
 **Prompt in a file (`'prompt-input': 'file'`, JUN-1608).** Some agent CLIs read the prompt only from a file named
 on the command line (for example `--prompt-file <path>`), not from standard input. Such an agent declares
@@ -591,8 +594,134 @@ foreign-transfer line.
    about the endpoint; reading the CLI's configured endpoint (Syachi D4) stays a host duty and does not change the
    declared recipient.
 
-**Not covered.** A standing or per-conversation approval; agent CLIs with free-form arguments, a caller-chosen
+**Not covered.** A standing or per-conversation approval (except the scoped grant for `agent-conversation-continue`, below); agent CLIs with free-form arguments, a caller-chosen
 program or environment; a prompt in argv; a prompt file the caller names or keeps; what the agent sends through its own tools; Windows and Linux hosts.
+
+## Scoped grant for continuing a saved agent conversation (JUN-1611)
+
+Owner decision 2026-12-06 ([JUN-1596](https://linear.app/kotobalabs/issue/JUN-1596), comment 5aade9e1): reading the
+full card before every turn of a saved conversation is redundant, so the person may issue a **scoped grant** (a
+`ConsentGrant`) on the full card. Later turns of that one conversation then run without a card, inside an exact scope,
+until a bounded expiry and use limit. Every run is still recorded. This is the bounded exception the contract names
+([app-environment-contract.md](app-environment-contract.md)); everything outside it keeps the fresh, use-once
+approval above. Source: `src/kotoba-client-runtime.js` (section "JUN-1611"). Vectors:
+`test/vectors/desktop-host-grant-v1.json` (`node test/desktop-host-grant-vectors.mts --write`). Tests:
+`node test/verify-client-desktop-grant.mts`.
+
+**Objects.**
+
+| Object | What it is | Where it lives in the scope |
+|---|---|---|
+| Agent | the declared agent id, its resolved argv and prompt input, and the SHA-256 of the CLI binary the host found (`binary-sha256`, measured by the host) | `agent`, `binary-sha256` |
+| Destination | the service (selector) and the operator (`disclosure.recipient`); the country (`country`, `countryStatus`, `country-name`) | `selector`, `destination`, `country` |
+| DataCategory | the operation's data categories (sorted, unique) | `data-categories` |
+| Workspace | the stored worktree or folder id (`kind`, `id`; never a path, never the label) | `workspace` |
+| Conversation | the stored conversation id | `conversation` |
+| Disclosure | `{ version, sha256 }`: the host's label for the card wording it showed, and `sha256` over `{ disclosure, data-categories }` of the plan (`clientConsentDisclosure`) | `disclosure` |
+| ConsentGrant | `{ schema, grant-id, issued-at, expires-at, use-limit, uses, revoked-at, scope, scope-digest, issued-from }` | — |
+| OperationRequest | one turn: request id, plan digest, time, action, prompt UTF-8 byte length and prompt SHA-256 | `receipt.request` |
+| ConsentReceipt | one per run, also for issue and revoke: `{ schema, seq, at, event, request, basis, outcome, reason, previous }` | — |
+
+The scope also binds `requester-channel` (`ui` only) and the operation's `limits`. Labels, the prompt, the request id
+and its time are **not** in the scope: they change every turn, and the receipt records them (the prompt only by size
+and hash). `clientConsentGrantScope(plan, { 'binary-sha256', 'disclosure-version' })` builds the scope and
+`clientConsentGrantScopeDigest(scope)` its digest: `sha256:` + hex SHA-256 of UTF-8
+(`kotoba.desktop-consent.grant-scope.v1` + LF + canonical JSON). Disclosures and receipts use the same rule with
+`kotoba.desktop-consent.disclosure.v1` and `kotoba.desktop-consent.receipt.v1`.
+
+**Links.** A grant covers one Agent (with its binary hash), one Destination and country, one set of DataCategories, one
+Workspace and one Conversation, and acknowledges one Disclosure at one version. An OperationRequest is either under a
+grant (it matches every scope field) or out of scope (escalated to the full card). A receipt records one request and
+names the grant (`basis.kind: 'grant'`, with grant id, scope digest, expiry, use number and limit) or the full-card
+approval (`basis.kind: 'full-card'`, `approval-id` = the request id the card approved).
+
+**Actions.**
+
+- **acknowledgeDisclosure.** The disclosure is acknowledged on the full card. A grant names the disclosure version and
+  hash it was issued under; when either changes, the next request escalates (`disclosure-changed`) and the person reads
+  the full card again. The host bumps the version whenever the card wording it shows changes.
+- **issueGrant** (`store.issue(result, choice, context)`). Only from the full card of an `agent-conversation-continue`
+  plan from the host's own UI (`requester.channel: 'ui'`), approved on the host surface, with
+  `local-authentication-result: 'passed'` (Touch ID or the device password) for every grant, and with a scope choice
+  the person made on that card: `{ 'grant-id', 'expires-in-ms', 'use-limit' }`. Expiry is 1 minute to 24 hours, the use
+  limit 1 to 100 (draft bounds for the owner); both are printed on the card (`clientConsentGrantCard`, draft ja/en). The
+  scope itself is computed from the plan and the host's measurements, never taken from a caller: a choice with any other
+  key is `invalid-grant-choice`. The issuing turn runs as an ordinary full-card approval (recorded with
+  `recordFullCard`) and does not count as a use.
+- **runUnderGrant** (`store.run(grantId, plan, context)`). No card. The store checks the match, increments `uses` and
+  writes a `run-under-grant` receipt in one synchronous step, and returns it; the host makes that receipt durable
+  **before** it spawns. A request id is accepted once (`duplicate-request`).
+- **escalate.** No match writes an `escalated` receipt with the reason and returns it; the host then shows the full card
+  for the same request. Its answer is recorded with `recordFullCard(plan, 'approved' | 'denied')`. An escalation never
+  counts a use. Deny sends nothing and starts nothing.
+- **revokeGrant** (`store.revoke(grantId)`). The person's act in the host's settings; immediate. A revoked grant never
+  matches again (`grant-revoked`); revoking twice is `already-revoked`.
+- **reviewLedger** (`store.review()`). The grants, every receipt and the ledger head digest. Each receipt names the
+  digest of the one before (`previous`), so the head covers the whole ledger. Receipts hold no prompt text and no labels.
+
+**State machine.**
+
+```
+              issue (full card + LocalAuthentication + scope choice)
+   (none) ─────────────────────────────────────────────────────────▶ active ──run (match)──▶ active (uses + 1)
+                                                                     │  │  │
+                                       uses = use-limit ─────────────┘  │  └──── now ≥ expires-at ───▶ expired
+                                                  ▼                     │
+                                               used-up        revoke ───┴──────────────────────────▶ revoked
+   expired, used-up and revoked are final: every request escalates to the full card.
+   Any request that does not match escalates without changing the grant.
+```
+
+**Matching** (`clientConsentGrantMatch(grant, plan, context, at)`): exact on every scope field. The first reason that
+applies, in this order (`CLIENT_CONSENT_GRANT_ESCALATIONS`), is returned:
+
+| Reason | When |
+|---|---|
+| `new-conversation` | the request starts a new conversation: `agent-conversation-new` is never grantable |
+| `terminal-not-grantable` | `agent-terminal` is never grantable |
+| `action-not-grantable` | any other action (ssh, sftp, agent-launch, self-update, page operations) |
+| `category-not-grantable` | a data category outside `CLIENT_CONSENT_GRANT_CATEGORIES` (`prompts`, `files-read`, `agent-output`, `conversation-history`, `client-address`): credentials, keys, payment, Keychain and anything new are never grantable |
+| `requester-not-grantable` | a CLI, pane or agent request: they keep the full card with a fresh LocalAuthentication check (Decision 3) |
+| `grant-unknown` | no grant with that id |
+| `grant-invalid` | the stored scope does not hash to its scope digest, or a stored bound (expiry span, use limit, uses, revocation time) is malformed or out of bounds |
+| `grant-revoked`, `grant-expired` (`at ≥ expires-at`, or `at < issued-at`), `grant-used-up` (`uses ≥ use-limit`) | as named |
+| `selector-changed` | another capability, service or operation |
+| `conversation-changed` | another conversation id (checked before the agent, whose argv holds it) |
+| `agent-changed` | another agent id, argv or prompt input |
+| `binary-changed` | another or missing CLI binary hash |
+| `destination-changed` | another operator (recipient) |
+| `country-changed` | another country, country status or country name |
+| `data-categories-changed` | another set of data categories |
+| `folder-changed` | another stored worktree or folder id (a renamed label still matches) |
+| `disclosure-changed` | another disclosure version or text hash |
+| `limits-changed` | other prompt, output or time limits |
+| `scope-changed` | any remaining difference of the scope digest |
+
+**Host duties.**
+
+1. **The host alone holds grants.** It stores grants and receipts only in host-private storage, sealed (encrypted and
+   integrity-protected at rest with a host key that app code cannot read), and never exports them: no grant, scope,
+   grant id or receipt is passed to the app page, a bot, a CLI or an agent, and none of them can mint, persist, widen or
+   extend one. A grant is looked up by the id the host stored; a grant object from anywhere else is never trusted.
+2. **Measure, then match.** Before matching, rebuild the plan from live state (as for every desktop plan), measure the
+   SHA-256 of the CLI binary it will start (`argv[0]` as resolved on this device) and pass the disclosure version of the
+   card wording it currently ships. The binary it then starts must be the file it hashed.
+3. **Receipt before spawn.** Call `run` only immediately before the spawn; start the process only after it returned
+   `ok: true` and the receipt is durable. If the spawn fails afterwards, the receipt stays (the use is spent).
+4. **Atomic use.** Check expiry and the use limit and increment `uses` in one step (one transaction in a persistent
+   store); two runs never take the same use.
+5. **No match sends nothing.** On escalation or denial, start nothing and send nothing; show the full card for the
+   request and record its answer with `recordFullCard`.
+6. **Revocation and review** are in the host's own settings (for example 「設定 › 許可の記録」), with the grants, their
+   expiry, uses and limit, and every receipt. Revocation is effective before the next `run` returns.
+7. **Wall clock.** `issued-at`, `expires-at` and receipt times are the host's clock in ms; a clock moved backwards does
+   not extend a grant: a time before `issued-at` is `grant-expired`, and a grant whose stored span exceeds the bound is
+   `grant-invalid`. A host should also count elapsed time with a monotonic clock while it runs and expire the grant
+   on whichever of the two passes first.
+
+**Not covered.** Grants for any action other than `agent-conversation-continue`; grants for CLI, pane or agent
+requesters; grants that cover more than one conversation, folder, agent or provider; extending or widening a grant
+(a new scope is a new full card); Windows and Linux hosts. The bounds and wording are drafts for the owner and Legal.
 
 ## Contract
 
