@@ -427,7 +427,8 @@ the host duties above are written for macOS).
 ## Local agent CLI (`transport: 'native-process'`, JUN-1592)
 
 Tracking: [JUN-1592](https://linear.app/kotobalabs/issue/JUN-1592) (Syachi decision 13, deviations D2 to D4);
-prompt-file input: [JUN-1608](https://linear.app/kotobalabs/issue/JUN-1608). Source:
+prompt-file input: [JUN-1608](https://linear.app/kotobalabs/issue/JUN-1608); host-minted new conversation ids and
+stdin JSON line input: [JUN-1627](https://linear.app/kotobalabs/issue/JUN-1627). Source:
 `src/kotoba-client-runtime.js`, section "JUN-1592". Vectors: `test/vectors/desktop-host-agent-v1.json`, built by
 `test/desktop-host-agent-vectors.mts`. Tests: `node test/verify-client-desktop-agent.mts`.
 
@@ -468,9 +469,11 @@ declaration, card and host duties are shared.
   argv }`). `argv[0]` is a fixed program name or absolute path under the `exec` rules: never a shell, `env`, an
   interpreter or another program that runs code from its arguments (`indirect-agent-program`). Every other word is a
   fixed literal (`[A-Za-z0-9._,:=@%+/-]`, no spaces, quotes or shell syntax; `invalid-agent`). There is one
-  placeholder, `:conversation`, exactly once and only in `agent-conversation-continue`; any other placeholder is a
+  placeholder, `:conversation`, exactly once and only in `agent-conversation-continue` (or in a new template that
+  declares `'new-conversation-id': 'host-uuid'`, JUN-1627, below); any other placeholder is a
   free-form argument and is refused (`unbounded-agent-argv`). Ids are unique (`duplicate-agent`).
-- **The prompt is data, never argv.** `'prompt-input'` is `stdin` or `file` (JUN-1608, below); any other value is
+- **The prompt is data, never argv.** `'prompt-input'` is `stdin`, `file` (JUN-1608) or `stdin-json-line` (JUN-1627,
+  both below); any other value is
   `invalid-agent`. With `stdin` the host writes the prompt, UTF-8, to the process's standard input and closes it.
   No template can put a prompt into argv (`:prompt` is `unbounded-agent-argv`), and the host never builds a shell line.
 - `cwd-kinds` lists which stored working folders the operation may use: `worktree`, `folder` (`invalid-agent-cwd-kinds`).
@@ -539,12 +542,61 @@ agents: [{ id: 'file-agent', argv: ['/opt/example/bin/example-agent', 'exec', '-
 - The research behind this kind (which CLIs take the prompt only from a file) is in JUN-1608. The vectors use a
   synthetic program; the argv of a real CLI belongs in the app's own declaration, checked against that CLI.
 
+**New conversation with a host-minted id (`'new-conversation-id': 'host-uuid'`, JUN-1627).** Some agent CLIs start a
+new conversation under an id the caller names (for example `--session-id <uuid>`) and print nothing the host could
+read it back from. Such a template in `agent-conversation-new` declares `'new-conversation-id': 'host-uuid'` and holds
+`:conversation` exactly once:
+
+```js
+agents: [{ id: 'session-agent', argv: ['/opt/example/bin/session-agent', 'exec', '--session-id', ':conversation', '--prompt-file', ':prompt-file'],
+  'prompt-input': 'file', 'new-conversation-id': 'host-uuid' }]
+```
+
+- Declaration rules: the key only on an `agent-conversation-new` template and only with the value `host-uuid`
+  (`invalid-agent`); such a template must hold `:conversation` exactly once (`invalid-agent`); a new template that holds
+  `:conversation` without the key stays `unbounded-agent-argv`.
+- The request for that agent is `{ agent, cwd, conversation: { id, label }, prompt }`: the host mints `id` as a new
+  lowercase UUID v4 (`[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}`) before it shows the card and
+  keeps the same id for the rebuild after Allow. A request without it is `invalid-args`; another id form is
+  `invalid-agent-conversation`; a request for an agent without the key that names a conversation stays `invalid-args`.
+- The plan resolves `:conversation` to that id, keeps `conversation: { id, label }` and adds
+  `agent['new-conversation-id']: 'host-uuid'` (other plans have no such key and keep their bytes). The card adds
+  「新しい会話の ID: … （この端末が作った ID です。続きを送るときにも使います）」 after the operation line. Another id is another
+  digest (ledger vector `host-id-approval-for-one-id-not-another`).
+- Host duty: mint the id with a cryptographic random source, never reuse it and never take it from a caller; after
+  the run, store the conversation under that id, so a later turn is an ordinary `agent-conversation-continue`. A plan
+  with a conversation is never an automation (the automation grant requires `conversation: null`).
+
+**Prompt as one JSON line on stdin (`'prompt-input': 'stdin-json-line'`, JUN-1627).** Some agent CLIs read the prompt
+only as a structured event on standard input (for example a stream-JSON input mode). Such a template declares
+`'prompt-input': 'stdin-json-line'` and a `'stdin-envelope'`: a JSON object in which exactly one value is the string
+`:prompt`:
+
+```js
+agents: [{ id: 'line-agent', argv: ['/opt/example/bin/line-agent', '--input-format', 'stream-json', '--output-format', 'stream-json', '-p='],
+  'prompt-input': 'stdin-json-line', 'stdin-envelope': { event: 'user', message: { role: 'user', content: ':prompt' } } }]
+```
+
+- Declaration rules (`invalid-agent-stdin-envelope`): the envelope is a non-empty object of at most depth 4 and 16 keys
+  per object; keys match `[A-Za-z][A-Za-z0-9_-]{0,31}`; values are non-empty objects, booleans, or printable-ASCII
+  strings of at most 128 characters (no numbers, arrays or `null`); exactly one value is `:prompt` and no other string
+  contains it; its canonical JSON is at most 1024 bytes. `stdin-envelope` is required with `stdin-json-line` and
+  refused with any other `prompt-input` (`invalid-agent`). The argv rules are the same as for `stdin`.
+- The request is unchanged; an envelope from a caller is `invalid-args`. The plan sets `prompt-input` to
+  `stdin-json-line` and carries `stdin-envelope`, so the digest covers the exact envelope; the scoped grant's scope
+  includes it. The card adds 「指示の渡し方: 標準入力に、宣言された形の JSON 1 行で渡します（:prompt が指示に置き換わります）。」;
+  詳細 shows the envelope.
+- Host duty: write exactly `clientAgentStdinLine(plan)` (the envelope with `:prompt` replaced by `plan.agent.prompt`,
+  canonical JSON with sorted keys and no spaces, then one LF) to standard input and close it. The vectors carry that
+  line as `stdin-line` for every such plan; a host port must produce the same bytes.
+
 **Requests and plans.** The host builds the request:
 
 ```js
 { 'request-id', selector, 'created-at',
   args: { agent, cwd: { kind: 'worktree' | 'folder', id, label }, prompt },                       // agent-conversation-new
-  args: { agent, cwd, conversation: { id, label }, prompt },                                      // agent-conversation-continue
+  args: { agent, cwd, conversation: { id, label }, prompt },                                      // agent-conversation-continue,
+                                                                                                  // or new with a host-uuid agent
   args: { agent, cwd },                                                                           // agent-terminal
   requester: { channel, label } }                                                                 // host-derived
 ```
@@ -565,8 +617,8 @@ agents: [{ id: 'file-agent', argv: ['/opt/example/bin/example-agent', 'exec', '-
 The plan has the common fields (`schema`, request id and time, selector, `transport: 'native-process'`, `action`,
 `data-categories`, `disclosure`, `requester`, `local-authentication`), `limits` (`null` for `agent-terminal`),
 `lifetime` (`once`, or `process` for `agent-terminal`) and an `agent` object: `id`, the resolved `argv`,
-`prompt-input` (`stdin`, `file` or `none`), `cwd: { kind, id, label }`, `conversation` (or `null`) and the whole
-`prompt` (or `null`); a `file` plan also has `prompt-bytes` and `prompt-sha256`. The digest covers the prompt, the agent, the argv and the folder, so an approval for one agent, folder,
+`prompt-input` (`stdin`, `file`, `stdin-json-line` or `none`), `cwd: { kind, id, label }`, `conversation` (or `null`) and the whole
+`prompt` (or `null`); a `file` plan also has `prompt-bytes` and `prompt-sha256`; a `stdin-json-line` plan has `stdin-envelope`; a host-uuid plan has `new-conversation-id`. The digest covers the prompt, the agent, the argv and the folder, so an approval for one agent, folder,
 conversation or prompt is never one for another (ledger vectors `approval-for-one-cwd-not-another`,
 `approval-for-one-agent-not-another`, `approval-for-one-provider-not-another`). The digest rule and the ledger are
 the ones above, unchanged; `end` closes a terminal approval when the pane closes.
@@ -588,7 +640,7 @@ foreign-transfer line.
    the host itself found; never take either from a caller. After Allow, rebuild the plan from live state and consume
    with that digest: a changed program, folder, conversation or prompt is another plan and starts nothing.
 2. Spawn `plan.agent.argv` as an argument array with no shell, in that folder. For `stdin`, write exactly
-   `plan.agent.prompt` and close standard input; for `file`, follow the prompt-file duties above; for a conversation action stop reading after `max-output-bytes` and
+   `plan.agent.prompt` and close standard input; for `stdin-json-line`, write exactly `clientAgentStdinLine(plan)` and close it; for `file`, follow the prompt-file duties above; for a conversation action stop reading after `max-output-bytes` and
    kill the process after `timeout-ms`.
 3. Start nothing without a successful `consume`; write the audit row first. The card states what the host could tell
    about the endpoint; reading the CLI's configured endpoint (Syachi D4) stays a host duty and does not change the
