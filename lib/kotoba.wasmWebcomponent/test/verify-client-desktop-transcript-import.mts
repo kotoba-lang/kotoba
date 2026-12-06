@@ -41,7 +41,12 @@ for (const v of vectors.plans) {
     const root = { 'claude-code': '.claude', codex: '.codex' }[plan.provider as 'claude-code' | 'codex'];
     assert.equal(plan.destination['account-root'], `${v['default-home']}/${root}`);
     const marker = plan.provider === 'codex' ? '/sessions/' : '/projects/';
-    const relative = v.source['transcript-path'].slice(v.source['transcript-path'].lastIndexOf(`/${root}${marker}`) + root.length + 2);
+    // JUN-1615: a Codex record may name its account root (Orca's recorded CODEX_HOME) instead of a `.codex` directory.
+    const recordedRoot = v.source['account-root'];
+    const relative = recordedRoot
+      ? v.source['transcript-path'].slice(recordedRoot.length + 1)
+      : v.source['transcript-path'].slice(v.source['transcript-path'].lastIndexOf(`/${root}${marker}`) + root.length + 2);
+    if (recordedRoot) assert.ok(relative.startsWith('sessions/'), 'the recorded root is the dated layout root');
     assert.equal(plan.destination.path, `${v['default-home']}/${root}/${relative}`, 'same relative path in the default account');
     assert.ok(plan.destination.path.endsWith(`${plan['conversation-id']}.jsonl`));
     // Exactly two paths in the plan: no other file of the account home is ever named.
