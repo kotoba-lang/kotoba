@@ -646,14 +646,17 @@ approval (`basis.kind: 'full-card'`, `approval-id` = the request id the card app
   the person made on that card: `{ 'grant-id', 'expires-in-ms', 'use-limit' }`. Expiry is 1 minute to 24 hours, the use
   limit 1 to 100 (draft bounds for the owner); both are printed on the card (`clientConsentGrantCard`, draft ja/en). The
   scope itself is computed from the plan and the host's measurements, never taken from a caller: a choice with any other
-  key is `invalid-grant-choice`. The issuing turn runs as an ordinary full-card approval (recorded with
-  `recordFullCard`) and does not count as a use.
+  key is `invalid-grant-choice`. One approval issues at most one grant (`duplicate-grant-request`), and only while it
+  is fresh: the plan's `created-at` is not after the host clock and at most `CLIENT_DESKTOP_PENDING_MS` +
+  `CLIENT_DESKTOP_START_MS` before it (`approval-stale`). The issuing turn runs as an ordinary full-card approval
+  (recorded with `recordFullCard`) and does not count as a use; its request id never runs under the grant.
 - **runUnderGrant** (`store.run(grantId, plan, context)`). No card. The store checks the match, increments `uses` and
   writes a `run-under-grant` receipt in one synchronous step, and returns it; the host makes that receipt durable
   **before** it spawns. A request id is accepted once (`duplicate-request`).
 - **escalate.** No match writes an `escalated` receipt with the reason and returns it; the host then shows the full card
   for the same request. Its answer is recorded with `recordFullCard(plan, 'approved' | 'denied')`. An escalation never
-  counts a use. Deny sends nothing and starts nothing.
+  counts a use. Deny sends nothing and starts nothing. A request id decided on the full card, approved or denied,
+  never runs under a grant afterwards (`duplicate-request`).
 - **revokeGrant** (`store.revoke(grantId)`). The person's act in the host's settings; immediate. A revoked grant never
   matches again (`grant-revoked`); revoking twice is `already-revoked`.
 - **reviewLedger** (`store.review()`). The grants, every receipt and the ledger head digest. Each receipt names the

@@ -162,7 +162,10 @@ export function buildVectors(m: any) {
     return { name, grant: g, plan: json(p), context, at: when, expect };
   });
 
-  // Issue refusals, each against a fresh store.
+  // Issue refusals, each against a fresh store. The stale plans are built without the sequence counter, so every
+  // other vector keeps its request ids.
+  const timed = (id: string, createdAt: number) => plan(CONTINUE, { 'request-id': id, selector: sel(CONTINUE),
+    args: { agent: 'claude-code', cwd: WT_MAIN, conversation: CONVERSATION, prompt: 'では、その直し方で書き換えてください。' }, requester: UI, 'created-at': createdAt });
   const ISSUES: any[] = [
     ['denied-card', { ...approved(issuing), decision: 'denied' }, CHOICE, CONTEXT, 'not-approved'],
     ['local-authentication-missing', approved(issuing, 'not-run'), CHOICE, CONTEXT, 'local-authentication-required'],
@@ -184,6 +187,9 @@ export function buildVectors(m: any) {
     ['binary-hash-missing', approved(issuing), CHOICE, { 'disclosure-version': VERSION }, 'invalid-grant-context'],
     ['binary-hash-not-sha256', approved(issuing), CHOICE, { ...CONTEXT, 'binary-sha256': 'md5:abc' }, 'invalid-grant-context'],
     ['disclosure-version-invalid', approved(issuing), CHOICE, { ...CONTEXT, 'disclosure-version': 'v 1' }, 'invalid-disclosure-version'],
+    // An approval older than the ledger's pending and start windows, or dated after the host clock, issues nothing.
+    ['approval-stale', approved(timed('req-grant-stale', ISSUED_AT - 130001)), CHOICE, CONTEXT, 'approval-stale'],
+    ['approval-from-the-future', approved(timed('req-grant-future', ISSUED_AT + 1)), CHOICE, CONTEXT, 'approval-stale'],
   ];
   const issueRefusals = ISSUES.map(([name, result, choice, context, error]: any) => {
     const got = m.createClientConsentGrantStore({ now: () => ISSUED_AT }).issue(result, choice, context);
@@ -211,6 +217,12 @@ export function buildVectors(m: any) {
     ['request-id-runs-once', [issueStep(t0), runStep(t0 + 1000, turns[0]), runStep(t0 + 2000, turns[0])]],
     ['unknown-grant-escalates', [runStep(t0, turns[0], CONTEXT, 'grant-never-issued')]],
     ['grant-id-is-issued-once', [issueStep(t0), issueStep(t0 + 1000)]],
+    // One approval issues one grant: a second grant id from the same full card would double the chosen uses.
+    ['one-grant-per-approval', [issueStep(t0), issueStep(t0 + 1000, { ...CHOICE, 'grant-id': 'grant-0002-continue' })]],
+    // The issuing turn ran on its full card; it never runs again under the grant.
+    ['issuing-request-never-runs-under-grant', [issueStep(t0), runStep(t0 + 1000, issuing)]],
+    // A turn decided on the full card (here denied) never runs under a grant afterwards.
+    ['full-card-request-never-runs-under-grant', [issueStep(t0), recordStep(t0 + 1000, turns[0], 'denied'), runStep(t0 + 2000, turns[0])]],
   ];
   const ledger = SEQUENCES.map(([name, steps]: any) => {
     let now = 0;

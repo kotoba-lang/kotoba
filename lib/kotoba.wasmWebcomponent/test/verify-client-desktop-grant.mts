@@ -152,6 +152,17 @@ check(() => {
   assert.equal(used['grants-after'][0].uses, 3);
   const esc = vectors.ledger.find((x: any) => x.name === 'escalations-do-not-use-the-grant');
   assert.equal(esc['grants-after'][0].uses, 1, 'escalations never count a use');
+  const once = vectors.ledger.find((x: any) => x.name === 'one-grant-per-approval');
+  assert.deepEqual(once.steps.map((x: any) => x.expect.error ?? null), [null, 'duplicate-grant-request']);
+  assert.equal(once['grants-after'].length, 1, 'one approval, one grant');
+  for (const name of ['issuing-request-never-runs-under-grant', 'full-card-request-never-runs-under-grant']) {
+    const v = vectors.ledger.find((x: any) => x.name === name);
+    const last = v.steps[v.steps.length - 1];
+    assert.equal(last.expect.error, 'duplicate-request', name);
+    assert.equal(v['grants-after'][0].uses, 0, `${name}: no use spent`);
+  }
+  const refusals = new Set(vectors['issue-refusals'].map((x: any) => x.name));
+  for (const name of ['approval-stale', 'approval-from-the-future']) assert.ok(refusals.has(name), `issue refusal ${name} has a vector`);
 });
 
 // 6. Host custody: what the store returns cannot widen what it holds; a grant from a caller is never trusted.
