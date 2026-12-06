@@ -856,6 +856,16 @@ name that conversation: `…/.claude/projects/<one segment>/<id>.jsonl` or
 `.claude` or `.codex`; anything else (a credentials, auth or config
 file, another conversation's file, `..`, a relative path) is refused.
 
+Owner decision 2026-12-06 on JUN-1615 (Jun: 「3 bot の契約変更は承認します」): Orca keeps a managed Codex account's
+conversations in its own CODEX_HOME (`…/codex-accounts/<id>/home`), not a directory named `.codex`. A Codex record may
+therefore carry one more key, `'account-root'`: the CODEX_HOME that Orca recorded for that account, an absolute path.
+The transcript path must then be exactly `<account-root>/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl`
+(the dated layout, that conversation only); the root's own name is not checked. `account-root` on a Claude Code record,
+or one that is not a clean absolute path, is `invalid-account-root`. Everything else is unchanged: the copy goes into the
+default account (`<default-home>/.codex/sessions/…`), the source is opened read-only, a root that is the default
+account's is `source-is-default-account`, and nothing else is looked up. Continuous sync from a running Orca is not
+part of this decision.
+
 **Plan** (`clientTranscriptImportPlan(source, { 'default-home' })`, digest domain
 `kotoba.desktop-consent.transcript-import.v1`): the source path, opened `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`; the
 destination `<default-home>/.claude/…` or `<default-home>/.codex/…` with the same relative path, created

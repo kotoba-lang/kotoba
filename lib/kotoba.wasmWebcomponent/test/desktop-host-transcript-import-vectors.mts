@@ -18,6 +18,9 @@ const CLAUDE_ID = '3f2a9c1e-5b7d-4e8f-9a0b-1c2d3e4f5a6b';
 const CODEX_ID = '0193a5c2-7e41-7b2d-9f10-4c5d6e7f8a9b';
 const CLAUDE_PATH = `${ACCOUNT}/.claude/projects/-Users-someone-app-main/${CLAUDE_ID}.jsonl`;
 const CODEX_PATH = `${ACCOUNT}/.codex/sessions/2026/12/01/rollout-2026-12-01T09-15-30-${CODEX_ID}.jsonl`;
+// JUN-1615 (owner decision 2026-12-06): an Orca-managed Codex home is not named .codex; the record names it.
+const ORCA_CODEX_HOME = `${HOME}/Library/Application Support/syachi-fixture/codex-accounts/acct-02/home`;
+const ORCA_CODEX_PATH = `${ORCA_CODEX_HOME}/sessions/2026/12/01/rollout-2026-12-01T09-15-30-${CODEX_ID}.jsonl`;
 const BINARY = `sha256:${'1'.repeat(64)}`;
 const VERSION = 'agent-card-2026-12-06';
 
@@ -27,6 +30,7 @@ export function buildVectors(m: any) {
   const SOURCES: any[] = [
     ['claude-code', src(), HOME],
     ['codex', src({ provider: 'codex', 'conversation-id': CODEX_ID, 'account-label': 'Orca personal', 'transcript-path': CODEX_PATH }), HOME],
+    ['codex-recorded-account-root', src({ provider: 'codex', 'conversation-id': CODEX_ID, 'account-label': 'Orca personal', 'transcript-path': ORCA_CODEX_PATH, 'account-root': ORCA_CODEX_HOME }), HOME],
   ];
   const plans = SOURCES.map(([name, source, home]: any) => {
     const plan = m.clientTranscriptImportPlan(source, { 'default-home': home });
@@ -51,6 +55,15 @@ export function buildVectors(m: any) {
     ['codex-layout-for-claude', src({ 'transcript-path': CODEX_PATH }), HOME, 'transcript-layout-mismatch'],
     ['already-default-account', src({ 'transcript-path': `${HOME}/.claude/projects/-Users-someone-app-main/${CLAUDE_ID}.jsonl` }), HOME, 'source-is-default-account'],
     ['inside-default-account', src({ 'transcript-path': `${HOME}/.claude/nested/.claude/projects/p/${CLAUDE_ID}.jsonl` }), HOME, 'source-is-default-account'],
+    ['account-root-for-claude', src({ 'account-root': `${ACCOUNT}/.claude` }), HOME, 'invalid-account-root'],
+    ['account-root-relative', src({ provider: 'codex', 'conversation-id': CODEX_ID, 'transcript-path': ORCA_CODEX_PATH, 'account-root': 'codex-accounts/acct-02/home' }), HOME, 'invalid-account-root'],
+    ['account-root-dot-dot', src({ provider: 'codex', 'conversation-id': CODEX_ID, 'transcript-path': ORCA_CODEX_PATH, 'account-root': `${ORCA_CODEX_HOME}/../home` }), HOME, 'invalid-account-root'],
+    ['account-root-not-the-path-root', src({ provider: 'codex', 'conversation-id': CODEX_ID, 'transcript-path': ORCA_CODEX_PATH, 'account-root': `${ACCOUNT}/elsewhere` }), HOME, 'transcript-layout-mismatch'],
+    ['account-root-too-shallow', src({ provider: 'codex', 'conversation-id': CODEX_ID, 'transcript-path': ORCA_CODEX_PATH, 'account-root': `${HOME}/Library` }), HOME, 'transcript-layout-mismatch'],
+    ['account-root-undated', src({ provider: 'codex', 'conversation-id': CODEX_ID, 'transcript-path': `${ORCA_CODEX_HOME}/sessions/rollout-2026-12-01T09-15-30-${CODEX_ID}.jsonl`, 'account-root': ORCA_CODEX_HOME }), HOME, 'transcript-layout-mismatch'],
+    ['account-root-auth-file', src({ provider: 'codex', 'conversation-id': CODEX_ID, 'transcript-path': `${ORCA_CODEX_HOME}/auth.json`, 'account-root': ORCA_CODEX_HOME }), HOME, 'transcript-layout-mismatch'],
+    ['account-root-other-conversation', src({ provider: 'codex', 'conversation-id': CODEX_ID, 'transcript-path': `${ORCA_CODEX_HOME}/sessions/2026/12/01/rollout-2026-12-01T09-15-30-0193a5c2-7e41-7b2d-9f10-000000000000.jsonl`, 'account-root': ORCA_CODEX_HOME }), HOME, 'transcript-layout-mismatch'],
+    ['account-root-is-default-home', src({ provider: 'codex', 'conversation-id': CODEX_ID, 'transcript-path': `${HOME}/.codex/sessions/2026/12/01/rollout-2026-12-01T09-15-30-${CODEX_ID}.jsonl`, 'account-root': `${HOME}/.codex` }), HOME, 'source-is-default-account'],
     ['home-relative', src(), '~', 'invalid-default-home'],
     ['home-dot-dot', src(), '/Users/../root', 'invalid-default-home'],
   ];
@@ -137,7 +150,7 @@ export function buildVectors(m: any) {
     'plan-schema': m.CLIENT_TRANSCRIPT_IMPORT_SCHEMA,
     'receipt-schema': m.CLIENT_CONSENT_RECEIPT_SCHEMA,
     'digest-rule': 'sha256: + lowercase hex SHA-256 of UTF-8 (<schema> + LF + canonical JSON): the source record (transcript-source.v1, as source-record-digest), the import plan (transcript-import.v1) and receipts (receipt.v1, the consent ledger chain)',
-    'layout-rule': 'claude-code: <account-root=…/.claude>/projects/<one segment>/<conversation-id>.jsonl; codex: <account-root=…/.codex>/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-<conversation-id>.jsonl; the destination is <default-home>/.claude or /.codex plus the same relative path',
+    'layout-rule': 'claude-code: <account-root=…/.claude>/projects/<one segment>/<conversation-id>.jsonl; codex: <account-root=…/.codex, or the record account-root (the CODEX_HOME Orca recorded, JUN-1615)>/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-<conversation-id>.jsonl; the destination is <default-home>/.claude or /.codex plus the same relative path',
     'host-rule': 'open only plan.source.path, read-only with O_RDONLY|O_NOFOLLOW|O_CLOEXEC; ENOENT is not-found and nothing else is looked up, listed or searched; create plan.destination.path with O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC and mode 0600 (missing parents 0700, never through a link); EEXIST is destination-exists and nothing is overwritten; never modify the original; record the receipt before the continuation is started',
     note: 'Synthetic paths, labels and hashes. No account home was read. Wording is draft.',
     providers: m.CLIENT_TRANSCRIPT_PROVIDERS, outcomes: m.CLIENT_TRANSCRIPT_IMPORT_OUTCOMES, 'refusal-reasons': m.CLIENT_TRANSCRIPT_IMPORT_REFUSALS,
