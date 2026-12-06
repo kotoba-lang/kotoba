@@ -78,6 +78,30 @@ const FILE_CONTINUE = { capability: 'agent/conversation-continue', service: 'exa
 const FILE_OPS = [FILE_NEW, FILE_CONTINUE];
 export const PROMPT_FILE_DESCRIPTOR = Object.freeze({ ...DESCRIPTOR, operations: FILE_OPS });
 export const PROMPT_FILE_CAPABILITIES = Object.freeze(['agent/conversation-new', 'agent/conversation-continue']);
+// JUN-1627: an agent whose host mints the new conversation's id (`new-conversation-id: 'host-uuid'`, `:conversation`
+// in a new template) and an agent that reads its prompt as one JSON line on stdin (`prompt-input: 'stdin-json-line'`).
+// Their own descriptor, so every vector above keeps its bytes. The programs are synthetic.
+const ENVELOPE = { event: 'user', message: { role: 'user', content: ':prompt' } };
+const LINE_ARGV = ['/opt/example/bin/line-agent', '--input-format', 'stream-json', '--output-format', 'stream-json', '-p='];
+const HOST_ID_NEW = { capability: 'agent/conversation-new', service: 'example-session-agent', operation: 'new-conversation', consent: 'each-operation',
+  disclosure: { recipient: 'Example Inference（推論サービス）', ...US, data: AGENT_DATA, 'special-care': false,
+    purpose: 'この端末のフォルダでエージェントと新しい会話を始めるため', frequency: 'one-time' },
+  'data-categories': CATEGORIES,
+  endpoint: { transport: 'native-process', action: 'agent-conversation-new', agents: [
+    { id: 'session-agent', argv: ['/opt/example/bin/session-agent', 'exec', '--session-id', ':conversation', '--prompt-file', ':prompt-file'], 'prompt-input': 'file', 'new-conversation-id': 'host-uuid' },
+    { id: 'line-agent', argv: LINE_ARGV, 'prompt-input': 'stdin-json-line', 'stdin-envelope': ENVELOPE },
+  ], 'cwd-kinds': ['worktree', 'folder'], ...LIMITS } };
+const LINE_CONTINUE = { capability: 'agent/conversation-continue', service: 'example-session-agent', operation: 'continue-conversation', consent: 'each-operation',
+  disclosure: { recipient: 'Example Inference（推論サービス）', ...US, data: [...AGENT_DATA, 'これまでの会話のやりとり'], 'special-care': false,
+    purpose: '保存した会話をエージェントと続けるため', frequency: 'one-time' },
+  'data-categories': [...CATEGORIES, 'conversation-history'],
+  endpoint: { transport: 'native-process', action: 'agent-conversation-continue', agents: [
+    { id: 'line-agent', argv: [...LINE_ARGV, '--conversation', ':conversation'], 'prompt-input': 'stdin-json-line', 'stdin-envelope': ENVELOPE },
+  ], 'cwd-kinds': ['worktree', 'folder'], ...LIMITS } };
+const HOST_ID_OPS = [HOST_ID_NEW, LINE_CONTINUE];
+export const HOST_ID_DESCRIPTOR = Object.freeze({ ...DESCRIPTOR, operations: HOST_ID_OPS });
+export const HOST_ID_CAPABILITIES = Object.freeze(['agent/conversation-new', 'agent/conversation-continue']);
+const NEW_ID = { id: '7c9e6679-7425-40de-944b-e07fc1f90ae7', label: 'Example の新しい会話' };
 
 const sel = (op: any) => ({ capability: op.capability, service: op.service, operation: op.operation });
 const UI = { channel: 'ui', label: '新規 Claude Code チャットのメニュー' };
@@ -108,6 +132,13 @@ const REQUESTS: any[] = [
   ['file-op-stdin-agent', { 'request-id': 'req-agent-file-0004', selector: sel(FILE_NEW), args: { agent: 'stdin-agent', cwd: WT_MAIN, prompt: PROMPT }, requester: UI, 'created-at': 1764900233000 }],
   ['file-continue-ui', { 'request-id': 'req-agent-file-0005', selector: sel(FILE_CONTINUE), args: { agent: 'file-agent', cwd: WT_MAIN, conversation: CONVERSATION, prompt: 'では、その直し方で書き換えてください。' }, requester: UI, 'created-at': 1764900234000 }],
 ];
+// JUN-1627. Appended, so the earlier plan vectors keep their order and bytes.
+REQUESTS.push(
+  ['host-id-new-ui', { 'request-id': 'req-agent-hostid-0001', selector: sel(HOST_ID_NEW), args: { agent: 'session-agent', cwd: WT_MAIN, conversation: NEW_ID, prompt: PROMPT }, requester: UI, 'created-at': 1764900240000 }],
+  ['host-id-new-ui-other-id', { 'request-id': 'req-agent-hostid-0002', selector: sel(HOST_ID_NEW), args: { agent: 'session-agent', cwd: WT_MAIN, conversation: { ...NEW_ID, id: '0b4f2c6e-9d1a-4e3b-8c5d-7f6a5b4c3d2e' }, prompt: PROMPT }, requester: UI, 'created-at': 1764900241000 }],
+  ['line-new-ui', { 'request-id': 'req-agent-line-0001', selector: sel(HOST_ID_NEW), args: { agent: 'line-agent', cwd: WT_MAIN, prompt: LONG_PROMPT }, requester: UI, 'created-at': 1764900242000 }],
+  ['line-continue-agent', { 'request-id': 'req-agent-line-0002', selector: sel(LINE_CONTINUE), args: { agent: 'line-agent', cwd: HOME, conversation: CONVERSATION, prompt: 'では、その直し方で書き換えてください。"引用" と \\ も含みます。' }, requester: AGENT, 'created-at': 1764900243000 }],
+);
 const base: any = Object.fromEntries(REQUESTS);
 const newWith = (args: any) => ({ ...base['new-ui-worktree'], args: { ...base['new-ui-worktree'].args, ...args } });
 const contWith = (args: any) => ({ ...base['continue-ui'], args: { ...base['continue-ui'].args, ...args } });
@@ -117,6 +148,8 @@ const fileWith = (args: any) => ({ ...base['file-new-ui'], args: { ...base['file
 const { prompt: _fp, ...fileNoPrompt } = base['file-new-ui'].args;
 const { conversation: _fc, ...fileContNoConversation } = base['file-continue-ui'].args;
 // [name, request, error, operation?]: the operation is the declared one for the selector unless given.
+const hostIdWith = (args: any) => ({ ...base['host-id-new-ui'], args: { ...base['host-id-new-ui'].args, ...args } });
+const { conversation: _hc, ...hostIdNoConversation } = base['host-id-new-ui'].args;
 const REFUSALS: any[] = [
   ['undeclared-agent', newWith({ agent: 'codex' }), 'undeclared-agent'],
   ['agent-is-a-path', newWith({ agent: '/usr/local/bin/claude' }), 'undeclared-agent'],
@@ -166,6 +199,16 @@ const REFUSALS: any[] = [
   ['file-continue-without-conversation', { ...base['file-continue-ui'], args: fileContNoConversation }, 'invalid-args'],
   ['file-new-request-under-file-continue', base['file-new-ui'], 'selector-mismatch', FILE_CONTINUE],
 ];
+// JUN-1627: a host-minted id is a lowercase UUID v4 the request names; only such an agent takes one in a new request.
+REFUSALS.push(
+  ['host-id-without-conversation', { ...base['host-id-new-ui'], args: hostIdNoConversation }, 'invalid-args'],
+  ['host-id-not-a-uuid', hostIdWith({ conversation: { ...NEW_ID, id: 'saved-conversation-1' } }), 'invalid-agent-conversation'],
+  ['host-id-uppercase-uuid', hostIdWith({ conversation: { ...NEW_ID, id: '7C9E6679-7425-40DE-944B-E07FC1F90AE7' } }), 'invalid-agent-conversation'],
+  ['host-id-not-version-4', hostIdWith({ conversation: { ...NEW_ID, id: '7c9e6679-7425-10de-944b-e07fc1f90ae7' } }), 'invalid-agent-conversation'],
+  ['host-id-option-like', hostIdWith({ conversation: { ...NEW_ID, id: '-rf' } }), 'invalid-agent-conversation'],
+  ['line-new-with-conversation', { ...base['line-new-ui'], args: { ...base['line-new-ui'].args, conversation: NEW_ID } }, 'invalid-args'],
+  ['line-new-caller-envelope', { ...base['line-new-ui'], args: { ...base['line-new-ui'].args, 'stdin-envelope': ENVELOPE } }, 'invalid-args'],
+);
 const withOps = (ops: any[], patch: any = {}) => ({ ...DESCRIPTOR, ...patch, operations: ops });
 const opWith = (op: any, endpoint: any, patch: any = {}) => withOps([{ ...op, ...patch, endpoint: { ...op.endpoint, ...endpoint } }]);
 const agentsWith = (op: any, agents: any[]) => opWith(op, { agents });
@@ -220,14 +263,41 @@ const DESCRIPTOR_REFUSALS: any[] = [
   ['file-program-shell', agentsWith(FILE_NEW, [{ id: 'file-agent', argv: ['sh', ':prompt-file'], 'prompt-input': 'file' }]), 'indirect-agent-program'],
   ['prompt-input-unknown', agentsWith(FILE_NEW, [{ id: 'file-agent', argv: ['/opt/example/bin/example-agent', '--prompt-file', ':prompt-file'], 'prompt-input': 'pipe' }]), 'invalid-agent'],
 ];
+// JUN-1627: declaration rules for the two new template keys.
+const lineAgent = (patch: any) => [{ id: 'line-agent', argv: LINE_ARGV, 'prompt-input': 'stdin-json-line', 'stdin-envelope': ENVELOPE, ...patch }];
+const sessionAgent = (patch: any) => [{ id: 'session-agent', argv: ['/opt/example/bin/session-agent', 'exec', '--session-id', ':conversation', '--prompt-file', ':prompt-file'], 'prompt-input': 'file', 'new-conversation-id': 'host-uuid', ...patch }];
+DESCRIPTOR_REFUSALS.push(
+  ['host-id-on-continue', agentsWith(FILE_CONTINUE, [{ ...FILE_CONTINUE.endpoint.agents[0], 'new-conversation-id': 'host-uuid' }]), 'invalid-agent'],
+  ['host-id-on-terminal', agentsWith(CLAUDE_TERMINAL, [{ id: 'claude-code', argv: ['claude'], 'new-conversation-id': 'host-uuid' }]), 'invalid-agent'],
+  ['host-id-unknown-kind', agentsWith(HOST_ID_NEW, sessionAgent({ 'new-conversation-id': 'caller' })), 'invalid-agent'],
+  ['host-id-without-placeholder', agentsWith(HOST_ID_NEW, sessionAgent({ argv: ['/opt/example/bin/session-agent', 'exec', '--prompt-file', ':prompt-file'] })), 'invalid-agent'],
+  ['host-id-placeholder-twice', agentsWith(HOST_ID_NEW, sessionAgent({ argv: ['/opt/example/bin/session-agent', '--session-id', ':conversation', '--name', ':conversation', '--prompt-file', ':prompt-file'] })), 'invalid-agent'],
+  ['new-conversation-placeholder-without-host-id', agentsWith(HOST_ID_NEW, [{ id: 'session-agent', argv: ['/opt/example/bin/session-agent', '--session-id', ':conversation', '--prompt-file', ':prompt-file'], 'prompt-input': 'file' }]), 'unbounded-agent-argv'],
+  ['host-id-free-placeholder', agentsWith(HOST_ID_NEW, sessionAgent({ argv: ['/opt/example/bin/session-agent', '--session-id', ':conversation', '--model', ':model', '--prompt-file', ':prompt-file'] })), 'unbounded-agent-argv'],
+  ['line-without-envelope', agentsWith(HOST_ID_NEW, [{ id: 'line-agent', argv: LINE_ARGV, 'prompt-input': 'stdin-json-line' }]), 'invalid-agent'],
+  ['envelope-on-stdin', agentsWith(CLAUDE_NEW, [{ id: 'claude-code', argv: ['claude', '-p'], 'prompt-input': 'stdin', 'stdin-envelope': ENVELOPE }]), 'invalid-agent'],
+  ['envelope-without-prompt', agentsWith(HOST_ID_NEW, lineAgent({ 'stdin-envelope': { event: 'user', message: { role: 'user' } } })), 'invalid-agent-stdin-envelope'],
+  ['envelope-prompt-twice', agentsWith(HOST_ID_NEW, lineAgent({ 'stdin-envelope': { event: 'user', message: { content: ':prompt', echo: ':prompt' } } })), 'invalid-agent-stdin-envelope'],
+  ['envelope-prompt-inside-literal', agentsWith(HOST_ID_NEW, lineAgent({ 'stdin-envelope': { event: 'user', message: { content: ':prompt', note: 'x:prompt' } } })), 'invalid-agent-stdin-envelope'],
+  ['envelope-array', agentsWith(HOST_ID_NEW, lineAgent({ 'stdin-envelope': { event: 'user', message: { content: [':prompt'] } } })), 'invalid-agent-stdin-envelope'],
+  ['envelope-number', agentsWith(HOST_ID_NEW, lineAgent({ 'stdin-envelope': { event: 'user', turn: 1, message: { content: ':prompt' } } })), 'invalid-agent-stdin-envelope'],
+  ['envelope-too-deep', agentsWith(HOST_ID_NEW, lineAgent({ 'stdin-envelope': { a: { b: { c: { d: { content: ':prompt' } } } } } })), 'invalid-agent-stdin-envelope'],
+  ['envelope-non-ascii-literal', agentsWith(HOST_ID_NEW, lineAgent({ 'stdin-envelope': { event: 'ユーザー', message: { content: ':prompt' } } })), 'invalid-agent-stdin-envelope'],
+  ['envelope-bad-key', agentsWith(HOST_ID_NEW, lineAgent({ 'stdin-envelope': { 'event type': 'user', message: { content: ':prompt' } } })), 'invalid-agent-stdin-envelope'],
+  ['envelope-empty-object', agentsWith(HOST_ID_NEW, lineAgent({ 'stdin-envelope': { event: 'user', meta: {}, message: { content: ':prompt' } } })), 'invalid-agent-stdin-envelope'],
+  ['envelope-not-an-object', agentsWith(HOST_ID_NEW, lineAgent({ 'stdin-envelope': ':prompt' })), 'invalid-agent-stdin-envelope'],
+  ['line-with-file-placeholder', agentsWith(HOST_ID_NEW, lineAgent({ argv: [...LINE_ARGV, ':prompt-file'] })), 'invalid-agent-prompt-file'],
+);
 
 export function buildVectors(m: any) {
-  const opFor = (s: any) => [...OPS, ...FILE_OPS].find((op: any) => op.capability === s.capability && op.service === s.service && op.operation === s.operation);
+  const opFor = (s: any) => [...OPS, ...FILE_OPS, ...HOST_ID_OPS].find((op: any) => op.capability === s.capability && op.service === s.service && op.operation === s.operation);
   const plans = REQUESTS.map(([name, request]: any) => {
     const plan = m.clientDesktopOperationPlan(opFor(request.selector), request);
     const { json, digest } = m.clientDesktopPlanDigest(plan);
     const card = (locale: string) => { const c = m.clientDesktopConsentCard(plan, { locale, app: { name: 'Example' } }); return { title: c.title, lines: c.lines, paragraphs: c.paragraphs, deny: c.deny, allow: c.allow }; };
-    return { name, request, plan: json, 'op-digest': digest, card: { ja: card('ja'), en: card('en') } };
+    // JUN-1627: a stdin-json-line plan also carries the exact standard input the host writes.
+    const line = m.clientAgentStdinLine(plan);
+    return { name, request, plan: json, 'op-digest': digest, card: { ja: card('ja'), en: card('en') }, ...(line === null ? {} : { 'stdin-line': line }) };
   });
   const refusals = REFUSALS.map(([name, request, error, resolved]: any) => {
     const operation = resolved ?? opFor(request.selector);
@@ -243,6 +313,7 @@ export function buildVectors(m: any) {
   });
   if (m.clientRuntimeProblems(DESCRIPTOR, CAPABILITIES, []).length) throw new Error('the vector descriptor must be valid');
   if (m.clientRuntimeProblems(PROMPT_FILE_DESCRIPTOR, PROMPT_FILE_CAPABILITIES, []).length) throw new Error('the prompt-file descriptor must be valid');
+  if (m.clientRuntimeProblems(HOST_ID_DESCRIPTOR, HOST_ID_CAPABILITIES, []).length) throw new Error(`the host-id descriptor must be valid: ${JSON.stringify(m.clientRuntimeProblems(HOST_ID_DESCRIPTOR, HOST_ID_CAPABILITIES, []))}`);
   const p = Object.fromEntries(plans.map((v: any) => [v.name, v]));
   // An ssh session plan from the unchanged ssh vector file: its approval must not start a conversation.
   const sshSession = JSON.parse(readFileSync(SSH_VECTORS_PATH, 'utf8')).plans.find((v: any) => v.name === 'session-ui-dns-host');
@@ -298,6 +369,16 @@ export function buildVectors(m: any) {
     ['file-agent-request-local-authentication-passed', [opened(p['file-new-agent-home-long-prompt']),
       ['decide', 1000, id(p['file-new-agent-home-long-prompt']), approved(p['file-new-agent-home-long-prompt'], { 'local-authentication-result': 'passed' })],
       ['consume', 1100, id(p['file-new-agent-home-long-prompt']), p['file-new-agent-home-long-prompt']['op-digest']]]],
+    // JUN-1627: the approval names one minted id; a plan with another id burns it. A line plan is used once.
+    ['host-id-approval-for-one-id-not-another', [opened(p['host-id-new-ui']), ['decide', 1000, id(p['host-id-new-ui']), approved(p['host-id-new-ui'])],
+      ['consume', 1100, id(p['host-id-new-ui']), p['host-id-new-ui-other-id']['op-digest']], ['consume', 1200, id(p['host-id-new-ui']), p['host-id-new-ui']['op-digest']]]],
+    ['host-id-new-approve-consume-once', [opened(p['host-id-new-ui']), ['decide', 1000, id(p['host-id-new-ui']), approved(p['host-id-new-ui'])],
+      ['consume', 2000, id(p['host-id-new-ui']), p['host-id-new-ui']['op-digest']], ['consume', 2100, id(p['host-id-new-ui']), p['host-id-new-ui']['op-digest']]]],
+    ['line-new-approve-consume-once', [opened(p['line-new-ui']), ['decide', 1000, id(p['line-new-ui']), approved(p['line-new-ui'])],
+      ['consume', 2000, id(p['line-new-ui']), p['line-new-ui']['op-digest']], ['consume', 2100, id(p['line-new-ui']), p['line-new-ui']['op-digest']]]],
+    ['line-continue-approval-does-not-start-line-new', [opened(p['line-continue-agent']),
+      ['decide', 1000, id(p['line-continue-agent']), approved(p['line-continue-agent'], { 'local-authentication-result': 'passed' })],
+      ['consume', 1100, id(p['line-continue-agent']), p['line-new-ui']['op-digest']]]],
   ];
   const ledger = sequences.map(([name, steps]: any) => {
     let clock = 0;
@@ -320,6 +401,10 @@ export function buildVectors(m: any) {
     // JUN-1608. Keys added after the earlier ones, so every earlier vector keeps its bytes.
     'prompt-file-descriptor': PROMPT_FILE_DESCRIPTOR, 'prompt-file-capabilities': PROMPT_FILE_CAPABILITIES,
     'prompt-file-rule': 'when plan.agent.prompt-input is file, the host creates a new file (O_CREAT|O_EXCL|O_NOFOLLOW, mode 0600) with an unpredictable name in a host-private 0700 directory, writes plan.agent.prompt (UTF-8) to it, checks the written bytes against plan.agent.prompt-bytes and plan.agent.prompt-sha256, replaces the one argv word :prompt-file with that absolute path, starts the process with stdin closed, and deletes the file on every exit path; a path is never reused and never enters the plan or the digest',
+    // JUN-1627. Keys added after the earlier ones, so every earlier vector keeps its bytes.
+    'host-id-descriptor': HOST_ID_DESCRIPTOR, 'host-id-capabilities': HOST_ID_CAPABILITIES,
+    'host-id-rule': 'when plan.agent.new-conversation-id is host-uuid, the host minted plan.agent.conversation.id (a new lowercase UUID v4) before the card and keeps it for the rebuild after Allow; the id replaces :conversation in argv, the card names it, and after the run the host stores the conversation under that id',
+    'stdin-line-rule': 'when plan.agent.prompt-input is stdin-json-line, the host writes exactly stdin-line to the process stdin (plan.agent.stdin-envelope with the one value :prompt replaced by plan.agent.prompt, as canonical JSON with keys sorted and no spaces, then LF) and closes it; the prompt never enters argv',
   };
 }
 

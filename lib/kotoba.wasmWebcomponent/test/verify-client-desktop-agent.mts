@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { buildVectors, serialize, VECTORS_PATH, DESCRIPTOR, CAPABILITIES, PROMPT_FILE_DESCRIPTOR, PROMPT_FILE_CAPABILITIES } from './desktop-host-agent-vectors.mts';
+import { buildVectors, serialize, VECTORS_PATH, DESCRIPTOR, CAPABILITIES, PROMPT_FILE_DESCRIPTOR, PROMPT_FILE_CAPABILITIES, HOST_ID_DESCRIPTOR, HOST_ID_CAPABILITIES } from './desktop-host-agent-vectors.mts';
 import * as sshVectors from './desktop-host-consent-vectors.mts';
 import * as updateVectors from './desktop-host-update-vectors.mts';
 
@@ -54,7 +54,11 @@ for (const v of vectors.plans) {
     assert.equal(plan['local-authentication'], plan.requester.channel === 'ui' ? 'not-required' : 'required', 'LocalAuthentication for cli and agent channels');
     const a = plan.agent;
     // The prompt is data on stdin or in a host-written file, never an argv word; the cwd is a stored id, never a path.
-    if (a.prompt !== null) assert.ok(!a.argv.some((word: string) => word.includes(a.prompt)) && ['stdin', 'file'].includes(a['prompt-input']));
+    if (a.prompt !== null) assert.ok(!a.argv.some((word: string) => word.includes(a.prompt)) && ['stdin', 'file', 'stdin-json-line'].includes(a['prompt-input']));
+    // JUN-1627: only a stdin-json-line plan carries an envelope, and only a host-uuid plan names a new conversation.
+    assert.equal('stdin-envelope' in a, a['prompt-input'] === 'stdin-json-line', `${v.name}: envelope only for stdin-json-line`);
+    assert.equal('stdin-line' in v, a['prompt-input'] === 'stdin-json-line', `${v.name}: stdin-line only for stdin-json-line`);
+    if ('new-conversation-id' in a) assert.ok(a['new-conversation-id'] === 'host-uuid' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(a.conversation.id), v.name);
     // JUN-1608: a file plan holds `:prompt-file` once and the prompt's exact byte length and SHA-256; no other plan
     // holds either, so stdin and terminal plans keep their earlier bytes.
     const placeholders = a.argv.filter((word: string) => word.includes(':prompt-file'));
@@ -97,7 +101,7 @@ check(() => {
   assert.deepEqual(m.clientAgentEndpointProblems({ transport: 'ssh' }), ['invalid-agent-endpoint']);
   assert.equal(m.clientAgentPromptProblem('こんにちは\n\tよろしく'), null);
 });
-const opFor = (selector: any) => [...vectors.descriptor.operations, ...vectors['prompt-file-descriptor'].operations].find((o: any) => o.capability === selector.capability && o.service === selector.service && o.operation === selector.operation);
+const opFor = (selector: any) => [...vectors.descriptor.operations, ...vectors['prompt-file-descriptor'].operations, ...vectors['host-id-descriptor'].operations].find((o: any) => o.capability === selector.capability && o.service === selector.service && o.operation === selector.operation);
 for (const v of vectors.refusals) {
   check(() => assert.throws(() => m.clientDesktopOperationPlan(opFor(v.operation), v.request), (e: any) => e.code === v.error, v.name));
 }
@@ -239,6 +243,33 @@ check(() => {
   assert.deepEqual([path.decision, path.error], ['refused', 'invalid-args']); assert.equal(dialog.open, false);
   checks++;
 }
+
+// 5c. JUN-1627: host-minted conversation ids and stdin JSON line prompts.
+check(() => {
+  assert.deepEqual(vectors['host-id-descriptor'], JSON.parse(JSON.stringify(HOST_ID_DESCRIPTOR)));
+  assert.deepEqual(m.clientRuntimeProblems(HOST_ID_DESCRIPTOR, HOST_ID_CAPABILITIES, []), []);
+  assert.equal(m.clientRuntimeConnectSrc(HOST_ID_DESCRIPTOR, HOST_ID_CAPABILITIES, [], []), "connect-src 'none'");
+  // The minted id replaces the one :conversation word; the card names it; another id is another digest.
+  const hostId = JSON.parse(byName['host-id-new-ui'].plan);
+  assert.equal(hostId.action, 'agent-conversation-new');
+  assert.deepEqual(hostId.agent.argv, ['/opt/example/bin/session-agent', 'exec', '--session-id', '7c9e6679-7425-40de-944b-e07fc1f90ae7', '--prompt-file', ':prompt-file']);
+  assert.ok(byName['host-id-new-ui'].card.ja.lines.some((l: string) => l.startsWith('新しい会話の ID: 7c9e6679-7425-40de-944b-e07fc1f90ae7')));
+  assert.notEqual(byName['host-id-new-ui']['op-digest'], byName['host-id-new-ui-other-id']['op-digest']);
+  // The stdin line is the envelope with :prompt replaced, as canonical JSON, then LF; computed independently here.
+  const fill = (x: any, prompt: string): any => x === ':prompt' ? prompt : x && typeof x === 'object' ? Object.fromEntries(Object.entries(x).map(([k, y]) => [k, fill(y, prompt)])) : x;
+  for (const name of ['line-new-ui', 'line-continue-agent']) {
+    const v = byName[name]; const a = JSON.parse(v.plan).agent;
+    assert.equal(v['stdin-line'], `${canon(fill(a['stdin-envelope'], a.prompt))}\n`, name);
+    assert.equal(m.clientAgentStdinLine(JSON.parse(v.plan)), v['stdin-line'], name);
+    assert.equal(JSON.parse(v['stdin-line']).message.content, a.prompt, name);
+    assert.ok(!a.argv.includes(':prompt') && !a.argv.includes(':prompt-file'), name);
+    assert.ok(v.card.ja.lines.some((l: string) => l.startsWith('指示の渡し方: 標準入力に、宣言された形の JSON 1 行で渡します')), name);
+  }
+  assert.deepEqual(JSON.parse(byName['line-continue-agent'].plan).agent.argv.slice(-2), ['--conversation', JSON.parse(byName['line-continue-agent'].plan).agent.conversation.id]);
+  // Plans of other modes have no stdin line.
+  assert.equal(m.clientAgentStdinLine(JSON.parse(byName['new-ui-worktree'].plan)), null);
+  assert.equal(m.clientAgentStdinLine(JSON.parse(byName['host-id-new-ui'].plan)), null);
+});
 
 // 6. Ledger vectors.
 for (const seq of vectors.ledger) {
