@@ -594,7 +594,7 @@ foreign-transfer line.
    about the endpoint; reading the CLI's configured endpoint (Syachi D4) stays a host duty and does not change the
    declared recipient.
 
-**Not covered.** A standing or per-conversation approval (except the scoped grant for `agent-conversation-continue`, below); agent CLIs with free-form arguments, a caller-chosen
+**Not covered.** A standing or per-conversation approval (except the scoped grant for `agent-conversation-continue` and the automation grant, below); agent CLIs with free-form arguments, a caller-chosen
 program or environment; a prompt in argv; a prompt file the caller names or keeps; what the agent sends through its own tools; Windows and Linux hosts.
 
 ## Scoped grant for continuing a saved agent conversation (JUN-1611)
@@ -722,9 +722,172 @@ applies, in this order (`CLIENT_CONSENT_GRANT_ESCALATIONS`), is returned:
    `grant-invalid`. A host should also count elapsed time with a monotonic clock while it runs and expire the grant
    on whichever of the two passes first.
 
-**Not covered.** Grants for any action other than `agent-conversation-continue`; grants for CLI, pane or agent
+**Not covered.** Conversation grants for any action other than `agent-conversation-continue` (scheduled automation
+runs have their own grant kind, below); grants for CLI, pane or agent
 requesters; grants that cover more than one conversation, folder, agent or provider; extending or widening a grant
 (a new scope is a new full card); Windows and Linux hosts. The bounds and wording are drafts for the owner and Legal.
+
+## Automation grant: scheduled runs of an imported automation (JUN-1614)
+
+Owner decisions 2026-12-06 part 3 ([JUN-1596](https://linear.app/kotobalabs/issue/JUN-1596), comment 54ed6ff7;
+[JUN-1614](https://linear.app/kotobalabs/issue/JUN-1614)): the automations a host imported once from Orca run on their
+schedule only under an **automation grant**, a second grant kind next to the conversation grant above. It is the
+bounded exception the contract names for automations; everything else keeps the full card. Source:
+`src/kotoba-client-runtime.js` (section "JUN-1614"). Vectors: `test/vectors/desktop-host-grant-automation-v1.json`
+(`node test/desktop-host-grant-automation-vectors.mts --write`). Tests: `node test/verify-client-desktop-automation-grant.mts`.
+
+**Runtime independence (owner correction 2026-12-06).** Syachi is an Orca clone and never depends on Orca at runtime:
+no call to Orca's process, API or CLI and no read of Orca's live data files. The Orca import is a one-time migration
+that reads Orca's data files read-only and writes Syachi's own records (automations, transcript paths, bots). After
+that, everything below works only on Syachi's records. This applies to automations, transcript imports and all UI.
+
+**What runs.** One scheduled run is one `agent-conversation-new` operation the app declared (each run is a new
+conversation), with the automation's stored prompt and stored folder. The host builds its plan with
+`clientAutomationRunPlan(operation, request)`:
+
+```js
+{ 'request-id', selector, args: { agent, cwd: { kind, id, label }, prompt },
+  automation: { id, label, trigger, 'due-at' },              // the host's stored automation, and this due time
+  requester: { channel: 'scheduler', label },                 // host-derived
+  'created-at' }
+```
+
+The plan is the agent plan (every agent, folder, prompt and limit rule above applies) with `requester.channel:
+'scheduler'`, `local-authentication: 'grant'` and an `automation` object. **The `scheduler` requester is valid only
+here and only under an automation grant**: `clientDesktopOperationPlan` keeps refusing it (`invalid-requester`), a
+scheduler plan is never shown on a card and never consumed by the approval ledger, and a scheduler plan for any other
+operation is `not-an-automation`. A conversation grant never covers a scheduler plan (`new-conversation`).
+
+**Trigger rule** (`clientAutomationTriggerProblem`; stored and matched exactly, never normalized):
+`{ kind: 'interval', 'every-minutes' }` (5 to 10080), `{ kind: 'daily', at: 'HH:MM', 'time-zone' }`,
+`{ kind: 'weekly', days: [mon … sun, in order, unique], at, 'time-zone' }`, `{ kind: 'cron', expression, 'time-zone' }`
+(five fields of `[0-9*/,-]`). The time zone is an IANA name or `UTC`. `clientAutomationTriggerText` gives the words.
+
+**Scope** (`clientAutomationGrantScope(plan, context)`, digest domain `kotoba.desktop-consent.automation-grant-scope.v1`):
+
+| Field | What it binds |
+|---|---|
+| `kind`, `action`, `selector` | `automation`, `agent-conversation-new`, capability, service and operation |
+| `automation` | the stored automation id |
+| `trigger` | the stored trigger rule, exactly |
+| `prompt-sha256` | `sha256:` + hex SHA-256 of the stored prompt's UTF-8 bytes |
+| `agent`, `binary-sha256` | agent id, argv, prompt input, and the CLI binary hash the host measured |
+| `destination`, `country` | service and operator (recipient); country, status and name |
+| `data-categories` | sorted, unique; only `CLIENT_CONSENT_AUTOMATION_CATEGORIES` (`prompts`, `files-read`, `agent-output`, `client-address`) are grantable |
+| `workspace` | the stored worktree or folder id (never a path or label) |
+| `disclosure` | the disclosure version and hash (as for conversation grants) |
+| `requester-channel` | always `scheduler` |
+| `limits` | prompt, output and time limits |
+
+Labels, the request id, the time and the due time are not scope. The full-card plan the person approves in the app
+and every unchanged scheduled run compute the same scope (vector `scopes`). Expiry and use limit are the grant's.
+
+**Issue** (`ledger.issueAutomation(result, choice, context)`). Only from the full card of the automation's `ui` plan
+(an ordinary `agent-conversation-new` plan of the stored prompt in the stored folder, approved on the host surface)
+with `local-authentication-result: 'passed'` (Touch ID or the device password), from a fresh approval (same windows
+as conversation grants), and with the person's choice `{ 'grant-id', 'expires-in-ms', 'use-limit' }`: expiry 1 minute
+to 30 days in whole minutes, 1 to 1000 runs (draft bounds for the owner), printed exactly by
+`clientAutomationGrantCard` (draft ja/en, with the schedule, the prompt digest, the program hash and "runs only while
+the app is open; missed times are not run later"). `context` is `{ 'binary-sha256', 'disclosure-version', automation:
+{ id, label, trigger } }` from the host's own store. One approval issues one grant; a newer grant for the same
+automation supersedes an active older one (a `grant-revoked` receipt with reason `superseded`).
+
+**Run** (`ledger.runAutomation(grantId, plan, context)`, `context` = `{ 'binary-sha256', 'disclosure-version' }`). The
+match, the use and an `automation-run` receipt happen in one synchronous step; the host spawns only after `ok: true`
+and a durable receipt. A request id runs once. Matching (`clientAutomationGrantMatch`) is exact; the first reason that
+applies (`CLIENT_CONSENT_AUTOMATION_ESCALATIONS`) is returned:
+
+| Reason | When |
+|---|---|
+| `not-an-automation` | not an `agent-conversation-new` plan with a stored automation (continue, terminal, ssh, update, page operations) |
+| `requester-not-grantable` | not the `scheduler` requester: a run the person starts in the app always has the full card |
+| `category-not-grantable` | credentials, keys, payment, Keychain or any other category outside the list |
+| `grant-unknown` | no grant: **an automation without a grant never runs** |
+| `grant-kind-mismatch` | a conversation grant |
+| `grant-invalid` | scope does not hash to its digest, or a stored bound is malformed or out of bounds |
+| `grant-revoked`, `grant-expired`, `grant-used-up` | as for conversation grants |
+| `selector-changed`, `automation-changed`, `schedule-changed`, `prompt-changed`, `agent-changed`, `binary-changed`, `destination-changed`, `country-changed`, `data-categories-changed`, `folder-changed`, `disclosure-changed`, `limits-changed`, `scope-changed` | the named scope field differs |
+
+**Escalation means the scheduled run does not happen.** No match writes an `escalated` receipt and starts and sends
+nothing; nobody is asked at that moment, because the run is unattended. The automation's status becomes
+`needs-approval`, and the next time the person opens the automation in the app, the host shows the full card for a
+`ui` plan; a new grant needs that card and LocalAuthentication again. An escalation never counts a use.
+
+**Host duties.**
+
+1. Custody as for conversation grants (host duty 1 above): sealed host-private storage; no grant, scope or receipt
+   leaves the host; app, bot, CLI and agent code cannot mint, persist, widen or see one.
+2. **Only while the app is open.** The scheduler runs inside the host process while Syachi is open; there is no
+   launch agent, login item or background daemon for automations.
+3. **No replay of missed runs.** A due time that passed while the app was closed (or asleep) is not run later. On
+   start the host writes at most one `automation-skipped` receipt per automation with reason `app-closed` (status
+   `missed`) and computes the next due time from now. A due time reached while the previous run of the same
+   automation is still running is skipped with reason `still-running` (status `skipped`). Neither spends a use.
+4. **Measure, then match, receipt before spawn, atomic use** as host duties 2 to 4 above, with `runAutomation`.
+5. **lastRunStatus.** After each receipt the host stores `clientAutomationRunStatus(receipt)` on the automation
+   (`started`, `needs-approval`, `missed`, `skipped`); the exit result of a started run is the host's own record.
+6. The automation's stored prompt, folder, agent and trigger are the host's records (imported once from Orca, then
+   edited only in Syachi). Any change of them, of the binary or of the disclosure version escalates.
+
+**One chain.** `createClientConsentLedger` holds conversation grants, automation grants and transcript imports in one
+receipt chain (receipt schema `kotoba.desktop-consent.receipt.v1`, `previous` links, one head). Its `issue`, `run`,
+`recordFullCard`, `revoke` and `review` behave exactly as `createClientConsentGrantStore` (the verifier replays every
+JUN-1611 vector through it); that store is unchanged.
+
+## Transcript import: continuing a conversation of an Orca-managed account (JUN-1614)
+
+Owner decision 2026-12-06 part 3 A: a conversation that belonged to an Orca-managed account is continued from the
+person's **default account**. The host copies only that conversation's transcript, identified by its id, into the
+default account in the provider's own layout, and continues there. Source: `src/kotoba-client-runtime.js`
+(section "JUN-1614", "A"). Vectors: `test/vectors/desktop-host-transcript-import-v1.json`
+(`node test/desktop-host-transcript-import-vectors.mts --write`). Tests: `node test/verify-client-desktop-transcript-import.mts`.
+
+**Source record.** Syachi's one-time Orca migration writes, per conversation, its own record
+`{ schema: 'kotoba.desktop-consent.transcript-source.v1', provider: 'claude-code' | 'codex', 'conversation-id',
+'account-label', 'transcript-path' }` (`clientTranscriptSourceProblem`). The path must be in the provider's layout and
+name that conversation: `…/.claude/projects/<one segment>/<id>.jsonl` or
+`…/.codex/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl`; anything else (a credentials, auth or config
+file, another conversation's file, `..`, a relative path) is refused.
+
+**Plan** (`clientTranscriptImportPlan(source, { 'default-home' })`, digest domain
+`kotoba.desktop-consent.transcript-import.v1`): the source path, opened `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`; the
+destination `<default-home>/.claude/…` or `<default-home>/.codex/…` with the same relative path, created
+`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` with mode 0600 (missing parents 0700); the original account
+label; the source record digest; a byte limit (256 MiB). A source already inside the default account is
+`source-is-default-account` (nothing to import).
+
+**Card: account origin.** For an `agent-conversation-continue` plan of an imported conversation, the host adds
+`clientAgentAccountOriginCard(plan, importPlan)` to the full card: the line 「送信元: あなた自身のアカウント（もとは
+Orca のアカウント「…」の会話）」 / "Sent from: your own account (originally a conversation of the Orca account "…")"
+right after the operation line, and a paragraph saying only the transcript was copied and the continuation is sent
+from the person's own account. The conversation ids must be equal (`account-origin-mismatch`). Because the card
+wording differs, the host passes `clientAccountOriginDisclosureVersion(version, importPlan)` as the disclosure
+version, so a conversation grant issued on that card is bound to the account-origin lines (a card without them is
+`disclosure-changed`). The existing JUN-1611 conversation-grant rules are otherwise unchanged.
+
+**Host duties.**
+
+1. **The source path comes only from the import record.** The host opens exactly `plan.source.path`, read-only. If
+   nothing is there (`ENOENT`), the result is `not-found` and the host fails with a not-found error: **no other lookup
+   of any kind** (no listing, glob, search, other account, Orca process, API, CLI or live Orca data).
+2. **Nothing else in the account home is opened**: never credentials, auth files, config, keychain items, other
+   transcripts or a directory listing. During development and tests only synthetic paths and fixtures are used.
+3. **Never modify the original**: read-only open; no write, rename, unlink, chmod or timestamp change. A source that
+   is a link or not a regular file is `refused` (`not-a-regular-file`); one that changes while it is read (size,
+   modification time or inode differ before and after) is `refused` (`changed-during-copy`) and the partial copy is
+   removed; one over the byte limit is `refused` (`too-large`).
+4. **Destination**: create missing parents with mode 0700 without following links; create the file with
+   `O_EXCL | O_NOFOLLOW`, mode 0600. If it exists, the result is `destination-exists` and nothing is overwritten.
+   Write the bytes exactly, check that the destination's SHA-256 and byte count equal what was read.
+5. **Record before continuing**: `ledger.recordTranscriptImport(importPlan, result)` writes a `transcript-import`
+   receipt with the conversation id, the destination path, the SHA-256, the byte count, the mode and the import plan
+   digest (no label). The import happens after the continue card was approved and consumed and before the spawn; any
+   outcome but `copied` starts nothing. A later turn of the same conversation uses the recorded copy and imports nothing.
+6. **Sent from the default account**: the agent CLI is started with the person's own environment; the host never
+   points it at the Orca-managed account home (for example with `CLAUDE_CONFIG_DIR` or `CODEX_HOME`).
+
+**Not covered.** Importing anything but one transcript; merging transcripts; copying back to the original account;
+Windows and Linux hosts. The wording and bounds are drafts for the owner and Legal.
 
 ## Contract
 
