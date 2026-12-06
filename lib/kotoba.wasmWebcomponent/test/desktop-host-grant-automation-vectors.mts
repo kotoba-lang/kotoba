@@ -282,6 +282,12 @@ export function buildVectors(m: any) {
     ['expiry', [issueStep(ISSUED_AT, { ...CHOICE, 'expires-in-ms': DAY + 60000 }), runStep(T0 + DAY, runs[0]), runStep(T0 + 2 * DAY, runs[1])]],
     // The app was closed at the second due time: one missed receipt, no replay; the next due time runs.
     ['missed-runs-are-not-replayed', [issueStep(ISSUED_AT), runStep(T0 + DAY, runs[0]), skipStep(T0 + 3 * DAY - 5000, T0 + 2 * DAY, 'app-closed'), runStep(T0 + 3 * DAY, runs[2])]],
+    // The ledger itself refuses a late due time (more than CLIENT_AUTOMATION_RUN_GRACE_MS after it): no replay, no use.
+    ['late-due-time-is-not-replayed', [issueStep(ISSUED_AT), runStep(T0 + 2 * DAY, runs[0]), runStep(T0 + 2 * DAY + 1000, runs[1])]],
+    // A due time the host recorded as missed, or already ran, never runs, even under a fresh request id.
+    ['due-time-runs-at-most-once', [issueStep(ISSUED_AT), runStep(T0 + DAY, runs[0]), runStep(T0 + DAY + 1000, run(NEW, {}, {}, T0 + DAY)),
+      skipStep(T0 + 3 * DAY - 5000, T0 + 2 * DAY, 'app-closed'), runStep(T0 + 3 * DAY - 4000, run(NEW, {}, {}, T0 + 2 * DAY)), runStep(T0 + 3 * DAY, runs[2])]],
+    ['not-yet-due-does-not-run', [issueStep(ISSUED_AT), runStep(T0 + DAY - 1000, run(NEW, {}, {}, T0 + DAY)), runStep(T0 + DAY, runs[0])]],
     ['still-running-is-skipped', [issueStep(ISSUED_AT), runStep(T0 + DAY, runs[0]), skipStep(T0 + 2 * DAY, T0 + 2 * DAY, 'still-running')]],
     ['scheduled-request-id-runs-once', [issueStep(ISSUED_AT), runStep(T0 + DAY, runs[0]), runStep(T0 + DAY + 1000, runs[0])]],
     ['issuing-request-never-runs', [issueStep(ISSUED_AT), ['recordFullCard', ISSUED_AT + 1000, { plan: json(issuing), outcome: 'approved' }],
@@ -322,11 +328,12 @@ export function buildVectors(m: any) {
     requester: m.CLIENT_AUTOMATION_REQUESTER,
     'digest-rule': 'sha256: + lowercase hex SHA-256 of UTF-8 (<schema> + LF + canonical JSON): automation scopes (automation-grant-scope.v1), disclosures (disclosure.v1) and receipts (receipt.v1, the same chain as conversation grants); canonical JSON as desktop-host-consent-v1.json; prompt-sha256 is sha256: + hex SHA-256 of the prompt\'s UTF-8 bytes',
     'match-rule': 'checks run in the order of escalations; the first that applies is the reason; ok only for a scheduler plan when every scope field and the scope digest are equal, the grant is an automation grant, not revoked, at < expires-at and uses < use-limit',
-    'ledger-rule': 'one chain for every kind; a receipt for every scheduled run (run-under-grant before the spawn, or escalated: nothing runs), every skipped due time (app-closed: missed, not replayed; still-running), grant-issued, grant-revoked (reason superseded when a newer grant for the same automation is issued) and transcript-import; last-run-status is clientAutomationRunStatus of the latest automation receipt',
+    'ledger-rule': 'one chain for every kind; a receipt for every scheduled run (run-under-grant before the spawn, or escalated: nothing runs), every skipped due time (app-closed: missed, not replayed; still-running; and, applied by the ledger before any grant, not-yet-due, missed-not-replayed when later than run-grace-ms after the due time, due-time-already-handled when at or before a due time already run or skipped), grant-issued, grant-revoked (reason superseded when a newer grant for the same automation is issued) and transcript-import; last-run-status is clientAutomationRunStatus of the latest automation receipt',
     note: 'Synthetic data. Binary hashes and the transcript SHA-256 are placeholders; wording is draft. Bounds (30 days in whole minutes, 1000 uses, 5-minute interval) are draft values for the owner. No agent CLI was started, no provider contacted and no account home read.',
     bounds: { 'expires-in-ms': [m.CLIENT_CONSENT_AUTOMATION_MIN_MS, m.CLIENT_CONSENT_AUTOMATION_MAX_MS], 'use-limit': [1, m.CLIENT_CONSENT_AUTOMATION_USES_MAX], 'interval-minutes': m.CLIENT_AUTOMATION_INTERVAL_MINUTES },
     actions: m.CLIENT_CONSENT_AUTOMATION_ACTIONS, categories: m.CLIENT_CONSENT_AUTOMATION_CATEGORIES, escalations: m.CLIENT_CONSENT_AUTOMATION_ESCALATIONS,
     'trigger-kinds': m.CLIENT_AUTOMATION_TRIGGER_KINDS, 'run-statuses': m.CLIENT_AUTOMATION_RUN_STATUSES, 'skip-reasons': m.CLIENT_AUTOMATION_SKIP_REASONS,
+    'due-refusals': m.CLIENT_AUTOMATION_DUE_REFUSALS, 'run-grace-ms': m.CLIENT_AUTOMATION_RUN_GRACE_MS,
     descriptor: DESCRIPTOR, variants: VARIANTS, automation: AUTO,
     triggers, 'run-plans': runPlans, 'run-refusals': runRefusals, 'scheduler-elsewhere': { error: schedulerElsewhere },
     scopes, card: { plan: json(issuing), choice: CHOICE, context: ISSUE_CONTEXT, ja: card('ja'), en: card('en') },

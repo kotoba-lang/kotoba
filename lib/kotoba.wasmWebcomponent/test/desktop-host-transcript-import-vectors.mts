@@ -46,6 +46,8 @@ export function buildVectors(m: any) {
     ['config-file', src({ 'transcript-path': `${ACCOUNT}/.codex/config.toml`, provider: 'codex', 'conversation-id': CODEX_ID }), HOME, 'transcript-layout-mismatch'],
     ['other-conversation-file', src({ 'transcript-path': `${ACCOUNT}/.claude/projects/-Users-someone-app-main/9b8c7d6e-5f4a-4b3c-8d2e-1f0a9b8c7d6e.jsonl` }), HOME, 'transcript-layout-mismatch'],
     ['wildcard', src({ 'transcript-path': `${ACCOUNT}/.claude/projects/*/${CLAUDE_ID}.jsonl` }), HOME, null],
+    ['claude-not-under-dot-claude', src({ 'transcript-path': `${ACCOUNT}/Documents/projects/x/${CLAUDE_ID}.jsonl` }), HOME, 'transcript-layout-mismatch'],
+    ['codex-not-under-dot-codex', src({ provider: 'codex', 'conversation-id': CODEX_ID, 'transcript-path': `${ACCOUNT}/notes/sessions/2026/12/01/rollout-2026-12-01T09-15-30-${CODEX_ID}.jsonl` }), HOME, 'transcript-layout-mismatch'],
     ['codex-layout-for-claude', src({ 'transcript-path': CODEX_PATH }), HOME, 'transcript-layout-mismatch'],
     ['already-default-account', src({ 'transcript-path': `${HOME}/.claude/projects/-Users-someone-app-main/${CLAUDE_ID}.jsonl` }), HOME, 'source-is-default-account'],
     ['inside-default-account', src({ 'transcript-path': `${HOME}/.claude/nested/.claude/projects/p/${CLAUDE_ID}.jsonl` }), HOME, 'source-is-default-account'],

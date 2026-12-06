@@ -793,6 +793,11 @@ the app is open; missed times are not run later"). `context` is `{ 'binary-sha25
 automation supersedes an active older one (a `grant-revoked` receipt with reason `superseded`).
 
 **Run** (`ledger.runAutomation(grantId, plan, context)`, `context` = `{ 'binary-sha256', 'disclosure-version' }`). The
+ledger first checks the due time, before any grant is looked at (`CLIENT_AUTOMATION_DUE_REFUSALS`): a due time later
+than now is `not-yet-due`; one more than `CLIENT_AUTOMATION_RUN_GRACE_MS` (one minute, draft bound) in the past is
+`missed-not-replayed`; one at or before a due time of the same automation that already ran under a grant or was
+recorded as skipped is `due-time-already-handled`. Each writes an `automation-skipped` receipt with that reason,
+starts nothing and spends no use, so a host bug cannot replay a missed run or run one due time twice. Then the
 match, the use and an `automation-run` receipt happen in one synchronous step; the host spawns only after `ok: true`
 and a durable receipt. A request id runs once. Matching (`clientAutomationGrantMatch`) is exact; the first reason that
 applies (`CLIENT_CONSENT_AUTOMATION_ESCALATIONS`) is returned:
@@ -821,11 +826,12 @@ nothing; nobody is asked at that moment, because the run is unattended. The auto
    launch agent, login item or background daemon for automations.
 3. **No replay of missed runs.** A due time that passed while the app was closed (or asleep) is not run later. On
    start the host writes at most one `automation-skipped` receipt per automation with reason `app-closed` (status
-   `missed`) and computes the next due time from now. A due time reached while the previous run of the same
+   `missed`) and computes the next due time from now. The ledger enforces this too (the due-time refusals above). A due time reached while the previous run of the same
    automation is still running is skipped with reason `still-running` (status `skipped`). Neither spends a use.
 4. **Measure, then match, receipt before spawn, atomic use** as host duties 2 to 4 above, with `runAutomation`.
 5. **lastRunStatus.** After each receipt the host stores `clientAutomationRunStatus(receipt)` on the automation
-   (`started`, `needs-approval`, `missed`, `skipped`); the exit result of a started run is the host's own record.
+   (`started`, `needs-approval`, `missed` for `app-closed` and `missed-not-replayed`, `skipped` for `still-running`,
+   `not-yet-due` and `due-time-already-handled`); the exit result of a started run is the host's own record.
 6. The automation's stored prompt, folder, agent and trigger are the host's records (imported once from Orca, then
    edited only in Syachi). Any change of them, of the binary or of the disclosure version escalates.
 
@@ -846,7 +852,8 @@ default account in the provider's own layout, and continues there. Source: `src/
 `{ schema: 'kotoba.desktop-consent.transcript-source.v1', provider: 'claude-code' | 'codex', 'conversation-id',
 'account-label', 'transcript-path' }` (`clientTranscriptSourceProblem`). The path must be in the provider's layout and
 name that conversation: `…/.claude/projects/<one segment>/<id>.jsonl` or
-`…/.codex/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl`; anything else (a credentials, auth or config
+`…/.codex/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl`, under an account root directory named exactly
+`.claude` or `.codex`; anything else (a credentials, auth or config
 file, another conversation's file, `..`, a relative path) is refused.
 
 **Plan** (`clientTranscriptImportPlan(source, { 'default-home' })`, digest domain

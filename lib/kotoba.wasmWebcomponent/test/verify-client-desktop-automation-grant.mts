@@ -158,7 +158,14 @@ const replay = (sequence: any, label: string) => {
       if (call !== 'issueAutomation') assert.equal(receipt.previous, previous, 'receipt chain');
       assert.equal(receipt.at, step.at);
       previous = step.expect['receipt-digest'];
-      if (call === 'runAutomation') {
+      if (call === 'runAutomation' && m.CLIENT_AUTOMATION_DUE_REFUSALS.includes(result.error)) {
+        // Refused on its due time before any grant was looked at: a skip receipt, nothing runs, no use.
+        const plan = JSON.parse(step.arg.plan);
+        assert.equal(receipt.event, 'automation-skipped');
+        assert.equal(receipt.reason, result.error);
+        assert.deepEqual(receipt.request.automation, { id: plan.automation.id, 'due-at': plan.automation['due-at'] });
+        assert.deepEqual(receipt.basis, { kind: 'none' });
+      } else if (call === 'runAutomation') {
         assert.equal(receipt.event, 'automation-run');
         assert.equal(receipt.outcome, result.ok ? 'run-under-grant' : 'escalated');
         const plan = JSON.parse(step.arg.plan);
@@ -215,6 +222,17 @@ check(() => {
   assert.equal(sup.steps[3].expect.error, 'grant-revoked');
   assert.equal(sup['grants-after'][0]['revoked-at'], sup.steps[2].at);
   assert.equal(sup['grants-after'][1]['revoked-at'], null);
+  const late = byName('late-due-time-is-not-replayed');
+  assert.deepEqual(late.steps.map((x: any) => x.expect.error ?? null), [null, 'missed-not-replayed', null]);
+  assert.equal(late.steps[1].expect.status, 'missed');
+  assert.equal(late['grants-after'][0].uses, 1, 'a late due time is not replayed and spends no use');
+  const once = byName('due-time-runs-at-most-once');
+  assert.deepEqual(once.steps.map((x: any) => x.expect.error ?? null), [null, null, 'due-time-already-handled', null, 'due-time-already-handled', null]);
+  assert.equal(once['grants-after'][0].uses, 2, 'a due time already run or recorded as missed never runs');
+  const early = byName('not-yet-due-does-not-run');
+  assert.deepEqual(early.steps.map((x: any) => x.expect.error ?? null), [null, 'not-yet-due', null]);
+  assert.equal(early['grants-after'][0].uses, 1);
+  assert.equal(m.CLIENT_AUTOMATION_RUN_GRACE_MS, vectors['run-grace-ms']);
   const chain = byName('one-chain-for-every-kind');
   assert.deepEqual(chain.steps.map((x: any) => x.expect.error ?? null), [null, null, null, 'grant-invalid', 'grant-kind-mismatch', null, null]);
   assert.deepEqual(chain.steps.map((x: any) => JSON.parse(x.expect.receipt).event), ['grant-issued', 'grant-issued', 'transcript-import', 'run', 'automation-run', 'automation-run', 'run']);
@@ -234,12 +252,14 @@ check(() => {
 
 // 9. Host custody: returned grants are frozen copies; a grant object is never accepted as an id.
 check(() => {
-  const s = m.createClientConsentLedger({ now: () => vectors.grant['issued-at'] });
+  let clock = vectors.grant['issued-at'];
+  const s = m.createClientConsentLedger({ now: () => clock });
   const step = byName('issue-then-scheduled-runs-until-used-up').steps[1];
   const issued = s.issueAutomation(step.arg.result, step.arg.choice, step.arg.context);
   assert.ok(issued.ok && Object.isFrozen(issued.grant) && Object.isFrozen(issued.grant.scope));
   assert.throws(() => { (issued.grant as any)['use-limit'] = 1000; });
   const run = byName('issue-then-scheduled-runs-until-used-up').steps[2];
+  clock = run.at;
   assert.equal(s.runAutomation(issued.grant as any, JSON.parse(run.arg.plan), run.arg.context).error, 'grant-unknown');
 });
 
