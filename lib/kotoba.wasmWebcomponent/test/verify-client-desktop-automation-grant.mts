@@ -111,7 +111,7 @@ check(() => {
   const seen = new Set(vectors.matches.filter((v: any) => !v.expect.ok).map((v: any) => v.expect.reason));
   for (const reason of m.CLIENT_CONSENT_AUTOMATION_ESCALATIONS) if (reason !== 'scope-changed') assert.ok(seen.has(reason), `escalation ${reason} has a vector`);
   for (const category of ['credentials', 'keychain', 'payment', 'keys']) assert.ok(!m.CLIENT_CONSENT_AUTOMATION_CATEGORIES.includes(category), `${category} never grantable`);
-  assert.deepEqual([...m.CLIENT_CONSENT_AUTOMATION_ACTIONS], ['agent-conversation-new']);
+  assert.deepEqual([...m.CLIENT_CONSENT_AUTOMATION_ACTIONS], ['agent-conversation-new', 'agent-conversation-continue']);
 });
 // Labels, due time and request id are not scope; the trigger is exact (no normalization).
 check(() => {
@@ -147,7 +147,9 @@ const replay = (sequence: any, label: string) => {
     const result = callLedger(s, call, step.arg);
     for (const p of [step.arg?.plan, step.arg?.result?.plan]) if (typeof p === 'string') { const plan = JSON.parse(p); if (plan.agent?.prompt) prompts.push(plan.agent.prompt); }
     assert.equal(result.ok, step.expect.ok, `${label} ${call}@${step.at}`);
-    if (!result.ok) assert.equal(result.error, step.expect.error, `${label} ${call}@${step.at}`);
+    // matchAutomation (JUN-1647) answers like clientAutomationGrantMatch: a reason, never a receipt.
+    if (!result.ok) assert.equal(call === 'matchAutomation' ? result.reason : result.error, step.expect.error, `${label} ${call}@${step.at}`);
+    if (call === 'matchAutomation' && result.ok) assert.equal(result['scope-digest'], step.expect['scope-digest']);
     if (step.expect.status) assert.equal(result.status, step.expect.status);
     if (step.expect.receipt) {
       const receipt = JSON.parse(step.expect.receipt);
@@ -247,7 +249,7 @@ for (const v of grantFile['issue-refusals']) {
 check(() => {
   assert.deepEqual(Object.keys(m.createClientConsentGrantStore()).sort(), ['issue', 'recordFullCard', 'review', 'revoke', 'run']);
   assert.deepEqual(Object.keys(m.createClientConsentLedger()).sort(),
-    ['issue', 'issueAutomation', 'recordAutomationSkipped', 'recordFullCard', 'recordTranscriptImport', 'review', 'revoke', 'run', 'runAutomation'], 'no export, import or mint method');
+    ['issue', 'issueAutomation', 'matchAutomation', 'recordAutomationSkipped', 'recordFullCard', 'recordTranscriptImport', 'review', 'revoke', 'run', 'runAutomation'], 'no export, import or mint method');
 });
 
 // 9. Host custody: returned grants are frozen copies; a grant object is never accepted as an id.
@@ -276,6 +278,63 @@ check(() => {
   assert.equal(m.clientAutomationGrantCard(plan, { ...c.choice, 'expires-in-ms': 93780000 }, c.context, { locale: 'en' }).lines[6], 'Expires: 1 days 2 hours 3 minutes from now');
   assert.throws(() => m.clientAutomationGrantCard(plan, { ...c.choice, 'use-limit': 0 }, c.context), /grant-use-limit-out-of-bounds/);
   assert.throws(() => m.clientAutomationGrantCard(plan, { ...c.choice, 'expires-in-ms': 61000 }, c.context), /grant-expiry-out-of-bounds/);
+});
+// 11. JUN-1647: once triggers, continuation runs and prechecks.
+check(() => {
+  // A scope without a precheck or a conversation keeps the JUN-1614 fields (and so its digest).
+  for (const v of vectors.scopes) { const scope = JSON.parse(v.scope); assert.ok(!('precheck' in scope) && !('conversation' in scope)); }
+  for (const v of vectors['more-run-plans']) {
+    const plan = JSON.parse(v.plan);
+    assert.equal(canon(plan), v.plan);
+    assert.equal(v.digest, sha('kotoba.desktop-consent.plan.v1', v.plan), `${v.name}: plan digest`);
+    assert.equal(plan.requester.channel, 'scheduler');
+    assert.ok(m.CLIENT_CONSENT_AUTOMATION_ACTIONS.includes(plan.action));
+    assert.equal(plan.action === 'agent-conversation-continue', plan.agent.conversation !== null, `${v.name}: only a continuation names a conversation`);
+  }
+  const more = vectors['more-scopes'];
+  for (let i = 0; i < more.length; i += 2) assert.equal(more[i]['scope-digest'], more[i + 1]['scope-digest'], `${more[i].name}: card scope equals run scope`);
+  for (const v of more) {
+    const scope = JSON.parse(v.scope);
+    const plan = JSON.parse(v.plan);
+    assert.equal(canon(scope), v.scope);
+    assert.equal(v['scope-digest'], sha('kotoba.desktop-consent.automation-grant-scope.v1', v.scope), `${v.name}: scope digest`);
+    const automation = plan.requester.channel === 'ui' ? v.context.automation : plan.automation;
+    if (automation.precheck) {
+      assert.deepEqual(scope.precheck, { 'command-sha256': shaText(automation.precheck.command), 'timeout-seconds': automation.precheck['timeout-seconds'] });
+      assert.ok(!v.scope.includes(automation.precheck.command.slice(0, 12)), 'the precheck command itself is not in the scope');
+    } else assert.ok(!('precheck' in scope));
+    if (plan.action === 'agent-conversation-continue') assert.deepEqual(scope.conversation, { id: plan.agent.conversation.id });
+    else assert.ok(!('conversation' in scope));
+    assert.ok(!v.scope.includes('"label"'));
+  }
+  for (const c of vectors['more-cards']) {
+    const plan = JSON.parse(c.plan);
+    for (const locale of ['ja', 'en']) {
+      const card = m.clientAutomationGrantCard(plan, c.choice, c.context, { locale });
+      assert.deepEqual(JSON.parse(JSON.stringify({ title: card.title, lines: card.lines, paragraphs: card.paragraphs, choose: card.choose })), c[locale]);
+    }
+  }
+  const pre = vectors['more-cards'].find((c: any) => c.name === 'precheck');
+  assert.ok(pre.ja.lines.some((l: string) => l.includes(pre.context.automation.precheck.command)), 'the card shows the precheck command in full');
+  assert.ok(vectors['more-cards'].find((c: any) => c.name === 'once').en.lines.some((l: string) => l.includes('once, at 2025-12-08 14:47')));
+  assert.ok(vectors['more-cards'].find((c: any) => c.name === 'continue').ja.lines[0].includes('続きとして'));
+  assert.equal(m.clientAutomationPrecheckProblem({ command: 'x'.repeat(4097), 'timeout-seconds': 1 }), 'invalid-automation-precheck');
+  assert.equal(m.clientAutomationPrecheckProblem({ command: 'true\u0000', 'timeout-seconds': 1 }), 'invalid-automation-precheck');
+  assert.equal(m.clientAutomationPrecheckProblem({ command: 'true', 'timeout-seconds': 600 }), null);
+
+  const cont = byName('continue-runs-in-the-stored-conversation');
+  assert.deepEqual(cont.steps.map((x: any) => x.expect.error ?? null), [null, null, 'conversation-changed', null]);
+  assert.equal(cont['grants-after'][0].uses, 2);
+  const gate = byName('precheck-gates-the-run');
+  assert.deepEqual(gate.steps.map((x: any) => x.call), ['issueAutomation', 'matchAutomation', 'recordAutomationSkipped', 'matchAutomation', 'recordAutomationSkipped', 'matchAutomation', 'runAutomation']);
+  assert.deepEqual(gate.steps.map((x: any) => x.expect.receipt ? JSON.parse(x.expect.receipt).reason ?? null : 'no-receipt'),
+    [null, 'no-receipt', 'precheck-declined', 'no-receipt', 'precheck-failed', 'no-receipt', null]);
+  assert.equal(gate['grants-after'][0].uses, 1, 'a declined or failed precheck spends no use; a match alone spends none');
+  const never = byName('precheck-never-runs-without-a-matching-grant');
+  assert.deepEqual(never.steps.map((x: any) => x.expect.error ?? null), [null, 'precheck-changed', 'grant-unknown', 'precheck-changed']);
+  assert.equal(never['last-run-status'], 'needs-approval');
+  const onceSeq = byName('once-runs-once');
+  assert.deepEqual(onceSeq.steps.map((x: any) => x.expect.error ?? null), [null, null, 'due-time-already-handled']);
 });
 check(() => assert.equal(fetchCalls, 0, 'nothing is sent'));
 console.log(`desktop host automation grant: ${checks} checks passed`);

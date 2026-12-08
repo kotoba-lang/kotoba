@@ -856,14 +856,14 @@ applies (`CLIENT_CONSENT_AUTOMATION_ESCALATIONS`) is returned:
 
 | Reason | When |
 |---|---|
-| `not-an-automation` | not an `agent-conversation-new` plan with a stored automation (continue, terminal, ssh, update, page operations) |
+| `not-an-automation` | not an `agent-conversation-new` or (JUN-1647) `agent-conversation-continue` plan with a stored automation (terminal, ssh, update, page operations), or the grant's action differs |
 | `requester-not-grantable` | not the `scheduler` requester: a run the person starts in the app always has the full card |
 | `category-not-grantable` | credentials, keys, payment, Keychain or any other category outside the list |
 | `grant-unknown` | no grant: **an automation without a grant never runs** |
 | `grant-kind-mismatch` | a conversation grant |
 | `grant-invalid` | scope does not hash to its digest, or a stored bound is malformed or out of bounds |
 | `grant-revoked`, `grant-expired`, `grant-used-up` | as for conversation grants |
-| `selector-changed`, `automation-changed`, `schedule-changed`, `prompt-changed`, `agent-changed`, `binary-changed`, `destination-changed`, `country-changed`, `data-categories-changed`, `folder-changed`, `disclosure-changed`, `limits-changed`, `scope-changed` | the named scope field differs |
+| `selector-changed`, `automation-changed`, `schedule-changed`, `prompt-changed`, `precheck-changed`, `conversation-changed`, `agent-changed`, `binary-changed`, `destination-changed`, `country-changed`, `data-categories-changed`, `folder-changed`, `disclosure-changed`, `limits-changed`, `scope-changed` | the named scope field differs |
 
 **Escalation means the scheduled run does not happen.** No match writes an `escalated` receipt and starts and sends
 nothing; nobody is asked at that moment, because the run is unattended. The automation's status becomes
@@ -891,6 +891,47 @@ nothing; nobody is asked at that moment, because the run is unattended. The auto
 receipt chain (receipt schema `kotoba.desktop-consent.receipt.v1`, `previous` links, one head). Its `issue`, `run`,
 `recordFullCard`, `revoke` and `review` behave exactly as `createClientConsentGrantStore` (the verifier replays every
 JUN-1611 vector through it); that store is unchanged.
+
+### Orca parity: once, continuation and precheck (JUN-1647)
+
+Owner decisions 2026-12-08 on [JUN-1637](https://linear.app/kotobalabs/issue/JUN-1637) (D-PRECHECK=host, approved
+together with this change to the canonical contract;
+[JUN-1647](https://linear.app/kotobalabs/issue/JUN-1647)). Three additions let the automations imported from Orca
+keep running in Syachi. Nothing else above changes. A scope without a precheck or a conversation has the same fields
+and digest as before (the earlier `scopes`, `grant` and `run-plans` vectors keep their bytes).
+
+**Once.** `CLIENT_AUTOMATION_TRIGGER_KINDS` gains `{ kind: 'once', at: 'YYYY-MM-DDTHH:MM', 'time-zone' }`: one due
+time, local to the zone. The host computes the due time. The ledger's due-time refusals apply unchanged, so a once
+automation runs at most once (`due-time-already-handled`), and a once time that passed while the app was closed is
+missed and is not replayed.
+
+**Continuation.** `CLIENT_CONSENT_AUTOMATION_ACTIONS` is `['agent-conversation-new', 'agent-conversation-continue']`.
+A scheduled run may continue one stored conversation, which is how an automation that Orca ran in a bot's chat keeps
+posting there. The run plan's `args` holds `conversation: { id, label }` as for any continuation. The scope gains
+`conversation: { id }`; it never holds the label. The `conversation-history` category becomes grantable, because a
+continuation declares it. A new-conversation grant never covers a continuation, and a continuation grant never covers
+a new conversation (`not-an-automation`: the action differs). A different conversation escalates with
+`conversation-changed`, which is checked before `agent-changed` because the conversation id is also in the argv.
+Continuing a conversation of an Orca-managed account still needs the transcript import below first. Its full card is
+the person's, never the scheduler's.
+
+**Precheck.** A stored automation may hold `precheck: { command, 'timeout-seconds' }`
+(`clientAutomationPrecheckProblem`: 1 to 4096 UTF-8 bytes, no NUL, not blank; 1 to 600 seconds). The scope gains
+`precheck: { 'command-sha256', 'timeout-seconds' }` and never holds the command text. The full card shows the command
+in full. A changed, added or removed precheck escalates with `precheck-changed`. The host runs it as follows:
+
+1. `ledger.matchAutomation(grantId, plan, context)` is a read-only match. It writes no receipt and spends no use.
+   If it is not `ok`, the host does not run the precheck and calls `runAutomation`, which writes the escalation.
+2. Only after a match does the host run the command, in the stored folder, with the timeout. It sends nothing to an
+   agent while doing so.
+3. On a non-zero exit, the host calls `recordAutomationSkipped(id, { 'due-at', reason: 'precheck-declined' })`. On
+   a timeout or a failure to start, the reason is `precheck-failed`. Both have status `skipped` and spend no use. The
+   due time counts as handled.
+4. On exit 0, the host calls `runAutomation` as before: match, use, receipt, then spawn.
+
+The vectors are in the same file: `more-run-plans`, `more-scopes`, `more-cards`, `more-grants`, the new `matches`, and
+the ledger sequences `continue-runs-in-the-stored-conversation`, `precheck-gates-the-run`,
+`precheck-never-runs-without-a-matching-grant` and `once-runs-once`.
 
 ## Transcript import: continuing a conversation of an Orca-managed account (JUN-1614)
 
