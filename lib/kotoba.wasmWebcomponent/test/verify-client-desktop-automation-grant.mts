@@ -333,6 +333,11 @@ check(() => {
   const never = byName('precheck-never-runs-without-a-matching-grant');
   assert.deepEqual(never.steps.map((x: any) => x.expect.error ?? null), [null, 'precheck-changed', 'grant-unknown', 'precheck-changed']);
   assert.equal(never['last-run-status'], 'needs-approval');
+  const grace = byName('precheck-time-extends-the-grace');
+  assert.deepEqual(grace.steps.map((x: any) => x.expect.error ?? null), [null, null, 'missed-not-replayed']);
+  assert.equal(m.clientAutomationRunGraceMs({ precheck: { command: 'true', 'timeout-seconds': 60 } }), 120000);
+  assert.equal(m.clientAutomationRunGraceMs({ precheck: { command: '', 'timeout-seconds': 60 } }), m.CLIENT_AUTOMATION_RUN_GRACE_MS);
+  assert.equal(m.clientAutomationRunGraceMs({ id: 'x' }), m.CLIENT_AUTOMATION_RUN_GRACE_MS);
   const onceSeq = byName('once-runs-once');
   assert.deepEqual(onceSeq.steps.map((x: any) => x.expect.error ?? null), [null, null, 'due-time-already-handled']);
 });

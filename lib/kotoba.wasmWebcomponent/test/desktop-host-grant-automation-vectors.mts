@@ -402,6 +402,11 @@ export function buildVectors(m: any) {
     ['precheck-never-runs-without-a-matching-grant', [issueStep(ISSUED_AT, { ...CHOICE, 'grant-id': 'grant-auto-pre-0001' }, uiPre, PRE_CONTEXT),
       matchStep(T0 + DAY, morePlans['precheck-other-command'], 'grant-auto-pre-0001'), matchStep(T0 + DAY + 1000, morePlans['precheck-run'], 'grant-never-issued'),
       runStep(T0 + DAY + 2000, morePlans['precheck-other-command'], CONTEXT, 'grant-auto-pre-0001')]],
+    // JUN-1647: the precheck's timeout is added to the grace: a run 90 s after its due time (precheck of 60 s) still
+    // runs; one 121 s after is missed and not replayed.
+    ['precheck-time-extends-the-grace', [issueStep(ISSUED_AT, { ...CHOICE, 'grant-id': 'grant-auto-pre-0001' }, uiPre, PRE_CONTEXT),
+      runStep(T0 + DAY + 90000, morePlans['precheck-run'], CONTEXT, 'grant-auto-pre-0001'),
+      runStep(T0 + DAY + 1800000 + 121000, runPre({}, T0 + DAY + 1800000), CONTEXT, 'grant-auto-pre-0001')]],
     // JUN-1647: a once automation runs at its one due time, and that due time never runs again.
     ['once-runs-once', [issueStep(ISSUED_AT, { ...CHOICE, 'grant-id': 'grant-auto-once-0001' }, uiOnce, ONCE_CONTEXT),
       runStep(ONCE_DUE, morePlans['once-run'], CONTEXT, 'grant-auto-once-0001'), runStep(ONCE_DUE + 1000, runOnce(), CONTEXT, 'grant-auto-once-0001')]],

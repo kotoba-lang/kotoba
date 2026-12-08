@@ -929,6 +929,10 @@ in full. A changed, added or removed precheck escalates with `precheck-changed`.
    due time counts as handled.
 4. On exit 0, the host calls `runAutomation` as before: match, use, receipt, then spawn.
 
+The grace of a run with a precheck is `CLIENT_AUTOMATION_RUN_GRACE_MS` plus the precheck's timeout
+(`clientAutomationRunGraceMs`), because the precheck runs between the due time and the run. The ledger sequence
+`precheck-time-extends-the-grace` covers this.
+
 The vectors are in the same file: `more-run-plans`, `more-scopes`, `more-cards`, `more-grants`, the new `matches`, and
 the ledger sequences `continue-runs-in-the-stored-conversation`, `precheck-gates-the-run`,
 `precheck-never-runs-without-a-matching-grant` and `once-runs-once`.
