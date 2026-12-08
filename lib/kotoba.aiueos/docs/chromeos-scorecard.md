@@ -24,6 +24,31 @@ evidence that shared Browser/Itonami/restoration have been integrated.
 
 Evidence levels, in order: `:design` < `:qemu` < `:device` < `:release` < `:user`. A QEMU run is `:qemu` unless it is a run in the reference VM with a kept receipt (below); only then does it count as `:device`.
 
+## Ruling of 2026-12-09 (KOTOBA-296)
+
+Kanji's ruling on KOTOBA-296, recorded on the issue on 2026-12-09. It changes no row, weight or status in the EDN.
+
+- **Provisional reference machine: the QEMU/OVMF VM on the same Mac** (the VM described under "Reference machine" below).
+  No physical machine has been checked against this scorecard. The owner has not yet confirmed a reference machine
+  (model, firmware, configuration; KOTOBA-296's first acceptance criterion). The EDN's `:confirmed-by-owner true` of
+  2026-10-23 covers only the choice of the VM. When the owner confirms a machine, it replaces the provisional one
+  here and in the EDN, with the date.
+- **The v1 rule stays: unverified = unachieved.** A row without a readable receipt at its required level is `:unachieved`.
+- **The os-coverage marker count is not part of the product-maturity score.** The ruling quotes it as QEMU progress of
+  41%. The physical-machine score is 0%. The 41% figure comes from the ruling and KOTOBA-1036. The os-coverage run behind
+  it is not kept in this library, so its date, commit and marker list are unknown (no receipt found). It is a different
+  measure from the EDN's `:qemu-progress` field (80 of 100, above), and neither is added to the score.
+- **Physical-machine acceptance is a separate gate, KOTOBA-1036.** That gate runs all 55 required rows on one fixed
+  physical machine and has a third party read back the evidence. Until it passes, no figure in this document is a
+  physical-hardware readiness figure.
+
+**Why 41% and 0% differ.** An os-coverage marker (`AIUEOS_*_OK` on the serial log) shows that a code path ran under QEMU
+and reached its check. It is evidence that a feature exists. It is not evidence that the feature works on a real machine,
+and it is not evidence that a person accepted it. The physical-machine score counts only rows that passed on the physical
+machine at their required level, with evidence another person can read back. No row has been run on a physical machine
+(P5 real-hardware qualification is still `:spec`), so that score is 0% however many markers QEMU reaches. The two numbers
+measure different things, and the gap between them is the work that KOTOBA-1036 covers.
+
 ## Current EDN row state (2026-10-26)
 
 The current EDN declares 55 required rows of total weight 100. Counting its
