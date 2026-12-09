@@ -1,0 +1,240 @@
+(ns ayatori.awai-fs-car
+  "Awai FS CARv1 <-> Kotobase `IBlockStore` / Ayatori verified block bridge.
+
+  Reads and writes CIDv1 SHA-256-verified CARv1 packs matching the
+  `network-awai/awai-fs` CARv1 wire layout (varint frame length + binary CIDv1
+  SHA-256 + raw block bytes) via `ipld.car`, and exposes:
+
+  - `kotobase.storage.core/IBlockStore` (`-put-blocks!`, `-get-blocks`)
+  - `kotobase.storage.core/IBackendCapabilities`
+  - `arrangement.core` / `ayatori` block ports (`:put!`, `:get-fn`,
+    `block-getter`)
+
+  Every read and write verifies the block's SHA-256 digest against its CIDv1
+  fail-closed (`ipld.car/verify-sha2-256-block`). A tampered byte in the pack
+  or a CID mismatch is always refused with `:type :car/cid-mismatch` — never
+  returned to callers or silently skipped.
+
+  Honest scope boundary: this is a portable hosted CLJ/CLJS/SCI verified
+  CARv1 block-store bridge. It does not claim Native binary I/O qualification,
+  OS crash recovery, or a full WNFS filesystem mount."
+  (:require [ipld.car :as car]
+            [ipld.car.bytes :as b]
+            [ipld.core :as ipld]
+            [kotobase.storage.core :as storage]))
+
+(defn- copy-bytes
+  "Return a defensive copy of `bs` so external mutation of a caller's buffer
+  cannot silently corrupt stored blocks without detection."
+  [bs]
+  (b/slice bs 0 (b/bcount bs)))
+
+(defn verify-block!
+  "Verify `bytes` against CIDv1 SHA-256 `cid` fail-closed.
+  Throws `ex-info` (`:type :car/cid-mismatch` or `:car/unsupported-multihash`
+  or `:car/cidv0-unsupported`) on any mismatch or unsupported CID."
+  [cid bytes]
+  (when-not (string? cid)
+    (throw (ex-info "awai-fs-car: CID must be a string"
+                    {:type :car/invalid-cid :cid cid})))
+  (when (nil? bytes)
+    (throw (ex-info "awai-fs-car: block bytes must not be nil"
+                    {:type :car/missing-bytes :cid cid})))
+  (car/verify-sha2-256-block cid bytes))
+
+(defn encode-car
+  "Encode `{:roots [cid ...] :blocks [{:cid s :bytes b} ...]}` into a
+  CIDv1 SHA-256-verified CARv1 pack.
+
+  Every block is verified before encoding. Returns
+  `{:bytes <car-bytes> :entries [...] :roots [...] :header-length n}`."
+  [{:keys [roots blocks]}]
+  (let [roots (vec (or roots []))
+        blocks (vec (or blocks []))]
+    (doseq [{:keys [cid bytes]} blocks]
+      (verify-block! cid bytes))
+    (assoc (car/encode {:roots roots :blocks blocks})
+           :roots roots)))
+
+(defn decode-car
+  "Decode a CARv1 byte buffer `buf` into `{:roots [...] :entries [...] :blocks {cid bytes}}`.
+
+  Verifies every block's SHA-256 digest against its CIDv1 fail-closed by
+  default (`:verify? true`). Pass `{:verify? false}` ONLY to index frame
+  offsets for deferred per-block verification on read."
+  ([buf] (decode-car buf {:verify? true}))
+  ([buf {:keys [verify?] :or {verify? true}}]
+   (let [{:keys [roots entries blocks] :as decoded} (car/decode buf)]
+     (when verify?
+       (doseq [{:keys [cid]} entries]
+         (let [bs (get blocks cid)]
+           (verify-block! cid bs)
+           (ipld/mark-verified! cid bs))))
+     decoded)))
+
+(defn- index-car-offsets
+  "Scan CARv1 header and frame offsets without verifying payloads yet.
+  Used by `open-car-pack-lazy` so per-block verification happens fail-closed
+  on every read against the backing CAR byte buffer."
+  [buf]
+  (let [total (b/bcount buf)
+        {h-len :value h-vl :length} (b/read-varint buf 0)
+        header (ipld/decode (b/slice buf h-vl (+ h-vl h-len)))
+        roots (mapv ipld/link-cid (get header "roots"))]
+    (when-not (= car/version (get header "version"))
+      (throw (ex-info "awai-fs-car: not a CARv1 header"
+                      {:type :car/bad-version :version (get header "version")})))
+    (loop [off (+ h-vl h-len) entries [] by-cid {}]
+      (if (>= off total)
+        {:roots roots :entries entries :by-cid by-cid}
+        (let [{flen :value fvl :length} (b/read-varint buf off)
+              body-start (+ off fvl)
+              frame-end (+ body-start flen)]
+          (when (> frame-end total)
+            (throw (ex-info "awai-fs-car: block frame runs past end of archive"
+                            {:type :car/frame-truncated :offset off})))
+          (let [{:keys [cid length]} (car/read-cid buf body-start)
+                block-offset (+ body-start length)
+                block-length (- frame-end block-offset)
+                entry {:cid cid
+                       :frame-offset off
+                       :frame-length (+ fvl flen)
+                       :block-offset block-offset
+                       :block-length block-length}]
+            (recur frame-end
+                   (conj entries entry)
+                   (assoc by-cid cid entry))))))))
+
+(defrecord CarBlockStore [state]
+  storage/IBlockStore
+  (-put-blocks! [_ blocks]
+    (let [checked (mapv (fn [{:keys [cid bytes]}]
+                          (verify-block! cid bytes)
+                          {:cid cid :bytes (copy-bytes bytes)})
+                        blocks)]
+      (swap! state
+             (fn [current]
+               (reduce
+                (fn [acc {:keys [cid bytes]}]
+                  (if-let [existing (get-in acc [:blocks cid])]
+                    (if (b/equal? existing bytes)
+                      acc
+                      (throw (ex-info "awai-fs-car: CID already has different bytes"
+                                      {:type :kotobase.storage/cid-collision
+                                       :cid cid})))
+                    (-> acc
+                        (assoc-in [:blocks cid] bytes)
+                        (update :order conj cid))))
+                current
+                checked)))
+      (mapv :cid checked)))
+
+  (-get-blocks [_ cids]
+    (let [s @state
+          blocks (:blocks s)
+          backing (:backing-buf s)
+          by-cid (:by-cid s)]
+      (reduce
+       (fn [acc cid]
+         (cond
+           (contains? blocks cid)
+           (let [bs (get blocks cid)]
+             ;; Always verify SHA-256 on read fail-closed.
+             (verify-block! cid bs)
+             (ipld/mark-verified! cid bs)
+             (assoc acc cid bs))
+
+           (and backing (contains? by-cid cid))
+           (let [{:keys [block-offset block-length]} (get by-cid cid)
+                 bs (b/slice backing block-offset (+ block-offset block-length))]
+             ;; Fail-closed SHA-256 verification on sliced CARv1 frame.
+             (verify-block! cid bs)
+             (ipld/mark-verified! cid bs)
+             (assoc acc cid bs))
+
+           :else acc))
+       {}
+       cids)))
+
+  storage/IBackendCapabilities
+  (-capabilities [_]
+    #{:immutable-blocks :cid-addressed-read :batch-get :batch-put :carv1-pack}))
+
+(defn car-block-store
+  "Create a CIDv1 SHA-256-verified `IBlockStore` backed by an Awai FS CARv1 pack.
+
+  - `(car-block-store)` -> empty read/write CARv1 block store ready to accept
+    blocks via `IBlockStore/-put-blocks!` or `block-ports` and export via
+    `export-car-bytes`.
+  - `(car-block-store car-bytes)` -> decodes and verifies every block in
+    `car-bytes` fail-closed immediately.
+  - `(car-block-store car-bytes {:lazy? true})` -> indexes frame offsets only
+    and verifies each block's SHA-256 fail-closed on every read."
+  ([]
+   (->CarBlockStore (atom {:roots [] :blocks {} :order [] :backing-buf nil :by-cid {}})))
+  ([car-bytes]
+   (car-block-store car-bytes {:lazy? false}))
+  ([car-bytes {:keys [lazy?] :or {lazy? false}}]
+   (if lazy?
+     (let [{:keys [roots entries by-cid]} (index-car-offsets car-bytes)]
+       (->CarBlockStore
+        (atom {:roots roots
+               :blocks {}
+               :order (mapv :cid entries)
+               :backing-buf car-bytes
+               :by-cid by-cid})))
+     (let [{:keys [roots entries blocks]} (decode-car car-bytes {:verify? true})]
+       (->CarBlockStore
+        (atom {:roots roots
+               :blocks (into {} (map (fn [[k v]] [k (copy-bytes v)])) blocks)
+               :order (vec (distinct (map :cid entries)))
+               :backing-buf nil
+               :by-cid {}}))))))
+
+(defn car-roots
+  "Return the root CIDs recorded for `store`."
+  [^CarBlockStore store]
+  (:roots @(:state store)))
+
+(defn set-car-roots!
+  "Update the root CIDs associated with `store` for subsequent CARv1 export."
+  [^CarBlockStore store roots]
+  (swap! (:state store) assoc :roots (vec (or roots [])))
+  (car-roots store))
+
+(defn block-cids
+  "Return all CIDs present in `store` in insertion/archive order."
+  [^CarBlockStore store]
+  (:order @(:state store)))
+
+(defn export-car-bytes
+  "Serialize all blocks in `store` into a verified CARv1 byte buffer.
+
+  If `roots` is supplied, writes those as the CARv1 header roots; otherwise
+  uses `(car-roots store)`."
+  ([^CarBlockStore store]
+   (export-car-bytes store (car-roots store)))
+  ([^CarBlockStore store roots]
+   (let [cids (block-cids store)
+         present (storage/-get-blocks store cids)
+         blocks (mapv (fn [cid] {:cid cid :bytes (get present cid)}) cids)]
+     (:bytes (encode-car {:roots (vec (or roots []))
+                          :blocks blocks})))))
+
+(defn block-getter
+  "Return a verified `(fn [cid] -> bytes-or-nil)` compatible with
+  `arrangement.core/restore`, `arrangement.source/cursor`, `prolly-tree.core`,
+  and `ayatori`."
+  [store]
+  (fn [cid]
+    (storage/get-block store cid)))
+
+(defn block-ports
+  "Return `{:put! (fn [cid bytes] ...) :get-fn (fn [cid] ...)}` ready to pass
+  directly to `arrangement.core/commit!`, `arrangement.core/restore`,
+  `arrangement.source/cursor`, and `prolly-tree.core`."
+  [store]
+  {:put! (fn [cid bytes]
+           (storage/put-block! store cid bytes)
+           cid)
+   :get-fn (block-getter store)})
