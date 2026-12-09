@@ -48,7 +48,8 @@
   (:require [ipld.car :as car]
             [ipld.car.bytes :as b]
             [ipld.car.index :as idx]
-            [ipld.car.v2 :as car2]))
+            [ipld.car.v2 :as car2]
+            [ipld.core :as ipld]))
 
 (def block-layouts
   "The two layouts a backend may declare. There is no third, and no default."
@@ -160,6 +161,30 @@
                      :frame-length (- (get ends payload-offset) payload-offset)))
           (sort-by :payload-offset index))))
 
+(defn- mh-key
+  "Value-equal lookup key for a multihash `[mh-code digest]`."
+  [mh-code digest]
+  #?(:clj (if (bytes? digest)
+            (str mh-code ":" (String. ^bytes digest java.nio.charset.StandardCharsets/ISO_8859_1))
+            [mh-code (mapv #(bit-and (int %) 0xff) digest)])
+     :cljs (let [n (b/bcount digest)]
+             (loop [i 0 s (str mh-code ":")]
+               (if (< i n)
+                 (recur (inc i) (str s (.fromCharCode js/String (b/bget digest i))))
+                 s)))))
+
+(defn- index-by-mh
+  "Build an O(1) multihash -> deduplicated-records map from sorted `bounded`."
+  [bounded]
+  (reduce (fn [m r]
+            (let [k (mh-key (:mh-code r) (:digest r))
+                  prev (get m k)]
+              (if (and prev (= (:file-offset (peek prev)) (:file-offset r)))
+                m
+                (assoc m k (conj (or prev []) r)))))
+          {}
+          bounded))
+
 (declare frames-in-window)
 
 (defn open-pack
@@ -226,10 +251,12 @@
                               {:type :ayatori/index-too-large
                                :bytes (b/bcount index-body)
                                :limit max-index-bytes})))
-          index (idx/decode index-body 0)]
+          index (idx/decode index-body 0)
+          bounded (bounded-index header index)]
       {:header header
        :index index
-       :bounded (bounded-index header index)
+       :bounded bounded
+       :by-mh (index-by-mh bounded)
        :reads reads
        :read-ahead (or read-ahead default-read-ahead)
        ;; Co-scientist iteration 11 (root ADR-2609119000). `:window` > 0 turns
@@ -252,14 +279,16 @@
        :payload-end payload-end
        :fetch fetch})))
 
-(defn- locations [{:keys [bounded]} cid]
+(defn- locations [{:keys [bounded by-mh]} cid]
   (let [{:keys [digest mh-code]} (car/read-cid (car/cid->bytes cid) 0)]
-    (->> bounded
-         (filter #(and (= mh-code (:mh-code %)) (b/equal? digest (:digest %))))
-         (reduce (fn [result r]
-                   (if (= (:file-offset (peek result)) (:file-offset r))
-                     result (conj result r))) [])
-         seq)))
+    (if by-mh
+      (seq (get by-mh (mh-key mh-code digest)))
+      (->> bounded
+           (filter #(and (= mh-code (:mh-code %)) (b/equal? digest (:digest %))))
+           (reduce (fn [result r]
+                     (if (= (:file-offset (peek result)) (:file-offset r))
+                       result (conj result r))) [])
+           seq))))
 
 (defn locate
   "First multihash candidate's offset and read bound, or nil if none exists.
@@ -280,10 +309,13 @@
     (if (>= off (b/bcount body))
       acc
       (let [r (try (car2/read-frame body off)
-                   (catch :default e
+                   (catch #?(:clj Exception :cljs :default) e
                      (if (= :car/frame-truncated (:type (ex-data e))) nil (throw e))))]
         (if r
-          (recur (+ off (:frame-length r)) (assoc acc (str (:cid r)) (:bytes r)))
+          (let [fcid (str (:cid r))
+                fbytes (:bytes r)]
+            (ipld/mark-verified! fcid fbytes)
+            (recur (+ off (:frame-length r)) (assoc acc fcid fbytes)))
           acc)))))
 
 (defn- read-window!
@@ -330,7 +362,7 @@
             bounded-body (b/slice body 0 (min (b/bcount body) (:frame-length loc)))
             {frame-cid :cid frame-bytes :bytes} (car2/read-frame bounded-body 0)]
         (if (= (str cid) (str frame-cid))
-          frame-bytes
+          (ipld/mark-verified! (str frame-cid) frame-bytes)
           ;; An index identifies a multihash, not a codec. Another indexed
           ;; occurrence can carry the requested full CID over the same bytes.
           (recur (next candidates) frame-cid)))
