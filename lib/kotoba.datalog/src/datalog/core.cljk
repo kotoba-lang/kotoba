@@ -770,11 +770,12 @@
             bindings))
 
     (rule-invocation? clause)
-    (let [args (rule-args clause)
-          extension (extension-for (rule-name clause))]
+    (let [rname (rule-name clause)
+          args (rule-args clause)]
       (into #{}
             (mapcat (fn [binding]
                       (let [substituted (mapv #(substitute % binding) args)
+                            extension (extension-for rname substituted)
                             matches? (fn [tuple]
                                        (every? true? (map (fn [want got] (or (nil? want) (= want got)))
                                                            substituted tuple)))]
@@ -944,7 +945,8 @@
   (reduce
    (fn [bindings [i clause]]
      (join-clause bindings clause db visible?
-                  (fn [rname] (if (= i delta-idx) (get delta-map rname #{}) (get full-map rname #{})))
+                  (fn ([rname] (if (= i delta-idx) (get delta-map rname #{}) (get full-map rname #{})))
+                      ([rname _] (if (= i delta-idx) (get delta-map rname #{}) (get full-map rname #{}))))
                   nil))
    #{{}}
    (map-indexed vector body)))
@@ -999,6 +1001,370 @@
                               parsed-rules)
               full' (merge-with set/union full new-delta)]
           (recur full' new-delta (inc iterations)))))))
+
+;; ── selectivity-aware join ordering & bound-seed rule demand pushdown ────────
+
+(defn- plain-triple? [c]
+  (and (vector? c) (not (predicate-clause? c)) (= 3 (count c))))
+
+(defn- triple-cost
+  "Fast O(1) cost estimate for evaluating positive triple `[s p o]` given the
+  set of currently bound variables `bound` and known ground values in
+  `initial-binding`. Lower is better."
+  [db [s p o] bound initial-binding materialized?]
+  (let [term-bound? (fn [t] (and (not (wildcard? t))
+                                 (or (not (lvar? t)) (contains? bound t))))
+        ground-val  (fn [t] (cond
+                              (wildcard? t) nil
+                              (lvar? t) (get initial-binding t)
+                              :else t))
+        sb? (term-bound? s)
+        pb? (term-bound? p)
+        ob? (term-bound? o)
+        sv  (ground-val s)
+        pv  (ground-val p)
+        ov  (ground-val o)]
+    (if materialized?
+      (cond
+        (and sb? pb? ob?) 1
+        (and (some? sv) (some? pv)) (count (get (index/entity-attrs db sv) pv #{}))
+        (and sb? pb?) 2
+        (and (some? pv) (some? ov)) (count (index/by-predicate-value db pv ov))
+        (and pb? ob?) 4
+        (some? sv) (let [attrs (index/entity-attrs db sv)]
+                     (if (<= (count attrs) 64)
+                       (reduce-kv (fn [n _ os] (+ n (count os))) 0 attrs)
+                       (count attrs)))
+        sb? 8
+        (some? pv) (let [by-p (index/by-predicate db pv)
+                         n-subjs (count by-p)]
+                     (if (<= n-subjs 64)
+                       (reduce-kv (fn [n _ os] (+ n (count os))) 0 by-p)
+                       (* 2 n-subjs)))
+        :else (+ 1000 (* 4 (count (:eavt db)))))
+      (cond
+        (and sb? pb? ob?) 1
+        (and sb? pb?) 2
+        (and pb? ob?) 3
+        sb? 4
+        pb? 100
+        ob? 200
+        :else 1000))))
+
+(defn- order-triple-run
+  "Greedily reorder a maximal contiguous run of positive triple clauses by
+  selectivity given `bound` variables, preferring connected clauses and breaking
+  ties by original source index so already well-ordered queries are untouched."
+  [db run bound initial-binding materialized?]
+  (if (< (count run) 2)
+    run
+    (let [indexed (mapv (fn [idx clause]
+                          {:idx idx
+                           :clause clause
+                           :vars (clause-lvars clause)})
+                        (range) run)]
+      (loop [remaining indexed, bound bound, out []]
+        (if (empty? remaining)
+          (mapv :clause out)
+          (let [best (reduce
+                      (fn [a b]
+                        (let [ca (triple-cost db (:clause a) bound initial-binding materialized?)
+                              cb (triple-cost db (:clause b) bound initial-binding materialized?)
+                              conn-a? (boolean (and (seq bound) (some bound (:vars a))))
+                              conn-b? (boolean (and (seq bound) (some bound (:vars b))))
+                              ;; Prefer connected over disconnected unless disconnected is a tiny ground seed (<= 2)
+                              ka [(if (or conn-a? (<= ca 2)) 0 1) ca (:idx a)]
+                              kb [(if (or conn-b? (<= cb 2)) 0 1) cb (:idx b)]]
+                          (if (neg? (compare ka kb)) a b)))
+                      remaining)]
+            (recur (vec (remove #(= (:idx %) (:idx best)) remaining))
+                   (into bound (:vars best))
+                   (conj out best))))))))
+
+(defn- order-where-triples
+  "Selectivity-order each maximal contiguous run of positive triple clauses in
+  `where`, treating non-triple clauses (predicates, ranges, not, or, or-join,
+  rules) as barriers so all binding/safety semantics are preserved."
+  [db where initial-binding materialized?]
+  (let [n (count where)]
+    (loop [i 0, bound (set (keys initial-binding)), out []]
+      (if (>= i n)
+        out
+        (let [c (nth where i)]
+          (if (plain-triple? c)
+            (let [j (loop [k (inc i)]
+                      (if (and (< k n) (plain-triple? (nth where k)))
+                        (recur (inc k))
+                        k))
+                  run (subvec (vec where) i j)
+                  ordered (order-triple-run db run bound initial-binding materialized?)
+                  bound' (reduce (fn [b cl] (into b (clause-lvars cl))) bound ordered)]
+              (recur j bound' (into out ordered)))
+            (recur (inc i) (into bound (form-lvars c)) (conj out c))))))))
+
+(defn- pure-filter-predicate? [c]
+  (and (predicate-clause? c) (nil? (clause-result-binding c))))
+
+(defn- body-plain-or-pred? [body]
+  (every? #(or (plain-triple? %) (predicate-clause? %)) body))
+
+(defn- body-backward-safe? [body]
+  (every? #(or (plain-triple? %) (pure-filter-predicate? %)) body))
+
+(declare flatten-clauses)
+
+(defn- analyze-linear-binary-rule
+  "If `rname` is a self-recursive 2-ary linear chain rule (right-linear or
+  left-linear, calling no other rules, with plain triple/predicate bodies),
+  describe its base and recursive step definitions for O(V+E) bound-seed
+  frontier evaluation. Returns nil for anything outside that exact shape."
+  [parsed-rules rname]
+  (let [defs (get parsed-rules rname)
+        invoked-by-other?
+        (some (fn [[other other-defs]]
+                (when (not= other rname)
+                  (some (fn [{:keys [body]}]
+                          (some #(and (rule-invocation? %) (= rname (rule-name %)))
+                                (flatten-clauses body)))
+                        other-defs)))
+              parsed-rules)]
+    (when (and (seq defs)
+               (not invoked-by-other?)
+               (every? (fn [{:keys [params]}]
+                         (and (= 2 (count params))
+                              (every? lvar? params)
+                              (not= (nth params 0) (nth params 1))))
+                       defs))
+      (let [base-defs (filterv (fn [{:keys [body]}]
+                                 (empty? (rule-invocation-indices body)))
+                               defs)
+            rec-defs  (filterv (fn [{:keys [body]}]
+                                 (= 1 (count (rule-invocation-indices body))))
+                               defs)]
+        (when (and (seq base-defs)
+                   (seq rec-defs)
+                   (= (count defs) (+ (count base-defs) (count rec-defs)))
+                   (every? (fn [{:keys [body]}]
+                             (and (not-any? #(and (rule-invocation? %) (not= rname (rule-name %)))
+                                            (flatten-clauses body))
+                                  (body-plain-or-pred? (remove rule-invocation? body))))
+                           defs))
+          (let [rl-steps
+                (keep (fn [{:keys [params body]}]
+                        (let [[px py] params
+                              ridx (first (rule-invocation-indices body))
+                              rcall (nth body ridx)
+                              [a0 a1] (rule-args rcall)
+                              step-body (vec (keep-indexed (fn [i c] (when (not= i ridx) c)) body))
+                              step-vars (form-lvars step-body)]
+                          (when (and (= rname (rule-name rcall))
+                                     (= a1 py)
+                                     (lvar? a0)
+                                     (not= a0 py)
+                                     (contains? step-vars a0)
+                                     (not (contains? step-vars py)))
+                            {:px px :py py :pz a0 :step-body step-body})))
+                      rec-defs)
+                ll-steps
+                (keep (fn [{:keys [params body]}]
+                        (let [[px py] params
+                              ridx (first (rule-invocation-indices body))
+                              rcall (nth body ridx)
+                              [a0 a1] (rule-args rcall)
+                              step-body (vec (keep-indexed (fn [i c] (when (not= i ridx) c)) body))
+                              step-vars (form-lvars step-body)]
+                          (when (and (= rname (rule-name rcall))
+                                     (= a0 px)
+                                     (lvar? a1)
+                                     (not= a1 px)
+                                     (contains? step-vars a1)
+                                     (not (contains? step-vars px)))
+                            {:px px :py py :pz a1 :step-body step-body})))
+                      rec-defs)]
+            (cond
+              (= (count rl-steps) (count rec-defs))
+              {:kind :right-linear
+               :base-defs base-defs
+               :steps (vec rl-steps)
+               :backward-safe? (and (every? (comp body-backward-safe? :body) base-defs)
+                                    (every? (comp body-backward-safe? :step-body) rl-steps))}
+              (= (count ll-steps) (count rec-defs))
+              {:kind :left-linear
+               :base-defs base-defs
+               :steps (vec ll-steps)
+               :backward-safe? (and (every? (comp body-backward-safe? :body) base-defs)
+                                    (every? (comp body-backward-safe? :step-body) ll-steps))}
+              :else nil)))))))
+
+(defn- eval-step-clauses [db visible? body init-bindings seed-var]
+  (let [materialized? (not (if (some? *pattern-source?*) *pattern-source?* false))
+        ordered (order-where-triples db body {seed-var ::seed} materialized?)
+        no-rules (fn ([_] #{}) ([_ _] #{}))]
+    (reduce (fn [bs clause]
+              (if (empty? bs)
+                (reduced #{})
+                (join-clause bs clause db visible? no-rules nil)))
+            init-bindings
+            ordered)))
+
+(defn- eval-linear-binary-forward
+  "O(V+E) forward-frontier evaluation of `(rname s0 ?y)` for a linear binary
+  recursive rule."
+  [db visible? {:keys [kind base-defs steps]} s0]
+  (case kind
+    :right-linear
+    ;; Forward reachability over step-bodies from s0 -> seen, then apply base-defs once.
+    (let [seen (loop [seen #{s0}, frontier #{s0}, iterations 0]
+                 (when (> iterations max-fixpoint-iterations)
+                   (throw (ex-info "datalog.core: fixpoint did not converge within the iteration cap"
+                                   {:iterations iterations})))
+                 (if (empty? frontier)
+                   seen
+                   (let [next-nodes
+                         (into #{}
+                               (mapcat (fn [{:keys [px pz step-body]}]
+                                         (let [init-bs (into #{} (map (fn [u] {px u})) frontier)
+                                               bs (eval-step-clauses db visible? step-body init-bs px)]
+                                           (map #(get % pz) (filter #(contains? % pz) bs)))))
+                               steps)
+                         new-frontier (set/difference next-nodes seen)]
+                     (recur (into seen new-frontier) new-frontier (inc iterations)))))]
+      (into #{}
+            (mapcat (fn [{:keys [params body]}]
+                      (let [[bpx bpy] params
+                            init-bs (into #{} (map (fn [u] {bpx u})) seen)
+                            bs (eval-step-clauses db visible? body init-bs bpx)]
+                        (map (fn [b] [s0 (get b bpy)]) bs))))
+            base-defs))
+
+    :left-linear
+    ;; Base from s0 -> base-ys, then step forward through step-bodies to fixpoint.
+    (let [base-ys
+          (into #{}
+                (mapcat (fn [{:keys [params body]}]
+                          (let [[bpx bpy] params
+                                bs (eval-step-clauses db visible? body #{{bpx s0}} bpx)]
+                            (map #(get % bpy) bs))))
+                base-defs)
+          seen (loop [seen base-ys, frontier base-ys, iterations 0]
+                 (when (> iterations max-fixpoint-iterations)
+                   (throw (ex-info "datalog.core: fixpoint did not converge within the iteration cap"
+                                   {:iterations iterations})))
+                 (if (empty? frontier)
+                   seen
+                   (let [next-ys
+                         (into #{}
+                               (mapcat (fn [{:keys [pz py step-body]}]
+                                         (let [init-bs (into #{} (map (fn [u] {pz u})) frontier)
+                                               bs (eval-step-clauses db visible? step-body init-bs pz)]
+                                           (map #(get % py) bs))))
+                               steps)
+                         new-frontier (set/difference next-ys seen)]
+                     (recur (into seen new-frontier) new-frontier (inc iterations)))))]
+      (into #{} (map (fn [y] [s0 y])) seen))))
+
+(defn- eval-linear-binary-backward
+  "O(V+E) backward-frontier evaluation of `(rname ?x t0)` for a linear binary
+  recursive rule."
+  [db visible? {:keys [kind base-defs steps]} t0]
+  (case kind
+    :right-linear
+    ;; Base predecessors of t0 -> base-xs, then step backward pz -> px to fixpoint.
+    (let [base-xs
+          (into #{}
+                (mapcat (fn [{:keys [params body]}]
+                          (let [[bpx bpy] params
+                                bs (eval-step-clauses db visible? body #{{bpy t0}} bpy)]
+                            (map #(get % bpx) bs))))
+                base-defs)
+          seen (loop [seen base-xs, frontier base-xs, iterations 0]
+                 (when (> iterations max-fixpoint-iterations)
+                   (throw (ex-info "datalog.core: fixpoint did not converge within the iteration cap"
+                                   {:iterations iterations})))
+                 (if (empty? frontier)
+                   seen
+                   (let [prev-xs
+                         (into #{}
+                               (mapcat (fn [{:keys [px pz step-body]}]
+                                         (let [init-bs (into #{} (map (fn [u] {pz u})) frontier)
+                                               bs (eval-step-clauses db visible? step-body init-bs pz)]
+                                           (map #(get % px) bs))))
+                               steps)
+                         new-frontier (set/difference prev-xs seen)]
+                     (recur (into seen new-frontier) new-frontier (inc iterations)))))]
+      (into #{} (map (fn [x] [x t0])) seen))
+
+    :left-linear
+    ;; Backward frontier from t0 via py -> pz, then apply base-defs once.
+    (let [seen (loop [seen #{t0}, frontier #{t0}, iterations 0]
+                 (when (> iterations max-fixpoint-iterations)
+                   (throw (ex-info "datalog.core: fixpoint did not converge within the iteration cap"
+                                   {:iterations iterations})))
+                 (if (empty? frontier)
+                   seen
+                   (let [prev-zs
+                         (into #{}
+                               (mapcat (fn [{:keys [py pz step-body]}]
+                                         (let [init-bs (into #{} (map (fn [u] {py u})) frontier)
+                                               bs (eval-step-clauses db visible? step-body init-bs py)]
+                                           (map #(get % pz) (filter #(contains? % pz) bs)))))
+                               steps)
+                         new-frontier (set/difference prev-zs seen)]
+                     (recur (into seen new-frontier) new-frontier (inc iterations)))))]
+      (into #{}
+            (mapcat (fn [{:keys [params body]}]
+                      (let [[bpx bpy] params
+                            init-bs (into #{} (map (fn [u] {bpy u})) seen)
+                            bs (eval-step-clauses db visible? body init-bs bpy)]
+                        (map (fn [b] [(get b bpx) t0]) bs))))
+            base-defs))))
+
+(defn- make-rule-resolver
+  "Build a demand-aware rule extension resolver for `q`.
+  For linear binary recursive rules invoked with a bound ground/input/joined
+  argument, computes only the reachable frontier for that seed in O(V+E) and
+  memoizes per query. Falls back lazily to the full semi-naive `fixpoint` for
+  unbound invocations or general/mutually-recursive rules."
+  [db visible? parsed-rules]
+  (if (empty? parsed-rules)
+    (fn ([_] #{}) ([_ _] #{}))
+    (let [linear-specs (into {} (keep (fn [rname]
+                                        (when-let [spec (analyze-linear-binary-rule parsed-rules rname)]
+                                          [rname spec])))
+                             (keys parsed-rules))
+          seed-cache (atom {})
+          full-cache (atom nil)
+          get-full (fn [rname]
+                     (let [m (or @full-cache
+                                 (let [computed (fixpoint db visible? parsed-rules)]
+                                   (reset! full-cache computed)
+                                   computed))]
+                       (get m rname #{})))]
+      (fn resolve-rule
+        ([rname] (get-full rname))
+        ([rname substituted]
+         (if-let [spec (get linear-specs rname)]
+           (let [s0 (nth substituted 0 nil)
+                 t0 (nth substituted 1 nil)]
+             (cond
+               (some? s0)
+               (let [ck [rname :fwd s0]]
+                 (if-let [hit (get @seed-cache ck)]
+                   hit
+                   (let [res (eval-linear-binary-forward db visible? spec s0)]
+                     (swap! seed-cache assoc ck res)
+                     res)))
+
+               (and (some? t0) (:backward-safe? spec))
+               (let [ck [rname :bwd t0]]
+                 (if-let [hit (get @seed-cache ck)]
+                   hit
+                   (let [res (eval-linear-binary-backward db visible? spec t0)]
+                     (swap! seed-cache assoc ck res)
+                     res)))
+
+               :else (get-full rname)))
+           (get-full rname)))))))
 
 (def ^:private aggregate-fns
   "Datomic-shaped `:find` aggregates. Each reduces the seq of one aggregate
@@ -1750,12 +2116,19 @@
                      (ordered-drive db drive find order-by limit visible? clause-cardinality initial-binding))]
        (if (and driven (not= driven ::exhausted-budget))
         driven
-        (let [;; composite lookups only where the drive did not take the query
+        (let [materialized? (not (if (some? *pattern-source?*) *pattern-source?* false))
+              ;; Selectivity-order contiguous positive triple runs when no
+              ;; upstream planner supplied :clause-cardinality (preserving
+              ;; ordered-drive, value-range fusion, and composite fusion).
+              where (if (or drive (some? clause-cardinality))
+                      where
+                      (order-where-triples db where initial-binding materialized?))
+              ;; composite lookups only where the drive did not take the query
               ;; and the db is materialized (the group order is an index of it)
-              where (if (or drive (if (some? *pattern-source?*) *pattern-source?* false))
+              where (if (or drive (not materialized?))
                       where
                       (fuse-composites where initial-binding find))
-              full (fixpoint db visible? parsed-rules)
+              extension-for (make-rule-resolver db visible? parsed-rules)
            ;; With an aggregate in :find, binding MULTIPLICITY is observable --
            ;; `project` computes each aggregate over the bindings in its group,
            ;; so two bindings differing only in a column nobody reads are two
@@ -1765,7 +2138,7 @@
            prune? (not (some agg-find? find))
            bindings (reduce (fn [bindings [i clause]]
                               (let [bs (join-clause bindings clause db visible?
-                                                    #(get full % #{}) clause-cardinality)]
+                                                    extension-for clause-cardinality)]
                                 (if prune?
                                   (prune-bindings bs (into (form-lvars find)
                                                            (form-lvars (subvec (vec where) (inc i)))))

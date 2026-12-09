@@ -506,6 +506,17 @@
 (defn- reorderable-triple? [clause]
   (and (vector? clause) (= 3 (count clause))))
 
+(defn- filter-predicate-clause?
+  "A pure filter predicate `[(op arg...)]` with no result-binding variable."
+  [clause]
+  (and (vector? clause) (= 1 (count clause)) (seq? (first clause))))
+
+(defn- form-vars [form]
+  (cond
+    (datalog-var? form) #{form}
+    (coll? form) (reduce (fn [acc x] (into acc (form-vars x))) #{} form)
+    :else #{}))
+
 (defn- supplied-cardinality [query-statistics statistics-scope query-epoch
                              max-statistics-age pattern]
   (let [scope (or (get query-statistics "visibility-scope")
@@ -522,23 +533,79 @@
                 (or (get statistic "rows") (:rows statistic))))
             clauses))))
 
+(defn- place-filter-predicates
+  "Insert pure filter predicates into an ordered triple plan as soon as all of
+  their referenced variables are bound (preserving relative predicate order)."
+  [triple-plan pred-entries initial-bound]
+  (let [ready? (fn [bound p] (every? bound (:vars p)))
+        emit-ready (fn [acc bound remaining]
+                     (loop [rem remaining, kept [], acc acc]
+                       (if-let [p (first rem)]
+                         (if (ready? bound p)
+                           (recur (next rem) kept
+                                  (conj acc (assoc p :step (count acc)
+                                                   :bound-vars-after bound)))
+                           (recur (next rem) (conj kept p) acc))
+                         [acc kept])))
+        [acc0 rem0] (emit-ready [] initial-bound pred-entries)
+        [acc-final _ rem-final]
+        (reduce (fn [[acc bound rem] t]
+                  (let [bound' (into bound (:vars t))
+                        acc' (conj acc (assoc t :step (count acc)
+                                              :bound-vars-after bound'))
+                        [acc'' rem'] (emit-ready acc' bound' rem)]
+                    [acc'' bound' rem']))
+                [acc0 initial-bound rem0]
+                triple-plan)]
+    (reduce (fn [acc p]
+              (conj acc (assoc p :step (count acc))))
+            acc-final
+            rem-final)))
+
 (defn datalog-query-plan
-  "Compile a safe cost-ordered plan for a plain conjunctive Datalog query.
-   Positive triple clauses commute, so their visible cardinalities can drive
-   `datom-model.statistics/plan-clause-order`. Queries containing negation,
+  "Compile a safe cost-ordered plan for a conjunctive Datalog query.
+   Positive triple clauses commute, so their index-level cardinality estimates
+   (`datalog.query/estimate-cardinality`, or fresh scoped `:query-statistics`
+   when supplied) drive `datom-model.statistics/plan-clause-order`. Pure filter
+   predicates (`[(> ?s 500)]`, etc.) are placed immediately after all of their
+   referenced variables are bound. Queries containing negation, binding
    functions, rules, or `or` retain source order because those forms have
    binding/safety semantics."
   ([db query visible?] (datalog-query-plan db query visible? []))
   ([db query visible? inputs]
-   (let [where (:where query)]
-     (if (every? reorderable-triple? where)
-       (let [input-vars (vec (remove #{'$} (or (:in query) [])))
-             input-bindings (into {} (map vector input-vars inputs))
+   (let [where (:where query)
+         input-vars (vec (remove #{'$} (or (:in query) [])))
+         input-var-set (set input-vars)
+         indexed (mapv (fn [id clause] {:id id :clause clause}) (range) where)
+         all-plannable? (and (seq where)
+                             (every? (fn [{:keys [clause]}]
+                                       (or (reorderable-triple? clause)
+                                           (filter-predicate-clause? clause)))
+                                     indexed))
+         triple-raw (when all-plannable?
+                      (filterv (comp reorderable-triple? :clause) indexed))
+         pred-raw (when all-plannable?
+                    (mapv (fn [{:keys [id clause]}]
+                            {:id id
+                             :clause clause
+                             :predicate? true
+                             :vars (form-vars (rest (first clause)))})
+                          (filter (comp filter-predicate-clause? :clause) indexed)))
+         all-triple-vars (when all-plannable?
+                           (reduce (fn [acc {:keys [clause]}]
+                                     (into acc (filter datalog-var?) clause))
+                                   input-var-set
+                                   triple-raw))
+         preds-safe? (and all-plannable?
+                          (seq triple-raw)
+                          (every? (fn [p] (every? all-triple-vars (:vars p))) pred-raw))]
+     (if preds-safe?
+       (let [input-bindings (into {} (map vector input-vars inputs))
              query-statistics (:query-statistics query)
              statistics-scope (:statistics-scope query)
              query-epoch (:query-epoch query)
              max-statistics-age (:max-statistics-age query 0)
-             clauses (mapv (fn [id clause]
+             clauses (mapv (fn [{:keys [id clause]}]
                              (let [pattern (mapv (fn [term]
                                                    (cond
                                                      (= term '_) nil
@@ -552,36 +619,25 @@
                                {:id id
                                 :clause clause
                                 :vars (into #{} (filter datalog-var?) clause)
-                                ;; `dq/cardinality`, not `(count (dq/query
-                                ;; ...))`: the planner wants a NUMBER, and
-                                ;; building a set to count it made this the
-                                ;; single largest term in an LDBC IC09 query --
-                                ;; 361,246 rows hashed into a set and discarded,
-                                ;; 38% of the query's total time, on every call
-                                ;; (measured in `kotobase-peer`,
-                                ;; bench/results/2026-08-02-scan-instrumentation.edn).
-                                ;; Same `visible?`, same number; no set.
+                                ;; Cheap index-level upper bound (`dq/estimate-cardinality`)
+                                ;; avoids O(N) quad allocation and visibility scans during
+                                ;; planning; `visible?` is still enforced on every returned
+                                ;; row by `datalog.core/q`.
                                 :estimated-rows (if (some? supplied)
                                                   supplied
-                                                  (dq/cardinality db pattern visible?))
+                                                  (dq/estimate-cardinality db pattern))
                                 :estimate-source (if (some? supplied)
                                                    :materialized-statistics
-                                                   :visible-scan)}))
-                           (range) where)
-             plan (stats/plan-clause-order clauses)]
+                                                   :index-estimate)}))
+                           triple-raw)
+             triple-plan (stats/plan-clause-order clauses)
+             plan (if (seq pred-raw)
+                    (place-filter-predicates triple-plan pred-raw input-var-set)
+                    triple-plan)]
          {:query (assoc query
                         :where (mapv :clause plan)
-                        ;; The same estimates that chose the order, handed to
-                        ;; the executor so it can also choose a STRATEGY per
-                        ;; clause: one broad scan plus a hash join when a
-                        ;; clause's relation is small relative to the number
-                        ;; of keyed scans a step would issue for it, keyed
-                        ;; scans otherwise (`datalog.core`, ADR-2608021000
-                        ;; §6-4-1). These numbers were already computed and
-                        ;; then thrown away; the executor was left guessing at
-                        ;; something the planner had measured.
                         :clause-cardinality
-                        (into {} (map (juxt :clause :estimated-rows)) plan))
+                        (into {} (map (juxt :clause :estimated-rows)) triple-plan))
           :plan plan
           :optimized? true})
        {:query query
