@@ -1,0 +1,312 @@
+(ns kotoba.ontology-runtime.actions
+  "Data-driven, step-bounded ActionType validation and immutable application
+  with explicit capability authorization for `kotoba.ontologyRuntime`
+  (KOTOBA-1035, ADR §4 & §7).
+
+  - Every `validate-action` and `apply-action` call requires an explicit
+    capability naming the allowed action(s). Missing or wrong capability is
+    refused fail-closed and writes ZERO datoms.
+  - Submission criteria (`comparison`, `and`, `or`, `not`, `transition`) are
+    evaluated purely as data under a step ceiling (`default-max-steps`).
+  - ValueType constraints are enforced on all created/modified object
+    properties before any write.
+  - `validate-only` returns `{:result :valid|:invalid :failed-criteria [...] :edits [...]}`
+    without mutating or advancing the commit log."
+  (:require [kotoba.lang.text :as str]
+            [kotoba.ontology-runtime.schema :as schema]
+            [kotoba.ontology-runtime.store :as store]))
+
+(def ^:const default-max-steps
+  "Step ceiling for pure criteria/rule evaluation (AGENTS.md bounded execution)."
+  10000)
+
+(defn- key-str [k]
+  (if (keyword? k) (name k) (str k)))
+
+(defn- normalize-params-map [params]
+  (into {} (map (fn [[k v]] [(key-str k) v])) (or params {})))
+
+(defn- param-lookup [params p]
+  (get params (key-str p)))
+
+(defn- capability-allows-action? [capability action-api-name]
+  (boolean
+   (and (map? capability)
+        (or (true? (:allow-all? capability))
+            (contains? (set (map key-str (:allow-actions capability)))
+                       (key-str action-api-name))))))
+
+(defn- cmp-val [a b]
+  (cond
+    (= a b) 0
+    (and (number? a) (number? b)) (compare (double a) (double b))
+    (and (string? a) (string? b)) (compare a b)
+    (and (boolean? a) (boolean? b)) (compare a b)
+    :else (compare (str a) (str b))))
+
+(defn- resolve-object-param
+  "Fetch the target object referenced by an action parameter.
+  Supports passing either `{:object-type T :pk PK}` or a bare PK (using the
+  parameter's declared `:object-type` from ActionType definition)."
+  [snapshot action-def params param-id]
+  (let [pid (key-str param-id)
+        raw (param-lookup params pid)
+        pdef (get-in action-def [:parameters pid])
+        ot-name (or (when (map? raw) (or (:object-type raw) (get raw "objectType")))
+                    (:object-type pdef)
+                    (get pdef "objectType"))
+        pk (if (map? raw)
+             (or (:pk raw) (get raw "pk") (get raw "primaryKey"))
+             raw)]
+    (when (and ot-name (some? pk))
+      (store/get-object snapshot ot-name pk))))
+
+(defn- resolve-operand [snapshot action-def params spec]
+  (cond
+    (not (map? spec)) spec
+
+    (contains? spec :literal) (:literal spec)
+    (contains? spec "literal") (get spec "literal")
+
+    (or (contains? spec :parameter-id) (contains? spec "parameterId"))
+    (param-lookup params (or (:parameter-id spec) (get spec "parameterId")))
+
+    (or (contains? spec :object-parameter-property) (contains? spec "objectParameterPropertyValue"))
+    (let [opp (or (:object-parameter-property spec) (get spec "objectParameterPropertyValue"))
+          pid (or (:parameter-id opp) (get opp "parameterId"))
+          prop (key-str (or (:property opp) (get opp "property") (get opp "propertyApiName")))
+          obj (resolve-object-param snapshot action-def params pid)]
+      (get obj prop))
+
+    :else spec))
+
+(defn- tick! [steps max-steps]
+  (let [n (vswap! steps inc)]
+    (when (> n max-steps)
+      (throw (ex-info (str "action evaluation exceeded max-steps (" max-steps ")")
+                      {:type :ontology-runtime/step-limit-exceeded :max-steps max-steps})))))
+
+(defn- eval-criterion
+  "Evaluate a single data criterion node. Returns `{:pass? bool :failures [...]}`."
+  [snapshot action-def params crit steps max-steps]
+  (tick! steps max-steps)
+  (let [ctype (keyword (str/lower (key-str (or (:type crit) (get crit "type")))))]
+    (case ctype
+      :and
+      (let [children (or (:conditions crit) (:criteria crit) (get crit "conditions") [])
+            results (mapv #(eval-criterion snapshot action-def params % steps max-steps) children)
+            fails (vec (mapcat :failures results))]
+        {:pass? (empty? fails) :failures fails})
+
+      :or
+      (let [children (or (:conditions crit) (:criteria crit) (get crit "conditions") [])
+            results (mapv #(eval-criterion snapshot action-def params % steps max-steps) children)]
+        (if (some :pass? results)
+          {:pass? true :failures []}
+          {:pass? false :failures [{:kind :or-failed
+                                    :message (or (:message crit) "none of the OR criteria matched")
+                                    :details (vec (mapcat :failures results))}]}))
+
+      :not
+      (let [inner (or (:condition crit) (:criterion crit) (get crit "condition"))
+            res (eval-criterion snapshot action-def params inner steps max-steps)]
+        (if (:pass? res)
+          {:pass? false :failures [{:kind :not-failed
+                                    :message (or (:message crit) "NOT criterion failed")}]}
+          {:pass? true :failures []}))
+
+      :comparison
+      (let [op (keyword (str/lower (key-str (or (:operator crit) (:op crit) (get crit "operator")))))
+            lv (resolve-operand snapshot action-def params (or (:left crit) (get crit "left")))
+            rv (resolve-operand snapshot action-def params (or (:right crit) (get crit "right")))
+            ok? (case op
+                  (:eq :=) (and (some? lv) (some? rv) (= 0 (cmp-val lv rv)))
+                  (:ne :!= :<>) (or (nil? lv) (nil? rv) (not= 0 (cmp-val lv rv)))
+                  (:gt :>) (and (some? lv) (some? rv) (pos? (cmp-val lv rv)))
+                  (:gte :>=) (and (some? lv) (some? rv) (>= (cmp-val lv rv) 0))
+                  (:lt :<) (and (some? lv) (some? rv) (neg? (cmp-val lv rv)))
+                  (:lte :<=) (and (some? lv) (some? rv) (<= (cmp-val lv rv) 0))
+                  :in (and (some? lv) (coll? rv) (boolean (some #(= 0 (cmp-val lv %)) rv)))
+                  :contains (and (string? lv) (str/includes? lv (str rv)))
+                  :is-null (nil? lv)
+                  :is-not-null (some? lv)
+                  (throw (ex-info (str "unsupported action comparison operator: " op)
+                                  {:type :ontology-runtime/unsupported-operator :op op})))]
+        (if ok?
+          {:pass? true :failures []}
+          {:pass? false :failures [{:kind :comparison-failed
+                                    :op op :left lv :right rv
+                                    :message (or (:message crit)
+                                                 (str "comparison " (name op) " failed: "
+                                                      (pr-str lv) " vs " (pr-str rv)))}]}))
+
+      ;; Guarded state transition (e.g. awai-os `defineGuardedTransition`: refuse planned -> running)
+      :transition
+      (let [pid (or (:parameter-id crit) (get crit "parameterId"))
+            prop (key-str (or (:property crit) (get crit "property")))
+            obj (resolve-object-param snapshot action-def params pid)
+            cur-state (get obj prop)
+            next-state (if-let [tpid (or (:target-parameter-id crit) (get crit "targetParameterId"))]
+                         (param-lookup params tpid)
+                         (or (:to crit) (get crit "to")))
+            allowed-map (or (:allowed-transitions crit) (get crit "allowedTransitions") {})
+            allowed-next (or (get allowed-map cur-state)
+                             (when (string? cur-state) (get allowed-map (keyword cur-state))))
+            allowed-set (set (map key-str (or allowed-next [])))]
+        (if (and (some? cur-state) (some? next-state) (contains? allowed-set (key-str next-state)))
+          {:pass? true :failures []}
+          {:pass? false
+           :failures [{:kind :invalid-transition
+                       :property prop
+                       :from cur-state
+                       :to next-state
+                       :allowed (vec (sort allowed-set))
+                       :message (or (:message crit)
+                                    (str "transition refused: " prop " "
+                                         (pr-str cur-state) " -> " (pr-str next-state)))}]}))
+
+      (throw (ex-info (str "unknown action criterion type: " ctype)
+                      {:type :ontology-runtime/unknown-criterion :criterion crit})))))
+
+(defn- resolve-rule-props [snapshot action-def params prop-bindings]
+  (reduce-kv
+   (fn [acc k spec]
+     (assoc acc (key-str k) (resolve-operand snapshot action-def params spec)))
+   {}
+   (or prop-bindings {})))
+
+(defn- compile-rule-edit [snapshot action-def params rule]
+  (let [rkind (keyword (str/lower (key-str (or (:type rule) (:op rule) (get rule "type")))))]
+    (case rkind
+      (:add-object :addobject)
+      (let [ot-name (or (:object-type rule) (get rule "objectType"))
+            props (resolve-rule-props snapshot action-def params (or (:properties rule) (:props rule) (get rule "properties")))
+            ot (schema/resolve-object-type (:schema snapshot) ot-name)
+            pk (or (when-let [pk-spec (or (:pk rule) (get rule "primaryKey"))]
+                     (resolve-operand snapshot action-def params pk-spec))
+                   (get props (:primary-key ot)))]
+        {:op :add-object :object-type (:api-name ot) :pk pk :props props})
+
+      (:modify-object :modifyobject)
+      (let [pid (or (:parameter-id rule) (get rule "parameterId"))
+            raw-target (param-lookup params pid)
+            pdef (get-in action-def [:parameters (key-str pid)])
+            ot-name (or (:object-type rule) (get rule "objectType")
+                        (when (map? raw-target) (or (:object-type raw-target) (get raw-target "objectType")))
+                        (:object-type pdef) (get pdef "objectType"))
+            pk (if (map? raw-target)
+                 (or (:pk raw-target) (get raw-target "pk"))
+                 raw-target)
+            props (resolve-rule-props snapshot action-def params (or (:properties rule) (:props rule) (get rule "properties")))]
+        {:op :modify-object :object-type ot-name :pk pk :props props})
+
+      (:delete-object :deleteobject)
+      (let [pid (or (:parameter-id rule) (get rule "parameterId"))
+            raw-target (param-lookup params pid)
+            pdef (get-in action-def [:parameters (key-str pid)])
+            ot-name (or (:object-type rule) (get rule "objectType")
+                        (when (map? raw-target) (:object-type raw-target))
+                        (:object-type pdef) (get pdef "objectType"))
+            pk (if (map? raw-target) (:pk raw-target) raw-target)]
+        {:op :delete-object :object-type ot-name :pk pk})
+
+      (:add-link :addlink)
+      {:op :add-link
+       :link-type (or (:link-type rule) (get rule "linkType"))
+       :source-pk (resolve-operand snapshot action-def params (or (:source-pk rule) (get rule "sourcePk")))
+       :target-pk (resolve-operand snapshot action-def params (or (:target-pk rule) (get rule "targetPk")))
+       :props (resolve-rule-props snapshot action-def params (or (:properties rule) (:props rule)))}
+
+      (:delete-link :deletelink)
+      {:op :delete-link
+       :link-type (or (:link-type rule) (get rule "linkType"))
+       :source-pk (resolve-operand snapshot action-def params (or (:source-pk rule) (get rule "sourcePk")))
+       :target-pk (resolve-operand snapshot action-def params (or (:target-pk rule) (get rule "targetPk")))}
+
+      (throw (ex-info (str "unknown action rule type: " rkind)
+                      {:type :ontology-runtime/unknown-action-rule :rule rule})))))
+
+(defn validate-action
+  "Evaluate capability, required parameters, submission criteria, and
+  ValueType constraints for `action-api-name` purely (no writes).
+
+  Returns `{:result :valid|:invalid :failed-criteria [...] :edits [...]}`."
+  ([snapshot action-api-name params capability]
+   (validate-action snapshot action-api-name params capability nil))
+  ([snapshot action-api-name params capability {:keys [max-steps] :or {max-steps default-max-steps}}]
+   (let [aname (key-str action-api-name)
+         sch (:schema snapshot)
+         action-def (get-in sch [:action-types aname])]
+     (cond
+       (not (capability-allows-action? capability aname))
+       {:result :invalid
+        :failed-criteria [{:kind :unauthorized
+                           :action aname
+                           :message (str "capability does not allow action " aname)}]
+        :edits []}
+
+       (nil? action-def)
+       {:result :invalid
+        :failed-criteria [{:kind :unknown-action
+                           :action aname
+                           :message (str "unknown actionType " aname)}]
+        :edits []}
+
+       :else
+       (let [norm-params (normalize-params-map params)
+             ;; Check required parameters
+             missing-params
+             (into []
+                   (keep (fn [[pname pdef]]
+                           (when (and (true? (or (:required? pdef) (get pdef "required")))
+                                      (nil? (get norm-params pname)))
+                             {:kind :missing-parameter
+                              :parameter pname
+                              :message (str "missing required parameter " pname)})))
+                   (:parameters action-def))
+             steps (volatile! 0)
+             crit-failures
+             (into missing-params
+                   (mapcat (fn [c]
+                             (:failures (eval-criterion snapshot action-def norm-params c steps max-steps))))
+                   (:criteria action-def))
+             edits (if (empty? crit-failures)
+                     (mapv #(compile-rule-edit snapshot action-def norm-params %) (:rules action-def))
+                     [])
+             ;; Check ValueType constraints on every add/modify object edit
+             vt-failures
+             (into []
+                   (mapcat (fn [edit]
+                             (when (#{:add-object :modify-object} (:op edit))
+                               (when-let [ot (schema/resolve-object-type sch (:object-type edit))]
+                                 (schema/validate-object-properties sch ot (:props edit))))))
+                   edits)
+             all-failures (into crit-failures vt-failures)]
+         (if (empty? all-failures)
+           {:result :valid :failed-criteria [] :edits edits}
+           {:result :invalid :failed-criteria all-failures :edits []}))))))
+
+(defn apply-action
+  "Validate and apply `action-api-name` immutably, returning a new snapshot
+  and commit CID on success, or a fail-closed `:invalid` result without
+  mutating any state.
+
+  Pass `{:validate-only? true}` to evaluate without producing a new commit."
+  ([snapshot action-api-name params capability]
+   (apply-action snapshot action-api-name params capability nil))
+  ([snapshot action-api-name params capability {:keys [validate-only?] :as opts}]
+   (let [validation (validate-action snapshot action-api-name params capability opts)]
+     (cond
+       (not= :valid (:result validation))
+       (assoc validation :commit (:commit-cid snapshot) :snapshot snapshot)
+
+       validate-only?
+       (assoc validation :commit (:commit-cid snapshot) :snapshot snapshot)
+
+       :else
+       (let [next-snap (store/apply-edits snapshot (:edits validation))]
+         {:result :valid
+          :failed-criteria []
+          :edits (:edits validation)
+          :commit (:commit-cid next-snap)
+          :snapshot next-snap})))))

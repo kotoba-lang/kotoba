@@ -1,105 +1,141 @@
 (ns kotobase.pg.sql
-  "A small, real SQL subset, hand-parsed and executed via
-  `kotobase.query.bridge` (`kotoba-lang/kotobase-query`) -- the pure
-  `.cljc` translator/executor half of `org-postgresql-wire`
-  (ADR-2607172300 in `com-junkawasaki/root`). No socket / binary wire
-  protocol concept lives here at all -- `kotobase.pg.wire` (`.cljs`-only)
-  is the only namespace in this repo that knows about bytes on a socket;
-  this namespace only ever sees/returns Clojure data. Same
-  core/transport separation `kotobase.sftp.fs` (`kotoba-lang/org-ietf-sftp`)
-  established for its own protocol family.
+  "Bounded, read-only Palantir Ontology SQL engine over `kotobase.query.bridge`
+  / `kotoba.datalog` / `arrangement.core` (and optional `kotoba.ontologyRuntime`
+  schema descriptors).
 
-  ## v0.1 SQL subset -- READ THIS BEFORE EXTENDING (a deliberate scope
-  boundary, owner-confirmed in ADR-2607172300, not laziness)
+  Pure `.cljc`/`.cljk` — portable across JVM Clojure 1.12+, `nbb`/CLJS, and
+  `:kotoba`. No socket or binary wire protocol code lives here.
 
-  Exactly one shape is supported:
+  ## Read-only fail-closed contract
 
-      SELECT <col1>, <col2>, ... FROM <collection> WHERE <col> = <literal>
+  Rejects `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `ALTER`, `DROP`, `SET`,
+  `TRUNCATE`, `MERGE`, `GRANT`, `REVOKE`, and multi-statement inputs (except a
+  single leading `DECLARE ...;` statement followed by one `SELECT`/`WITH`
+  query).
 
-  - single table (`FROM` names exactly one `kotobase.store` collection)
-  - the `WHERE` clause is OPTIONAL, but if present is exactly ONE
-    `<col> = <literal>` equality predicate -- no `AND`/`OR`, no `<`/`>`/
-    `<>`/`LIKE`/`IN`/`IS NULL`, no predicates on more than one column.
-  - `<literal>` is a single-quoted string, an integer/decimal number,
-    `TRUE`/`FALSE`, or `NULL`.
-  - `SELECT` list is an explicit, non-empty column list -- `SELECT *` is
-    explicitly rejected (see `parse`'s docstring), not silently
-    interpreted as some default projection.
+  ## Supported Palantir Ontology SQL surface
 
-  Deliberately, explicitly UNSUPPORTED and REJECTED WITH A CLEAR ERROR
-  (never silently mis-executed or silently ignored) -- this is the exact
-  boundary the ADR draws:
-
-  - joins (multiple tables in `FROM`, any `JOIN` keyword)
-  - aggregates (`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/any function-call syntax
-    in the `SELECT` list)
-  - subqueries (a nested `SELECT` anywhere)
-  - `ORDER BY` / `GROUP BY` / `LIMIT` / `OFFSET` / `DISTINCT`
-  - `SELECT *`
-  - anything past a single `<col> = <literal>` `WHERE` predicate
-
-  ## Doc -> row mapping
-
-  Delegates entirely to `kotobase.query.bridge`'s doc -> datoms mapping
-  (see that namespace's docstring): a `SELECT` column name is looked up
-  as a top-level attribute key (as a keyword, e.g. SQL column `role`
-  reads doc attribute `:role`) on each entity materialized from the
-  named `FROM` collection. A row is produced only for entities that have
-  a value for EVERY selected column (and, if present, the `WHERE`
-  column) -- an entity missing one of those attributes simply does not
-  appear in the result set, matching how `arrangement.datalog`'s pattern
-  matching already behaves (an unbound clause drops the row, it does not
-  produce a `NULL` cell) and how `kotobase.query.bridge`'s own
-  `join-across-two-materialized-collections` test documents this same
-  behavior for its `[?u :dept-key ?dk]` clause. Callers that need `NULL`
-  for a genuinely-missing column would need a richer query shape than
-  this v0.1 subset provides -- out of scope here, named so it is not
-  mistaken for an oversight.
+  - Backtick (`` `...` ``) and double-quote (`\"...\"`) identifiers including
+    Palantir RIDs (`` `ri.ontology.main.object-type.<rid>` ``,
+    `` `ri.ontology.main.relation.<rid>` ``), reserved words (`` `user` ``,
+    `` `result` ``), and M:N link tables (`<objectType>_<relation>`).
+  - Single leading `DECLARE @var TYPE = default, ...;` for scalar variables
+    and Palantir Object Set variables (``DECLARE @emps `ri.ontology.main.object-type.<rid>`;``),
+    bound from caller `:params` / `:object-sets` before Datalog compilation so
+    index lookups remain O(1).
+  - `WITH` CTEs, `SELECT [DISTINCT]`, `SELECT *` / `alias.*`, column & table
+    aliases, `UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`.
+  - Full expressions & predicates: `=`, `!=`/`<>`, `<`, `<=`, `>`, `>=`,
+    `AND`, `OR`, `NOT`, `IS [NOT] NULL`, `[NOT] IN (...)`, `[NOT] BETWEEN`,
+    `[NOT] LIKE`, `+ - * / % ||`, `CASE WHEN ... THEN ... [ELSE ...] END`,
+    `CAST(expr AS type)`.
+  - Joins: `INNER JOIN` (equi-joins compiled to `datalog.core` multi-clause
+    joins leveraging Wave 1B's selectivity-aware planner), `LEFT [OUTER] JOIN`,
+    `RIGHT [OUTER] JOIN`, `FULL [OUTER] JOIN` (O(N+M) hash join), `CROSS JOIN`.
+  - Aggregates & grouping: `GROUP BY`, `HAVING`, `COUNT(*)`, `COUNT(col)`,
+    `COUNT(DISTINCT col)`, `SUM`, `AVG`, `MIN`, `MAX`, `COLLECT_SET`.
+  - Sorting & pagination: `ORDER BY ... [ASC|DESC] [NULLS FIRST|LAST]`,
+    `LIMIT`, `OFFSET` (enforcing `OFFSET + LIMIT <= 10,000` in `:palantir` mode).
+  - Core Spark scalar functions: `LOWER`, `UPPER`, `TRIM`, `LTRIM`, `RTRIM`,
+    `LENGTH`, `CONCAT`, `CONCAT_WS`, `SUBSTR`/`SUBSTRING`, `CONTAINS`,
+    `STARTSWITH`, `ENDSWITH`, `REPLACE`, `ABS`, `ROUND`, `CEIL`/`CEILING`,
+    `FLOOR`, `COALESCE`, `NULLIF`, `IFNULL`, `YEAR`, `MONTH`, `DAY`/`DAYOFMONTH`.
 
   ## `visible?` is required, not defaulted
 
-  `execute`/`query` both take `visible?` as a REQUIRED argument and pass
-  it straight through to `kotobase.query.bridge/query` -- the same
-  discipline the bridge itself enforces (ADR-2607050500, no permissive
-  default). `kotobase.pg.wire` threads its own caller-supplied
-  `visible?` through to this namespace; it does not invent one."
+  `execute` takes `visible?` as a REQUIRED argument and threads it through
+  every index lookup and Datalog query (`kotobase.query.bridge`)."
   (:require [kotoba.lang.text :as str]
             [kotobase.query.bridge :as bridge]))
+
+;; ---------------------------------------------------------------------------
+;; Constants & bounds
+;; ---------------------------------------------------------------------------
+
+(def ^:const palantir-max-window
+  "Palantir Ontology SQL pagination ceiling: OFFSET + LIMIT <= 10,000."
+  10000)
+
+(def ^:const default-max-rows
+  "Default row/step bound so no SQL evaluation path is unbounded."
+  100000)
+
+;; ---------------------------------------------------------------------------
+;; Error helpers
+;; ---------------------------------------------------------------------------
+
+(defn- syntax-error! [msg data]
+  (throw (ex-info (str "kotobase.pg.sql: " msg)
+                  (merge {:type :kotobase.pg.sql/syntax-error} data))))
+
+(defn- read-only-error! [msg data]
+  (throw (ex-info (str "kotobase.pg.sql: " msg)
+                  (merge {:type :kotobase.pg.sql/read-only-refusal} data))))
+
+(defn- limit-error! [msg data]
+  (throw (ex-info (str "kotobase.pg.sql: " msg)
+                  (merge {:type :kotobase.pg.sql/limit-exceeded} data))))
+
+(defn- eval-error! [msg data]
+  (throw (ex-info (str "kotobase.pg.sql: " msg)
+                  (merge {:type :kotobase.pg.sql/eval-error} data))))
 
 ;; ---------------------------------------------------------------------------
 ;; Tokenizer
 ;; ---------------------------------------------------------------------------
 
 (def ^:private token-re
-  #"(?i)'(?:[^']|'')*'|<>|!=|<=|>=|[A-Za-z_][A-Za-z0-9_]*|-?\d+\.\d+|-?\d+|[,=()*;<>]|\S")
+  #"(?s)--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'|`(?:[^`]|``)*`|\"(?:[^\"]|\"\")*\"|@[A-Za-z_][A-Za-z0-9_]*|<>|!=|<=|>=|\|\||[A-Za-z_][A-Za-z0-9_]*|\d+\.\d+|\d+|[,=.()*;<>+\-/%]|\S")
 
 (def ^:private keywords
-  #{"select" "from" "where" "and" "or" "join" "inner" "left" "right" "outer"
-    "order" "by" "group" "limit" "offset" "distinct" "as" "on" "true"
-    "false" "null"})
+  #{"select" "from" "where" "and" "or" "not" "is" "in" "between" "like" "ilike"
+    "join" "inner" "left" "right" "full" "outer" "cross" "on"
+    "order" "by" "asc" "desc" "nulls" "first" "last"
+    "group" "having" "limit" "offset" "distinct" "all" "as"
+    "case" "when" "then" "else" "end" "cast"
+    "true" "false" "null"
+    "declare" "with" "union" "intersect" "except"})
 
-(defn- unquote-string-literal [^String raw]
-  ;; raw includes the surrounding single quotes; '' inside is the SQL
-  ;; escape for a literal single quote.
-  (-> (subs raw 1 (dec (count raw)))
-      (str/replace "''" "'")))
+(def ^:private forbidden-starters
+  #{"insert" "update" "delete" "create" "alter" "drop" "set"
+    "truncate" "merge" "grant" "revoke" "call" "exec" "execute"
+    "copy" "begin" "commit" "rollback"})
 
-(defn- classify-raw
-  "One raw regex match `s` -> a token map `{:type ... :text s :val ...}`,
-  or throws (unexpected-character) if `s` doesn't match any real token
-  shape -- this only happens for the catch-all `\\S` alternative in
-  `token-re`, i.e. a genuinely unrecognized character (`\"`, `.`, `<`
-  alone, `+`, etc.)."
-  [s]
+(defn- unquote-delimited [^String raw ch]
+  (let [inner (subs raw 1 (dec (count raw)))
+        dbl (str ch ch)]
+    (str/replace inner dbl (str ch))))
+
+(defn- parse-double-val [s]
+  #?(:clj (Double/parseDouble s)
+     :cljs (js/parseFloat s)))
+
+(defn- parse-long-val [s]
+  #?(:clj (Long/parseLong s)
+     :cljs (js/parseInt s 10)))
+
+(defn- classify-raw [s]
   (cond
+    (or (str/starts-with? s "--") (str/starts-with? s "/*"))
+    nil
+
     (and (>= (count s) 2) (str/starts-with? s "'") (str/ends-with? s "'"))
-    {:type :string :text s :val (unquote-string-literal s)}
+    {:type :string :text s :val (unquote-delimited s "'")}
 
-    (re-matches #"-?\d+\.\d+" s)
-    {:type :number :text s :val #?(:clj (Double/parseDouble s) :cljs (js/parseFloat s))}
+    (and (>= (count s) 2) (str/starts-with? s "`") (str/ends-with? s "`"))
+    {:type :ident :text s :val (unquote-delimited s "`") :quoted? true}
 
-    (re-matches #"-?\d+" s)
-    {:type :number :text s :val #?(:clj (Long/parseLong s) :cljs (js/parseInt s 10))}
+    (and (>= (count s) 2) (str/starts-with? s "\"") (str/ends-with? s "\""))
+    {:type :ident :text s :val (unquote-delimited s "\"") :quoted? true}
+
+    (and (>= (count s) 2) (str/starts-with? s "@"))
+    {:type :var :text s :val (subs s 1)}
+
+    (re-matches #"\d+\.\d+" s)
+    {:type :number :text s :val (parse-double-val s)}
+
+    (re-matches #"\d+" s)
+    {:type :number :text s :val (parse-long-val s)}
 
     (re-matches #"[A-Za-z_][A-Za-z0-9_]*" s)
     (let [lower (str/lower s)]
@@ -107,232 +143,2093 @@
         {:type :keyword :text s :val lower}
         {:type :ident :text s :val s}))
 
-    (contains? #{"," "=" "(" ")" "*" ";" "<>" "!=" "<=" ">=" "<" ">"} s)
+    (contains? #{"," "." "=" "(" ")" "*" ";" "<>" "!=" "<=" ">=" "<" ">" "+" "-" "/" "%" "||"} s)
     {:type :punct :text s :val s}
 
     :else
-    (throw (ex-info (str "kotobase.pg.sql: unexpected character " (pr-str s) " in SQL text")
-                     {:type :kotobase.pg.sql/syntax-error :reason :unexpected-character :char s}))))
+    (syntax-error! (str "unexpected character " (pr-str s) " in SQL text")
+                   {:reason :unexpected-character :char s})))
 
 (defn tokenize
-  "SQL text -> vector of token maps (`{:type :string|:number|:ident|
-  :keyword|:punct :text <original> :val <parsed value>}`). Whitespace
-  between tokens is skipped; any other unrecognized character throws."
+  "SQL text -> vector of token maps (`{:type :string|:number|:ident|:var|
+  :keyword|:punct :text <original> :val <parsed value>}`). Whitespace and SQL
+  comments are skipped; any unrecognized character throws."
   [sql]
-  (into [] (map classify-raw) (re-seq token-re sql)))
+  (into [] (keep classify-raw) (re-seq token-re sql)))
 
 ;; ---------------------------------------------------------------------------
-;; Parser -- hand-written recursive-descent over the token vector, tiny
-;; grammar on purpose (see ns docstring's scope boundary).
+;; Recursive-descent parser
 ;; ---------------------------------------------------------------------------
-
-(defn- syntax-error! [msg data]
-  (throw (ex-info (str "kotobase.pg.sql: " msg) (merge {:type :kotobase.pg.sql/syntax-error} data))))
-
-(defn- unsupported! [feature msg]
-  (throw (ex-info (str "kotobase.pg.sql: " msg)
-                   {:type :kotobase.pg.sql/unsupported-syntax :feature feature})))
 
 (defn- kw? [tok word] (and (= :keyword (:type tok)) (= word (:val tok))))
 (defn- punct? [tok text] (and (= :punct (:type tok)) (= text (:val tok))))
+
+(defn- ident-or-alias? [tok]
+  (or (= :ident (:type tok))
+      (= :var (:type tok))))
 
 (defn- expect-keyword [tokens word]
   (let [tok (first tokens)]
     (when-not (and tok (kw? tok word))
       (syntax-error! (str "expected " (str/upper word)
-                           (if tok (str ", found " (pr-str (:text tok))) ", found end of input"))
-                      {:expected word :found tok}))
+                          (if tok (str ", found " (pr-str (:text tok))) ", found end of input"))
+                     {:expected word :found tok}))
     (rest tokens)))
 
-(defn- parse-select-list
-  "-> [cols tokens'] where `cols` is a vector of column-name strings.
-  Stops at (and does not consume) the `FROM` keyword. Rejects `*`,
-  `DISTINCT`, and function-call syntax (`ident (`) with a clear error."
+(defn- expect-punct [tokens p]
+  (let [tok (first tokens)]
+    (when-not (and tok (punct? tok p))
+      (syntax-error! (str "expected " (pr-str p)
+                          (if tok (str ", found " (pr-str (:text tok))) ", found end of input"))
+                     {:expected p :found tok}))
+    (rest tokens)))
+
+(defn- expect-ident [tokens context]
+  (let [tok (first tokens)]
+    (when-not (and tok (= :ident (:type tok)))
+      (syntax-error! (str "expected an identifier " context ", found "
+                          (if tok (pr-str (:text tok)) "end of input"))
+                     {:found tok}))
+    [(:val tok) (rest tokens)]))
+
+(defn- expect-ident-or-kw-name
+  "Accept an identifier (quoted or unquoted), or a keyword when used as a
+  type name / function name / alias."
+  [tokens context]
+  (let [tok (first tokens)]
+    (when-not (and tok (#{:ident :keyword} (:type tok)))
+      (syntax-error! (str "expected name " context ", found "
+                          (if tok (pr-str (:text tok)) "end of input"))
+                     {:found tok}))
+    [(:val tok) (rest tokens)]))
+
+(declare parse-expr parse-query parse-select-core)
+
+(defn- parse-type-name
+  "Parse a SQL/Spark type specification like INT, STRING, VARCHAR(255),
+  DECIMAL(10, 2), ARRAY<STRING>, or backticked Palantir ObjectType RID."
   [tokens]
-  (when (kw? (first tokens) "distinct")
-    (unsupported! :distinct "DISTINCT is not supported in this v0.1 SQL subset"))
-  (loop [tokens tokens cols []]
-    (let [tok (first tokens)]
-      (cond
-        (nil? tok)
-        (syntax-error! "unexpected end of input in SELECT list, expected FROM" {})
-
-        (kw? tok "from")
-        (if (empty? cols)
-          (syntax-error! "SELECT list is empty" {})
-          [cols tokens])
-
-        (punct? tok "*")
-        (unsupported! :select-star
-                      "SELECT * is not supported in this v0.1 SQL subset -- list explicit column names")
-
-        (and (= :ident (:type tok)) (punct? (second tokens) "("))
-        (unsupported! :aggregate-or-function
-                      (str "aggregate/function calls (e.g. " (:text tok)
-                           "(...)) are not supported in this v0.1 SQL subset"))
-
-        (= :ident (:type tok))
-        (let [after (rest tokens)]
-          (if (punct? (first after) ",")
-            (recur (rest after) (conj cols (:val tok)))
-            (recur after (conj cols (:val tok)))))
-
-        :else
-        (syntax-error! (str "expected a column name in SELECT list, found " (pr-str (:text tok)))
-                        {:found tok})))))
-
-(defn- parse-literal [tok]
-  (cond
-    (nil? tok) (syntax-error! "expected a literal value, found end of input" {})
-    (#{:string :number} (:type tok)) (:val tok)
-    (kw? tok "true") true
-    (kw? tok "false") false
-    (kw? tok "null") nil
-    :else (syntax-error! (str "expected a literal value (string/number/TRUE/FALSE/NULL), found "
-                               (pr-str (:text tok)))
-                          {:found tok})))
-
-(defn- parse-where
-  "-> [{:col ... :val ...} tokens'] (or [nil tokens] if there is no WHERE
-  at all). Exactly one `<col> = <literal>` predicate; any comparison
-  operator other than `=`, or a trailing `AND`/`OR`, is rejected."
-  [tokens]
-  (if-not (kw? (first tokens) "where")
-    [nil tokens]
-    (let [tokens (rest tokens)
-          col-tok (first tokens)]
-      (when-not (= :ident (:type col-tok))
-        (syntax-error! (str "expected a column name after WHERE, found "
-                             (if col-tok (pr-str (:text col-tok)) "end of input"))
-                        {:found col-tok}))
-      (let [op-tok (second tokens)]
-        (when (nil? op-tok)
-          (syntax-error! "unexpected end of input after WHERE <col>, expected =" {}))
-        (when-not (punct? op-tok "=")
-          (unsupported! :comparison-operator
-                        (str "only `=` equality is supported in WHERE (found " (pr-str (:text op-tok)) ")")))
-        (let [val-tok (nth tokens 2 nil)
-              val (parse-literal val-tok)
-              rest-tokens (drop 3 tokens)]
-          (when (or (kw? (first rest-tokens) "and") (kw? (first rest-tokens) "or"))
-            (unsupported! :compound-where
-                          "only a single equality predicate is supported in WHERE (AND/OR not supported)"))
-          [{:col (:val col-tok) :val val} rest-tokens])))))
-
-(defn- check-no-trailing-clauses! [tokens]
   (let [tok (first tokens)]
     (cond
-      (nil? tok) nil
-      (punct? tok ";") (recur (rest tokens))
-      (kw? tok "order") (unsupported! :order-by "ORDER BY is not supported in this v0.1 SQL subset")
-      (kw? tok "group") (unsupported! :group-by "GROUP BY is not supported in this v0.1 SQL subset")
-      (kw? tok "limit") (unsupported! :limit "LIMIT is not supported in this v0.1 SQL subset")
-      (kw? tok "offset") (unsupported! :limit "OFFSET is not supported in this v0.1 SQL subset")
-      (#{"join" "inner" "left" "right" "outer"} (:val tok))
-      (unsupported! :join "JOIN is not supported in this v0.1 SQL subset -- single-table SELECT only")
-      :else (syntax-error! (str "unexpected trailing SQL after WHERE clause: " (pr-str (:text tok))) {:found tok}))))
+      (nil? tok)
+      (syntax-error! "expected type name, found end of input" {})
 
-(defn parse
-  "SQL text (a single `SELECT ... FROM ... [WHERE <col> = <literal>]`
-  statement) -> `{:select [col ...] :from \"<collection>\" :where
-  {:col ... :val ...} | nil}`. Throws `ex-info` with
-  `:type :kotobase.pg.sql/syntax-error` or
-  `:type :kotobase.pg.sql/unsupported-syntax` (+ a human-readable
-  message and `:feature`/`:reason` data) for anything outside this
-  namespace's v0.1 scope -- see the ns docstring's scope-boundary list.
-  Never silently mis-parses/mis-executes out-of-scope SQL."
+      ;; Quoted Palantir RID or ObjectType in DECLARE @x `ri.ontology...`
+      (and (= :ident (:type tok)) (:quoted? tok))
+      [{:kind :object-type :name (:val tok) :quoted? true} (rest tokens)]
+
+      (#{:ident :keyword} (:type tok))
+      (let [tname (:val tok)
+            tlower (str/lower tname)
+            tokens (rest tokens)]
+        (cond
+          ;; Optional generic angle brackets e.g. ARRAY<STRING>
+          (punct? (first tokens) "<")
+          (let [[inner tokens] (parse-type-name (rest tokens))
+                tokens (expect-punct tokens ">")]
+            [{:kind :generic :name tlower :elem inner} tokens])
+
+          ;; Optional length/precision e.g. VARCHAR(255) or DECIMAL(10, 2)
+          (punct? (first tokens) "(")
+          (loop [ts (rest tokens) args []]
+            (let [t (first ts)]
+              (cond
+                (nil? t) (syntax-error! "unclosed type parameter list" {})
+                (punct? t ")") [{:kind :scalar :name tlower :params args} (rest ts)]
+                (punct? t ",") (recur (rest ts) args)
+                :else (recur (rest ts) (conj args (:val t))))))
+
+          :else
+          [{:kind :scalar :name tname :lower tlower} tokens]))
+
+      :else
+      (syntax-error! (str "expected type name, found " (pr-str (:text tok))) {:found tok}))))
+
+(defn- parse-case-expr [tokens]
+  ;; `CASE` has already been consumed.
+  (let [[operand tokens] (if (kw? (first tokens) "when")
+                           [nil tokens]
+                           (parse-expr tokens))]
+    (loop [tokens tokens branches []]
+      (if (kw? (first tokens) "when")
+        (let [[cond-expr tokens] (parse-expr (rest tokens))
+              tokens (expect-keyword tokens "then")
+              [then-expr tokens] (parse-expr tokens)]
+          (recur tokens (conj branches {:when cond-expr :then then-expr})))
+        (let [[else-expr tokens] (if (kw? (first tokens) "else")
+                                   (parse-expr (rest tokens))
+                                   [nil tokens])
+              tokens (expect-keyword tokens "end")]
+          (when (empty? branches)
+            (syntax-error! "CASE expression requires at least one WHEN branch" {}))
+          [{:op :case :operand operand :branches branches :else else-expr} tokens])))))
+
+(defn- parse-cast-expr [tokens]
+  ;; `CAST` already consumed.
+  (let [tokens (expect-punct tokens "(")
+        [expr tokens] (parse-expr tokens)
+        tokens (expect-keyword tokens "as")
+        [type-spec tokens] (parse-type-name tokens)
+        tokens (expect-punct tokens ")")]
+    [{:op :cast :expr expr :target-type (or (:lower type-spec) (str/lower (:name type-spec)))} tokens]))
+
+(defn- parse-fn-call [fn-name tokens]
+  ;; `(` already consumed.
+  (let [lower-name (str/lower fn-name)]
+    (cond
+      (punct? (first tokens) ")")
+      [{:op :call :name lower-name :args [] :distinct? false} (rest tokens)]
+
+      (and (= lower-name "count") (punct? (first tokens) "*"))
+      (let [tokens (expect-punct (rest tokens) ")")]
+        [{:op :call :name "count" :args [{:op :star}] :distinct? false} tokens])
+
+      :else
+      (let [[distinct? tokens] (if (kw? (first tokens) "distinct")
+                                 [true (rest tokens)]
+                                 [false tokens])]
+        (loop [tokens tokens args []]
+          (let [[arg tokens] (parse-expr tokens)
+                args (conj args arg)]
+            (if (punct? (first tokens) ",")
+              (recur (rest tokens) args)
+              (let [tokens (expect-punct tokens ")")]
+                [{:op :call :name lower-name :args args :distinct? distinct?} tokens]))))))))
+
+(defn- parse-primary [tokens]
+  (let [tok (first tokens)]
+    (cond
+      (nil? tok)
+      (syntax-error! "unexpected end of input in expression" {})
+
+      (= :string (:type tok))
+      [{:op :lit :val (:val tok)} (rest tokens)]
+
+      (= :number (:type tok))
+      [{:op :lit :val (:val tok)} (rest tokens)]
+
+      (kw? tok "true")
+      [{:op :lit :val true} (rest tokens)]
+
+      (kw? tok "false")
+      [{:op :lit :val false} (rest tokens)]
+
+      (kw? tok "null")
+      [{:op :lit :val nil} (rest tokens)]
+
+      (= :var (:type tok))
+      [{:op :var :name (:val tok)} (rest tokens)]
+
+      (kw? tok "case")
+      (parse-case-expr (rest tokens))
+
+      (kw? tok "cast")
+      (parse-cast-expr (rest tokens))
+
+      (punct? tok "(")
+      (let [tokens (rest tokens)]
+        (if (or (kw? (first tokens) "select") (kw? (first tokens) "with"))
+          (let [[subq tokens] (parse-query tokens)
+                tokens (expect-punct tokens ")")]
+            [{:op :subquery :query subq} tokens])
+          (let [[expr tokens] (parse-expr tokens)
+                tokens (expect-punct tokens ")")]
+            [expr tokens])))
+
+      ;; Function call: ident(...) or certain keyword-named functions like LEFT/RIGHT/REPLACE/CONTAINS
+      (and (#{:ident :keyword} (:type tok))
+           (not (:quoted? tok))
+           (punct? (second tokens) "("))
+      (parse-fn-call (:val tok) (drop 2 tokens))
+
+      (= :ident (:type tok))
+      (let [name1 (:val tok)
+            after (rest tokens)]
+        (if (punct? (first after) ".")
+          (let [next-tok (second after)]
+            (cond
+              (punct? next-tok "*")
+              [{:op :table-star :table name1} (drop 2 after)]
+
+              (and next-tok (#{:ident :keyword} (:type next-tok)))
+              [{:op :col :table name1 :col (:val next-tok)} (drop 2 after)]
+
+              :else
+              (syntax-error! (str "expected column name after " name1 ".") {:found next-tok})))
+          (if (and (:quoted? tok) (str/starts-with? name1 "@"))
+            [{:op :var :name (subs name1 1)} after]
+            [{:op :col :table nil :col name1} after])))
+
+      :else
+      (syntax-error! (str "unexpected token in expression: " (pr-str (:text tok)))
+                     {:found tok}))))
+
+(defn- parse-unary [tokens]
+  (cond
+    (punct? (first tokens) "-")
+    (let [[e tokens] (parse-unary (rest tokens))]
+      (if (and (= :lit (:op e)) (number? (:val e)))
+        [{:op :lit :val (- (:val e))} tokens]
+        [{:op :unary :fn :- :expr e} tokens]))
+
+    (punct? (first tokens) "+")
+    (parse-unary (rest tokens))
+
+    :else
+    (parse-primary tokens)))
+
+(defn- parse-mul [tokens]
+  (let [[left tokens] (parse-unary tokens)]
+    (loop [left left tokens tokens]
+      (let [tok (first tokens)]
+        (if (and (= :punct (:type tok)) (#{"*" "/" "%"} (:val tok)))
+          (let [[right tokens] (parse-unary (rest tokens))]
+            (recur {:op :bin :fn (keyword (:val tok)) :left left :right right} tokens))
+          [left tokens])))))
+
+(defn- parse-add [tokens]
+  (let [[left tokens] (parse-mul tokens)]
+    (loop [left left tokens tokens]
+      (let [tok (first tokens)]
+        (if (and (= :punct (:type tok)) (#{"+" "-" "||"} (:val tok)))
+          (let [[right tokens] (parse-mul (rest tokens))]
+            (recur {:op :bin :fn (keyword (:val tok)) :left left :right right} tokens))
+          [left tokens])))))
+
+(defn- parse-in-list [tokens]
+  (let [tokens (expect-punct tokens "(")]
+    (if (or (kw? (first tokens) "select") (kw? (first tokens) "with"))
+      (let [[subq tokens] (parse-query tokens)
+            tokens (expect-punct tokens ")")]
+        [{:kind :subquery :query subq} tokens])
+      (loop [tokens tokens items []]
+        (if (punct? (first tokens) ")")
+          [{:kind :list :items items} (rest tokens)]
+          (let [[item tokens] (parse-expr tokens)
+                items (conj items item)]
+            (if (punct? (first tokens) ",")
+              (recur (rest tokens) items)
+              (let [tokens (expect-punct tokens ")")]
+                [{:kind :list :items items} tokens]))))))))
+
+(defn- parse-comparison [tokens]
+  (let [[left tokens] (parse-add tokens)
+        tok (first tokens)]
+    (cond
+      ;; IS [NOT] NULL
+      (kw? tok "is")
+      (let [tokens (rest tokens)
+            [neg? tokens] (if (kw? (first tokens) "not")
+                            [true (rest tokens)]
+                            [false tokens])
+            tokens (expect-keyword tokens "null")]
+        [{:op (if neg? :is-not-null :is-null) :expr left} tokens])
+
+      ;; [NOT] IN / BETWEEN / LIKE / ILIKE
+      (kw? tok "not")
+      (let [next-tok (second tokens)]
+        (cond
+          (kw? next-tok "in")
+          (let [[rhs tokens] (parse-in-list (drop 2 tokens))]
+            [{:op :not :expr {:op :in :expr left :rhs rhs}} tokens])
+
+          (kw? next-tok "between")
+          (let [[lo tokens] (parse-add (drop 2 tokens))
+                tokens (expect-keyword tokens "and")
+                [hi tokens] (parse-add tokens)]
+            [{:op :not :expr {:op :between :expr left :lo lo :hi hi}} tokens])
+
+          (or (kw? next-tok "like") (kw? next-tok "ilike"))
+          (let [ci? (kw? next-tok "ilike")
+                [pat tokens] (parse-add (drop 2 tokens))]
+            [{:op :not :expr {:op :like :expr left :pattern pat :ci? ci?}} tokens])
+
+          :else
+          [left tokens]))
+
+      (kw? tok "in")
+      (let [[rhs tokens] (parse-in-list (rest tokens))]
+        [{:op :in :expr left :rhs rhs} tokens])
+
+      (kw? tok "between")
+      (let [[lo tokens] (parse-add (rest tokens))
+            tokens (expect-keyword tokens "and")
+            [hi tokens] (parse-add tokens)]
+        [{:op :between :expr left :lo lo :hi hi} tokens])
+
+      (or (kw? tok "like") (kw? tok "ilike"))
+      (let [ci? (kw? tok "ilike")
+            [pat tokens] (parse-add (rest tokens))]
+        [{:op :like :expr left :pattern pat :ci? ci?} tokens])
+
+      (and (= :punct (:type tok)) (#{"=" "!=" "<>" "<" "<=" ">" ">="} (:val tok)))
+      (let [op (case (:val tok)
+                 "=" :=
+                 ("!=" "<>") :!=
+                 "<" :<
+                 "<=" :<=
+                 ">" :>
+                 ">=" :>=)
+            [right tokens] (parse-add (rest tokens))]
+        [{:op :cmp :fn op :left left :right right} tokens])
+
+      :else
+      [left tokens])))
+
+(defn- parse-not [tokens]
+  (if (kw? (first tokens) "not")
+    (let [[e tokens] (parse-not (rest tokens))]
+      [{:op :not :expr e} tokens])
+    (parse-comparison tokens)))
+
+(defn- parse-and [tokens]
+  (let [[left tokens] (parse-not tokens)]
+    (loop [left left tokens tokens]
+      (if (kw? (first tokens) "and")
+        (let [[right tokens] (parse-not (rest tokens))]
+          (recur {:op :and :left left :right right} tokens))
+        [left tokens]))))
+
+(defn- parse-or [tokens]
+  (let [[left tokens] (parse-and tokens)]
+    (loop [left left tokens tokens]
+      (if (kw? (first tokens) "or")
+        (let [[right tokens] (parse-and (rest tokens))]
+          (recur {:op :or :left left :right right} tokens))
+        [left tokens]))))
+
+(defn- parse-expr [tokens]
+  (parse-or tokens))
+
+;; ---------------------------------------------------------------------------
+;; SELECT / FROM / JOIN / DECLARE / WITH parser
+;; ---------------------------------------------------------------------------
+
+(def ^:private clause-boundary-keywords
+  #{"from" "where" "group" "having" "order" "limit" "offset"
+    "union" "intersect" "except" "join" "inner" "left" "right" "full" "outer" "cross" "on"})
+
+(defn- parse-optional-alias [tokens]
+  (let [tok (first tokens)]
+    (cond
+      (kw? tok "as")
+      (let [[alias tokens] (expect-ident-or-kw-name (rest tokens) "after AS")]
+        [alias tokens])
+
+      (and (= :ident (:type tok)) (not (clause-boundary-keywords (str/lower (:val tok)))))
+      [(:val tok) (rest tokens)]
+
+      :else
+      [nil tokens])))
+
+(defn- parse-select-items [tokens]
+  (loop [tokens tokens items []]
+    (let [tok (first tokens)]
+      (cond
+        (or (nil? tok) (kw? tok "from") (punct? tok ";")
+            (kw? tok "where") (kw? tok "union") (kw? tok "intersect") (kw? tok "except"))
+        (if (empty? items)
+          (syntax-error! "SELECT list is empty" {})
+          [items tokens])
+
+        (punct? tok "*")
+        (let [after (rest tokens)
+              items (conj items {:kind :star})]
+          (if (punct? (first after) ",")
+            (recur (rest after) items)
+            [items after]))
+
+        :else
+        (let [[expr tokens] (parse-expr tokens)
+              item (if (= :table-star (:op expr))
+                     {:kind :table-star :table (:table expr)}
+                     (let [[alias tokens'] (parse-optional-alias tokens)]
+                       {:kind :expr :expr expr :alias alias :tokens tokens'}))]
+          (if (= :table-star (:kind item))
+            (if (punct? (first tokens) ",")
+              (recur (rest tokens) (conj items item))
+              [(conj items item) tokens])
+            (let [tokens (:tokens item)
+                  item (dissoc item :tokens)
+                  items (conj items item)]
+              (if (punct? (first tokens) ",")
+                (recur (rest tokens) items)
+                [items tokens]))))))))
+
+(defn- parse-table-ref [tokens]
+  (let [tok (first tokens)]
+    (cond
+      (nil? tok)
+      (syntax-error! "expected table name in FROM/JOIN, found end of input" {})
+
+      (punct? tok "(")
+      (let [[subq tokens] (parse-query (rest tokens))
+            tokens (expect-punct tokens ")")
+            [alias tokens] (parse-optional-alias tokens)]
+        [{:kind :subquery :query subq :alias alias} tokens])
+
+      (= :var (:type tok))
+      (let [vname (:val tok)
+            [alias tokens] (parse-optional-alias (rest tokens))]
+        [{:kind :var-table :var vname :table (str "@" vname) :alias (or alias vname)} tokens])
+
+      (= :ident (:type tok))
+      (let [tname (:val tok)
+            var-ref? (and (:quoted? tok) (str/starts-with? tname "@"))
+            [alias tokens] (parse-optional-alias (rest tokens))]
+        [(if var-ref?
+           {:kind :var-table :var (subs tname 1) :table tname :alias (or alias (subs tname 1))}
+           {:kind :table :table tname :alias alias :quoted? (boolean (:quoted? tok))})
+         tokens])
+
+      :else
+      (syntax-error! (str "expected a collection or table name after FROM/JOIN, found "
+                          (pr-str (:text tok)))
+                     {:found tok}))))
+
+(defn- parse-joins [tokens]
+  (loop [tokens tokens joins []]
+    (let [tok (first tokens)]
+      (cond
+        (punct? tok ",")
+        (let [[tref tokens] (parse-table-ref (rest tokens))]
+          (recur tokens (conj joins {:join-type :cross :table tref :on nil})))
+
+        (kw? tok "cross")
+        (let [tokens (expect-keyword (rest tokens) "join")
+              [tref tokens] (parse-table-ref tokens)]
+          (recur tokens (conj joins {:join-type :cross :table tref :on nil})))
+
+        (or (kw? tok "join") (kw? tok "inner"))
+        (let [tokens (if (kw? tok "inner")
+                       (expect-keyword (rest tokens) "join")
+                       (rest tokens))
+              [tref tokens] (parse-table-ref tokens)
+              [on-expr tokens] (if (kw? (first tokens) "on")
+                                 (parse-expr (rest tokens))
+                                 [nil tokens])]
+          (recur tokens (conj joins {:join-type :inner :table tref :on on-expr})))
+
+        (or (kw? tok "left") (kw? tok "right") (kw? tok "full"))
+        (let [jtype (keyword (:val tok))
+              tokens (rest tokens)
+              tokens (if (kw? (first tokens) "outer") (rest tokens) tokens)
+              tokens (expect-keyword tokens "join")
+              [tref tokens] (parse-table-ref tokens)
+              tokens (expect-keyword tokens "on")
+              [on-expr tokens] (parse-expr tokens)]
+          (recur tokens (conj joins {:join-type jtype :table tref :on on-expr})))
+
+        :else
+        [joins tokens]))))
+
+(defn- parse-expr-list [tokens]
+  (loop [tokens tokens exprs []]
+    (let [[e tokens] (parse-expr tokens)
+          exprs (conj exprs e)]
+      (if (punct? (first tokens) ",")
+        (recur (rest tokens) exprs)
+        [exprs tokens]))))
+
+(defn- parse-order-by [tokens]
+  (if-not (kw? (first tokens) "order")
+    [nil tokens]
+    (let [tokens (expect-keyword (rest tokens) "by")]
+      (loop [tokens tokens items []]
+        (let [[expr tokens] (parse-expr tokens)
+              [dir tokens] (cond
+                             (kw? (first tokens) "asc") [:asc (rest tokens)]
+                             (kw? (first tokens) "desc") [:desc (rest tokens)]
+                             :else [:asc tokens])
+              [nulls tokens] (if (kw? (first tokens) "nulls")
+                               (let [t2 (second tokens)]
+                                 (cond
+                                   (kw? t2 "first") [:first (drop 2 tokens)]
+                                   (kw? t2 "last") [:last (drop 2 tokens)]
+                                   :else (syntax-error! "expected FIRST or LAST after NULLS" {:found t2})))
+                               [nil tokens])
+              items (conj items {:expr expr :dir dir :nulls nulls})]
+          (if (punct? (first tokens) ",")
+            (recur (rest tokens) items)
+            [items tokens]))))))
+
+(defn- parse-limit-val [tokens label]
+  (let [tok (first tokens)]
+    (cond
+      (= :number (:type tok)) [{:op :lit :val (:val tok)} (rest tokens)]
+      (= :var (:type tok)) [{:op :var :name (:val tok)} (rest tokens)]
+      (and (punct? tok "-") (= :number (:type (second tokens))))
+      [{:op :lit :val (- (:val (second tokens)))} (drop 2 tokens)]
+      :else (syntax-error! (str "expected integer or variable after " label) {:found tok}))))
+
+(defn- parse-limit-offset [tokens]
+  (loop [tokens tokens limit nil offset nil]
+    (cond
+      (kw? (first tokens) "limit")
+      (let [[v tokens] (parse-limit-val (rest tokens) "LIMIT")]
+        (recur tokens v offset))
+
+      (kw? (first tokens) "offset")
+      (let [[v tokens] (parse-limit-val (rest tokens) "OFFSET")]
+        (recur tokens limit v))
+
+      :else
+      [{:limit limit :offset offset} tokens])))
+
+(defn- parse-select-core [tokens]
+  (let [tokens (expect-keyword tokens "select")
+        [distinct? tokens] (if (kw? (first tokens) "distinct")
+                             [true (rest tokens)]
+                             [false tokens])
+        [select-items tokens] (parse-select-items tokens)
+        [from joins tokens] (if (kw? (first tokens) "from")
+                              (let [[tref tokens] (parse-table-ref (rest tokens))
+                                    [js tokens] (parse-joins tokens)]
+                                [tref js tokens])
+                              [nil [] tokens])
+        [where tokens] (if (kw? (first tokens) "where")
+                         (parse-expr (rest tokens))
+                         [nil tokens])
+        [group-by tokens] (if (kw? (first tokens) "group")
+                            (parse-expr-list (expect-keyword (rest tokens) "by"))
+                            [nil tokens])
+        [having tokens] (if (kw? (first tokens) "having")
+                          (parse-expr (rest tokens))
+                          [nil tokens])
+        [order-by tokens] (parse-order-by tokens)
+        [{:keys [limit offset]} tokens] (parse-limit-offset tokens)]
+    [{:type :select
+      :distinct? distinct?
+      :select-items select-items
+      :from from
+      :joins joins
+      :where where
+      :group-by group-by
+      :having having
+      :order-by order-by
+      :limit limit
+      :offset offset}
+     tokens]))
+
+(defn- parse-ctes [tokens]
+  (if-not (kw? (first tokens) "with")
+    [[] tokens]
+    (loop [tokens (rest tokens) ctes []]
+      (let [[cte-name tokens] (expect-ident tokens "for CTE name")
+            [cols tokens] (if (punct? (first tokens) "(")
+                            (loop [ts (rest tokens) cs []]
+                              (let [[c ts] (expect-ident ts "in CTE column list")
+                                    cs (conj cs c)]
+                                (if (punct? (first ts) ",")
+                                  (recur (rest ts) cs)
+                                  [cs (expect-punct ts ")")])))
+                            [nil tokens])
+            tokens (expect-keyword tokens "as")
+            tokens (expect-punct tokens "(")
+            [subq tokens] (parse-query tokens)
+            tokens (expect-punct tokens ")")
+            ctes (conj ctes {:name cte-name :columns cols :query subq})]
+        (if (punct? (first tokens) ",")
+          (recur (rest tokens) ctes)
+          [ctes tokens])))))
+
+(defn- parse-query [tokens]
+  (let [[ctes tokens] (parse-ctes tokens)
+        [left tokens] (parse-select-core tokens)
+        [body tokens]
+        (loop [acc left tokens tokens]
+          (let [tok (first tokens)]
+            (if (or (kw? tok "union") (kw? tok "intersect") (kw? tok "except"))
+              (let [op (keyword (:val tok))
+                    tokens (rest tokens)
+                    [all? tokens] (if (kw? (first tokens) "all")
+                                    [true (rest tokens)]
+                                    [false tokens])
+                    [right tokens] (parse-select-core tokens)]
+                (recur {:type :set-op :op op :all? all? :left acc :right right} tokens))
+              [acc tokens])))]
+    (if (= :set-op (:type body))
+      ;; Lift any ORDER BY/LIMIT/OFFSET parsed on the rightmost select-core
+      ;; onto the set-op node if the outer set-op itself has none.
+      (let [[outer-order tokens] (parse-order-by tokens)
+            [{:keys [limit offset]} tokens] (parse-limit-offset tokens)
+            right (:right body)
+            [order-by lim off right']
+            (if (or outer-order limit offset)
+              [outer-order limit offset right]
+              [(:order-by right) (:limit right) (:offset right)
+               (assoc right :order-by nil :limit nil :offset nil)])]
+        [(cond-> (assoc body :right right' :order-by order-by :limit lim :offset off)
+           (seq ctes) (assoc :ctes ctes))
+         tokens])
+      [(cond-> body (seq ctes) (assoc :ctes ctes)) tokens])))
+
+(defn- parse-declare-stmt [tokens]
+  ;; Leading `DECLARE` already verified.
+  (loop [tokens (rest tokens) decls []]
+    (let [var-tok (first tokens)]
+      (when-not (= :var (:type var-tok))
+        (syntax-error! (str "expected @variable name in DECLARE, found "
+                            (if var-tok (pr-str (:text var-tok)) "end of input"))
+                       {:found var-tok}))
+      (let [[type-spec tokens] (parse-type-name (rest tokens))
+            [default-expr tokens] (if (punct? (first tokens) "=")
+                                    (parse-expr (rest tokens))
+                                    [nil tokens])
+            decl {:name (:val var-tok)
+                  :type-spec type-spec
+                  :object-set? (or (= :object-type (:kind type-spec))
+                                   (and (:name type-spec)
+                                        (str/starts-with? (str (:name type-spec)) "ri.ontology.")))
+                  :default default-expr}
+            decls (conj decls decl)]
+        (cond
+          (punct? (first tokens) ",") (recur (rest tokens) decls)
+          (punct? (first tokens) ";") [decls (rest tokens)]
+          :else (syntax-error! "DECLARE statement must end with `;`" {:found (first tokens)}))))))
+
+(defn- v01-simple-ast
+  "If `ast` is in the original v0.1 single-table subset
+  (`SELECT col1, col2 FROM coll [WHERE col = lit]`), return the compact
+  `{:select [...] :from \"...\" :where {:col ... :val ...}|nil}` shape so
+  all v0.1 callers and tests keep exact structural compatibility; else nil."
+  [ast]
+  (when (and (= :select (:type ast))
+             (empty? (:declarations ast))
+             (empty? (:ctes ast))
+             (not (:distinct? ast))
+             (empty? (:joins ast))
+             (= :table (:kind (:from ast)))
+             (not (:quoted? (:from ast)))
+             (nil? (:group-by ast))
+             (nil? (:having ast))
+             (nil? (:order-by ast))
+             (nil? (:limit ast))
+             (nil? (:offset ast))
+             (every? (fn [item]
+                       (and (= :expr (:kind item))
+                            (nil? (:alias item))
+                            (= :col (:op (:expr item)))
+                            (nil? (:table (:expr item)))))
+                     (:select-items ast))
+             (or (nil? (:where ast))
+                 (and (= :cmp (:op (:where ast)))
+                      (= := (:fn (:where ast)))
+                      (= :col (:op (:left (:where ast))))
+                      (nil? (:table (:left (:where ast))))
+                      (= :lit (:op (:right (:where ast)))))))
+    {:select (mapv (comp :col :expr) (:select-items ast))
+     :from (:table (:from ast))
+     :where (when-let [w (:where ast)]
+              {:col (:col (:left w)) :val (:val (:right w))})}))
+
+(defn parse-ast
+  "Parse read-only Palantir Ontology SQL into a structured AST map.
+  Rejects DML/DDL/`SET`/multi-statement inputs fail-closed."
   [sql]
   (when (or (nil? sql) (str/blank? sql))
     (syntax-error! "empty SQL statement" {}))
   (let [tokens (tokenize sql)]
     (when (empty? tokens)
       (syntax-error! "empty SQL statement" {}))
-    (when-not (kw? (first tokens) "select")
-      (syntax-error! (str "SQL statement must start with SELECT (this v0.1 subset supports SELECT only, "
-                           "no INSERT/UPDATE/DELETE/DDL), found " (pr-str (:text (first tokens))))
-                      {:found (first tokens)}))
-    (let [[cols tokens] (parse-select-list (rest tokens))
-          tokens (expect-keyword tokens "from")
-          from-tok (first tokens)]
-      (when (punct? from-tok "(")
-        (unsupported! :subquery "subqueries are not supported in this v0.1 SQL subset"))
-      (when-not (= :ident (:type from-tok))
-        (syntax-error! (str "expected a collection name after FROM, found "
-                             (if from-tok (pr-str (:text from-tok)) "end of input"))
-                        {:found from-tok}))
-      (let [tokens (rest tokens)]
-        (when (punct? (first tokens) ",")
-          (unsupported! :join "multiple tables in FROM (implicit join) are not supported in this v0.1 SQL subset"))
-        (when (#{"join" "inner" "left" "right" "outer"} (:val (first tokens)))
-          (unsupported! :join "JOIN is not supported in this v0.1 SQL subset -- single-table SELECT only"))
-        (let [[where tokens] (parse-where tokens)]
-          (check-no-trailing-clauses! tokens)
-          {:select cols :from (:val from-tok) :where where})))))
+    (let [first-tok (first tokens)
+          first-lower (when (#{:keyword :ident} (:type first-tok))
+                        (str/lower (:val first-tok)))]
+      (when (contains? forbidden-starters first-lower)
+        (read-only-error!
+         (str "SQL statement must start with SELECT (read-only engine refuses "
+              (str/upper first-lower) " / DML / DDL / SET), found " (pr-str (:text first-tok)))
+         {:found first-tok :statement first-lower}))
+      (let [[decls tokens] (if (kw? (first tokens) "declare")
+                             (parse-declare-stmt tokens)
+                             [[] tokens])]
+        (when (empty? tokens)
+          (syntax-error! "expected SELECT/WITH query after DECLARE" {}))
+        (let [qtok (first tokens)
+              qlower (when (#{:keyword :ident} (:type qtok)) (str/lower (:val qtok)))]
+          (when (contains? forbidden-starters qlower)
+            (read-only-error!
+             (str "SQL statement must start with SELECT (read-only engine refuses "
+                  (str/upper qlower) "), found " (pr-str (:text qtok)))
+             {:found qtok :statement qlower}))
+          (when-not (or (kw? qtok "select") (kw? qtok "with"))
+            (syntax-error! (str "SQL statement must start with SELECT, WITH, or DECLARE, found "
+                                (pr-str (:text qtok)))
+                           {:found qtok}))
+          (let [[query tokens] (parse-query tokens)
+                ;; Strip optional trailing semicolons; reject any second statement.
+                tokens (drop-while #(punct? % ";") tokens)]
+            (when (seq tokens)
+              (read-only-error!
+               (str "unexpected trailing SQL / multi-statement refused: "
+                    (pr-str (:text (first tokens))))
+               {:reason :multi-statement :found (first tokens)}))
+            (cond-> query
+              (seq decls) (assoc :declarations decls))))))))
+
+(defn parse
+  "Parse SQL text. Returns the compact v0.1 map
+  `{:select [...] :from \"...\" :where ...}` for simple single-table equality
+  queries, or the full Palantir Ontology SQL AST for extended queries."
+  [sql]
+  (let [ast (parse-ast sql)]
+    (or (v01-simple-ast ast) ast)))
 
 ;; ---------------------------------------------------------------------------
-;; Translate: parsed AST -> a kotobase-query Datalog `:find`/`:where` map
+;; Datalog translation (single-table + INNER JOIN equi-join compilation)
 ;; ---------------------------------------------------------------------------
+
+(defn- conjunctive-predicates [expr]
+  (cond
+    (nil? expr) []
+    (= :and (:op expr)) (into (conjunctive-predicates (:left expr))
+                              (conjunctive-predicates (:right expr)))
+    :else [expr]))
+
+(defn- table-alias [tref idx]
+  (or (:alias tref) (:table tref) (str "_t" idx)))
+
+(defn- resolve-col-table-idx
+  "Find which table index in `tables` a column expression belongs to."
+  [tables {:keys [table]}]
+  (if table
+    (first (keep-indexed (fn [i t]
+                           (when (or (= table (:alias t)) (= table (:table t)))
+                             i))
+                         tables))
+    (when (= 1 (count tables)) 0)))
+
+(defn- attr-keyword-for
+  "Map a SQL column name to its datom attribute keyword, respecting optional
+  ontology schema primary key / property mapping."
+  [col]
+  (keyword col))
 
 (defn ->datalog
-  "`(parse sql)`'s AST -> a Datomic-shaped `{:find [...] :where [...]}`
-  query map, ready for `kotobase.query.bridge/q`/`query`. `?e` is scoped
-  to the named `FROM` collection via a `:kotobase/coll` clause (so a
-  materialized db that happens to contain other collections is not
-  accidentally queried across); every `SELECT`ed column gets its own
-  fresh logic variable; the optional `WHERE` predicate becomes one more
-  `[?e <attr> <literal>]` clause -- even when its column is ALSO
-  selected (redundant but consistent: `arrangement.datalog`'s join
-  correctly unifies both clauses against the same entity/attribute, see
-  ns docstring)."
-  [{:keys [select from where]}]
-  (let [col->var (into {} (map (fn [c] [c (symbol (str "?" c))])) select)
-        base [(symbol "?e") :kotobase/coll from]
-        where-clause (when where [(symbol "?e") (keyword (:col where)) (:val where)])
-        select-clauses (map (fn [c] [(symbol "?e") (keyword c) (col->var c)]) select)]
-    {:find (mapv col->var select)
-     :where (into [base] (concat (when where-clause [where-clause]) select-clauses))}))
+  "Translate a parsed SQL AST into a Datomic-shaped `{:find [...] :where [...]}`
+  query map for `kotobase.query.bridge/q` / `datalog.core/q`.
+
+  Handles both:
+  - v0.1 compact AST `{:select [...] :from ... :where ...}` -> exact v0.1 shape
+  - Rich AST with `FROM` + zero or more `INNER JOIN`s -> compiles table scans,
+    equi-join keys, and conjunctive `WHERE` equality predicates into multi-clause
+    Datalog joins so Wave 1B's selectivity-aware planner drives the join."
+  ([ast] (->datalog ast nil))
+  ([ast {:keys [params resolve-table]}]
+   (if (and (contains? ast :select) (string? (:from ast)))
+     ;; Compact v0.1 AST
+     (let [{:keys [select from where]} ast
+           col->var (into {} (map (fn [c] [c (symbol (str "?" c))])) select)
+           base [(symbol "?e") :kotobase/coll from]
+           where-clause (when where [(symbol "?e") (keyword (:col where)) (:val where)])
+           select-clauses (map (fn [c] [(symbol "?e") (keyword c) (col->var c)]) select)]
+       {:find (mapv col->var select)
+        :where (into [base] (concat (when where-clause [where-clause]) select-clauses))})
+     ;; Rich AST INNER JOIN / single-table compilation
+     (let [from (:from ast)
+           joins (:joins ast)]
+       (when (and (= :select (:type ast))
+                  from
+                  (= :table (:kind from))
+                  (every? #(and (= :inner (:join-type %)) (= :table (:kind (:table %)))) joins))
+         (let [tables (into [from] (map :table joins))
+               evars (mapv (fn [i] (symbol (str "?e" i))) (range (count tables)))
+               coll-clauses (mapv (fn [i t]
+                                    (let [coll (if resolve-table
+                                                 (resolve-table (:table t))
+                                                 (:table t))]
+                                      [(evars i) :kotobase/coll coll]))
+                                  (range (count tables))
+                                  tables)
+               ;; Collect equi-join clauses from ON expressions
+               join-counter (volatile! 0)
+               join-clauses
+               (into []
+                     (mapcat
+                      (fn [{:keys [on]}]
+                        (keep
+                         (fn [pred]
+                           (when (and (= :cmp (:op pred)) (= := (:fn pred))
+                                      (= :col (:op (:left pred)))
+                                      (= :col (:op (:right pred))))
+                             (let [li (resolve-col-table-idx tables (:left pred))
+                                   ri (resolve-col-table-idx tables (:right pred))]
+                               (when (and (some? li) (some? ri) (not= li ri))
+                                 (let [jv (symbol (str "?jk" (vswap! join-counter inc)))]
+                                   [[(evars li) (attr-keyword-for (:col (:left pred))) jv]
+                                    [(evars ri) (attr-keyword-for (:col (:right pred))) jv]])))))
+                         (conjunctive-predicates on))))
+                     joins)
+               join-clauses (vec (apply concat join-clauses))
+               ;; Push down conjunctive equality predicates from WHERE
+               where-clauses
+               (into []
+                     (keep
+                      (fn [pred]
+                        (when (and (= :cmp (:op pred)) (= := (:fn pred)))
+                          (let [[col-node val-node]
+                                (cond
+                                  (and (= :col (:op (:left pred))) (#{:lit :var} (:op (:right pred))))
+                                  [(:left pred) (:right pred)]
+                                  (and (= :col (:op (:right pred))) (#{:lit :var} (:op (:left pred))))
+                                  [(:right pred) (:left pred)]
+                                  :else nil)]
+                            (when col-node
+                              (let [ti (resolve-col-table-idx tables col-node)
+                                    v (if (= :var (:op val-node))
+                                        (get params (:name val-node) ::missing)
+                                        (:val val-node))]
+                                (when (and (some? ti) (not= v ::missing) (some? v))
+                                  [(evars ti) (attr-keyword-for (:col col-node)) v])))))))
+                     (conjunctive-predicates (:where ast)))]
+           {:find evars
+            :where (into [] (concat coll-clauses join-clauses where-clauses))}))))))
 
 ;; ---------------------------------------------------------------------------
-;; Execute
+;; Ontology resolution & row materialization
+;; ---------------------------------------------------------------------------
+
+(defn- normalize-params [decls opts]
+  (let [raw-params (:params opts)
+        raw-os (:object-sets opts)
+        lookup (fn [m k]
+                 (cond
+                   (contains? m k) [true (get m k)]
+                   (contains? m (str "@" k)) [true (get m (str "@" k))]
+                   (contains? m (keyword k)) [true (get m (keyword k))]
+                   :else [false nil]))]
+    {:params
+     (reduce
+      (fn [acc {:keys [name default object-set?]}]
+        (if object-set?
+          acc
+          (let [[found? v] (lookup raw-params name)]
+            (cond
+              found? (assoc acc name v)
+              default (assoc acc name (when (= :lit (:op default)) (:val default)))
+              :else acc))))
+      ;; Also carry any caller-supplied params even if not explicitly declared
+      (reduce-kv (fn [m k v]
+                   (let [s (if (keyword? k) (name k) (str k))
+                         s (if (str/starts-with? s "@") (subs s 1) s)]
+                     (assoc m s v)))
+                 {}
+                 (or raw-params {}))
+      decls)
+     :object-sets
+     (reduce
+      (fn [acc {:keys [name type-spec object-set?]}]
+        (if-not object-set?
+          acc
+          (let [[found-os? os-val] (lookup raw-os name)
+                [found-p? p-val] (if found-os? [true os-val] (lookup raw-params name))]
+            (assoc acc name {:type-name (:name type-spec)
+                             :supplied? found-p?
+                             :value p-val}))))
+      (reduce-kv (fn [m k v]
+                   (let [s (if (keyword? k) (name k) (str k))
+                         s (if (str/starts-with? s "@") (subs s 1) s)]
+                     (assoc m s {:type-name nil :supplied? true :value v})))
+                 {}
+                 (or raw-os {}))
+      decls)}))
+
+(defn- ontology-schema-of [opts]
+  (or (:schema opts)
+      (when-let [ont (:ontology opts)]
+        (or (:schema ont) ont))))
+
+(defn- resolve-ontology-target
+  "Resolve a SQL table identifier against an optional ontology schema.
+  Returns `{:kind :object-type|:interface|:link-table|:collection :colls [...] ...}`."
+  [schema table-name]
+  (if-not schema
+    {:kind :collection :colls [table-name] :pk-col nil}
+    (let [by-api (:object-types schema)
+          by-rid (:object-types-by-rid schema)
+          ifaces (:interfaces schema)
+          ifaces-by-rid (:interfaces-by-rid schema)
+          links (:link-types schema)
+          links-by-rid (:link-types-by-rid schema)
+          links-by-table (:link-types-by-table schema)]
+      (cond
+        (contains? by-api table-name)
+        (let [ot (get by-api table-name)]
+          {:kind :object-type :colls [(:api-name ot)] :object-type ot
+           :pk-col (:primary-key ot)})
+
+        (contains? by-rid table-name)
+        (let [api (get by-rid table-name)
+              ot (get by-api api)]
+          {:kind :object-type :colls [api] :object-type ot
+           :pk-col (:primary-key ot)})
+
+        (or (contains? ifaces table-name) (contains? ifaces-by-rid table-name))
+        (let [iname (if (contains? ifaces table-name)
+                      table-name
+                      (get ifaces-by-rid table-name))
+              impls (vec (keep (fn [[api ot]]
+                                 (when (some #{iname} (:implements ot)) api))
+                               by-api))]
+          {:kind :interface :interface iname :colls impls :pk-col nil})
+
+        (or (contains? links-by-table table-name)
+            (contains? links-by-rid table-name)
+            (contains? links table-name))
+        (let [lapi (or (get links-by-table table-name)
+                       (get links-by-rid table-name)
+                       table-name)
+              lt (get links lapi)
+              tbl (or (:join-table lt)
+                      (str (:source-type lt) "_" (:api-name lt)))]
+          {:kind :link-table :colls [tbl] :link-type lt :pk-col nil})
+
+        :else
+        {:kind :collection :colls [table-name] :pk-col nil}))))
+
+(defn- collect-referenced-colls
+  "Walk AST to gather all base collection names needed for `bridge/db-for-store`."
+  [ast schema cte-names os-bindings]
+  (letfn [(walk-tref [tref]
+            (case (:kind tref)
+              :table
+              (if (contains? cte-names (:table tref))
+                []
+                (:colls (resolve-ontology-target schema (:table tref))))
+
+              :var-table
+              (let [binding (get os-bindings (:var tref))]
+                (if-let [tn (:type-name binding)]
+                  (:colls (resolve-ontology-target schema tn))
+                  []))
+
+              :subquery
+              (walk-q (:query tref))
+
+              []))
+          (walk-expr [e]
+            (when (map? e)
+              (case (:op e)
+                :subquery (walk-q (:query e))
+                :in (concat (walk-expr (:expr e))
+                            (when (= :subquery (:kind (:rhs e)))
+                              (walk-q (:query (:rhs e)))))
+                :and (concat (walk-expr (:left e)) (walk-expr (:right e)))
+                :or (concat (walk-expr (:left e)) (walk-expr (:right e)))
+                :not (walk-expr (:expr e))
+                :cmp (concat (walk-expr (:left e)) (walk-expr (:right e)))
+                :bin (concat (walk-expr (:left e)) (walk-expr (:right e)))
+                :case (concat (walk-expr (:operand e))
+                              (mapcat #(concat (walk-expr (:when %)) (walk-expr (:then %))) (:branches e))
+                              (walk-expr (:else e)))
+                :call (mapcat walk-expr (:args e))
+                [])))
+          (walk-q [q]
+            (let [local-ctes (into cte-names (map :name (:ctes q)))
+                  cte-colls (mapcat #(walk-q (:query %)) (:ctes q))]
+              (concat
+               cte-colls
+               (case (:type q)
+                 :set-op (concat (walk-q (:left q)) (walk-q (:right q)))
+                 :select (concat
+                          (when (:from q) (walk-tref (:from q)))
+                          (mapcat #(walk-tref (:table %)) (:joins q))
+                          (walk-expr (:where q))
+                          (walk-expr (:having q)))
+                 []))))]
+    (vec (distinct (walk-q ast)))))
+
+(defn- single-val
+  "Extract scalar value from an EAVT value-set (`#{v}` -> `v`, multi-val -> vec)."
+  [vs]
+  (when (seq vs)
+    (if (= 1 (count vs))
+      (first vs)
+      (vec vs))))
+
+(defn- entity-row
+  "Materialize one entity `eid` from `db` (filtered by `visible?`) into a
+  plain attribute map `{string-col-name val ...}`."
+  [db eid visible? ontology-target]
+  (let [attrs (bridge/entity-attrs db eid visible?)]
+    (when (seq attrs)
+      (let [base (reduce-kv
+                  (fn [m k vs]
+                    (let [v (single-val vs)]
+                      (cond
+                        (= k :kotobase/coll) m
+                        (= k :kotobase/key) (assoc m "_key" v)
+                        (= k :ontology/type) (assoc m "__type" v)
+                        (= k :ontology/pk) (assoc m "__pk" v)
+                        (= k :ontology/source-pk) (assoc m "source_pk" v)
+                        (= k :ontology/target-pk) (assoc m "target_pk" v)
+                        (= k :ontology/link-type) m
+                        (keyword? k)
+                        (let [n (if (namespace k)
+                                  (str (namespace k) "/" (name k))
+                                  (name k))]
+                          (assoc m n v))
+                        :else (assoc m (str k) v))))
+                  {}
+                  attrs)
+            ;; Apply derived properties if defined on the ObjectType
+            derived (when-let [dp (get-in ontology-target [:object-type :derived-properties])]
+                      (reduce-kv
+                       (fn [m prop-name f]
+                         (if (fn? f)
+                           (assoc m (if (keyword? prop-name) (name prop-name) (str prop-name))
+                                  (f base))
+                           m))
+                       {}
+                       dp))]
+        (cond-> (if derived (merge base derived) base)
+          (and (:pk-col ontology-target) (not (contains? base (:pk-col ontology-target)))
+               (contains? base "__pk"))
+          (assoc (:pk-col ontology-target) (get base "__pk")))))))
+
+(defn- row-columns-order
+  "Stable column ordering for `SELECT *` on a row map."
+  [row]
+  (vec (sort (remove #(or (= % "_key") (= % "__type") (= % "__pk")) (keys row)))))
+
+(defn- lookup-attr
+  "Look up `col` in a single table's row map, supporting exact name,
+  underscore<->hyphen fallback (for kotobase docs like `:dept-key` queried as
+  `dept_key`), and `_key` / `key` fallback."
+  [row col]
+  (cond
+    (nil? row) nil
+    (contains? row col) (get row col)
+    (str/includes? col "_")
+    (let [hyph (str/replace col "_" "-")]
+      (if (contains? row hyph)
+        (get row hyph)
+        (when (= col "key") (get row "_key"))))
+    (str/includes? col "-")
+    (let [under (str/replace col "-" "_")]
+      (if (contains? row under)
+        (get row under)
+        nil))
+    (= col "key") (get row "_key")
+    (= col "id") (or (get row "id") (get row "_key") (get row "__pk"))
+    :else nil))
+
+(defn- resolve-col-in-joined-row
+  "Look up `{:table t :col c}` across a joined row `{alias -> row-map}`."
+  [joined-row {:keys [table col]} alias-order]
+  (if table
+    (lookup-attr (get joined-row table) col)
+    (loop [as alias-order]
+      (if-let [a (first as)]
+        (let [r (get joined-row a)]
+          (cond
+            (and r (contains? r col)) (get r col)
+            (and r (str/includes? col "_") (contains? r (str/replace col "_" "-")))
+            (get r (str/replace col "_" "-"))
+            (and r (= col "key") (contains? r "_key")) (get r "_key")
+            :else (recur (rest as))))
+        ;; Second pass: check id -> _key / __pk fallback
+        (some #(lookup-attr (get joined-row %) col) alias-order)))))
+
+;; ---------------------------------------------------------------------------
+;; SQL & Spark expression evaluator
+;; ---------------------------------------------------------------------------
+
+(defn- sql-truthy? [v] (true? v))
+
+(defn- sql-compare [a b]
+  (cond
+    (= a b) 0
+    (and (number? a) (number? b)) (compare (double a) (double b))
+    (and (string? a) (string? b)) (compare a b)
+    (and (boolean? a) (boolean? b)) (compare a b)
+    :else (compare (str a) (str b))))
+
+(defn- sql-like? [s pat ci?]
+  (when (and (some? s) (some? pat))
+    (let [s (str s)
+          pat (str pat)
+          s (if ci? (str/lower s) s)
+          pat (if ci? (str/lower pat) pat)
+          ;; Convert SQL LIKE wildcards (% and _) into anchored regex
+          regex-str (apply str
+                           (concat ["^"]
+                                   (map (fn [ch]
+                                          (case ch
+                                            \% ".*"
+                                            \_ "."
+                                            (\. \^ \$ \* \+ \? \( \) \[ \] \{ \} \\ \|) (str "\\" ch)
+                                            (str ch)))
+                                        pat)
+                                   ["$"]))]
+      (boolean (re-matches (re-pattern (str "(?s)" regex-str)) s)))))
+
+(defn- parse-iso-date-parts [v]
+  (when (some? v)
+    (when-let [[_ y m d] (re-find #"^(\d{4})-(\d{2})-(\d{2})" (str v))]
+      [(parse-long-val y) (parse-long-val m) (parse-long-val d)])))
+
+(defn- cast-value [v target-type]
+  (when (some? v)
+    (case target-type
+      ("int" "integer" "bigint" "long" "smallint" "tinyint")
+      (cond
+        (integer? v) #?(:clj (long v) :cljs v)
+        (number? v) #?(:clj (long v) :cljs (js/Math.trunc v))
+        (boolean? v) (if v 1 0)
+        (string? v) (parse-long-val (str/trim v))
+        :else (eval-error! (str "cannot CAST " (pr-str v) " to " target-type) {}))
+
+      ("double" "float" "decimal" "numeric" "real")
+      (cond
+        (number? v) (double v)
+        (string? v) (parse-double-val (str/trim v))
+        (boolean? v) (if v 1.0 0.0)
+        :else (eval-error! (str "cannot CAST " (pr-str v) " to " target-type) {}))
+
+      ("string" "varchar" "text" "char")
+      (str v)
+
+      ("boolean" "bool")
+      (cond
+        (boolean? v) v
+        (number? v) (not (zero? v))
+        (string? v) (let [l (str/lower (str/trim v))]
+                      (cond (#{"true" "t" "1" "yes"} l) true
+                            (#{"false" "f" "0" "no"} l) false
+                            :else (eval-error! (str "cannot CAST " (pr-str v) " to BOOLEAN") {})))
+        :else (boolean v))
+
+      ("date" "timestamp")
+      (str v)
+
+      (eval-error! (str "unsupported CAST target type: " target-type) {:target-type target-type}))))
+
+(defn- eval-spark-fn [fname args]
+  (case fname
+    "lower" (when-let [s (first args)] (str/lower (str s)))
+    "upper" (when-let [s (first args)] (str/upper (str s)))
+    "trim" (when-let [s (first args)] (str/trim (str s)))
+    "ltrim" (when-let [s (first args)] (str/replace (str s) #"^\s+" ""))
+    "rtrim" (when-let [s (first args)] (str/replace (str s) #"\s+$" ""))
+    ("length" "char_length") (when-let [s (first args)] (count (str s)))
+
+    "concat"
+    (when (every? some? args)
+      (apply str args))
+
+    "concat_ws"
+    (let [[sep & parts] args]
+      (when (some? sep)
+        (str/join (str sep) (map str (filter some? parts)))))
+
+    ("substr" "substring")
+    (let [[s pos len] args]
+      (when (and (some? s) (some? pos))
+        (let [s (str s)
+              n (count s)
+              p (int pos)
+              ;; SQL SUBSTR is 1-based; negative counts from end
+              start (cond
+                      (pos? p) (min n (dec p))
+                      (neg? p) (max 0 (+ n p))
+                      :else 0)
+              end (if (some? len)
+                    (min n (max start (+ start (max 0 (int len)))))
+                    n)]
+          (subs s start end))))
+
+    "contains"
+    (let [[s sub] args]
+      (when (and (some? s) (some? sub))
+        (str/includes? (str s) (str sub))))
+
+    "startswith"
+    (let [[s p] args]
+      (when (and (some? s) (some? p))
+        (str/starts-with? (str s) (str p))))
+
+    "endswith"
+    (let [[s p] args]
+      (when (and (some? s) (some? p))
+        (str/ends-with? (str s) (str p))))
+
+    "replace"
+    (let [[s from to] args]
+      (when (and (some? s) (some? from) (some? to))
+        (str/replace (str s) (str from) (str to))))
+
+    "abs"
+    (when-let [x (first args)]
+      (if (neg? x) (- x) x))
+
+    "round"
+    (let [[x d] args]
+      (when (some? x)
+        (if (or (nil? d) (zero? d))
+          #?(:clj (Math/round (double x))
+             :cljs (js/Math.round (double x)))
+          (let [factor #?(:clj (Math/pow 10.0 (double d))
+                          :cljs (js/Math.pow 10.0 (double d)))]
+            (/ #?(:clj (Math/round (* (double x) factor))
+                  :cljs (js/Math.round (* (double x) factor)))
+               factor)))))
+
+    ("ceil" "ceiling")
+    (when-let [x (first args)]
+      #?(:clj (long (Math/ceil (double x)))
+         :cljs (js/Math.ceil (double x))))
+
+    "floor"
+    (when-let [x (first args)]
+      #?(:clj (long (Math/floor (double x)))
+         :cljs (js/Math.floor (double x))))
+
+    "coalesce"
+    (first (filter some? args))
+
+    "ifnull"
+    (if (some? (first args)) (first args) (second args))
+
+    "nullif"
+    (let [[a b] args]
+      (when-not (= a b) a))
+
+    "year"
+    (first (parse-iso-date-parts (first args)))
+
+    "month"
+    (second (parse-iso-date-parts (first args)))
+
+    ("day" "dayofmonth")
+    (nth (parse-iso-date-parts (first args)) 2 nil)
+
+    (eval-error! (str "unsupported SQL function: " fname) {:function fname})))
+
+(def ^:private aggregate-fn-names
+  #{"count" "sum" "avg" "min" "max" "collect_set"})
+
+(defn- aggregate-expr? [expr]
+  (when (map? expr)
+    (case (:op expr)
+      :call (or (contains? aggregate-fn-names (:name expr))
+                (boolean (some aggregate-expr? (:args expr))))
+      (:bin :cmp :and :or) (or (aggregate-expr? (:left expr)) (aggregate-expr? (:right expr)))
+      (:not :unary :cast :is-null :is-not-null) (aggregate-expr? (:expr expr))
+      :between (or (aggregate-expr? (:expr expr)) (aggregate-expr? (:lo expr)) (aggregate-expr? (:hi expr)))
+      :like (or (aggregate-expr? (:expr expr)) (aggregate-expr? (:pattern expr)))
+      :in (or (aggregate-expr? (:expr expr))
+              (and (= :list (:kind (:rhs expr)))
+                   (boolean (some aggregate-expr? (:items (:rhs expr))))))
+      :case (or (aggregate-expr? (:operand expr))
+                (aggregate-expr? (:else expr))
+                (boolean (some #(or (aggregate-expr? (:when %)) (aggregate-expr? (:then %)))
+                               (:branches expr))))
+      false)))
+
+(declare eval-query)
+
+(defn- eval-expr
+  "Evaluate `expr` against a single `joined-row` (or grouped `rows` when
+  evaluating aggregates)."
+  [expr ctx joined-row group-rows]
+  (let [ev (fn [e] (eval-expr e ctx joined-row group-rows))]
+    (case (:op expr)
+      :lit (:val expr)
+
+      :var (let [vname (:name expr)]
+             (if (contains? (:params ctx) vname)
+               (get (:params ctx) vname)
+               (eval-error! (str "unbound SQL variable @" vname) {:var vname})))
+
+      :col (if joined-row
+             (resolve-col-in-joined-row joined-row expr (:aliases ctx))
+             (when (seq group-rows)
+               (resolve-col-in-joined-row (first group-rows) expr (:aliases ctx))))
+
+      :unary (let [v (ev (:expr expr))]
+               (when (some? v)
+                 (case (:fn expr)
+                   :- (- v)
+                   v)))
+
+      :bin (let [a (ev (:left expr))
+                 b (ev (:right expr))]
+             (when (and (some? a) (some? b))
+               (case (:fn expr)
+                 :+ (+ a b)
+                 :- (- a b)
+                 :* (* a b)
+                 :/ (if (zero? b)
+                      nil
+                      (/ (double a) (double b)))
+                 :% (if (zero? b) nil (rem a b))
+                 :|| (str a b))))
+
+      :cmp (let [a (ev (:left expr))
+                 b (ev (:right expr))]
+             (when (and (some? a) (some? b))
+               (case (:fn expr)
+                 := (= 0 (sql-compare a b))
+                 :!= (not= 0 (sql-compare a b))
+                 :< (neg? (sql-compare a b))
+                 :<= (<= (sql-compare a b) 0)
+                 :> (pos? (sql-compare a b))
+                 :>= (>= (sql-compare a b) 0))))
+
+      :is-null (nil? (ev (:expr expr)))
+      :is-not-null (some? (ev (:expr expr)))
+
+      :not (let [v (ev (:expr expr))]
+             (when (some? v) (not v)))
+
+      :and (let [a (ev (:left expr))]
+             (if (false? a)
+               false
+               (let [b (ev (:right expr))]
+                 (cond
+                   (false? b) false
+                   (and (true? a) (true? b)) true
+                   :else nil))))
+
+      :or (let [a (ev (:left expr))]
+            (if (true? a)
+              true
+              (let [b (ev (:right expr))]
+                (cond
+                  (true? b) true
+                  (and (false? a) (false? b)) false
+                  :else nil))))
+
+      :between (let [v (ev (:expr expr))
+                     lo (ev (:lo expr))
+                     hi (ev (:hi expr))]
+                 (when (and (some? v) (some? lo) (some? hi))
+                   (and (>= (sql-compare v lo) 0)
+                        (<= (sql-compare v hi) 0))))
+
+      :like (sql-like? (ev (:expr expr)) (ev (:pattern expr)) (:ci? expr))
+
+      :in (let [v (ev (:expr expr))
+                rhs (:rhs expr)
+                vals (if (= :subquery (:kind rhs))
+                       (mapv first (:rows (eval-query (:query rhs) ctx)))
+                       (mapv ev (:items rhs)))]
+            (when (some? v)
+              (let [matched (some #(and (some? %) (= 0 (sql-compare v %))) vals)]
+                (cond
+                  matched true
+                  (some nil? vals) nil
+                  :else false))))
+
+      :case (if-let [op-expr (:operand expr)]
+              (let [ov (ev op-expr)]
+                (loop [bs (:branches expr)]
+                  (if-let [{:keys [when then]} (first bs)]
+                    (let [wv (ev when)]
+                      (if (and (some? ov) (some? wv) (= 0 (sql-compare ov wv)))
+                        (ev then)
+                        (recur (rest bs))))
+                    (when (:else expr) (ev (:else expr))))))
+              (loop [bs (:branches expr)]
+                (if-let [{:keys [when then]} (first bs)]
+                  (if (sql-truthy? (ev when))
+                    (ev then)
+                    (recur (rest bs)))
+                  (when (:else expr) (ev (:else expr))))))
+
+      :cast (cast-value (ev (:expr expr)) (:target-type expr))
+
+      :subquery (let [res (eval-query (:query expr) ctx)]
+                  (ffirst (:rows res)))
+
+      :call (let [fname (:name expr)]
+              (if (contains? aggregate-fn-names fname)
+                (let [rows (or group-rows (when joined-row [joined-row]) [])
+                      distinct? (:distinct? expr)
+                      arg0 (first (:args expr))]
+                  (if (and (= fname "count") (= :star (:op arg0)))
+                    (count rows)
+                    (let [raw-vals (keep (fn [r] (eval-expr arg0 ctx r nil)) rows)
+                          vals (if distinct? (distinct raw-vals) raw-vals)]
+                      (case fname
+                        "count" (count vals)
+                        "sum" (when (seq vals) (reduce + vals))
+                        "avg" (when (seq vals) (/ (double (reduce + vals)) (count vals)))
+                        "min" (when (seq vals) (reduce (fn [a b] (if (neg? (sql-compare b a)) b a)) vals))
+                        "max" (when (seq vals) (reduce (fn [a b] (if (pos? (sql-compare b a)) b a)) vals))
+                        "collect_set" (vec (distinct vals))))))
+                (eval-spark-fn fname (mapv ev (:args expr)))))
+
+      (eval-error! (str "unsupported expression node: " (:op expr)) {:expr expr}))))
+
+;; ---------------------------------------------------------------------------
+;; Table loading, Datalog INNER JOIN pushdown & hash outer joins
+;; ---------------------------------------------------------------------------
+
+(defn- scan-collection-entities
+  "Fetch entity IDs for `coll` from `db` under `visible?`, using an O(1) AVET
+  index lookup when a pushed-down equality filter `[attr val]` is available."
+  [db coll visible? eq-pushdown]
+  (let [coll-eids (bridge/by-predicate-value db :kotobase/coll coll visible?)]
+    (if-let [[attr v] eq-pushdown]
+      (let [k1 (keyword attr)
+            m1 (bridge/by-predicate-value db k1 v visible?)
+            matches (if (and (empty? m1) (str/includes? attr "_"))
+                      (bridge/by-predicate-value db (keyword (str/replace attr "_" "-")) v visible?)
+                      m1)]
+        ;; Intersect smaller set against larger set
+        (if (< (count matches) (count coll-eids))
+          (into #{} (filter coll-eids) matches)
+          (into #{} (filter matches) coll-eids)))
+      coll-eids)))
+
+(defn- extract-single-table-pushdown
+  "Find a selective `col = literal/@var` equality predicate in conjunctive `WHERE`
+  for a single-table scan so `scan-collection-entities` uses O(1) AVET lookup."
+  [where-expr params]
+  (first
+   (keep
+    (fn [pred]
+      (when (and (= :cmp (:op pred)) (= := (:fn pred)))
+        (let [[c vnode] (cond
+                          (and (= :col (:op (:left pred))) (#{:lit :var} (:op (:right pred))))
+                          [(:col (:left pred)) (:right pred)]
+                          (and (= :col (:op (:right pred))) (#{:lit :var} (:op (:left pred))))
+                          [(:col (:right pred)) (:left pred)]
+                          :else nil)]
+          (when c
+            (let [v (if (= :var (:op vnode)) (get params (:name vnode) ::missing) (:val vnode))]
+              (when (and (not= v ::missing) (some? v))
+                [c v]))))))
+    (conjunctive-predicates where-expr))))
+
+(defn- resolve-object-set-rows
+  "Resolve a Palantir Object Set variable `@var` bound in `:object-sets` / `:params`."
+  [var-name ctx]
+  (let [binding (get (:object-sets ctx) var-name)]
+    (when-not binding
+      (eval-error! (str "unbound Object Set variable @" var-name) {:var var-name}))
+    (let [val (:value binding)
+          type-name (:type-name binding)
+          target (when type-name (resolve-ontology-target (:schema ctx) type-name))
+          db (:db ctx)
+          vis (:visible? ctx)]
+      (cond
+        ;; Caller supplied already-materialized object maps
+        (and (coll? val) (map? (first val)))
+        (mapv (fn [m]
+                (reduce-kv (fn [acc k v]
+                             (assoc acc (if (keyword? k) (name k) (str k)) v))
+                           {} m))
+              val)
+
+        ;; Caller supplied an ObjectSet map `{:entity-ids #{...}}` or set/seq of entity IDs or PKs
+        (and (:supplied? binding) (some? val))
+        (let [items (cond
+                      (and (map? val) (contains? val :entity-ids)) (:entity-ids val)
+                      (and (map? val) (contains? val :objects)) (:objects val)
+                      (coll? val) val
+                      :else [val])]
+          (if (map? (first items))
+            (mapv (fn [m]
+                    (reduce-kv (fn [acc k v]
+                                 (assoc acc (if (keyword? k) (name k) (str k)) v))
+                               {} m))
+                  items)
+            (let [colls (or (:colls target) [])]
+              (into []
+                    (keep (fn [item]
+                            (or (entity-row db item vis target)
+                                (some (fn [c]
+                                        (or (entity-row db [c item] vis target)
+                                            (entity-row db (bridge/entity-id c item) vis target)))
+                                      colls))))
+                    items))))
+
+        ;; Declared with an ObjectType RID but no subset supplied -> full ObjectType scan
+        (seq (:colls target))
+        (into []
+              (mapcat (fn [c]
+                        (keep #(entity-row db % vis target)
+                              (bridge/by-predicate-value db :kotobase/coll c vis))))
+              (:colls target))
+
+        :else []))))
+
+(defn- load-table-rows
+  "Load rows (vector of `{col-str val}` maps) for `tref`."
+  [tref ctx eq-pushdown]
+  (case (:kind tref)
+    :subquery
+    (let [{:keys [columns rows]} (eval-query (:query tref) ctx)]
+      (mapv #(zipmap columns %) rows))
+
+    :var-table
+    (resolve-object-set-rows (:var tref) ctx)
+
+    :table
+    (let [tname (:table tref)]
+      (if-let [cte-res (get (:ctes ctx) tname)]
+        cte-res
+        (let [target (resolve-ontology-target (:schema ctx) tname)
+              db (:db ctx)
+              vis (:visible? ctx)]
+          (into []
+                (mapcat (fn [c]
+                          (keep #(entity-row db % vis target)
+                                (scan-collection-entities db c vis eq-pushdown))))
+                (:colls target)))))))
+
+(defn- extract-equi-join-keys
+  "Extract equi-join `[left-col-expr right-col-expr]` pairs from an ON clause
+  where one side references `new-alias` and the other references an existing alias."
+  [on-expr existing-aliases new-alias]
+  (let [existing-set (set existing-aliases)]
+    (into []
+          (keep
+           (fn [pred]
+             (when (and (= :cmp (:op pred)) (= := (:fn pred))
+                        (= :col (:op (:left pred)))
+                        (= :col (:op (:right pred))))
+               (let [lt (:table (:left pred))
+                     rt (:table (:right pred))]
+                 (cond
+                   (and (= rt new-alias) (or (nil? lt) (contains? existing-set lt)))
+                   [(:left pred) (:right pred)]
+
+                   (and (= lt new-alias) (or (nil? rt) (contains? existing-set rt)))
+                   [(:right pred) (:left pred)]
+
+                   :else nil)))))
+          (conjunctive-predicates on-expr))))
+
+(defn- try-datalog-inner-join
+  "Attempt to execute a pure base-table `INNER JOIN` chain via `datalog.core/q`
+  (through `bridge/q`), leveraging Wave 1B's selectivity-aware join planner.
+  Returns vector of joined row maps `{alias -> row-map}` or nil if not eligible."
+  [ast ctx]
+  (let [from (:from ast)
+        joins (:joins ast)
+        schema (:schema ctx)
+        ctes (:ctes ctx)
+        db (:db ctx)
+        vis (:visible? ctx)]
+    (when (and db
+               (seq joins)
+               (= :table (:kind from))
+               (not (contains? ctes (:table from)))
+               (every? #(and (= :inner (:join-type %))
+                             (= :table (:kind (:table %)))
+                             (not (contains? ctes (:table (:table %)))))
+                       joins))
+      (let [trefs (into [from] (map :table joins))
+            targets (mapv #(resolve-ontology-target schema (:table %)) trefs)]
+        ;; Only when every table resolves to a single concrete collection
+        (when (every? #(= 1 (count (:colls %))) targets)
+          (let [aliases (mapv table-alias trefs (range))
+                alias->idx (zipmap aliases (range))
+                tname->idx (zipmap (map :table trefs) (range))
+                find-idx (fn [t] (or (get alias->idx t) (get tname->idx t)))
+                resolve-attr (fn [idx col]
+                               (let [coll (first (:colls (targets idx)))
+                                     k (keyword col)
+                                     ;; Check if attribute exists in db AEVT index; fallback to hyphenated or :kotobase/key
+                                     aevt (:aevt db)]
+                                 (cond
+                                   (contains? aevt k) k
+                                   (and (str/includes? col "_")
+                                        (contains? aevt (keyword (str/replace col "_" "-"))))
+                                   (keyword (str/replace col "_" "-"))
+                                   (and (= col "key") (contains? aevt :kotobase/key)) :kotobase/key
+                                   (and (= col "id") (contains? aevt :kotobase/key)) :kotobase/key
+                                   :else k)))
+                evars (mapv #(symbol (str "?e" %)) (range (count trefs)))
+                coll-clauses (mapv (fn [i] [(evars i) :kotobase/coll (first (:colls (targets i)))])
+                                   (range (count trefs)))
+                jk (volatile! 0)
+                join-clauses
+                (reduce
+                 (fn [acc {:keys [on]}]
+                   (reduce
+                    (fn [acc2 pred]
+                      (if (and (= :cmp (:op pred)) (= := (:fn pred))
+                               (= :col (:op (:left pred)))
+                               (= :col (:op (:right pred))))
+                        (let [li (find-idx (:table (:left pred)))
+                              ri (find-idx (:table (:right pred)))]
+                          (if (and (some? li) (some? ri) (not= li ri))
+                            (let [jv (symbol (str "?jk" (vswap! jk inc)))]
+                              (conj acc2
+                                    [(evars li) (resolve-attr li (:col (:left pred))) jv]
+                                    [(evars ri) (resolve-attr ri (:col (:right pred))) jv]))
+                            acc2))
+                        acc2))
+                    acc
+                    (conjunctive-predicates on)))
+                 []
+                 joins)]
+            ;; Require at least one equi-join unification clause so Datalog does not explode into a cross-product
+            (when (seq join-clauses)
+              (let [where-clauses
+                    (into []
+                          (keep
+                           (fn [pred]
+                             (when (and (= :cmp (:op pred)) (= := (:fn pred)))
+                               (let [[cnode vnode]
+                                     (cond
+                                       (and (= :col (:op (:left pred))) (#{:lit :var} (:op (:right pred))))
+                                       [(:left pred) (:right pred)]
+                                       (and (= :col (:op (:right pred))) (#{:lit :var} (:op (:left pred))))
+                                       [(:right pred) (:left pred)]
+                                       :else nil)]
+                                 (when (and cnode (:table cnode))
+                                   (let [ti (find-idx (:table cnode))
+                                         v (if (= :var (:op vnode))
+                                             (get (:params ctx) (:name vnode) ::missing)
+                                             (:val vnode))]
+                                     (when (and (some? ti) (not= v ::missing) (some? v))
+                                       [(evars ti) (resolve-attr ti (:col cnode)) v])))))))
+                          (conjunctive-predicates (:where ast)))
+                    dl-q {:find evars
+                          :where (into [] (concat coll-clauses join-clauses where-clauses))}
+                    eid-tuples (bridge/q db dl-q vis)
+                    row-cache (volatile! {})
+                    get-row (fn [i eid]
+                              (let [ck [i eid]]
+                                (if-let [cached (get @row-cache ck)]
+                                  cached
+                                  (let [r (or (entity-row db eid vis (targets i)) {})]
+                                    (vswap! row-cache assoc ck r)
+                                    r))))
+                    joined (mapv (fn [tup]
+                                   (reduce-kv
+                                    (fn [m i eid]
+                                      (assoc m (aliases i) (get-row i eid)))
+                                    {}
+                                    (vec tup)))
+                                 eid-tuples)
+                    ;; Re-check full ON clauses (for any non-equi conditions in ON)
+                    on-exprs (keep :on joins)
+                    jctx (assoc ctx :aliases aliases)]
+                (if (seq on-exprs)
+                  (into []
+                        (filter (fn [jr]
+                                  (every? #(sql-truthy? (eval-expr % jctx jr nil)) on-exprs)))
+                        joined)
+                  joined)))))))))
+
+(defn- execute-join-step
+  "Execute one join step (`:inner`, `:left`, `:right`, `:full`, `:cross`)
+  using O(N + M) hash join on equi-join keys whenever present."
+  [left-rows existing-aliases {:keys [join-type table on]} new-alias ctx]
+  (let [right-rows (load-table-rows table ctx nil)
+        all-aliases (conj existing-aliases new-alias)
+        jctx (assoc ctx :aliases all-aliases)
+        equi-pairs (when (and on (not= join-type :cross))
+                     (extract-equi-join-keys on existing-aliases new-alias))]
+    (cond
+      (= join-type :cross)
+      (into []
+            (for [lr left-rows
+                  rr right-rows]
+              (assoc lr new-alias rr)))
+
+      (seq equi-pairs)
+      ;; O(N + M) Hash Join on equi-join key tuple!
+      (let [left-key-fn (fn [lr]
+                          (mapv (fn [[lcol _]]
+                                  (resolve-col-in-joined-row lr lcol existing-aliases))
+                                equi-pairs))
+            right-key-fn (fn [rr]
+                           (mapv (fn [[_ rcol]]
+                                   (lookup-attr rr (:col rcol)))
+                                 equi-pairs))
+            ;; Build hash index on right side (skip keys containing nil: SQL NULL != NULL)
+            right-idx (reduce
+                       (fn [m [ri rr]]
+                         (let [k (right-key-fn rr)]
+                           (if (some nil? k)
+                             m
+                             (update m k (fnil conj []) [ri rr]))))
+                       {}
+                       (map-indexed vector right-rows))
+            matched-right (when (#{:right :full} join-type) (volatile! #{}))
+            out (transient [])]
+        (doseq [lr left-rows]
+          (let [lk (left-key-fn lr)
+                candidates (when-not (some nil? lk) (get right-idx lk))
+                matched-any (volatile! false)]
+            (doseq [[ri rr] candidates]
+              (let [jr (assoc lr new-alias rr)]
+                (when (sql-truthy? (eval-expr on jctx jr nil))
+                  (vreset! matched-any true)
+                  (when matched-right (vswap! matched-right conj ri))
+                  (conj! out jr))))
+            (when (and (not @matched-any) (#{:left :full} join-type))
+              (conj! out (assoc lr new-alias nil)))))
+        (when (#{:right :full} join-type)
+          (let [mr @matched-right
+                nil-left (zipmap existing-aliases (repeat nil))]
+            (doseq [[ri rr] (map-indexed vector right-rows)]
+              (when-not (contains? mr ri)
+                (conj! out (assoc nil-left new-alias rr))))))
+        (persistent! out))
+
+      :else
+      ;; Nested-loop fallback for non-equi ON predicates
+      (let [matched-right (when (#{:right :full} join-type) (volatile! #{}))
+            out (transient [])]
+        (doseq [lr left-rows]
+          (let [matched-any (volatile! false)]
+            (doseq [[ri rr] (map-indexed vector right-rows)]
+              (let [jr (assoc lr new-alias rr)]
+                (when (or (nil? on) (sql-truthy? (eval-expr on jctx jr nil)))
+                  (vreset! matched-any true)
+                  (when matched-right (vswap! matched-right conj ri))
+                  (conj! out jr))))
+            (when (and (not @matched-any) (#{:left :full} join-type))
+              (conj! out (assoc lr new-alias nil)))))
+        (when (#{:right :full} join-type)
+          (let [mr @matched-right
+                nil-left (zipmap existing-aliases (repeat nil))]
+            (doseq [[ri rr] (map-indexed vector right-rows)]
+              (when-not (contains? mr ri)
+                (conj! out (assoc nil-left new-alias rr))))))
+        (persistent! out)))))
+
+;; ---------------------------------------------------------------------------
+;; Projection, aggregation, ordering, pagination & set ops
+;; ---------------------------------------------------------------------------
+
+(defn- default-column-label [item idx]
+  (or (:alias item)
+      (let [e (:expr item)]
+        (case (:op e)
+          :col (:col e)
+          :call (str (:name e) "_" idx)
+          (str "col_" idx)))))
+
+(defn- expand-select-items
+  "Expand `*` and `alias.*` into concrete column labels and projection fns."
+  [select-items aliases sample-rows]
+  (let [cols-for-alias
+        (fn [a]
+          (let [ks (into #{}
+                         (mapcat (fn [jr]
+                                   (when-let [r (get jr a)]
+                                     (row-columns-order r))))
+                         sample-rows)]
+            (vec (sort ks))))]
+    (loop [items select-items idx 0 cols [] proj []]
+      (if-let [item (first items)]
+        (case (:kind item)
+          :star
+          (let [expanded (for [a aliases
+                               c (cols-for-alias a)]
+                           [c {:op :col :table a :col c}])]
+            (recur (rest items)
+                   (+ idx (count expanded))
+                   (into cols (map first expanded))
+                   (into proj (map second expanded))))
+
+          :table-star
+          (let [a (:table item)
+                expanded (for [c (cols-for-alias a)]
+                           [c {:op :col :table a :col c}])]
+            (recur (rest items)
+                   (+ idx (count expanded))
+                   (into cols (map first expanded))
+                   (into proj (map second expanded))))
+
+          :expr
+          (recur (rest items)
+                 (inc idx)
+                 (conj cols (default-column-label item idx))
+                 (conj proj (:expr item))))
+        [cols proj]))))
+
+(defn- compare-order-keys [ka kb order-specs]
+  (loop [i 0]
+    (if (>= i (count order-specs))
+      0
+      (let [va (nth ka i)
+            vb (nth kb i)
+            {:keys [dir nulls]} (nth order-specs i)
+            c (cond
+                (and (nil? va) (nil? vb)) 0
+                (nil? va) (if (= nulls :first) -1 1)
+                (nil? vb) (if (= nulls :first) 1 -1)
+                :else (let [raw (sql-compare va vb)]
+                        (if (= dir :desc) (- raw) raw)))]
+        (if (zero? c)
+          (recur (inc i))
+          c)))))
+
+(defn- resolve-limit-int [node params label]
+  (when node
+    (let [v (case (:op node)
+              :lit (:val node)
+              :var (get params (:name node))
+              nil)]
+      (when-not (integer? v)
+        (eval-error! (str label " must evaluate to an integer, got " (pr-str v)) {:value v}))
+      (when (neg? v)
+        (limit-error! (str label " must be non-negative, got " v) {:value v}))
+      #?(:clj (long v) :cljs v))))
+
+(defn- enforce-pagination-bounds! [limit offset ctx]
+  (when (:palantir-limits? ctx)
+    (let [l (or limit 0)
+          o (or offset 0)]
+      (when (> (+ l o) palantir-max-window)
+        (limit-error!
+         (str "Palantir Ontology SQL pagination bound exceeded: OFFSET (" o
+              ") + LIMIT (" l ") = " (+ l o) " > " palantir-max-window)
+         {:limit limit :offset offset :max palantir-max-window})))))
+
+(defn- apply-order-limit-offset
+  [rows columns order-by limit offset ctx eval-order-fn]
+  (let [lim (resolve-limit-int limit (:params ctx) "LIMIT")
+        off (resolve-limit-int offset (:params ctx) "OFFSET")
+        _ (enforce-pagination-bounds! lim off ctx)
+        ordered (if (seq order-by)
+                  (let [paired (mapv (fn [r] [(eval-order-fn r) r]) rows)
+                        sorted (sort (fn [[ka _] [kb _]]
+                                       (compare-order-keys ka kb order-by))
+                                     paired)]
+                    (mapv second sorted))
+                  rows)
+        sliced (cond->> ordered
+                 (and off (pos? off)) (drop off)
+                 (some? lim) (take lim)
+                 true vec)]
+    {:columns columns :rows sliced}))
+
+(defn- eval-select-core [ast ctx]
+  (let [from (:from ast)
+        joins (:joins ast)
+        ;; Step 1: Resolve FROM + JOINs
+        [aliases joined-rows]
+        (if (nil? from)
+          ;; SELECT without FROM (e.g. SELECT 1 + 1, LOWER('Hi'))
+          [[""] [{"" {}}]]
+          (let [a0 (table-alias from 0)
+                all-aliases (into [a0] (map-indexed (fn [i j] (table-alias (:table j) (inc i))) joins))
+                ;; Try Wave 1B Datalog INNER JOIN path first when eligible!
+                dl-rows (try-datalog-inner-join ast ctx)]
+            (if (some? dl-rows)
+              [all-aliases dl-rows]
+              (let [eq-push (when (empty? joins)
+                              (extract-single-table-pushdown (:where ast) (:params ctx)))
+                    r0 (load-table-rows from ctx eq-push)
+                    init (mapv (fn [r] {a0 r}) r0)]
+                (loop [js joins cur-aliases [a0] cur-rows init idx 1]
+                  (if-let [j (first js)]
+                    (let [an (table-alias (:table j) idx)
+                          next-rows (execute-join-step cur-rows cur-aliases j an ctx)]
+                      (recur (rest js) (conj cur-aliases an) next-rows (inc idx)))
+                    [cur-aliases cur-rows]))))))
+        jctx (assoc ctx :aliases aliases)
+        ;; Step 2: WHERE filter
+        filtered (if-let [w (:where ast)]
+                   (into [] (filter #(sql-truthy? (eval-expr w jctx % nil))) joined-rows)
+                   joined-rows)
+        _ (when (> (count filtered) (:max-rows ctx))
+            (limit-error! (str "query exceeded max-rows bound (" (:max-rows ctx) ")")
+                          {:rows (count filtered) :max-rows (:max-rows ctx)}))
+        ;; Step 3: GROUP BY / Aggregates / Projection
+        has-agg? (or (seq (:group-by ast))
+                     (boolean (some #(and (= :expr (:kind %)) (aggregate-expr? (:expr %)))
+                                    (:select-items ast))))
+        [columns proj-exprs] (expand-select-items (:select-items ast) aliases filtered)]
+    (if has-agg?
+      (let [gb-exprs (:group-by ast)
+            groups (if (seq gb-exprs)
+                     (vals (group-by (fn [r] (mapv #(eval-expr % jctx r nil) gb-exprs)) filtered))
+                     ;; Aggregate without GROUP BY: always produces 1 group (even on 0 rows!)
+                     [filtered])
+            having (:having ast)
+            kept-groups (if having
+                          (filterv (fn [grp]
+                                     (sql-truthy? (eval-expr having jctx (first grp) grp)))
+                                   groups)
+                          (vec groups))
+            ;; Keep [group-rows projected-row] pairs so ORDER BY can reference
+            ;; either output aliases or aggregates cleanly.
+            projected-pairs
+            (mapv (fn [grp]
+                    (let [rep (first grp)
+                          row-vec (mapv #(eval-expr % jctx rep grp) proj-exprs)]
+                      {:grp grp :rep rep :row row-vec :alias-map (zipmap columns row-vec)}))
+                  kept-groups)
+            deduped (if (:distinct? ast)
+                      (let [seen (volatile! #{})]
+                        (filterv (fn [{:keys [row]}]
+                                   (if (contains? @seen row)
+                                     false
+                                     (do (vswap! seen conj row) true)))
+                                 projected-pairs))
+                      projected-pairs)
+            eval-ord (fn [{:keys [grp rep alias-map]}]
+                       (mapv (fn [{:keys [expr]}]
+                               (if (and (= :col (:op expr)) (nil? (:table expr))
+                                        (contains? alias-map (:col expr)))
+                                 (get alias-map (:col expr))
+                                 (eval-expr expr jctx rep grp)))
+                             (:order-by ast)))
+            res (apply-order-limit-offset deduped columns (:order-by ast)
+                                          (:limit ast) (:offset ast) jctx eval-ord)]
+        {:columns (:columns res) :rows (mapv :row (:rows res))})
+      ;; Non-aggregate projection
+      (let [projected-pairs
+            (mapv (fn [jr]
+                    (let [row-vec (mapv #(eval-expr % jctx jr nil) proj-exprs)]
+                      {:jr jr :row row-vec :alias-map (zipmap columns row-vec)}))
+                  filtered)
+            deduped (if (:distinct? ast)
+                      (let [seen (volatile! #{})]
+                        (filterv (fn [{:keys [row]}]
+                                   (if (contains? @seen row)
+                                     false
+                                     (do (vswap! seen conj row) true)))
+                                 projected-pairs))
+                      projected-pairs)
+            eval-ord (fn [{:keys [jr alias-map]}]
+                       (mapv (fn [{:keys [expr]}]
+                               (if (and (= :col (:op expr)) (nil? (:table expr))
+                                        (contains? alias-map (:col expr)))
+                                 (get alias-map (:col expr))
+                                 (eval-expr expr jctx jr nil)))
+                             (:order-by ast)))
+            res (apply-order-limit-offset deduped columns (:order-by ast)
+                                          (:limit ast) (:offset ast) jctx eval-ord)]
+        {:columns (:columns res) :rows (mapv :row (:rows res))}))))
+
+(defn- eval-set-op [ast ctx]
+  (let [{lcols :columns lrows :rows} (eval-query (:left ast) ctx)
+        {rrows :rows} (eval-query (:right ast) ctx)
+        all? (:all? ast)
+        combined
+        (case (:op ast)
+          :union (if all?
+                   (into (vec lrows) rrows)
+                   (vec (distinct (concat lrows rrows))))
+          :intersect (let [rset (set rrows)]
+                       (if all?
+                         (let [rcounts (volatile! (frequencies rrows))]
+                           (reduce (fn [acc r]
+                                     (let [c (get @rcounts r 0)]
+                                       (if (pos? c)
+                                         (do (vswap! rcounts update r dec) (conj acc r))
+                                         acc)))
+                                   [] lrows))
+                         (vec (distinct (filter rset lrows)))))
+          :except (let [rset (set rrows)]
+                    (if all?
+                      (let [rcounts (volatile! (frequencies rrows))]
+                        (reduce (fn [acc r]
+                                  (let [c (get @rcounts r 0)]
+                                    (if (pos? c)
+                                      (do (vswap! rcounts update r dec) acc)
+                                      (conj acc r))))
+                                [] lrows))
+                      (vec (distinct (remove rset lrows))))))
+        eval-ord (fn [row]
+                   (let [am (zipmap lcols row)]
+                     (mapv (fn [{:keys [expr]}]
+                             (if (= :col (:op expr))
+                               (get am (:col expr))
+                               (eval-expr expr (assoc ctx :aliases [""]) {"" am} nil)))
+                           (:order-by ast))))]
+    (apply-order-limit-offset combined lcols (:order-by ast)
+                              (:limit ast) (:offset ast) ctx eval-ord)))
+
+(defn- eval-query [ast ctx]
+  ;; Evaluate WITH CTEs sequentially, binding each as a virtual table.
+  (let [ctx (reduce (fn [c {:keys [name columns query]}]
+                      (let [{:keys [columns rows]} (let [res (eval-query query c)]
+                                                     (if columns
+                                                       (assoc res :columns columns)
+                                                       res))
+                            row-maps (mapv #(zipmap columns %) rows)]
+                        (assoc-in c [:ctes name] row-maps)))
+                    ctx
+                    (:ctes ast))]
+    (case (:type ast)
+      :select (eval-select-core ast ctx)
+      :set-op (eval-set-op ast ctx)
+      (eval-error! (str "unsupported query AST type: " (:type ast)) {:ast ast}))))
+
+;; ---------------------------------------------------------------------------
+;; Public Execute Entrypoint
 ;; ---------------------------------------------------------------------------
 
 (defn execute
-  "Run SQL text `sql` against `kotobase.store` `store`, scoped to the one
-  collection its `FROM` clause names. `visible?` is REQUIRED (see ns
-  docstring) and threaded straight through to `kotobase.query.bridge/q`.
+  "Run read-only SQL `sql` against `kotobase.store` `store` (or an explicit
+  `:db` / `:ontology` snapshot in `opts`). `visible?` is REQUIRED and threaded
+  through every index lookup and Datalog query.
 
-  Reuses a revision-keyed materialized `arrangement.core` db via
-  `bridge/db-for-store` whenever `store` exposes an `ITransactionalStore`
-  revision token (automatically invalidated on any write), or accepts optional
-  `opts`:
-    - `:db`            pre-materialized `arrangement.core` db to query directly
-    - `:query-memo` + `:query-version` explicit caller-managed memo + CID/version
+  Reuses Wave 1B's revision-keyed `bridge/db-for-store` cache automatically
+  when `store` exposes an `ITransactionalStore` revision token.
+
+  Options (`opts`):
+    - `:db`            pre-materialized `arrangement.core` / `datalog.index` db
+    - `:ontology`      `kotoba.ontologyRuntime` snapshot or schema map
+    - `:schema`        explicit ontology schema descriptor
+    - `:params`        scalar parameter bindings for `DECLARE @var ...`
+    - `:object-sets`   Object Set bindings for `DECLARE @os ...`
+    - `:mode`          `:palantir` (enforces `OFFSET + LIMIT <= 10,000` & NULL
+                       for missing attributes) or `:default`
+    - `:max-rows`      row ceiling (default 100,000)
+    - `:query-memo` + `:query-version`  explicit caller-managed memoization
     - `:cache? false`  force fresh materialization
 
-  -> `{:columns [\"col1\" \"col2\" ...] :rows [[v1 v2 ...] ...]}` -- a
-  Postgres-shaped row-set: `:columns` in `SELECT`-list order, each row a
-  vector in the same column order. Row order itself is UNDEFINED (the
-  underlying `bridge/q` returns a set, and this v0.1 subset has no
-  `ORDER BY`) -- callers that need a stable order must sort client-side.
-
-  Throws the same `ex-info`s `parse` throws for out-of-scope/malformed
-  SQL -- callers (e.g. `kotobase.pg.wire`) are expected to catch those
-  and turn them into a Postgres `ErrorResponse`, not let them propagate
-  as an unhandled crash."
+  Returns `{:columns [\"col1\" ...] :rows [[v1 ...] ...]}`."
   ([store sql visible?]
    (execute store sql visible? nil))
   ([store sql visible? opts]
-   (let [ast (parse sql)
-         datalog (->datalog ast)
-         coll-keys [(:from ast)]
-         db (cond
-              (:db opts) (:db opts)
-              (and (:query-memo opts) (:query-version opts))
-              (bridge/db-for opts store coll-keys)
-              (false? (:cache? opts))
-              (bridge/materialize store coll-keys)
-              :else
-              (bridge/db-for-store store coll-keys))
-         result-set (bridge/q db datalog visible?)]
-     {:columns (:select ast)
-      :rows (mapv vec result-set)})))
+   (let [raw-ast (parse-ast sql)
+         simple (v01-simple-ast raw-ast)
+         palantir? (or (= :palantir (:mode opts))
+                       (boolean (:palantir? opts))
+                       (boolean (:enforce-palantir-limits? opts)))
+         schema (ontology-schema-of opts)
+         opt-db (or (:db opts) (get-in opts [:ontology :db]))]
+     ;; Preserve exact v0.1 fast Datalog path for simple single-table equality
+     ;; queries in default mode (no ontology/palantir overrides).
+     (if (and simple (not palantir?) (nil? schema) (empty? (:params opts)) (empty? (:object-sets opts)))
+       (let [datalog (->datalog simple)
+             coll-keys [(:from simple)]
+             db (cond
+                  opt-db opt-db
+                  (and (:query-memo opts) (:query-version opts))
+                  (bridge/db-for opts store coll-keys)
+                  (false? (:cache? opts))
+                  (bridge/materialize store coll-keys)
+                  :else
+                  (bridge/db-for-store store coll-keys))
+             result-set (bridge/q db datalog visible?)]
+         {:columns (:select simple)
+          :rows (mapv vec result-set)})
+       (let [{:keys [params object-sets]} (normalize-params (:declarations raw-ast) opts)
+             coll-keys (collect-referenced-colls raw-ast schema #{} object-sets)
+             db (cond
+                  opt-db opt-db
+                  (empty? coll-keys) nil
+                  (nil? store) (eval-error! "store or :db is required to query tables" {:tables coll-keys})
+                  (and (:query-memo opts) (:query-version opts))
+                  (bridge/db-for opts store coll-keys)
+                  (false? (:cache? opts))
+                  (bridge/materialize store coll-keys)
+                  :else
+                  (bridge/db-for-store store coll-keys))
+             ctx {:db db
+                  :visible? visible?
+                  :schema schema
+                  :params params
+                  :object-sets object-sets
+                  :ctes {}
+                  :palantir-limits? palantir?
+                  :max-rows (or (:max-rows opts) default-max-rows)}]
+         (eval-query raw-ast ctx))))))

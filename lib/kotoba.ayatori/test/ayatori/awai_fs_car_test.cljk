@@ -1,0 +1,130 @@
+(ns ayatori.awai-fs-car-test
+  (:require [arrangement.core :as arr]
+            [arrangement.source :as arr-source]
+            [ayatori.awai-fs-car :as car-store]
+            [ayatori.query :as ayatori-query]
+            [ipld.car.bytes :as b]
+            [ipld.core :as ipld]
+            [kotoba.test :refer [deftest is testing]]
+            [kotobase.storage.core :as storage]
+            [multiformats.core :as mf]))
+
+(defn- utf8-bytes [s]
+  #?(:clj (.getBytes ^String s "UTF-8")
+     :cljs (.encode (js/TextEncoder.) s)))
+
+(defn- flip-last-byte [buf]
+  (let [n (b/bcount buf)
+        copy (b/slice buf 0 n)]
+    #?(:clj (let [^bytes arr copy
+                  idx (dec n)]
+              (aset-byte arr idx (unchecked-byte (bit-xor (bit-and (aget arr idx) 0xff) 0xff)))
+              arr)
+       :cljs (let [idx (dec n)]
+               (aset copy idx (bit-xor (aget copy idx) 0xff))
+               copy))))
+
+(deftest car-block-store-contract-and-roundtrip
+  (let [store (car-store/car-block-store)
+        raw1 (utf8-bytes "hello awai carv1")
+        cid1 (mf/cidv1-raw raw1)
+        blk2 (ipld/node->block {"kind" "employee" "name" "Alice" "salary" 150000})
+        cid2 (:cid blk2)]
+    (testing "satisfies kotobase.storage.core block store contract"
+      (is (storage/block-store? store))
+      (is (storage/block-backend? store))
+      (is (= store (storage/validate-block-store! store))))
+
+    (testing "put, get, export to CARv1, and reopen verified"
+      (is (= [cid1 cid2]
+             (storage/-put-blocks! store [{:cid cid1 :bytes raw1}
+                                          {:cid cid2 :bytes (:bytes blk2)}])))
+      (car-store/set-car-roots! store [cid2])
+      (let [car-bytes (car-store/export-car-bytes store)
+            reopened (car-store/car-block-store car-bytes)
+            reopened-lazy (car-store/car-block-store car-bytes {:lazy? true})]
+        (is (= [cid2] (car-store/car-roots reopened)))
+        (is (= [cid2] (car-store/car-roots reopened-lazy)))
+        (is (b/equal? raw1 (storage/get-block reopened cid1)))
+        (is (b/equal? (:bytes blk2) (storage/get-block reopened cid2)))
+        (is (b/equal? raw1 (storage/get-block reopened-lazy cid1)))
+        (is (b/equal? (:bytes blk2) (storage/get-block reopened-lazy cid2)))
+        (is (= {"kind" "employee" "name" "Alice" "salary" 150000}
+               (ipld/get-node (car-store/block-getter reopened) cid2)))))))
+
+(deftest car-block-store-refuses-tampered-blocks-fail-closed
+  (let [blk (ipld/node->block {"record" "immutable" "amount" 42})
+        cid (:cid blk)
+        car-bytes (:bytes (car-store/encode-car {:roots [cid] :blocks [blk]}))
+        tampered (flip-last-byte car-bytes)]
+    (testing "eager open refuses tampered CARv1 immediately with :car/cid-mismatch"
+      (is (= :car/cid-mismatch
+             (try
+               (car-store/car-block-store tampered)
+               :unexpected-success
+               (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
+                 (:type (ex-data e)))))))
+
+    (testing "lazy open defers hash check to read, then refuses tampered block fail-closed"
+      (let [lazy-store (car-store/car-block-store tampered {:lazy? true})]
+        (is (= :car/cid-mismatch
+               (try
+                 (storage/get-block lazy-store cid)
+                 :unexpected-success
+                 (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
+                   (:type (ex-data e))))))))
+
+    (testing "-put-blocks! refuses mismatched CID/bytes fail-closed"
+      (let [store (car-store/car-block-store)]
+        (is (= :car/cid-mismatch
+               (try
+                 (storage/put-block! store cid (utf8-bytes "forged bytes"))
+                 :unexpected-success
+                 (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
+                   (:type (ex-data e))))))))))
+
+(deftest arrangement-commit-carv1-restore-and-datalog-query-roundtrip
+  #?(:clj
+     (let [store (car-store/car-block-store)
+           {:keys [put!]} (car-store/block-ports store)
+           blind-fn (fn [x] (str "b:" (pr-str x)))
+           encrypt-fn identity
+           decrypt-fn identity
+           db (-> (arr/empty-db)
+                  (arr/assert-quad {:s :emp/e1 :p :kotobase/coll :o "employees"})
+                  (arr/assert-quad {:s :emp/e1 :p :name :o "Alice"})
+                  (arr/assert-quad {:s :emp/e1 :p :dept :o "eng"})
+                  (arr/assert-quad {:s :emp/e2 :p :kotobase/coll :o "employees"})
+                  (arr/assert-quad {:s :emp/e2 :p :name :o "Bob"})
+                  (arr/assert-quad {:s :emp/e2 :p :dept :o "sales"}))
+           snap-cid (arr/commit! put! db nil arr/current-schema-version blind-fn encrypt-fn)
+           car-bytes (car-store/export-car-bytes store [snap-cid])
+           read-store (car-store/car-block-store car-bytes)
+           getter (car-store/block-getter read-store)
+           restored (arr/restore getter snap-cid decrypt-fn)
+           cursor (arr-source/cursor getter snap-cid blind-fn decrypt-fn)]
+       (testing "CARv1 roundtrip restores exact arrangement and supports Datalog queries"
+         (is (= [snap-cid] (car-store/car-roots read-store)))
+         (is (= #{["Alice"]}
+                (ayatori-query/q restored
+                                 '{:find [?name]
+                                   :where [[?e :dept "eng"]
+                                           [?e :name ?name]]}
+                                 (constantly true))))
+         (is (= #{["Alice"]}
+                (ayatori-query/q cursor
+                                 '{:find [?name]
+                                   :where [[?e :dept "eng"]
+                                           [?e :name ?name]]}
+                                 (constantly true))))))
+     :cljs
+     (testing "CLJS CARv1 IBlockStore block-ports roundtrip with IPLD nodes"
+       (let [store (car-store/car-block-store)
+             {:keys [put! get-fn]} (car-store/block-ports store)
+             cid (ipld/put-node! put! {"entity" "emp-1" "dept" "eng"})
+             car-bytes (car-store/export-car-bytes store [cid])
+             reopened (car-store/car-block-store car-bytes)]
+         (is (= {"entity" "emp-1" "dept" "eng"}
+                (ipld/get-node (car-store/block-getter reopened) cid)))
+         (is (= {"entity" "emp-1" "dept" "eng"}
+                (ipld/get-node get-fn cid)))))))
