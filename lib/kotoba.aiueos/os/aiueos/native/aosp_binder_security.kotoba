@@ -1,0 +1,384 @@
+(ns aiueos.native.aosp-binder-security
+  ;; KOTOBA-1049 (Track 3 — L4 Binder IPC Framing, Ashmem, SELinux<->kotoba.grant
+  ;; Policy Bridge, and KeyMint / StrongBox Credential-Card Gate).
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback). Exports <= 8 symbols, <= 5 parameters per symbol,
+  ;; pure i64/bool word ABI: compiles directly to BOTH aarch64-macos selfhost
+  ;; binaries AND bare-metal x86_64-aiueos-kernel-v1 ELF64 kernel objects!
+  ;;
+  ;; Subsystems:
+  ;;   1. Binder transaction/Parcel header validation & ServiceManager handle
+  ;;      lookup with strict caller/callee UID/domain isolation.
+  ;;   2. Ashmem bounded region admission (size > 0, page-aligned, 64 MiB cap,
+  ;;      W^X, capability gate, pin/unpin/purge state machine).
+  ;;   3. Deterministic SELinux (scontext, tcontext, tclass, perm) ->
+  ;;      kotoba.grant 5-way capability intersection (default-deny fail-closed;
+  ;;      forbids wildcard grants in production profile).
+  ;;   4. KeyMint / StrongBox Credential Card (ADR-0093) handle gate: admits
+  ;;      generate/sign/attest/destroy by opaque slot handle ONLY; strictly
+  ;;      refuses raw key-material export (KEY_EXPORT_FORBIDDEN = -230).
+  ;;
+  ;; Scope ceiling: pure framing, state-machine, and policy-decision core.
+  ;; Does NOT implement kernel Binder driver ioctls, real shared memory pages,
+  ;; or hardware StrongBox/TEE crypto operations.
+  (:export [binder-pack-tx
+            binder-pack-payload
+            binder-pack-endpoint
+            binder-verify-tx
+            ashmem-admit
+            selinux-pack-grant
+            selinux-grant-decide
+            keymint-gate]))
+
+;; ---------------------------------------------------------------------------
+;; Security Domains (shared across Binder, SELinux bridge, KeyMint):
+;;   1 = DOM_UNTRUSTED_APP  (UID 10000..89999)
+;;   2 = DOM_ISOLATED_APP   (UID 90000..99999)
+;;   3 = DOM_PRIV_APP       (UID 10000..19999)
+;;   4 = DOM_HAL_SERVICE    (UID  1000..9999)
+;;   5 = DOM_SYSTEM_SERVER  (UID  1000)
+;;   6 = DOM_KEYMINT_TEE    (UID  1017)
+
+;; ---------------------------------------------------------------------------
+;; Error codes:
+;;   Binder:
+;;     -201 : ERR_BINDER_BAD_HEADER   (bad magic/version/code/flags)
+;;     -202 : ERR_BINDER_BAD_PAYLOAD  (size > 1MiB, unaligned, offsets > data)
+;;     -203 : ERR_BINDER_BAD_HANDLE   (handle out of 0..1024 or invalid SM op)
+;;     -204 : ERR_BINDER_PRIV_ESCALATION (UID/domain spoof or forbidden cross-domain)
+;;   Ashmem:
+;;     -210 : ERR_ASHMEM_BAD_SIZE     (size <= 0, > 64MiB, or not 4096-aligned)
+;;     -212 : ERR_ASHMEM_WX_VIOLATION (PROT_WRITE | PROT_EXEC or bad prot)
+;;     -213 : ERR_ASHMEM_NO_CAP       (missing CAP_ASHMEM_SHARE = 0x10)
+;;     -214 : ERR_ASHMEM_BAD_STATE    (invalid state or illegal transition)
+;;     -215 : ERR_ASHMEM_PURGED       (cannot pin a purged region)
+;;     -216 : ERR_ASHMEM_PINNED_NO_PURGE (cannot purge a pinned region)
+;;   SELinux <-> kotoba.grant:
+;;     -220 : ERR_SELINUX_WILDCARD_FORBIDDEN (wildcard in production profile)
+;;     -221 : ERR_SELINUX_DENIED      (SELinux policy table denies tuple)
+;;     -222 : ERR_GRANT_NOT_INTERSECTED (kotoba.grant or revocation blocks)
+;;     -223 : ERR_SELINUX_BAD_INPUT   (invalid context/class/perm/profile)
+;;   KeyMint / Credential Card (ADR-0093):
+;;     -230 : KEY_EXPORT_FORBIDDEN    (raw key-material export ALWAYS refused)
+;;     -231 : ERR_KEYMINT_BAD_SLOT    (slot handle outside 1..256)
+;;     -232 : ERR_KEYMINT_OWNER_MISMATCH (caller domain != key slot owner)
+;;     -233 : ERR_KEYMINT_BAD_ALG     (unsupported or weak key algorithm)
+;;     -234 : ERR_KEYMINT_UNGRANTED   (operation not granted or unknown op)
+
+;; ---------------------------------------------------------------------------
+;; 1. Binder IPC Framing & ServiceManager Handle Lookup
+
+;; Pack Binder transaction header:
+;;   bits  0..15 : magic16   (0x424E = 16974 = "BN")
+;;   bits 16..39 : code      (1..16777215)
+;;   bits 40..47 : flags     (valid bits: TF_ONE_WAY=0x01, TF_ACCEPT_FDS=0x10)
+;;   bits 48..55 : proto_ver (must be 1)
+(defn binder-pack-tx [magic16 :i64 code :i64 flags :i64 proto-ver :i64] :i64
+  (if (or (< magic16 0) (> magic16 65535)
+          (< code 0) (> code 16777215)
+          (< flags 0) (> flags 255)
+          (< proto-ver 0) (> proto-ver 255))
+    -1
+    (bit-or magic16
+      (bit-or (* code 65536)
+        (bit-or (* flags 1099511627776)
+                (* proto-ver 281474976710656))))))
+
+;; Pack Binder Parcel payload & target handle:
+;;   bits  0..23 : data_size     (0..16777215; admitted <= 1048576, 4-byte aligned)
+;;   bits 24..47 : offsets_size  (0..16777215; admitted <= 65536, 8-byte aligned)
+;;   bits 48..59 : target_handle (0 = ServiceManager, 1..1024 = registered service)
+(defn binder-pack-payload [data-size :i64 offsets-size :i64 target-handle :i64] :i64
+  (if (or (< data-size 0) (> data-size 16777215)
+          (< offsets-size 0) (> offsets-size 16777215)
+          (< target-handle 0) (> target-handle 4095))
+    -1
+    (bit-or data-size
+      (bit-or (* offsets-size 16777216)
+              (* target-handle 281474976710656)))))
+
+;; Pack Binder endpoint (caller or callee):
+;;   bits  0..19 : uid    (0..1048575)
+;;   bits 20..27 : domain (1..6)
+;;   bits 28..35 : aux    (for caller: op 1=CALL, 2=SM_LOOKUP, 3=SM_ADD, 4=SM_LIST;
+;;                         for callee: service_class 1=PUBLIC, 2=SYSTEM_ONLY, 3=TEE_KEYMINT)
+(defn binder-pack-endpoint [uid :i64 domain :i64 aux :i64] :i64
+  (if (or (< uid 0) (> uid 1048575)
+          (< domain 0) (> domain 255)
+          (< aux 0) (> aux 255))
+    -1
+    (bit-or uid
+      (bit-or (* domain 1048576)
+              (* aux 268435456)))))
+
+;; Verify that UID matches claimed security domain (anti-spoofing).
+(defn uid-matches-domain? [uid :i64 dom :i64] :bool
+  (cond
+    (= dom 1) (and (>= uid 10000) (<= uid 89999))
+    (= dom 2) (and (>= uid 90000) (<= uid 99999))
+    (= dom 3) (and (>= uid 10000) (<= uid 19999))
+    (= dom 4) (and (>= uid 1000) (<= uid 9999))
+    (= dom 5) (= uid 1000)
+    (= dom 6) (= uid 1017)
+    :else false))
+
+;; Cross-domain isolation & ServiceManager escalation check.
+(defn binder-domain-admitted? [caller-dom :i64 callee-dom :i64 op :i64 svc-class :i64 flags :i64] :bool
+  (let [accept-fds (not (= (bit-and flags 16) 0))]
+    (cond
+      ;; ServiceManager ADD_SERVICE (op=3): strictly HAL (4) or SYSTEM_SERVER (5).
+      (= op 3) (and (or (= caller-dom 4) (= caller-dom 5))
+                    (= callee-dom 5))
+      ;; ServiceManager LOOKUP (2) or LIST (4): isolated app cannot enumerate all services.
+      (= op 4) (and (not (= caller-dom 2)) (= callee-dom 5))
+      (= op 2) (and (>= caller-dom 1) (<= caller-dom 6) (= callee-dom 5)
+                    (not (and (= caller-dom 2) (= svc-class 3))))
+      ;; Regular Binder CALL (op=1):
+      (= op 1)
+        (cond
+          ;; Never pass FDs into KeyMint TEE from non-system/untrusted callers.
+          (and accept-fds (= callee-dom 6)) false
+          ;; Isolated apps may only call PUBLIC services in app/system domains.
+          (= caller-dom 2) (and (= svc-class 1) (or (= callee-dom 1) (= callee-dom 5)))
+          ;; SYSTEM_ONLY service class: only PRIV_APP(3), HAL(4), SYSTEM_SERVER(5).
+          (= svc-class 2) (and (>= caller-dom 3) (<= caller-dom 5))
+          ;; TEE_KEYMINT service class: must target DOM_KEYMINT_TEE(6); isolated denied.
+          (= svc-class 3) (and (= callee-dom 6) (not (= caller-dom 2))
+                               (or (= caller-dom 1) (= caller-dom 3) (= caller-dom 4) (= caller-dom 5)))
+          ;; PUBLIC service class: any authenticated domain 1..6.
+          (= svc-class 1) (and (>= caller-dom 1) (<= caller-dom 6)
+                               (>= callee-dom 1) (<= callee-dom 6))
+          :else false)
+      :else false)))
+
+;; Validate Binder transaction framing, handle bounds, UID/domain binding,
+;; and caller->callee isolation. Returns 0 on admission or -201..-204 on refusal.
+(defn binder-verify-tx [tx-word :i64 payload-word :i64 caller-word :i64 callee-word :i64] :i64
+  (if (or (< tx-word 0) (< payload-word 0) (< caller-word 0) (< callee-word 0))
+    -201
+    (let [magic16 (bit-and tx-word 65535)
+          code (bit-and (u64-shift-right tx-word 16) 16777215)
+          flags (bit-and (u64-shift-right tx-word 40) 255)
+          ver (bit-and (u64-shift-right tx-word 48) 255)
+          data-sz (bit-and payload-word 16777215)
+          off-sz (bit-and (u64-shift-right payload-word 24) 16777215)
+          handle (bit-and (u64-shift-right payload-word 48) 4095)
+          c-uid (bit-and caller-word 1048575)
+          c-dom (bit-and (u64-shift-right caller-word 20) 255)
+          op (bit-and (u64-shift-right caller-word 28) 255)
+          t-uid (bit-and callee-word 1048575)
+          t-dom (bit-and (u64-shift-right callee-word 20) 255)
+          svc-cls (bit-and (u64-shift-right callee-word 28) 255)]
+      (cond
+        ;; Header check: magic="BN" (0x424E=16974), ver=1, code in 1..0xFFFFFF, flags subset of 0x11.
+        (or (not (= magic16 16974))
+            (not (= ver 1))
+            (< code 1) (> code 16777215)
+            (not (= (bit-and flags 238) 0))) -201
+        ;; Payload check: data <= 1MiB, 4B aligned; offsets <= 64KiB, 8B aligned, offsets <= data.
+        (or (> data-sz 1048576)
+            (not (= (bit-and data-sz 3) 0))
+            (> off-sz 65536)
+            (not (= (bit-and off-sz 7) 0))
+            (> off-sz data-sz)) -202
+        ;; Handle check: SM ops (2,3,4) must target handle 0; CALL (1) must target 1..1024.
+        (or (> handle 1024)
+            (and (or (= op 2) (= op 3) (= op 4)) (not (= handle 0)))
+            (and (= op 1) (= handle 0))) -203
+        ;; Strict UID<->domain anti-spoofing on both caller and callee.
+        (or (not (uid-matches-domain? c-uid c-dom))
+            (not (uid-matches-domain? t-uid t-dom))) -204
+        ;; Cross-domain isolation policy.
+        (not (binder-domain-admitted? c-dom t-dom op svc-cls flags)) -204
+        :else 0))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Ashmem Bounded Region Admission & Pin/Unpin State Machine
+;;
+;; States: 0 = UNALLOCATED, 1 = PINNED, 2 = UNPINNED, 3 = PURGED
+;; Ops:    1 = CREATE,      2 = PIN,    3 = UNPIN,    4 = PURGE
+;; Returns new state (1..3) on success, or negative error code (-210..-216).
+(defn ashmem-admit [size :i64 prot :i64 cap-mask :i64 cur-state :i64 op :i64] :i64
+  (cond
+    ;; Bounded size: > 0, <= 64 MiB (67108864), 4096-byte page-aligned.
+    (or (<= size 0) (> size 67108864) (not (= (bit-and size 4095) 0))) -210
+    ;; W^X protection check: valid bits 0..7, never PROT_WRITE|PROT_EXEC (6).
+    (or (< prot 0) (> prot 7) (= (bit-and prot 6) 6)) -212
+    ;; Capability gate: requires CAP_MEM_MAP/ASHMEM (bit 4 = 16).
+    (or (< cap-mask 0) (not (= (bit-and cap-mask 16) 16))) -213
+    ;; State transitions:
+    (= op 1) (if (= cur-state 0) 1 -214)
+    (= op 2) (cond (= cur-state 1) 1
+                   (= cur-state 2) 1
+                   (= cur-state 3) -215
+                   :else -214)
+    (= op 3) (cond (= cur-state 1) 2
+                   (= cur-state 2) 2
+                   :else -214)
+    (= op 4) (cond (= cur-state 2) 3
+                   (= cur-state 1) -216
+                   :else -214)
+    :else -214))
+
+;; ---------------------------------------------------------------------------
+;; 3. SELinux (scontext, tcontext, tclass, perm) -> kotoba.grant 5-Way Intersection
+;;
+;; Object classes (tclass):
+;;   1 = binder, 2 = file, 3 = ashmem, 4 = socket, 5 = keystore_key
+;; Permissions (bitmask):
+;;   1 = call, 2 = transfer, 4 = read, 8 = write, 16 = create, 32 = sign, 64 = export_raw
+;; Profiles:
+;;   1 = PRODUCTION (strict: forbids any wildcard)
+;;   2 = DIAGNOSTIC (still default-deny, still forbids export_raw)
+
+;; Pack grant-profile word:
+;;   bits  0..15 : kotoba.grant permission mask (0..65535)
+;;   bits 16..23 : profile (1=PRODUCTION, 2=DIAGNOSTIC)
+;;   bit  24     : wildcard_flag (1 if caller/policy attempted a wildcard grant)
+;;   bit  25     : revoked_flag  (1 if kotoba.grant token was revoked)
+(defn selinux-pack-grant [grant-mask :i64 profile :i64 wildcard-flag :i64 revoked-flag :i64] :i64
+  (if (or (< grant-mask 0) (> grant-mask 65535)
+          (< profile 0) (> profile 255)
+          (and (not (= wildcard-flag 0)) (not (= wildcard-flag 1)))
+          (and (not (= revoked-flag 0)) (not (= revoked-flag 1))))
+    -1
+    (bit-or grant-mask
+      (bit-or (* profile 65536)
+        (bit-or (* wildcard-flag 16777216)
+                (* revoked-flag 33554432))))))
+
+;; Deterministic SELinux allow table for tclass 1 (binder) and 2 (file).
+(defn selinux-allow-binder-file [s :i64 t :i64 cls :i64] :i64
+  (cond
+    ;; tclass=1 (binder): call(1), transfer(2)
+    (and (= cls 1) (= s 1) (= t 5)) 1          ;; untrusted_app -> system_server: call only
+    (and (= cls 1) (= s 1) (= t 1)) 3          ;; untrusted_app -> untrusted_app: call|transfer
+    (and (= cls 1) (= s 2) (= t 5)) 1          ;; isolated_app -> system_server: call only
+    (and (= cls 1) (= s 3) (= t 5)) 3          ;; priv_app -> system_server: call|transfer
+    (and (= cls 1) (= s 4) (= t 5)) 3          ;; hal_service -> system_server: call|transfer
+    (and (= cls 1) (= s 5) (= t 4)) 3          ;; system_server -> hal_service: call|transfer
+    (and (= cls 1) (= s 5) (= t 6)) 1          ;; system_server -> keymint_tee: call only (no transfer)
+    (and (= cls 1) (= s 1) (= t 6)) 1          ;; untrusted_app -> keymint_tee: call only (handle-gated)
+    ;; tclass=2 (file): read(4), write(8), create(16)
+    (and (= cls 2) (= s 1) (= t 1)) 28         ;; untrusted_app -> own app data: read|write|create
+    (and (= cls 2) (= s 3) (= t 3)) 28         ;; priv_app -> own data: read|write|create
+    (and (= cls 2) (= s 5) (= t 5)) 28         ;; system_server -> system data: read|write|create
+    (and (= cls 2) (= s 4) (= t 4)) 12         ;; hal_service -> vendor data: read|write
+    :else 0))
+
+;; Deterministic SELinux allow table for tclass 3 (ashmem), 4 (socket), 5 (keystore_key).
+(defn selinux-allow-other [s :i64 t :i64 cls :i64] :i64
+  (cond
+    ;; tclass=3 (ashmem): read(4), write(8), create(16)
+    (and (= cls 3) (= s 1) (= t 1)) 28
+    (and (= cls 3) (= s 2) (= t 2)) 12         ;; isolated_app: read|write only on own shared buf
+    (and (= cls 3) (= s 3) (= t 5)) 12
+    (and (= cls 3) (= s 5) (= t 4)) 28
+    ;; tclass=4 (socket): create(16), read(4), write(8) — NEVER for isolated_app(2) or keymint(6)
+    (and (= cls 4) (= s 1) (= t 1)) 28
+    (and (= cls 4) (= s 3) (= t 3)) 28
+    (and (= cls 4) (= s 5) (= t 5)) 28
+    ;; tclass=5 (keystore_key): create(16), sign(32) — export_raw(64) NEVER in any rule!
+    (and (= cls 5) (= s 1) (= t 6)) 48
+    (and (= cls 5) (= s 3) (= t 6)) 48
+    (and (= cls 5) (= s 5) (= t 6)) 48
+    :else 0))
+
+(defn selinux-rule-mask [s :i64 t :i64 cls :i64] :i64
+  (if (<= cls 2)
+    (selinux-allow-binder-file s t cls)
+    (selinux-allow-other s t cls)))
+
+;; 5-way intersection: (scontext, tcontext, tclass, perm, kotoba.grant + profile).
+;; Wildcard sentinel = 0 or 255 in any dimension, or wildcard_flag == 1.
+;; Returns 1 (ADMIT) or negative error code (-220..-223).
+(defn selinux-grant-decide [scontext :i64 tcontext :i64 tclass :i64 perm :i64 gp-word :i64] :i64
+  (if (< gp-word 0)
+    -223
+    (let [grant-mask (bit-and gp-word 65535)
+          profile (bit-and (u64-shift-right gp-word 16) 255)
+          wc-flag (bit-and (u64-shift-right gp-word 24) 1)
+          revoked (bit-and (u64-shift-right gp-word 25) 1)
+          has-wc (or (= wc-flag 1)
+                     (= scontext 0) (= scontext 255)
+                     (= tcontext 0) (= tcontext 255)
+                     (= tclass 0) (= tclass 255)
+                     (= perm 0) (= perm 255)
+                     (= grant-mask 65535))]
+      (cond
+        ;; Production profile strictly forbids wildcard grants in any dimension.
+        (and (= profile 1) has-wc) -220
+        ;; Profile must be 1 (PROD) or 2 (DIAGNOSTIC).
+        (and (not (= profile 1)) (not (= profile 2))) -223
+        ;; Contexts must be 1..6, tclass 1..5, perm non-zero subset of 1..127.
+        (or (< scontext 1) (> scontext 6)
+            (< tcontext 1) (> tcontext 6)
+            (< tclass 1) (> tclass 5)
+            (<= perm 0) (> perm 127)) -223
+        ;; export_raw (bit 6 = 64) is ALWAYS denied across all profiles.
+        (not (= (bit-and perm 64) 0)) -221
+        ;; Revoked kotoba.grant fails closed immediately.
+        (= revoked 1) -222
+        :else
+        (let [se-mask (selinux-rule-mask scontext tcontext tclass)
+              se-ok (= (bit-and se-mask perm) perm)
+              ;; 5th way: intersect with kotoba.grant mask AND profile ceiling (0x3F = no export_raw).
+              eff (bit-and (bit-and se-mask grant-mask) 63)]
+          (cond
+            (not se-ok) -221
+            (not (= (bit-and eff perm) perm)) -222
+            :else 1))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. KeyMint / StrongBox Credential Card (ADR-0093) Handle Gate
+;;
+;; Operations (op):
+;;   1 = KM_OP_GENERATE (requires grant bit 0x01)
+;;   2 = KM_OP_SIGN     (requires grant bit 0x02)
+;;   3 = KM_OP_ATTEST   (requires grant bit 0x04)
+;;   4 = KM_OP_DESTROY  (requires grant bit 0x08)
+;;   5 = KM_OP_EXPORT_RAW -> ALWAYS REFUSED (-230 KEY_EXPORT_FORBIDDEN)
+;;
+;; Approved algorithms (alg):
+;;   1 = ECDSA_P256
+;;   2 = ED25519
+;;   3 = ML_DSA_65              (post-quantum signature floor)
+;;   4 = HYBRID_X25519_MLKEM768 (post-quantum KEM floor)
+;;
+;; Packed alg-grant-word:
+;;   bits  0..7  : alg           (1..4)
+;;   bits  8..15 : op_grant_mask (0..15)
+;;   bits 16..23 : req_flags     (bit 0 = FLAG_EXPORT_MATERIAL -> -230!)
+;;
+;; Returns opaque slot-handle (1..256) on admission, or -230..-234 on refusal.
+(defn keymint-op-grant-bit [op :i64] :i64
+  (cond
+    (= op 1) 1
+    (= op 2) 2
+    (= op 3) 4
+    (= op 4) 8
+    :else 0))
+
+(defn keymint-gate [op :i64 slot-handle :i64 caller-domain :i64 owner-domain :i64 alg-grant-word :i64] :i64
+  (if (< alg-grant-word 0)
+    -234
+    (let [alg (bit-and alg-grant-word 255)
+          op-grant (bit-and (u64-shift-right alg-grant-word 8) 255)
+          req-flags (bit-and (u64-shift-right alg-grant-word 16) 255)
+          req-bit (keymint-op-grant-bit op)]
+      (cond
+        ;; ADR-0093 HARD INVARIANT: raw key-material export is UNCONDITIONALLY FORBIDDEN.
+        (or (= op 5) (not (= (bit-and req-flags 1) 0))) -230
+        ;; Opaque slot handle must be in 1..256 (0 is invalid/null).
+        (or (< slot-handle 1) (> slot-handle 256)) -231
+        ;; Valid security domain & strict slot owner isolation (no cross-domain key access).
+        (or (< caller-domain 1) (> caller-domain 6)
+            (< owner-domain 1) (> owner-domain 6)
+            (= caller-domain 2)
+            (not (= caller-domain owner-domain))) -232
+        ;; Approved cryptographic algorithm floor only.
+        (or (< alg 1) (> alg 4)) -233
+        ;; Unknown op or missing op grant bit.
+        (or (= req-bit 0) (not (= (bit-and op-grant req-bit) req-bit))) -234
+        ;; Admitted: return opaque slot handle ONLY (never key bytes).
+        :else slot-handle))))
