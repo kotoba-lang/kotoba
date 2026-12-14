@@ -1,0 +1,247 @@
+;; KOTOBA-1050 (Epic KOTOBA-1045): AIUEOS L7 APK Signing Block v2/v3 &
+;; PackageInstaller Permission Gate Core.
+;; Pure Kotoba/Amu selfhost implementation (zero C, zero assembly, zero heap).
+;; Target-compatible with both aarch64-macos and x86_64-aiueos-kernel-v1
+;; (<= 5 params/fn, <= 8 exports, no bit-shift-left, fail-closed negative i64).
+;;
+;; Scope:
+;;   1. APK Signing Block v2/v3 Framing Validator:
+;;      Validates 16-byte "APK Sig Block 42" magic (LE words 0x20676953204b5041
+;;      and 0x3234206b636f6c42), size-pair equality invariant (leading uint64
+;;      block size == trailing uint64 block size), v2 (0x7109871a) / v3
+;;      (0xf05368c0) scheme admission, and strict refusal of v1-only, unsigned,
+;;      or truncated signing blocks.
+;;   2. PackageInstaller Admission State Machine:
+;;      Enforces anti-downgrade (newVersionCode >= installedVersionCode),
+;;      signer-digest pinning (refuses signer mismatch on in-place update
+;;      without verified v3 key-rotation proof), Green-Cross dangerous
+;;      permission intersection against kotoba.grant policy bitmap (default-deny
+;;      on INTERNET, READ_EXTERNAL_STORAGE, CAMERA, RECORD_AUDIO,
+;;      ACCESS_FINE_LOCATION), and strictly ordered install state transitions.
+
+(ns aiueos.native.aosp-apk-pkg-installer
+  (:export [admit-apk-sig-block
+            admit-apk-sig-scheme
+            admit-pkg-upgrade
+            pkg-intersect-permissions
+            pkg-install-admit
+            pkg-state-transition]))
+
+;; ---------------------------------------------------------------------------
+;; Constants: APK Signing Block v2/v3
+;; ---------------------------------------------------------------------------
+;; 16-byte ASCII magic: "APK Sig Block 42"
+;;   bytes 0..7  ("APK Sig ") LE u64 = 0x20676953204b5041
+;;   bytes 8..15 ("Block 42") LE u64 = 0x3234206b636f6c42
+(def APK-SIG-MAGIC-FIRST 2334950737559900225)
+(def APK-SIG-MAGIC-SECOND 3617552046287187010)
+
+;; Minimum block size excluding leading 8-byte size:
+;;   12 (smallest pair header: 8-byte len + 4-byte ID) + 8 (trailing size) + 16 (magic) = 36
+(def APK-SIG-MIN-BLOCK-SIZE 36)
+(def APK-SIG-MAX-BLOCK-SIZE 16777216)     ;; 16 MiB bounded signing block cap
+(def APK-MAX-FILE-SIZE 1073741824)        ;; 1 GiB bounded APK cap
+
+(def APK-SIG-SCHEME-V2-ID 1896449818)     ;; 0x7109871a
+(def APK-SIG-SCHEME-V3-ID 4031998144)     ;; 0xf05368c0
+
+(def SCHEME-V2 2)
+(def SCHEME-V3 3)
+
+;; ---------------------------------------------------------------------------
+;; Constants: Green-Cross Dangerous Permissions & Installer States
+;; ---------------------------------------------------------------------------
+(def PERM-INTERNET 1)                     ;; bit 0
+(def PERM-READ-EXTERNAL-STORAGE 2)        ;; bit 1
+(def PERM-CAMERA 4)                       ;; bit 2
+(def PERM-RECORD-AUDIO 8)                 ;; bit 3
+(def PERM-ACCESS-FINE-LOCATION 16)        ;; bit 4
+(def DANGEROUS-PERM-MASK 31)              ;; bits 0..4
+
+(def PKG-STATE-INIT 1)
+(def PKG-STATE-SIG-VERIFIED 2)
+(def PKG-STATE-VERSION-CHECKED 3)
+(def PKG-STATE-PERMS-ADMITTED 4)
+(def PKG-STATE-COMMITTED 5)
+
+;; ---------------------------------------------------------------------------
+;; Error Codes (Fail-Closed Negative i64)
+;; ---------------------------------------------------------------------------
+(def ERR-APK-SIG-MAGIC -3001)
+(def ERR-APK-SIG-SIZE-MISMATCH -3002)
+(def ERR-APK-SIG-TRUNCATED -3003)
+(def ERR-APK-SIG-OVERSIZED -3004)
+(def ERR-APK-SIZE-BOUNDS -3005)
+
+(def ERR-APK-V1-ONLY-REFUSED -3010)
+(def ERR-APK-UNSIGNED -3011)
+(def ERR-APK-SCHEME-UNKNOWN -3012)
+(def ERR-APK-PAIR-TRUNCATED -3013)
+
+(def ERR-PKG-VERSION-INVALID -3101)
+(def ERR-PKG-DOWNGRADE -3102)
+(def ERR-PKG-UNSIGNED -3103)
+(def ERR-PKG-INSTALL-STATE-INCONSISTENT -3104)
+(def ERR-PKG-SIGNER-MISMATCH -3105)
+(def ERR-PKG-ROTATION-REQUIRES-V3 -3106)
+(def ERR-PKG-SCHEME-INVALID -3107)
+
+(def ERR-PKG-PERM-UNKNOWN -3201)
+(def ERR-PKG-GRANT-INVALID -3202)
+(def ERR-PKG-STRICT-MODE-INVALID -3203)
+(def ERR-PKG-PERM-DENIED -3204)
+(def ERR-PKG-STATE-INVALID -3210)
+
+;; ---------------------------------------------------------------------------
+;; 1. APK Signing Block v2/v3 Framing Validator
+;; ---------------------------------------------------------------------------
+(defn admit-apk-sig-block [magic-first :i64 magic-second :i64 leading-size :i64 trailing-size :i64 apk-size :i64] :i64
+  (if (not (and (= magic-first APK-SIG-MAGIC-FIRST)
+                (= magic-second APK-SIG-MAGIC-SECOND)))
+    ERR-APK-SIG-MAGIC
+    (if (not (= leading-size trailing-size))
+      ERR-APK-SIG-SIZE-MISMATCH
+      (if (< leading-size APK-SIG-MIN-BLOCK-SIZE)
+        ERR-APK-SIG-TRUNCATED
+        (if (> leading-size APK-SIG-MAX-BLOCK-SIZE)
+          ERR-APK-SIG-OVERSIZED
+          (if (or (< apk-size (+ leading-size 8))
+                  (> apk-size APK-MAX-FILE-SIZE))
+            ERR-APK-SIZE-BOUNDS
+            0))))))
+
+;; Validates an ID-value pair inside an admitted APK Signing Block.
+;; payload-avail = leading-size - 24 (total bytes available for ID-value pairs).
+;; pair-len = 8-byte length prefix of this pair (includes 4-byte ID + value bytes).
+;; Returns SCHEME-V2 (2) or SCHEME-V3 (3) on admission, negative error on refusal.
+(defn admit-apk-sig-scheme [scheme-id :i64 pair-len :i64 payload-avail :i64 v1-only-flag :i64] :i64
+  (if (or (not (= v1-only-flag 0)) (= scheme-id 1))
+    ERR-APK-V1-ONLY-REFUSED
+    (if (= scheme-id 0)
+      ERR-APK-UNSIGNED
+      (if (or (< payload-avail 16)
+              (< pair-len 8)
+              (> (+ pair-len 8) payload-avail))
+        ERR-APK-PAIR-TRUNCATED
+        (if (= scheme-id APK-SIG-SCHEME-V2-ID)
+          SCHEME-V2
+          (if (= scheme-id APK-SIG-SCHEME-V3-ID)
+            SCHEME-V3
+            ERR-APK-SCHEME-UNKNOWN))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. PackageInstaller Anti-Downgrade, Signer Pinning & Permission Gate
+;; ---------------------------------------------------------------------------
+;; scheme-rot-packed:
+;;   bits 0..7  : admitted sig-scheme (2=v2, 3=v3)
+;;   bits 8..15 : rotation-proof-valid (0=absent/invalid, 1=verified v3 PoR)
+(defn admit-pkg-upgrade [installed-ver :i64 new-ver :i64 installed-signer :i64 new-signer :i64 scheme-rot-packed :i64] :i64
+  (let [sig-scheme (bit-and scheme-rot-packed 255)
+        rot-valid  (bit-and (u64-shift-right scheme-rot-packed 8) 255)]
+    (if (or (< scheme-rot-packed 0)
+            (not (or (= sig-scheme SCHEME-V2) (= sig-scheme SCHEME-V3))))
+      ERR-PKG-SCHEME-INVALID
+      (if (or (< installed-ver 0) (<= new-ver 0))
+        ERR-PKG-VERSION-INVALID
+        (if (< new-ver installed-ver)
+          ERR-PKG-DOWNGRADE
+          (if (<= new-signer 0)
+            ERR-PKG-UNSIGNED
+            (if (or (and (= installed-ver 0) (not (= installed-signer 0)))
+                    (and (> installed-ver 0) (<= installed-signer 0)))
+              ERR-PKG-INSTALL-STATE-INCONSISTENT
+              (if (= installed-ver 0)
+                ;; Fresh install with valid v2/v3 signature and non-zero signer digest
+                0
+                ;; In-place upgrade: enforce signer-digest pinning
+                (if (= new-signer installed-signer)
+                  0
+                  (if (not (= rot-valid 1))
+                    ERR-PKG-SIGNER-MISMATCH
+                    (if (not (= sig-scheme SCHEME-V3))
+                      ERR-PKG-ROTATION-REQUIRES-V3
+                      0)))))))))))
+
+;; Green-Cross dangerous-permission intersection against kotoba.grant policy bitmap.
+;; Default-deny on INTERNET(1), READ_EXTERNAL_STORAGE(2), CAMERA(4),
+;; RECORD_AUDIO(8), ACCESS_FINE_LOCATION(16) unless explicitly granted.
+;;   strict-mode = 1 -> refuse fail-closed if any requested dangerous perm is ungranted
+;;   strict-mode = 0 -> attenuate to (bit-and requested-perms grant-bitmap)
+(defn intersect-permissions-impl [requested-perms :i64 grant-bitmap :i64 strict-mode :i64] :i64
+  (if (or (< requested-perms 0)
+          (not (= (bit-and requested-perms (bit-not DANGEROUS-PERM-MASK)) 0)))
+    ERR-PKG-PERM-UNKNOWN
+    (if (or (< grant-bitmap 0)
+            (not (= (bit-and grant-bitmap (bit-not DANGEROUS-PERM-MASK)) 0)))
+      ERR-PKG-GRANT-INVALID
+      (if (not (or (= strict-mode 0) (= strict-mode 1)))
+        ERR-PKG-STRICT-MODE-INVALID
+        (let [effective (bit-and requested-perms grant-bitmap)
+              missing   (bit-and requested-perms (bit-not grant-bitmap))]
+          (if (and (= strict-mode 1) (not (= missing 0)))
+            ERR-PKG-PERM-DENIED
+            effective))))))
+
+(defn pkg-intersect-permissions [requested-perms :i64 grant-bitmap :i64 strict-mode :i64] :i64
+  (intersect-permissions-impl requested-perms grant-bitmap strict-mode))
+
+;; One-shot PackageInstaller admission gate combining signature scheme,
+;; anti-downgrade, signer pinning / v3 rotation, and strict permission check.
+;; ver-packed:
+;;   bits 0..29  : installed-ver (0 for fresh install)
+;;   bits 30..59 : new-ver (>= 1)
+;; signer-match-rot:
+;;   bit 0 (1) : signer-matches (1 if fresh install or new-signer == installed-signer)
+;;   bit 1 (2) : rotation-proof-valid (1 if verified v3 proof-of-rotation)
+;;   bit 2 (4) : strict-perm-mode (1 = refuse ungranted, 0 = attenuate default-deny)
+;; Returns effective granted permission bitmap (>= 0) on admission, or negative error.
+(defn pkg-install-admit [sig-scheme :i64 ver-packed :i64 signer-match-rot :i64 perms-requested :i64 grant-bitmap :i64] :i64
+  (if (not (or (= sig-scheme SCHEME-V2) (= sig-scheme SCHEME-V3)))
+    ERR-PKG-SCHEME-INVALID
+    (if (or (< ver-packed 0) (< signer-match-rot 0))
+      ERR-PKG-VERSION-INVALID
+      (let [installed-ver (bit-and ver-packed 1073741823)
+            new-ver       (bit-and (u64-shift-right ver-packed 30) 1073741823)
+            signer-ok     (bit-and signer-match-rot 1)
+            rot-valid     (bit-and (u64-shift-right signer-match-rot 1) 1)
+            strict-mode   (bit-and (u64-shift-right signer-match-rot 2) 1)]
+        (if (<= new-ver 0)
+          ERR-PKG-VERSION-INVALID
+          (if (< new-ver installed-ver)
+            ERR-PKG-DOWNGRADE
+            (let [pin-check (if (= signer-ok 1)
+                              0
+                              (if (not (= rot-valid 1))
+                                ERR-PKG-SIGNER-MISMATCH
+                                (if (not (= sig-scheme SCHEME-V3))
+                                  ERR-PKG-ROTATION-REQUIRES-V3
+                                  0)))]
+              (if (< pin-check 0)
+                pin-check
+                (intersect-permissions-impl perms-requested grant-bitmap strict-mode)))))))))
+
+;; Strictly ordered PackageInstaller state machine:
+;;   INIT(1) -> SIG_VERIFIED(2) -> VERSION_CHECKED(3) -> PERMS_ADMITTED(4) -> COMMITTED(5)
+(defn pkg-state-transition [cur-state :i64 next-state :i64 sig-ok :i64 upgrade-ok :i64 perms-ok :i64] :i64
+  (if (and (= cur-state PKG-STATE-INIT)
+           (= next-state PKG-STATE-SIG-VERIFIED)
+           (= sig-ok 1))
+    PKG-STATE-SIG-VERIFIED
+    (if (and (= cur-state PKG-STATE-SIG-VERIFIED)
+             (= next-state PKG-STATE-VERSION-CHECKED)
+             (= sig-ok 1)
+             (= upgrade-ok 1))
+      PKG-STATE-VERSION-CHECKED
+      (if (and (= cur-state PKG-STATE-VERSION-CHECKED)
+               (= next-state PKG-STATE-PERMS-ADMITTED)
+               (= sig-ok 1)
+               (= upgrade-ok 1)
+               (= perms-ok 1))
+        PKG-STATE-PERMS-ADMITTED
+        (if (and (= cur-state PKG-STATE-PERMS-ADMITTED)
+                 (= next-state PKG-STATE-COMMITTED)
+                 (= sig-ok 1)
+                 (= upgrade-ok 1)
+                 (= perms-ok 1))
+          PKG-STATE-COMMITTED
+          ERR-PKG-STATE-INVALID)))))
