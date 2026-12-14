@@ -1,0 +1,432 @@
+(ns aiueos.native.aosp-system-server-core
+  ;; KOTOBA-1051 (Track 5 — L8 SystemServer Core: AMS, PMS, WMS).
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback). Exports <= 8 symbols, <= 5 parameters per symbol,
+  ;; zero internal calls to exported shims, pure i64/bool scalar ABI:
+  ;; compiles directly to BOTH aarch64-macos selfhost binaries AND bare-metal
+  ;; x86_64-aiueos-kernel-v1 ELF64 kernel objects.
+  ;;
+  ;; Subsystems:
+  ;;   1. ActivityManagerService (AMS):
+  ;;      - Deterministic Activity lifecycle FSM:
+  ;;        NONE(0) -> CREATED(1) -> STARTED(2) -> RESUMED(3)
+  ;;        <-> PAUSED(4) -> STOPPED(5) -> DESTROYED(6),
+  ;;        plus guarded STOPPED -> STARTED (onRestart) and
+  ;;        CREATED -> DESTROYED (finish in onCreate).
+  ;;      - Explicit/implicit Intent resolution & UID/process isolation gate
+  ;;        (forbids cross-UID foreground hijacking, private component access,
+  ;;        unresolved implicit intents, and ungranted background launches).
+  ;;   2. PackageManagerService (PMS):
+  ;;      - Package capability/signature registry bound to kotoba.grant bitmap
+  ;;        intersection (fail-closed default-deny on dangerous permissions,
+  ;;        signature mismatches, and ungranted signature/normal permissions).
+  ;;   3. WindowManagerService (WMS):
+  ;;      - Display/window focus, z-layer elevation bounds, safe-area/inset
+  ;;        geometry validation, and input-focus routing (refusing invisible,
+  ;;        translucent, obscured, or untrusted-overlay tapjacking attempts).
+  ;;
+  ;; Scope ceiling: pure deterministic state-machine and admission policy core.
+  ;; Does NOT implement full Android framework Binder services, process
+  ;; spawning, display HAL drivers, or Android CTS qualification.
+  (:export [ams-transition
+            ams-pack-intent
+            ams-admit-intent
+            pms-pack-pkg
+            pms-admit-caps
+            wms-pack-rect
+            wms-pack-win
+            wms-admit-focus]))
+
+;; ---------------------------------------------------------------------------
+;; Constants & Error Codes (L8 SystemServer: -301..-328)
+;;
+;; AMS Activity states:
+;;   0 = ACTIVITY_NONE
+;;   1 = ACTIVITY_CREATED
+;;   2 = ACTIVITY_STARTED
+;;   3 = ACTIVITY_RESUMED   (visible foreground)
+;;   4 = ACTIVITY_PAUSED
+;;   5 = ACTIVITY_STOPPED
+;;   6 = ACTIVITY_DESTROYED (terminal)
+;;
+;; AMS Transition flags:
+;;   1 = AMS_FLAG_RESTART      (permits STOPPED -> STARTED)
+;;   2 = AMS_FLAG_FORCE_FINISH (permits CREATED -> DESTROYED)
+;;
+;; AMS Intent kinds:
+;;   1 = INTENT_EXPLICIT
+;;   2 = INTENT_IMPLICIT
+;;   3 = INTENT_SYSTEM_BROADCAST
+;;
+;; AMS Intent request flags:
+;;   1  = INTENT_FLAG_NEW_TASK
+;;   2  = INTENT_FLAG_FOREGROUND_LAUNCH
+;;   4  = INTENT_FLAG_BACKGROUND_LAUNCH
+;;   8  = INTENT_FLAG_CROSS_UID_GRANT
+;;   16 = INTENT_FLAG_RESOLVED_MATCH
+;;
+;; AMS kotoba.grant capability bits:
+;;   0x01 (1)  = GRANT_START_ACTIVITY
+;;   0x02 (2)  = GRANT_IMPLICIT_RESOLVE
+;;   0x04 (4)  = GRANT_BG_ACTIVITY_LAUNCH
+;;   0x08 (8)  = GRANT_CROSS_UID_LAUNCH
+;;   0x10 (16) = GRANT_SYSTEM_BROADCAST
+;;   0x20 (32) = GRANT_FG_TAKEOVER
+;;
+;; Error codes:
+;;   AMS:
+;;     -301 : ERR_AMS_BAD_STATE          (out-of-range state or unknown flags)
+;;     -302 : ERR_AMS_ILLEGAL_TRANSITION (skipped or illegal backward step)
+;;     -303 : ERR_AMS_TERMINAL_STATE     (transition out of DESTROYED)
+;;     -304 : ERR_AMS_BAD_INTENT         (malformed intent/caller/grant input)
+;;     -305 : ERR_AMS_CROSS_UID_HIJACK   (cross-UID fg hijack / sys-bcast spoof)
+;;     -306 : ERR_AMS_PRIVATE_COMPONENT  (non-exported target across UIDs)
+;;     -307 : ERR_AMS_BG_LAUNCH_DENIED   (ungranted background activity launch)
+;;     -308 : ERR_AMS_UNGRANTED          (missing base GRANT_START_ACTIVITY)
+;;     -309 : ERR_AMS_UNRESOLVED_IMPLICIT (implicit intent unresolved/ungranted)
+;;   PMS:
+;;     -310 : ERR_PMS_UNSIGNED_PKG       (signature hash == 0)
+;;     -311 : ERR_PMS_BAD_INPUT          (invalid pkg/sig/grant word)
+;;     -312 : ERR_PMS_DANGEROUS_DENIED   (dangerous perm not in kotoba.grant)
+;;     -313 : ERR_PMS_SIGNATURE_MISMATCH (pkg sig != platform sig for sig perm)
+;;     -314 : ERR_PMS_SIG_PERM_DENIED    (sig perm not in kotoba.grant)
+;;     -315 : ERR_PMS_NORMAL_DENIED      (normal perm not in kotoba.grant)
+;;   WMS:
+;;     -320 : ERR_WMS_BAD_INPUT          (invalid descriptor or zero-size rect)
+;;     -321 : ERR_WMS_Z_OUT_OF_BOUNDS    (z-layer outside 1..255)
+;;     -322 : ERR_WMS_Z_PRIVILEGE_DENIED (unprivileged overlay/critical z-layer)
+;;     -323 : ERR_WMS_BAD_GEOMETRY       (rect/safe-area exceeds display bounds)
+;;     -324 : ERR_WMS_SAFE_AREA_VIOLATION (app window violates safe-area insets)
+;;     -325 : ERR_WMS_TAPJACKING_REFUSED (invisible/translucent/obscured/untrusted)
+;;     -326 : ERR_WMS_NOT_FOCUSABLE      (focus/key event on non-focusable window)
+;;     -327 : ERR_WMS_FOCUS_MISMATCH     (key event routed to non-focused window)
+;;     -328 : ERR_WMS_TOUCH_OUT_OF_BOUNDS (touch not touchable or outside rect)
+
+;; ---------------------------------------------------------------------------
+;; Internal bit helpers (unexported; zero calls to exported shims)
+
+(defn has-bit [mask :i64 bit :i64] :bool
+  (= (bit-and mask bit) bit))
+
+(defn missing-bits-u8 [req :i64 grant :i64] :i64
+  (bit-and req (bit-xor grant 255)))
+
+(defn field-u14 [word :i64 shift :i64] :i64
+  (bit-and (u64-shift-right word shift) 16383))
+
+(defn uid-valid? [uid :i64] :bool
+  (and (>= uid 0) (<= uid 1048575)))
+
+;; ---------------------------------------------------------------------------
+;; 1. ActivityManagerService (AMS)
+
+(defn ams-transition [cur-state :i64 next-state :i64 flags :i64] :i64
+  (if (or (< cur-state 0) (> cur-state 6)
+          (< next-state 0) (> next-state 6)
+          (< flags 0) (> flags 3))
+    -301
+    (if (= cur-state 6)
+      -303
+      (if (= cur-state next-state)
+        -302
+        (if (and (= cur-state 0) (= next-state 1))
+          1
+          (if (and (= cur-state 1) (= next-state 2))
+            2
+            (if (and (= cur-state 1) (= next-state 6))
+              (if (has-bit flags 2) 6 -302)
+              (if (and (= cur-state 2) (= next-state 3))
+                3
+                (if (and (= cur-state 2) (= next-state 5))
+                  5
+                  (if (and (= cur-state 3) (= next-state 4))
+                    4
+                    (if (and (= cur-state 4) (= next-state 3))
+                      3
+                      (if (and (= cur-state 4) (= next-state 5))
+                        5
+                        (if (and (= cur-state 5) (= next-state 6))
+                          6
+                          (if (and (= cur-state 5) (= next-state 2))
+                            (if (has-bit flags 1) 2 -302)
+                            -302))))))))))))))
+
+;; Pack Intent descriptor (bits 0..40, strictly non-negative):
+;;   bits  0..3  : kind            (1=EXPLICIT, 2=IMPLICIT, 3=SYSTEM_BROADCAST)
+;;   bits  4..23 : target_uid      (0..1048575)
+;;   bit   24    : target_exported (0=private, 1=exported)
+;;   bits 25..40 : req_flags       (0..65535; valid bits 0..31)
+(defn ams-pack-intent [kind :i64 target-uid :i64 target-exported :i64 req-flags :i64] :i64
+  (if (or (< kind 0) (> kind 15)
+          (< target-uid 0) (> target-uid 1048575)
+          (< target-exported 0) (> target-exported 1)
+          (< req-flags 0) (> req-flags 65535))
+    -1
+    (bit-or kind
+      (bit-or (* target-uid 16)
+        (bit-or (* target-exported 16777216)
+                (* req-flags 33554432))))))
+
+(defn ams-check-cross-uid [caller-uid :i64 caller-state :i64 target-uid :i64
+                           target-exported :i64 req-and-grant :i64] :i64
+  (let [req-flags (bit-and req-and-grant 65535)
+        grant-mask (bit-and (u64-shift-right req-and-grant 16) 65535)]
+    (if (= caller-uid target-uid)
+      0
+      (if (and (= target-exported 0) (not (= caller-uid 1000)))
+        -306
+        (if (and (has-bit req-flags 2)
+                 (not (= caller-uid 1000))
+                 (or (not (= caller-state 3))
+                     (not (has-bit grant-mask 32))))
+          -305
+          (if (and (not (= caller-uid 1000))
+                   (not (has-bit grant-mask 8)))
+            -305
+            0))))))
+
+(defn ams-admit-intent [caller-uid :i64 caller-state :i64 intent-word :i64 grant-mask :i64] :i64
+  (if (or (not (uid-valid? caller-uid))
+          (< caller-state 0) (> caller-state 6)
+          (< intent-word 0)
+          (< grant-mask 0) (> grant-mask 65535))
+    -304
+    (let [kind (bit-and intent-word 15)
+          target-uid (bit-and (u64-shift-right intent-word 4) 1048575)
+          target-exported (bit-and (u64-shift-right intent-word 24) 1)
+          req-flags (bit-and (u64-shift-right intent-word 25) 65535)]
+      (if (or (< kind 1) (> kind 3) (> req-flags 31))
+        -304
+        (if (not (has-bit grant-mask 1))
+          -308
+          (if (= kind 3)
+            ;; System broadcast: SystemServer UID 1000 + GRANT_SYSTEM_BROADCAST only.
+            (if (and (= caller-uid 1000) (has-bit grant-mask 16))
+              0
+              -305)
+            ;; Explicit or Implicit activity launch
+            (let [xuid-res (ams-check-cross-uid caller-uid caller-state target-uid
+                                                target-exported
+                                                (bit-or req-flags (* grant-mask 65536)))]
+              (if (< xuid-res 0)
+                xuid-res
+                ;; Background activity launch check:
+                ;; non-RESUMED caller OR explicit BG flag requires SystemServer or GRANT_BG_ACTIVITY_LAUNCH.
+                (if (and (or (not (= caller-state 3)) (has-bit req-flags 4))
+                         (not (= caller-uid 1000))
+                         (not (has-bit grant-mask 4)))
+                  -307
+                  ;; Implicit intent resolution check:
+                  (if (= kind 2)
+                    (if (and (has-bit grant-mask 2) (has-bit req-flags 16))
+                      0
+                      -309)
+                    0))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. PackageManagerService (PMS) — Capability/Signature <-> kotoba.grant
+
+;; Pack Package descriptor (bits 0..51, strictly non-negative):
+;;   bits  0..11 : pkg_id        (1..4095)
+;;   bits 12..27 : sig_hash16    (1..65535; 0 = unsigned -> refused)
+;;   bits 28..35 : req_normal    (0..255)
+;;   bits 36..43 : req_dangerous (0..255)
+;;   bits 44..51 : req_sig       (0..255)
+(defn pms-pack-pkg [pkg-id :i64 sig-hash16 :i64 req-normal :i64 req-dangerous :i64 req-sig :i64] :i64
+  (if (or (< pkg-id 0) (> pkg-id 4095)
+          (< sig-hash16 0) (> sig-hash16 65535)
+          (< req-normal 0) (> req-normal 255)
+          (< req-dangerous 0) (> req-dangerous 255)
+          (< req-sig 0) (> req-sig 255))
+    -1
+    (bit-or pkg-id
+      (bit-or (* sig-hash16 4096)
+        (bit-or (* req-normal 268435456)
+          (bit-or (* req-dangerous 68719476736)
+                  (* req-sig 17592186044416)))))))
+
+;; Admit package capabilities against platform signature and kotoba.grant masks.
+;; Returns packed effective intersected grant word on admit:
+;;   bits  0..7  : eff_normal
+;;   bits  8..15 : eff_dangerous
+;;   bits 16..23 : eff_sig
+(defn pms-admit-caps [pkg-word :i64 platform-sig16 :i64 grant-normal :i64
+                      grant-dangerous :i64 grant-sig :i64] :i64
+  (if (or (< pkg-word 0)
+          (< platform-sig16 1) (> platform-sig16 65535)
+          (< grant-normal 0) (> grant-normal 255)
+          (< grant-dangerous 0) (> grant-dangerous 255)
+          (< grant-sig 0) (> grant-sig 255))
+    -311
+    (let [pkg-id (bit-and pkg-word 4095)
+          sig-hash16 (bit-and (u64-shift-right pkg-word 12) 65535)
+          req-normal (bit-and (u64-shift-right pkg-word 28) 255)
+          req-dangerous (bit-and (u64-shift-right pkg-word 36) 255)
+          req-sig (bit-and (u64-shift-right pkg-word 44) 255)]
+      (if (= pkg-id 0)
+        -311
+        (if (= sig-hash16 0)
+          -310
+          (if (not (= (missing-bits-u8 req-dangerous grant-dangerous) 0))
+            -312
+            (if (and (> req-sig 0) (not (= sig-hash16 platform-sig16)))
+              -313
+              (if (and (> req-sig 0) (not (= (missing-bits-u8 req-sig grant-sig) 0)))
+                -314
+                (if (not (= (missing-bits-u8 req-normal grant-normal) 0))
+                  -315
+                  (let [eff-normal (bit-and req-normal grant-normal)
+                        eff-dangerous (bit-and req-dangerous grant-dangerous)
+                        eff-sig (bit-and req-sig grant-sig)]
+                    (bit-or eff-normal
+                      (bit-or (* eff-dangerous 256)
+                              (* eff-sig 65536)))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. WindowManagerService (WMS) — Z-Layer, Safe-Area, Focus & Anti-Tapjacking
+
+;; Pack 4x14-bit rect/input word (bits 0..55, strictly non-negative):
+;;   bits  0..13 : a (x or pt_x, 0..16383)
+;;   bits 14..27 : b (y or pt_y, 0..16383)
+;;   bits 28..41 : c (w or input_kind, 0..16383)
+;;   bits 42..55 : d (h or focused_win_id, 0..16383)
+(defn wms-pack-rect [x :i64 y :i64 w :i64 h :i64] :i64
+  (if (or (< x 0) (> x 16383)
+          (< y 0) (> y 16383)
+          (< w 0) (> w 16383)
+          (< h 0) (> h 16383))
+    -1
+    (bit-or x
+      (bit-or (* y 16384)
+        (bit-or (* w 268435456)
+                (* h 4398046511104))))))
+
+;; Pack Window descriptor (bits 0..57, strictly non-negative):
+;;   bits  0..11 : win_id    (1..4095)
+;;   bits 12..31 : uid       (0..1048575)
+;;   bits 32..41 : z_layer   (1..255; 1..99=app, 100..199=overlay, 200..255=critical)
+;;   bits 42..49 : win_flags (0..255)
+;;                 1=VISIBLE, 2=FOCUSABLE, 4=TOUCHABLE, 8=TRUSTED_OVERLAY,
+;;                 16=OBSCURED_BY_OVERLAY, 32=FILTER_TOUCHES, 64=SECURE,
+;;                 128=GRANT_OVERLAY
+;;   bits 50..57 : opacity   (0..255; 0=invisible, 255=opaque)
+(defn wms-pack-win [win-id :i64 uid :i64 z-layer :i64 win-flags :i64 opacity :i64] :i64
+  (if (or (< win-id 0) (> win-id 4095)
+          (< uid 0) (> uid 1048575)
+          (< z-layer 0) (> z-layer 1023)
+          (< win-flags 0) (> win-flags 255)
+          (< opacity 0) (> opacity 255))
+    -1
+    (bit-or win-id
+      (bit-or (* uid 4096)
+        (bit-or (* z-layer 4294967296)
+          (bit-or (* win-flags 4398046511104)
+                  (* opacity 1125899906842624)))))))
+
+(defn wms-check-z [uid :i64 z-layer :i64 win-flags :i64] :i64
+  (if (or (< z-layer 1) (> z-layer 255))
+    -321
+    (if (>= z-layer 200)
+      (if (= uid 1000) 0 -322)
+      (if (>= z-layer 100)
+        (if (or (= uid 1000)
+                (and (has-bit win-flags 8) (has-bit win-flags 128)))
+          0
+          -322)
+        0))))
+
+(defn wms-check-geometry [z-layer :i64 rect-word :i64 safe-word :i64 display-word :i64] :i64
+  (let [dx (field-u14 display-word 0)
+        dy (field-u14 display-word 14)
+        dw (field-u14 display-word 28)
+        dh (field-u14 display-word 42)
+        sx (field-u14 safe-word 0)
+        sy (field-u14 safe-word 14)
+        sw (field-u14 safe-word 28)
+        sh (field-u14 safe-word 42)
+        rx (field-u14 rect-word 0)
+        ry (field-u14 rect-word 14)
+        rw (field-u14 rect-word 28)
+        rh (field-u14 rect-word 42)]
+    (if (or (= dw 0) (= dh 0) (= sw 0) (= sh 0) (= rw 0) (= rh 0))
+      -320
+      (if (or (not (= dx 0)) (not (= dy 0))
+              (> (+ sx sw) dw) (> (+ sy sh) dh)
+              (> (+ rx rw) dw) (> (+ ry rh) dh))
+        -323
+        (if (<= z-layer 99)
+          ;; Regular app windows must stay inside safe-area insets.
+          (if (or (< rx sx) (< ry sy)
+                  (> (+ rx rw) (+ sx sw))
+                  (> (+ ry rh) (+ sy sh)))
+            -324
+            0)
+          0)))))
+
+(defn wms-check-tapjacking [uid :i64 z-layer :i64 win-flags :i64 opacity :i64 input-kind :i64] :i64
+  (if (or (not (has-bit win-flags 1)) (= opacity 0))
+    ;; Invisible or zero-opacity window cannot capture focus or input.
+    -325
+    (if (and (= input-kind 2) (has-bit win-flags 16))
+      ;; Obscured window on touch event -> tapjacking refused.
+      -325
+      (if (and (>= z-layer 100) (not (= uid 1000)) (not (has-bit win-flags 8)))
+        ;; Untrusted overlay elevation -> tapjacking refused.
+        -325
+        (if (and (not (= uid 1000)) (< opacity 128))
+          ;; Translucent non-system interactive window -> deceptive overlay refused.
+          -325
+          0)))))
+
+(defn wms-check-input-route [win-id :i64 win-flags :i64 rect-word :i64 input-word :i64] :i64
+  (let [pt-x (field-u14 input-word 0)
+        pt-y (field-u14 input-word 14)
+        input-kind (field-u14 input-word 28)
+        focused-win (field-u14 input-word 42)
+        rx (field-u14 rect-word 0)
+        ry (field-u14 rect-word 14)
+        rw (field-u14 rect-word 28)
+        rh (field-u14 rect-word 42)]
+    (if (or (< input-kind 1) (> input-kind 3))
+      -320
+      (if (= input-kind 1)
+        ;; INPUT_FOCUS_ACTIVATE
+        (if (has-bit win-flags 2) win-id -326)
+        (if (= input-kind 3)
+          ;; INPUT_KEY_EVENT: must be focusable AND currently focused window
+          (if (not (has-bit win-flags 2))
+            -326
+            (if (= focused-win win-id) win-id -327))
+          ;; INPUT_TOUCH_DOWN (2): must be touchable AND point inside rect
+          (if (not (has-bit win-flags 4))
+            -328
+            (if (and (>= pt-x rx) (< pt-x (+ rx rw))
+                     (>= pt-y ry) (< pt-y (+ ry rh)))
+              win-id
+              -328)))))))
+
+;; Admit window focus / input routing.
+;; Returns routed win-id (1..4095) on admit, or negative error code (-320..-328).
+(defn wms-admit-focus [win-word :i64 rect-word :i64 safe-word :i64
+                       display-word :i64 input-word :i64] :i64
+  (if (or (< win-word 0) (< rect-word 0) (< safe-word 0)
+          (< display-word 0) (< input-word 0))
+    -320
+    (let [win-id (bit-and win-word 4095)
+          uid (bit-and (u64-shift-right win-word 12) 1048575)
+          z-layer (bit-and (u64-shift-right win-word 32) 1023)
+          win-flags (bit-and (u64-shift-right win-word 42) 255)
+          opacity (bit-and (u64-shift-right win-word 50) 255)
+          input-kind (field-u14 input-word 28)]
+      (if (= win-id 0)
+        -320
+        (let [z-res (wms-check-z uid z-layer win-flags)]
+          (if (< z-res 0)
+            z-res
+            (let [geo-res (wms-check-geometry z-layer rect-word safe-word display-word)]
+              (if (< geo-res 0)
+                geo-res
+                (let [tj-res (wms-check-tapjacking uid z-layer win-flags opacity input-kind)]
+                  (if (< tj-res 0)
+                    tj-res
+                    (wms-check-input-route win-id win-flags rect-word input-word)))))))))))
