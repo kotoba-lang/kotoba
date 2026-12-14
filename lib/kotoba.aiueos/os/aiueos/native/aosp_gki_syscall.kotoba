@@ -1,0 +1,280 @@
+(ns aiueos.native.aosp-gki-syscall
+  ;; KOTOBA-1048 (Track 2 — L3 Linux/GKI Syscall Capability-Gated Router).
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback). Exports <= 8 symbols, <= 5 parameters per symbol,
+  ;; pure i64/bool word ABI: compiles directly to BOTH aarch64-macos selfhost
+  ;; binaries AND bare-metal x86_64-aiueos-kernel-v1 ELF64 kernel objects!
+  ;;
+  ;; Enforces:
+  ;;   1. Dual-ISA (aarch64=1, x86_64=2) canonicalization of 20 core GKI syscalls
+  ;;      (unknown syscall -> -ENOSYS = -38; unknown ISA -> -EINVAL = -22).
+  ;;   2. Strict W^X on mmap/mprotect (PROT_WRITE|PROT_EXEC -> -EACCES = -13).
+  ;;   3. kotoba.grant-aligned capability bitmap intersection (ungranted -> -EPERM = -1).
+  ;;   4. Monotonic handle table bounds (handle 0 and ABA gen mismatch -> -EBADF = -9).
+  ;;   5. Green-Cross (ADR-2608130100) default-deny on socket unless BOTH
+  ;;      CAP_NET_EGRESS (0x4000) and CAP_GREEN_CROSS_NET_REVIEWED (0x10000) are set.
+  ;;
+  ;; Scope ceiling: pure syscall admission/normalization/routing decision core.
+  ;; Does NOT perform actual kernel page-table writes, fd I/O, or socket syscalls.
+  (:export [syscall-canonical-id
+            syscall-required-cap
+            wx-check
+            handle-pack
+            handle-admit
+            handle-advance-gen
+            grant-intersect
+            syscall-route]))
+
+;; ---------------------------------------------------------------------------
+;; Constants:
+;;   ISA IDs:
+;;     1 = ISA_AARCH64 (Linux asm-generic/unistd.h)
+;;     2 = ISA_X86_64  (Linux arch/x86/entry/syscalls/syscall_64.tbl)
+;;
+;;   POSIX error codes (negative i64):
+;;     -1  = -EPERM   (capability not granted / Green-Cross egress denied)
+;;     -9  = -EBADF   (invalid handle 0, out-of-range, or ABA generation mismatch)
+;;     -13 = -EACCES  (W^X violation: PROT_WRITE | PROT_EXEC)
+;;     -22 = -EINVAL  (invalid ISA or invalid protection flags)
+;;     -38 = -ENOSYS  (unknown / unsupported syscall)
+;;
+;;   Capability bitmap (kotoba.grant-aligned):
+;;     0x0001 (1)     = CAP_IO_READ
+;;     0x0002 (2)     = CAP_IO_WRITE
+;;     0x0004 (4)     = CAP_FS_OPEN
+;;     0x0008 (8)     = CAP_HANDLE_LIFECYCLE
+;;     0x0010 (16)    = CAP_MEM_MAP
+;;     0x0020 (32)    = CAP_MEM_PROT
+;;     0x0040 (64)    = CAP_MEM_HEAP
+;;     0x0080 (128)   = CAP_DEVICE_IOCTL
+;;     0x0100 (256)   = CAP_SYNC_FUTEX
+;;     0x0200 (512)   = CAP_EVENT_POLL
+;;     0x0400 (1024)  = CAP_PROC_SPAWN
+;;     0x0800 (2048)  = CAP_PROC_EXIT
+;;     0x1000 (4096)  = CAP_CLOCK_READ
+;;     0x2000 (8192)  = CAP_PROC_IDENTITY
+;;     0x4000 (16384) = CAP_NET_EGRESS
+;;     0x8000 (32768) = CAP_SANDBOX_SECCOMP
+;;     0x10000 (65536)= CAP_GREEN_CROSS_NET_REVIEWED (explicit ADR-2608130100 gate)
+
+(defn aarch64-to-canonical-lo [nr :i64] :i64
+  (cond
+    (= nr 20) 11    ;; epoll_create1
+    (= nr 21) 12    ;; epoll_ctl
+    (= nr 22) 13    ;; epoll_pwait
+    (= nr 29) 9     ;; ioctl
+    (= nr 56) 3     ;; openat
+    (= nr 57) 4     ;; close
+    (= nr 63) 1     ;; read
+    (= nr 64) 2     ;; write
+    (= nr 94) 15    ;; exit_group
+    (= nr 98) 10    ;; futex
+    :else -38))
+
+(defn aarch64-to-canonical-hi [nr :i64] :i64
+  (cond
+    (= nr 113) 16   ;; clock_gettime
+    (= nr 172) 17   ;; getpid
+    (= nr 174) 18   ;; getuid
+    (= nr 198) 19   ;; socket
+    (= nr 214) 8    ;; brk
+    (= nr 215) 7    ;; munmap
+    (= nr 220) 14   ;; clone
+    (= nr 222) 5    ;; mmap
+    (= nr 226) 6    ;; mprotect
+    (= nr 277) 20   ;; seccomp
+    :else -38))
+
+(defn aarch64-to-canonical [nr :i64] :i64
+  (if (<= nr 98)
+    (aarch64-to-canonical-lo nr)
+    (aarch64-to-canonical-hi nr)))
+
+(defn x86-64-to-canonical-lo [nr :i64] :i64
+  (cond
+    (= nr 0) 1      ;; read
+    (= nr 1) 2      ;; write
+    (= nr 3) 4      ;; close
+    (= nr 9) 5      ;; mmap
+    (= nr 10) 6     ;; mprotect
+    (= nr 11) 7     ;; munmap
+    (= nr 12) 8     ;; brk
+    (= nr 16) 9     ;; ioctl
+    (= nr 39) 17    ;; getpid
+    (= nr 41) 19    ;; socket
+    :else -38))
+
+(defn x86-64-to-canonical-hi [nr :i64] :i64
+  (cond
+    (= nr 56) 14    ;; clone
+    (= nr 102) 18   ;; getuid
+    (= nr 202) 10   ;; futex
+    (= nr 228) 16   ;; clock_gettime
+    (= nr 231) 15   ;; exit_group
+    (= nr 233) 12   ;; epoll_ctl
+    (= nr 257) 3    ;; openat
+    (= nr 281) 13   ;; epoll_pwait
+    (= nr 291) 11   ;; epoll_create1
+    (= nr 317) 20   ;; seccomp
+    :else -38))
+
+(defn x86-64-to-canonical [nr :i64] :i64
+  (if (<= nr 41)
+    (x86-64-to-canonical-lo nr)
+    (x86-64-to-canonical-hi nr)))
+
+;; Normalize (isa, raw-syscall-nr) -> canonical ID (1..20), -EINVAL, or -ENOSYS.
+(defn canonical-id-impl [isa :i64 nr :i64] :i64
+  (cond
+    (= isa 1) (aarch64-to-canonical nr)
+    (= isa 2) (x86-64-to-canonical nr)
+    :else -22))
+
+(defn syscall-canonical-id [isa :i64 nr :i64] :i64
+  (canonical-id-impl isa nr))
+
+(defn syscall-required-cap-lo [cid :i64] :i64
+  (cond
+    (= cid 1) 1        ;; read          -> CAP_IO_READ
+    (= cid 2) 2        ;; write         -> CAP_IO_WRITE
+    (= cid 3) 4        ;; openat        -> CAP_FS_OPEN
+    (= cid 4) 8        ;; close         -> CAP_HANDLE_LIFECYCLE
+    (= cid 5) 16       ;; mmap          -> CAP_MEM_MAP
+    (= cid 6) 32       ;; mprotect      -> CAP_MEM_PROT
+    (= cid 7) 16       ;; munmap        -> CAP_MEM_MAP
+    (= cid 8) 64       ;; brk           -> CAP_MEM_HEAP
+    (= cid 9) 128      ;; ioctl         -> CAP_DEVICE_IOCTL
+    (= cid 10) 256     ;; futex         -> CAP_SYNC_FUTEX
+    :else 0))
+
+(defn syscall-required-cap-hi [cid :i64] :i64
+  (cond
+    (= cid 11) 512     ;; epoll_create1 -> CAP_EVENT_POLL
+    (= cid 12) 512     ;; epoll_ctl     -> CAP_EVENT_POLL
+    (= cid 13) 512     ;; epoll_pwait   -> CAP_EVENT_POLL
+    (= cid 14) 1024    ;; clone         -> CAP_PROC_SPAWN
+    (= cid 15) 2048    ;; exit_group    -> CAP_PROC_EXIT
+    (= cid 16) 4096    ;; clock_gettime -> CAP_CLOCK_READ
+    (= cid 17) 8192    ;; getpid        -> CAP_PROC_IDENTITY
+    (= cid 18) 8192    ;; getuid        -> CAP_PROC_IDENTITY
+    (= cid 19) 81920   ;; socket        -> CAP_NET_EGRESS | CAP_GREEN_CROSS_NET_REVIEWED
+    (= cid 20) 32768   ;; seccomp       -> CAP_SANDBOX_SECCOMP
+    :else 0))
+
+;; Map canonical syscall ID (1..20) -> required kotoba.grant capability mask.
+;; Note: socket (19) requires BOTH CAP_NET_EGRESS (0x4000) and
+;; CAP_GREEN_CROSS_NET_REVIEWED (0x10000) = 0x14000 (81920).
+;; Unknown canonical ID returns 0 (fail-closed: never admitted).
+(defn required-cap-impl [cid :i64] :i64
+  (if (<= cid 10)
+    (syscall-required-cap-lo cid)
+    (syscall-required-cap-hi cid)))
+
+(defn syscall-required-cap [cid :i64] :i64
+  (required-cap-impl cid))
+
+;; W^X protection check (PROT_NONE=0, PROT_READ=1, PROT_WRITE=2, PROT_EXEC=4).
+;; Returns 0 if admitted, -22 (-EINVAL) if flags outside 0..7, -13 (-EACCES) if W&X both set.
+(defn wx-check-impl [prot :i64] :i64
+  (cond
+    (or (< prot 0) (> prot 7)) -22
+    (= (bit-and prot 6) 6) -13
+    :else 0))
+
+(defn wx-check [prot :i64] :i64
+  (wx-check-impl prot))
+
+;; Pack monotonic handle lookup descriptor into one i64 word:
+;;   bits  0..12 : handle_id   (0..8191; 0 is reserved/invalid)
+;;   bits 13..28 : handle_gen  (0..65535; must be >= 1)
+;;   bits 29..44 : slot_gen    (0..65535; must equal handle_gen)
+;;   bits 45..57 : max_handles (0..8191; must be 1..4096)
+;; Returns -1 if any argument is out of encoding range.
+(defn handle-pack [handle-id :i64 handle-gen :i64 slot-gen :i64 max-handles :i64] :i64
+  (if (or (< handle-id 0) (> handle-id 8191)
+          (< handle-gen 0) (> handle-gen 65535)
+          (< slot-gen 0) (> slot-gen 65535)
+          (< max-handles 0) (> max-handles 8191))
+    -1
+    (bit-or handle-id
+      (bit-or (* handle-gen 8192)
+        (bit-or (* slot-gen 536870912)
+                (* max-handles 35184372088832))))))
+
+;; Validate handle table lookup:
+;;   - Rejects handle_id == 0 (null handle) or handle_id > max_handles
+;;   - Rejects max_handles outside 1..4096
+;;   - Rejects handle_gen == 0 or slot_gen == 0
+;;   - Rejects handle_gen != slot_gen (ABA stale-handle reuse)
+;; Returns 0 if admitted, -9 (-EBADF) otherwise.
+(defn handle-admit-impl [handle-id :i64 handle-gen :i64 slot-gen :i64 max-handles :i64] :i64
+  (if (and (>= max-handles 1) (<= max-handles 4096)
+           (>= handle-id 1) (<= handle-id max-handles)
+           (>= handle-gen 1) (<= handle-gen 65535)
+           (= handle-gen slot-gen))
+    0
+    -9))
+
+(defn handle-admit [handle-id :i64 handle-gen :i64 slot-gen :i64 max-handles :i64] :i64
+  (handle-admit-impl handle-id handle-gen slot-gen max-handles))
+
+;; Strictly monotonic generation advance (no wrap-around -> zero ABA reuse).
+;; Returns current-gen + 1 if in 1..65534, else -1 (slot permanently retired).
+(defn handle-advance-gen [current-gen :i64] :i64
+  (if (and (>= current-gen 1) (< current-gen 65535))
+    (+ current-gen 1)
+    -1))
+
+;; Intersect component requested grant mask with policy ceiling mask.
+;; Rejects negative masks (fail-closed -> 0). Masks off bits outside 0..0x1FFFF.
+(defn grant-intersect [requested-mask :i64 policy-mask :i64] :i64
+  (if (or (< requested-mask 0) (< policy-mask 0))
+    0
+    (bit-and (bit-and requested-mask policy-mask) 131071)))
+
+(defn syscall-needs-wx? [cid :i64] :bool
+  (or (= cid 5) (= cid 6)))
+
+(defn syscall-needs-handle? [cid :i64] :bool
+  (or (= cid 1) (= cid 2) (= cid 4) (= cid 9) (= cid 12) (= cid 13)))
+
+(defn admit-packed-handle [hword :i64] :i64
+  (if (< hword 0)
+    -9
+    (handle-admit-impl
+      (bit-and hword 8191)
+      (bit-and (u64-shift-right hword 13) 65535)
+      (bit-and (u64-shift-right hword 29) 65535)
+      (bit-and (u64-shift-right hword 45) 8191))))
+
+;; Main L3 capability-gated syscall router.
+;; Inputs:
+;;   isa         : 1 (aarch64) or 2 (x86_64)
+;;   nr          : raw ISA syscall number
+;;   grant-mask  : effective kotoba.grant capability bitmap (via grant-intersect)
+;;   arg-prot    : protection bits for mmap/mprotect (ignored for other syscalls)
+;;   handle-word : packed handle descriptor (via handle-pack) for handle syscalls
+;;
+;; Returns:
+;;   > 0 : canonical syscall ID (1..20) admitted for kernel dispatch
+;;   -22 : -EINVAL (bad ISA or bad protection bits)
+;;   -38 : -ENOSYS (unknown syscall)
+;;   -1  : -EPERM  (capability not granted or Green-Cross network deny)
+;;   -13 : -EACCES (W^X violation on mmap/mprotect)
+;;   -9  : -EBADF  (handle 0, out-of-bounds, or ABA generation mismatch)
+(defn syscall-route [isa :i64 nr :i64 grant-mask :i64 arg-prot :i64 handle-word :i64] :i64
+  (let [cid (canonical-id-impl isa nr)]
+    (if (< cid 0)
+      cid
+      (let [req (required-cap-impl cid)]
+        (if (or (<= req 0)
+                (< grant-mask 0)
+                (not (= (bit-and grant-mask req) req)))
+          -1
+          (let [wx-rc (if (syscall-needs-wx? cid) (wx-check-impl arg-prot) 0)]
+            (if (< wx-rc 0)
+              wx-rc
+              (let [h-rc (if (syscall-needs-handle? cid) (admit-packed-handle handle-word) 0)]
+                (if (< h-rc 0)
+                  h-rc
+                  cid)))))))))
