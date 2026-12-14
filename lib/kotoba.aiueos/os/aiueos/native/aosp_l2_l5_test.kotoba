@@ -1,0 +1,425 @@
+(ns aiueos.native.aosp-l2-l5-test
+  ;; KOTOBA-1048 & KOTOBA-1049 (Wave 2C) — Amu Selfhost Native Test Suite
+  ;; for L2 Kernel MM/Sched & L5 Treble VINTF/HAL Cores:
+  ;;   - L2: aiueos.native.aosp-kernel-mm-sched
+  ;;         (PMM & CoW frame FSM, Dual-ISA VMM mmap/mprotect W^X & guard pages,
+  ;;          Preemptive Priority/CFS SMP Scheduler, Affinity & PI Guard)
+  ;;   - L5: aiueos.native.aosp-treble-hal-vintf
+  ;;         (VINTF Matrix AIDL/HIDL negotiation, Graphics/Audio/Connectivity
+  ;;          Green-Cross/Sensors-Power-Thermal HAL admission broker)
+  ;;
+  ;; Compiled and executed purely via Amu selfhost (zero C, zero assembly,
+  ;; zero JVM/Node/otehon fallback). Returns 0 iff all 12 positive + negative
+  ;; fail-closed test suites pass; returns 1..12 identifying the first failing suite.
+  (:require [aiueos.native.aosp-kernel-mm-sched :as l2]
+            [aiueos.native.aosp-treble-hal-vintf :as l5])
+  (:export [main]))
+
+;; Helper to unpack PMM frame-word fields for verification
+(defn fw-state [fw :i64] :i64 (bit-and (u64-shift-right fw 24) 7))
+(defn fw-ref [fw :i64] :i64 (bit-and (u64-shift-right fw 27) 65535))
+(defn fw-flags [fw :i64] :i64 (bit-and (u64-shift-right fw 43) 255))
+
+;; Helper to unpack Scheduler task-word fields for verification
+(defn tw-state [tw :i64] :i64 (bit-and (u64-shift-right tw 12) 7))
+(defn tw-prio [tw :i64] :i64 (bit-and (u64-shift-right tw 15) 7))
+(defn tw-cpu [tw :i64] :i64 (bit-and (u64-shift-right tw 18) 7))
+(defn tw-pi [tw :i64] :i64 (bit-and (u64-shift-right tw 30) 1))
+(defn tw-fuel [tw :i64] :i64 (bit-and (u64-shift-right tw 31) 16383))
+(defn tw-vrun [tw :i64] :i64 (bit-and (u64-shift-right tw 45) 16383))
+
+;; Helper to pack scheduler inputs
+(defn mk-pf [prio :i64 pin :i64 pi :i64] :i64
+  (bit-or prio (bit-or (* pin 8) (* pi 16))))
+
+(defn mk-ca [cpu :i64 aff :i64] :i64
+  (bit-or cpu (* aff 8)))
+
+(defn mk-fv [fuel :i64 vrun :i64] :i64
+  (bit-or fuel (* vrun 16384)))
+
+;; Helper to pack AAudio format-dir
+(defn mk-aud-fd [bps :i64 dir :i64 flags :i64] :i64
+  (bit-or bps (bit-or (* dir 8) (* flags 64))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 1: L2 PMM & CoW Frame State Machine — Positive Paths
+(defn test-l2-pmm-positive [] :bool
+  (let [rsv-s 4096
+        rsv-e 4608
+        maxp  65536
+        f0    (l2/pmm-pack-frame 512 0 0 0)            ;; FREE pfn=512
+        f1    (l2/pmm-step f0 1 rsv-s rsv-e maxp)      ;; ALLOC -> state=1, ref=1, ZEROED(1)
+        f2    (l2/pmm-step f1 2 rsv-s rsv-e maxp)      ;; COW_SHARE -> state=2, ref=2
+        f3    (l2/pmm-step f2 2 rsv-s rsv-e maxp)      ;; COW_SHARE -> state=2, ref=3
+        f4    (l2/pmm-step f3 3 rsv-s rsv-e maxp)      ;; COW_FAULT -> state=2, ref=2, DIRTY(2)
+        f5    (l2/pmm-step f4 3 rsv-s rsv-e maxp)      ;; COW_FAULT -> state=1, ref=1, DIRTY(2)
+        f6    (l2/pmm-step f5 3 rsv-s rsv-e maxp)      ;; Write on exclusive ALLOC clears DIRTY
+        f7    (l2/pmm-step f6 5 rsv-s rsv-e maxp)      ;; PIN -> state=4, ref=1
+        f8    (l2/pmm-step f7 6 rsv-s rsv-e maxp)      ;; UNPIN -> state=1, ref=1
+        f9    (l2/pmm-step f8 4 rsv-s rsv-e maxp)      ;; FREE -> state=0, ref=0
+        ;; Free from COW_SHARED (ref=2 -> ALLOC ref=1 -> FREE ref=0)
+        c1    (l2/pmm-step f2 4 rsv-s rsv-e maxp)
+        c2    (l2/pmm-step c1 4 rsv-s rsv-e maxp)]
+    (and (>= f0 0)
+         (= (fw-state f1) 1) (= (fw-ref f1) 1) (= (fw-flags f1) 1)
+         (= (fw-state f2) 2) (= (fw-ref f2) 2)
+         (= (fw-state f3) 2) (= (fw-ref f3) 3)
+         (= (fw-state f4) 2) (= (fw-ref f4) 2) (= (bit-and (fw-flags f4) 2) 2)
+         (= (fw-state f5) 1) (= (fw-ref f5) 1) (= (bit-and (fw-flags f5) 2) 2)
+         (= (fw-state f6) 1) (= (fw-ref f6) 1) (= (bit-and (fw-flags f6) 2) 0)
+         (= (fw-state f7) 4) (= (fw-ref f7) 1)
+         (= (fw-state f8) 1) (= (fw-ref f8) 1)
+         (= (fw-state f9) 0) (= (fw-ref f9) 0) (= (fw-flags f9) 0)
+         (= (fw-state c1) 1) (= (fw-ref c1) 1)
+         (= (fw-state c2) 0) (= (fw-ref c2) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 2: L2 PMM & CoW — Fail-Closed Negative Controls
+(defn test-l2-pmm-negative [] :bool
+  (let [rsv-s  4096
+        rsv-e  4608
+        maxp   65536
+        f-null (l2/pmm-pack-frame 0 0 0 0)             ;; pfn 0 (null frame)
+        f-low  (l2/pmm-pack-frame 128 0 0 0)           ;; low 1 MiB firmware frame
+        f-hole (l2/pmm-pack-frame 4200 0 0 0)          ;; inside [4096, 4608) firmware hole
+        f-rsv  (l2/pmm-pack-frame 5000 3 0 4)          ;; RESERVED + FIRMWARE_RSV
+        f-oob  (l2/pmm-pack-frame 65536 0 0 0)         ;; pfn >= max-pfn
+        f-free (l2/pmm-pack-frame 600 0 0 0)
+        f-alc  (l2/pmm-pack-frame 600 1 1 1)
+        f-pin  (l2/pmm-pack-frame 600 4 1 1)
+        f-maxc (l2/pmm-pack-frame 600 2 65535 1)]
+    (and (= (l2/pmm-pack-frame 600 1 0 0) -201)        ;; invariant: ALLOC with ref=0
+         (= (l2/pmm-pack-frame 600 2 1 0) -201)        ;; invariant: COW_SHARED with ref=1
+         (= (l2/pmm-pack-frame 600 0 1 0) -201)        ;; invariant: FREE with ref=1
+         (= (l2/pmm-step f-null 1 rsv-s rsv-e maxp) -202) ;; null frame refused
+         (= (l2/pmm-step f-low 1 rsv-s rsv-e maxp) -202)  ;; low 1 MiB refused
+         (= (l2/pmm-step f-hole 1 rsv-s rsv-e maxp) -202) ;; firmware hole refused
+         (= (l2/pmm-step f-rsv 1 rsv-s rsv-e maxp) -202)  ;; RESERVED alloc refused
+         (= (l2/pmm-step f-rsv 4 rsv-s rsv-e maxp) -202)  ;; RESERVED free refused
+         (= (l2/pmm-step f-oob 1 rsv-s rsv-e maxp) -207)  ;; OOB pfn refused
+         (= (l2/pmm-step f-free 4 rsv-s rsv-e maxp) -203) ;; double-free refused!
+         (= (l2/pmm-step f-alc 1 rsv-s rsv-e maxp) -204)  ;; double-alloc refused!
+         (= (l2/pmm-step f-free 2 rsv-s rsv-e maxp) -205) ;; CoW share on FREE refused
+         (= (l2/pmm-step f-maxc 2 rsv-s rsv-e maxp) -205) ;; CoW refcount overflow refused
+         (= (l2/pmm-step f-pin 4 rsv-s rsv-e maxp) -206)  ;; free on PINNED refused
+         (= (l2/pmm-step f-pin 2 rsv-s rsv-e maxp) -206)  ;; CoW on PINNED refused
+         (= (l2/pmm-step f-alc 6 rsv-s rsv-e maxp) -206)  ;; unpin on non-PINNED refused
+         (= (l2/pmm-step f-free 9 rsv-s rsv-e maxp) -201)))) ;; bad op refused
+
+;; ---------------------------------------------------------------------------
+;; Suite 3: L2 VMM mmap / mprotect — Dual-ISA, W^X & Guard-Page Positive Paths
+(defn test-l2-vmm-positive [] :bool
+  (let [lim-arm (l2/vmm-user-va-limit 1)
+        lim-x86 (l2/vmm-user-va-limit 2)
+        ;; 4 pages (16 KiB) RW anonymous with BOTH adjacent guard pages -> 4 + 2 = 6 pages
+        r1 (l2/vmm-admit-mmap 1 65536 16384 3 21)         ;; MAP_PRIVATE(1)|ANON(4)|GUARD_BOTH(16)=21
+        ;; 8 pages (32 KiB) RX code on x86_64 near top of 48-bit user VA (leaving 4 KiB upper guard)
+        r2 (l2/vmm-admit-mmap 2 (- lim-x86 36864) 32768 5 17) ;; PROT_R|X(5), GUARD_BOTH(16)|PRIVATE(1)
+        ;; Stack mapping with lower guard page, RW (no X) -> 4 + 1 = 5 pages
+        r3 (l2/vmm-admit-mmap 1 1048576 16384 3 37)       ;; MAP_PRIVATE(1)|ANON(4)|STACK_GUARD(32)=37
+        ;; mprotect: RO(1) -> RW(3) sets sticky VMA_WAS_WRITABLE(8) -> 3|8 = 11
+        m1 (l2/vmm-admit-mprotect 2 65536 4096 1 3)
+        ;; mprotect: RW(3|8=11) -> RO(1) keeps sticky VMA_WAS_WRITABLE(8) -> 1|8 = 9
+        m2 (l2/vmm-admit-mprotect 2 65536 4096 m1 1)
+        ;; mprotect: never-written RO(1) -> RX(5) allowed -> 5
+        m3 (l2/vmm-admit-mprotect 1 65536 4096 1 5)]
+    (and (= lim-arm 549755809792)
+         (= lim-x86 140737488351232)
+         (= r1 6)
+         (= r2 10)
+         (= r3 5)
+         (= m1 11)
+         (= m2 9)
+         (= m3 5))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 4: L2 VMM mmap / mprotect — Fail-Closed Negative Controls
+(defn test-l2-vmm-negative [] :bool
+  (let [lim-arm (l2/vmm-user-va-limit 1)
+        lim-x86 (l2/vmm-user-va-limit 2)
+        ;; A page that was previously writable and downgraded to RO (old_prot=1, WAS_WRITABLE=8 -> 9)
+        was-w-ro 9]
+    (and (= (l2/vmm-user-va-limit 3) -210)                   ;; bad ISA
+         (= (l2/vmm-admit-mmap 9 65536 4096 3 5) -210)       ;; bad ISA
+         (= (l2/vmm-admit-mmap 1 65536 4096 3 4) -211)       ;; missing PRIVATE/SHARED
+         (= (l2/vmm-admit-mmap 1 65536 4096 3 3) -211)       ;; both PRIVATE & SHARED
+         (= (l2/vmm-admit-mmap 1 65536 4096 8 5) -211)       ;; invalid prot bits
+         (= (l2/vmm-admit-mmap 1 65537 4096 3 5) -212)       ;; unaligned VA
+         (= (l2/vmm-admit-mmap 1 65536 4095 3 5) -212)       ;; unaligned len
+         (= (l2/vmm-admit-mmap 1 0 4096 3 5) -213)           ;; null page VA=0
+         (= (l2/vmm-admit-mmap 2 -4096 4096 3 5) -213)       ;; kernel high-half VA (<0 signed)
+         (= (l2/vmm-admit-mmap 1 lim-arm 4096 3 5) -213)     ;; >= aarch64 T0SZ=25 ceiling
+         (= (l2/vmm-admit-mmap 2 lim-x86 4096 3 5) -213)     ;; >= x86_64 48-bit ceiling
+         ;; Cross-ISA ceiling enforcement: valid x86_64 44-bit VA must fail on aarch64 39-bit!
+         (= (l2/vmm-admit-mmap 1 1099511627776 4096 3 5) -213)
+         (= (l2/vmm-admit-mmap 2 1099511627776 4096 3 5) 1)
+         ;; Strict W^X violations
+         (= (l2/vmm-admit-mmap 1 65536 4096 6 5) -214)       ;; PROT_WRITE | PROT_EXEC
+         (= (l2/vmm-admit-mmap 2 65536 4096 7 5) -214)       ;; PROT_READ | PROT_WRITE | PROT_EXEC
+         (= (l2/vmm-admit-mmap 1 65536 4096 5 37) -214)      ;; executable stack refused!
+         ;; Guard-page fit violations
+         (= (l2/vmm-admit-mmap 1 4096 4096 3 21) -215)       ;; lower guard collides with null page
+         (= (l2/vmm-admit-mmap 1 (- lim-arm 4096) 4096 3 21) -215) ;; upper guard exceeds ceiling
+         ;; Existing VMA overlap refused
+         (= (l2/vmm-admit-mmap 2 65536 4096 3 69) -216)      ;; MAP_OVERLAP_HINT(64)
+         ;; mprotect negative controls
+         (= (l2/vmm-admit-mprotect 2 65536 4096 1 6) -214)   ;; W^X on mprotect
+         (= (l2/vmm-admit-mprotect 2 65536 4096 3 5) -214)   ;; direct RW -> RX refused!
+         (= (l2/vmm-admit-mprotect 2 65536 4096 was-w-ro 5) -214) ;; sticky W -> RO -> RX refused!
+         (= (l2/vmm-admit-mprotect 1 65536 4096 65 5) -214)  ;; stack VMA -> RX refused!
+         (= (l2/vmm-admit-mprotect 1 65536 4096 16 1) -215)  ;; mprotect on guard page refused!
+         (= (l2/vmm-admit-mprotect 1 65536 4096 33 3) -217)))) ;; mprotect on sealed immutable refused!
+
+;; ---------------------------------------------------------------------------
+;; Suite 5: L2 SMP Scheduler, Affinity & PI Guard — Positive Paths
+(defn test-l2-sched-positive [] :bool
+  (let [;; Task 10: NEW, CFS_NORMAL(2), cpu=0, aff=0x0F (cpus 0..3), fuel=0, vrun=100
+        t0   (l2/sched-pack-task 10 0 (mk-pf 2 0 0) (mk-ca 0 15) (mk-fv 0 100))
+        ;; Enqueue with bounded quantum=50 -> RUNNABLE(1), fuel=50
+        t1   (l2/sched-step-task t0 1 50 0)
+        ;; Migrate RUNNABLE task from cpu 0 -> cpu 2 (allowed by aff=0x0F)
+        t2   (l2/sched-step-task t1 3 2 0)
+        ;; Pack RUNNING task 10 on cpu 2 with fuel=50, vrun=100
+        tr   (l2/sched-pack-task 10 2 (mk-pf 2 0 0) (mk-ca 2 15) (mk-fv 50 100))
+        ;; Tick 20 -> still RUNNING, fuel=30, vrun=100 + 20*2 = 140
+        tr1  (l2/sched-step-task tr 2 20 0)
+        ;; Tick 30 -> fuel hits 0, preemptively PREEMPTED(4), vrun=140 + 30*2 = 200
+        tr2  (l2/sched-step-task tr1 2 30 0)
+        ;; Priority-inheritance boost: waiter prio=4 (RT_SOFT) boosts CFS_NORMAL(2) -> 4, pi=1
+        tpi1 (l2/sched-step-task tr1 4 4 1)
+        ;; PI release: restores base prio=2, pi=0
+        tpi2 (l2/sched-step-task tpi1 4 2 0)
+        ;; Block RUNNING -> BLOCKED(3), then Exit -> EXITED(5)
+        tblk (l2/sched-step-task tpi2 5 0 0)
+        tex  (l2/sched-step-task tblk 6 0 0)
+        ;; Deterministic selection tests:
+        ;; High prio (3) beats normal prio (2)
+        ta   (l2/sched-pack-task 21 1 (mk-pf 3 0 0) (mk-ca 1 255) (mk-fv 40 500))
+        tb   (l2/sched-pack-task 22 1 (mk-pf 2 0 0) (mk-ca 1 255) (mk-fv 40 10))
+        ;; Same CFS class: lower vruntime beats higher vruntime
+        tc   (l2/sched-pack-task 31 1 (mk-pf 2 0 0) (mk-ca 0 255) (mk-fv 40 200))
+        td   (l2/sched-pack-task 32 1 (mk-pf 2 0 0) (mk-ca 0 255) (mk-fv 40 150))
+        ;; Equal prio & vruntime: CPU-warm task on target-cpu=3 beats cold task on cpu=0
+        te   (l2/sched-pack-task 41 1 (mk-pf 2 0 0) (mk-ca 0 255) (mk-fv 40 100))
+        tf   (l2/sched-pack-task 42 1 (mk-pf 2 0 0) (mk-ca 3 255) (mk-fv 40 100))]
+    (and (>= t0 0)
+         (= (tw-state t1) 1) (= (tw-fuel t1) 50)
+         (= (tw-cpu t2) 2) (= (tw-state t2) 1)
+         (= (tw-state tr1) 2) (= (tw-fuel tr1) 30) (= (tw-vrun tr1) 140)
+         (= (tw-state tr2) 4) (= (tw-fuel tr2) 0) (= (tw-vrun tr2) 200)
+         (= (tw-prio tpi1) 4) (= (tw-pi tpi1) 1)
+         (= (tw-prio tpi2) 2) (= (tw-pi tpi2) 0)
+         (= (tw-state tblk) 3)
+         (= (tw-state tex) 5) (= (tw-fuel tex) 0)
+         (= (l2/sched-select-next ta tb 1) 21)
+         (= (l2/sched-select-next tc td 0) 32)
+         (= (l2/sched-select-next te tf 3) 42))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 6: L2 SMP Scheduler — Fail-Closed Negative Controls
+(defn test-l2-sched-negative [] :bool
+  (let [;; Pinned kernel RT task (prio=5, pin=1) on cpu 0, aff=0x03
+        t-krt (l2/sched-pack-task 5 1 (mk-pf 5 1 0) (mk-ca 0 3) (mk-fv 100 0))
+        ;; User pinned task (prio=3, pin=1) on cpu 1, aff=0xFF
+        t-upin (l2/sched-pack-task 6 1 (mk-pf 3 1 0) (mk-ca 1 255) (mk-fv 100 0))
+        ;; Unpinned task restricted to cpu 0..1 (aff=0x03)
+        t-aff (l2/sched-pack-task 7 1 (mk-pf 2 0 0) (mk-ca 0 3) (mk-fv 100 0))
+        ;; EXITED task
+        t-ex  (l2/sched-pack-task 8 5 (mk-pf 2 0 0) (mk-ca 0 15) (mk-fv 0 50))
+        ;; PI-boosted RUNNING task (prio=4, pi=1)
+        t-pi  (l2/sched-pack-task 9 2 (mk-pf 4 0 1) (mk-ca 0 15) (mk-fv 50 50))
+        ;; CFS_NORMAL RUNNING task
+        t-run (l2/sched-pack-task 11 2 (mk-pf 2 0 0) (mk-ca 0 15) (mk-fv 50 50))
+        ;; Zero-fuel PREEMPTED task (not eligible until replenished)
+        t-z   (l2/sched-pack-task 12 4 (mk-pf 2 0 0) (mk-ca 0 15) (mk-fv 0 50))]
+    (and ;; Invalid descriptors
+         (= (l2/sched-pack-task 0 1 (mk-pf 2 0 0) (mk-ca 0 15) (mk-fv 10 0)) -220)   ;; tid 0
+         (= (l2/sched-pack-task 1 1 (mk-pf 5 0 0) (mk-ca 0 15) (mk-fv 10 0)) -220)   ;; RT_KERNEL_PINNED without pin=1
+         (= (l2/sched-pack-task 1 1 (mk-pf 2 0 0) (mk-ca 3 3) (mk-fv 10 0)) -220)    ;; cur_cpu 3 not in aff 0x03
+         ;; Bad quantum / unbounded fuel refused
+         (= (l2/sched-step-task t-z 1 0 0) -223)
+         (= (l2/sched-step-task t-z 1 1025 0) -223)
+         (= (l2/sched-step-task t-run 2 0 0) -223)
+         ;; Illegal state transitions
+         (= (l2/sched-step-task t-ex 1 50 0) -222)       ;; cannot re-enqueue EXITED
+         (= (l2/sched-step-task t-aff 2 10 0) -222)      ;; cannot tick RUNNABLE (must be RUNNING)
+         (= (l2/sched-step-task t-run 3 1 0) -222)       ;; cannot migrate RUNNING
+         ;; Pinned migration unconditionally refused!
+         (= (l2/sched-step-task t-krt 3 1 0) -224)
+         (= (l2/sched-step-task t-upin 3 2 0) -224)
+         ;; Affinity mask enforcement
+         (= (l2/sched-step-task t-aff 3 4 0) -225)       ;; cpu 4 not in 0x03
+         ;; Priority-inversion guard failures
+         (= (l2/sched-step-task t-run 4 5 1) -226)       ;; kernel-RT waiter blocked on user task!
+         (= (l2/sched-step-task t-pi 6 0 0) -226)        ;; exit while holding PI-boosted lock!
+         ;; Selection excludes pinned task on foreign CPU and zero-fuel tasks
+         (= (l2/sched-select-next t-krt t-z 1) -227)     ;; t-krt pinned to cpu 0, t-z fuel=0
+         (= (l2/sched-select-next t-krt t-z 0) 5))))     ;; on cpu 0, t-krt IS selected
+
+;; ---------------------------------------------------------------------------
+;; Suite 7: L5 VINTF Compatibility Matrix — Positive Paths
+(defn test-l5-vintf-positive [] :bool
+  (let [;; Matrix: Graphics(1), AIDL-only (1 -> 1 | 1*16 = 17), AIDL v3..v5, min_min=0, os_fcm=10
+        m-gfx  (l5/vintf-pack-matrix 17 3 5 0 10)
+        ;; Vendor: AIDL(1), Graphics(1), v4.0, vendor_fcm=9 (within os_fcm - 2 .. os_fcm)
+        v-gfx  (l5/vintf-pack-ver 1 1 4 0 9)
+        ;; Matrix: Audio(2), BOTH AIDL+HIDL (3 -> 2 | 3*16 = 50), major 7..7, min_minor=1, os_fcm=10
+        m-aud  (l5/vintf-pack-matrix 50 7 7 1 10)
+        ;; Vendor: HIDL(2), Audio(2), v7.2, vendor_fcm=8 (exactly 2 behind os_fcm=10)
+        v-aud  (l5/vintf-pack-ver 2 2 7 2 8)
+        ;; ABI flags: 64-bit(1) | VNDK_LOCKED(2) = 3
+        abi-ok 3]
+    (and (= (l5/vintf-negotiate v-gfx m-gfx abi-ok) 1024) ;; 4*256 + 0
+         (= (l5/vintf-negotiate v-aud m-aud abi-ok) 1794)))) ;; 7*256 + 2
+
+;; ---------------------------------------------------------------------------
+;; Suite 8: L5 VINTF Compatibility Matrix — Fail-Closed Negative Controls
+(defn test-l5-vintf-negative [] :bool
+  (let [m-gfx   (l5/vintf-pack-matrix 17 3 5 0 10)        ;; Graphics(1), AIDL-only, v3..v5, fcm=10
+        v-ok    (l5/vintf-pack-ver 1 1 4 0 10)
+        v-wrong (l5/vintf-pack-ver 1 2 4 0 10)            ;; Audio domain vs Graphics matrix
+        v-hidl  (l5/vintf-pack-ver 2 1 4 0 10)            ;; HIDL on AIDL-only matrix
+        v-low   (l5/vintf-pack-ver 1 1 2 0 10)            ;; AIDL v2 < min v3
+        v-high  (l5/vintf-pack-ver 1 1 6 0 10)            ;; AIDL v6 > max v5
+        v-amin  (l5/vintf-pack-ver 1 1 4 1 10)            ;; AIDL with non-zero minor
+        v-oldf  (l5/vintf-pack-ver 1 1 4 0 7)             ;; vendor fcm=7 vs os_fcm=10 (skew > 2)
+        v-newf  (l5/vintf-pack-ver 1 1 4 0 11)            ;; vendor fcm=11 > os_fcm=10
+        m-hidl  (l5/vintf-pack-matrix 50 7 7 2 10)        ;; Audio HIDL min_minor=2
+        v-hmin  (l5/vintf-pack-ver 2 2 7 1 10)]           ;; HIDL v7.1 < min 7.2
+    (and (= (l5/vintf-pack-ver 3 1 1 0 10) -501)          ;; invalid transport
+         (= (l5/vintf-negotiate v-wrong m-gfx 3) -502)    ;; domain mismatch
+         (= (l5/vintf-negotiate v-hidl m-gfx 3) -503)     ;; deprecated/disallowed HIDL
+         (= (l5/vintf-negotiate v-ok m-gfx 7) -503)       ;; deprecated flag set (4)
+         (= (l5/vintf-negotiate v-low m-gfx 3) -504)      ;; major too low
+         (= (l5/vintf-negotiate v-high m-gfx 3) -504)     ;; major too high
+         (= (l5/vintf-negotiate v-amin m-gfx 3) -504)     ;; AIDL minor != 0
+         (= (l5/vintf-negotiate v-hmin m-hidl 3) -504)    ;; HIDL minor too low
+         (= (l5/vintf-negotiate v-oldf m-gfx 3) -505)     ;; FCM skew > 2
+         (= (l5/vintf-negotiate v-newf m-gfx 3) -505)     ;; vendor FCM > OS FCM
+         (= (l5/vintf-negotiate v-ok m-gfx 2) -505)       ;; missing 64-bit ABI
+         (= (l5/vintf-negotiate v-ok m-gfx 1) -505)       ;; missing VNDK-locked ABI
+         (= (l5/vintf-negotiate v-ok m-gfx 11) -505))))   ;; unreviewed vendor blob (8)
+
+;; ---------------------------------------------------------------------------
+;; Suite 9: L5 Graphics HAL (Gralloc / HWComposer / Vulkan)
+(defn test-l5-graphics-hal [] :bool
+  (let [;; Positive: 1920x1080 RGBA_8888 (bpp=4), stride=7680 (1920*4, mod 64 == 0), GRALLOC(1)
+        f-hd   (l5/hal-pack-gfx 1 7680 4 1)
+        ;; Positive: 3840x2160 RGBA_8888 (bpp=4), stride=15360, VULKAN_SWAPCHAIN(3), bytes=33177600 (<64MiB)
+        f-4k   (l5/hal-pack-gfx 1 15360 4 3)
+        ;; Negative: bpp spoof (RGB_565 expects 2, passed 4)
+        f-spoof (l5/hal-pack-gfx 3 3840 4 1)
+        ;; Negative: unaligned stride (7684 mod 64 != 0)
+        f-unal (l5/hal-pack-gfx 1 7684 4 1)
+        ;; Negative: undersized stride (7616 < 7680)
+        f-undr (l5/hal-pack-gfx 1 7616 4 1)
+        ;; Negative: bloated stride (> row_bytes + 4096)
+        f-blt  (l5/hal-pack-gfx 1 12800 4 1)
+        ;; Negative: 8K FP16 (7680x4320 * 8Bpp -> stride=61440, bytes=265420800 > 64MiB!)
+        f-8k   (l5/hal-pack-gfx 5 61440 8 2)
+        ;; Valid DMA-BUF flags: VALID(1) | READ(2) | WRITE(4) = 7
+        db-ok  7
+        ;; Executable DMA-BUF (W^X violation): VALID(1) | READ(2) | EXEC(8) = 11
+        db-wx  11
+        ;; Revoked DMA-BUF: VALID(1) | REVOKED(32) = 33
+        db-rev 33]
+    (and (= (l5/hal-graphics-admit 1920 1080 f-hd db-ok 1) 8294400)
+         (= (l5/hal-graphics-admit 3840 2160 f-4k db-ok 3) 33177600)
+         (= (l5/hal-graphics-admit 1920 1080 f-spoof db-ok 1) -510) ;; bpp spoof refused
+         (= (l5/hal-graphics-admit 0 1080 f-hd db-ok 1) -510)       ;; zero width refused
+         (= (l5/hal-graphics-admit 3840 2160 f-4k db-ok 1) -511)    ;; missing COMPOSE cap for Vulkan
+         (= (l5/hal-graphics-admit 1920 1080 f-unal db-ok 1) -512)  ;; unaligned stride refused
+         (= (l5/hal-graphics-admit 1920 1080 f-undr db-ok 1) -512)  ;; undersized stride refused
+         (= (l5/hal-graphics-admit 1920 1080 f-blt db-ok 1) -512)   ;; stride bloat refused
+         (= (l5/hal-graphics-admit 7680 4320 f-8k db-ok 2) -513)    ;; >64 MiB byte budget refused
+         (= (l5/hal-graphics-admit 1920 1080 f-hd db-wx 1) -514)    ;; W^X DMA-BUF EXEC refused!
+         (= (l5/hal-graphics-admit 1920 1080 f-hd db-rev 1) -515)   ;; revoked DMA-BUF refused
+         (= (l5/hal-graphics-admit 1920 1080 f-hd 6 1) -515))))     ;; missing VALID handle bit
+
+;; ---------------------------------------------------------------------------
+;; Suite 10: L5 Audio HAL (AAudio)
+(defn test-l5-audio-hal [] :bool
+  (let [fd-out (mk-aud-fd 2 1 1)   ;; PCM_I16(2), OUT(1), LOW_LATENCY
+        fd-dup (mk-aud-fd 4 3 3)   ;; PCM_FLOAT32(4), DUPLEX(3), LOW_LATENCY|MMAP
+        fd-bad (mk-aud-fd 1 1 0)]  ;; invalid bps=1
+    (and ;; Positive: 48kHz stereo PCM_I16 OUT 256 frames -> 256*2*2 = 1024 B
+         (= (l5/hal-audio-admit 48000 2 fd-out 256 4) 1024)
+         ;; Positive: 192kHz 8ch FLOAT32 DUPLEX 4096 frames -> 4096*8*4 = 131072 B (<= 256 KiB)
+         (= (l5/hal-audio-admit 192000 8 fd-dup 4096 12) 131072)
+         ;; Negative fail-closed controls
+         (= (l5/hal-audio-admit 44101 2 fd-out 256 4) -520)    ;; unsupported sample rate
+         (= (l5/hal-audio-admit 48000 0 fd-out 256 4) -521)    ;; 0 channels
+         (= (l5/hal-audio-admit 48000 9 fd-out 256 4) -521)    ;; >8 channels
+         (= (l5/hal-audio-admit 48000 2 fd-dup 256 4) -522)    ;; missing AUDIO_IN for DUPLEX
+         (= (l5/hal-audio-admit 48000 2 fd-out 16 4) -523)     ;; frames < 32
+         (= (l5/hal-audio-admit 48000 2 fd-out 250 4) -523)    ;; frames not 16-aligned
+         (= (l5/hal-audio-admit 192000 8 fd-dup 8192 12) 262144) ;; exact 256 KiB boundary admitted
+         (= (l5/hal-audio-admit 192000 8 fd-dup 8208 12) -523) ;; > 8192 frames refused
+         (= (l5/hal-audio-admit 48000 2 fd-bad 256 4) -524)))) ;; bad PCM bps
+
+;; ---------------------------------------------------------------------------
+;; Suite 11: L5 Connectivity HAL (Wi-Fi / BT / eSIM — Green-Cross ADR-2608130100)
+(defn test-l5-connectivity-hal [] :bool
+  (let [;; Full reviewed grants: WIFI(16)|BT(32)|ESIM(64)|GREEN_CROSS_NET(128) = 240
+        g-all   240
+        ;; Grants WITHOUT Green-Cross egress-on bit: WIFI|BT|ESIM = 112
+        g-nonet 112]
+    (and ;; Positive: Wi-Fi, BT, eSIM admitted ONLY when cap + GREEN_CROSS_NET survive intersection & gc_reviewed=1
+         (= (l5/hal-connectivity-admit 1 2 g-all g-all 1) 144)   ;; 16 | 128
+         (= (l5/hal-connectivity-admit 2 1 g-all g-all 1) 160)   ;; 32 | 128
+         (= (l5/hal-connectivity-admit 3 2 g-all g-all 1) 192)   ;; 64 | 128
+         ;; Fail-closed Green-Cross default egress-off controls
+         (= (l5/hal-connectivity-admit 1 2 g-all g-all 0) -532)      ;; gc_reviewed == 0 -> refused!
+         (= (l5/hal-connectivity-admit 1 2 g-all g-nonet 1) -532)    ;; host policy drops GREEN_CROSS_NET -> refused!
+         (= (l5/hal-connectivity-admit 1 2 g-nonet g-all 1) -532)    ;; app grant lacks GREEN_CROSS_NET -> refused!
+         ;; Radio capability missing after intersection
+         (= (l5/hal-connectivity-admit 3 2 144 g-all 1) -531)        ;; app has WIFI+GC, lacks ESIM
+         (= (l5/hal-connectivity-admit 2 1 g-all 144 1) -531)        ;; host denies BT
+         ;; Unreviewed fallback & ADR-0093 raw credential export unconditionally refused
+         (= (l5/hal-connectivity-admit 1 6 g-all g-all 1) -534)      ;; CONN_OP_UNREVIEWED_FALLBACK(4)
+         (= (l5/hal-connectivity-admit 3 10 g-all g-all 1) -535)     ;; CONN_OP_RAW_CRED_EXPORT(8)
+         (= (l5/hal-connectivity-admit 4 1 g-all g-all 1) -530))))   ;; invalid radio kind
+
+;; ---------------------------------------------------------------------------
+;; Suite 12: L5 Sensors / Power / Thermal HAL (PrivacyGuard + kotoba.grant + Kill-Switch)
+(defn test-l5-sensor-power-hal [] :bool
+  (let [;; All SP caps: IMU(256)|BIO(512)|POWER(1024)|THERMAL_R(2048)|THERMAL_T(4096) = 7936
+        g-all 7936]
+    (and ;; Positive paths
+         (= (l5/hal-sensor-power-admit 1 g-all g-all 0 0) 256)
+         (= (l5/hal-sensor-power-admit 2 g-all g-all 0 0) 512)
+         (= (l5/hal-sensor-power-admit 3 g-all g-all 0 0) 1024)
+         (= (l5/hal-sensor-power-admit 4 g-all g-all 0 0) 2048)
+         (= (l5/hal-sensor-power-admit 5 g-all g-all 0 0) 4096)
+         ;; Kill-switch blocks IMU(1) & BIO(2), while Power(3)/Thermal(4) remain allowed
+         (= (l5/hal-sensor-power-admit 1 g-all g-all 0 1) -543)
+         (= (l5/hal-sensor-power-admit 2 g-all g-all 0 1) -543)
+         (= (l5/hal-sensor-power-admit 3 g-all g-all 0 1) 1024)
+         (= (l5/hal-sensor-power-admit 4 g-all g-all 0 1) 2048)
+         ;; PrivacyGuard deny overrides grant
+         (= (l5/hal-sensor-power-admit 2 g-all g-all 512 0) -542)
+         (= (l5/hal-sensor-power-admit 5 g-all g-all 4096 0) -542)
+         ;; Default-deny: missing kotoba.grant in app or host policy (PrivacyGuard=0 cannot widen!)
+         (= (l5/hal-sensor-power-admit 1 0 g-all 0 0) -541)
+         (= (l5/hal-sensor-power-admit 3 g-all 256 0 0) -541)
+         (= (l5/hal-sensor-power-admit 6 g-all g-all 0 0) -540)
+         (= (l5/hal-sensor-power-admit 1 g-all g-all 0 2) -540))))
+
+;; ---------------------------------------------------------------------------
+;; Selfhost native entrypoint: returns 0 iff all 12 suites pass; 1..12 on failure.
+(defn main [] :i64
+  (cond
+    (not (test-l2-pmm-positive)) 1
+    (not (test-l2-pmm-negative)) 2
+    (not (test-l2-vmm-positive)) 3
+    (not (test-l2-vmm-negative)) 4
+    (not (test-l2-sched-positive)) 5
+    (not (test-l2-sched-negative)) 6
+    (not (test-l5-vintf-positive)) 7
+    (not (test-l5-vintf-negative)) 8
+    (not (test-l5-graphics-hal)) 9
+    (not (test-l5-audio-hal)) 10
+    (not (test-l5-connectivity-hal)) 11
+    (not (test-l5-sensor-power-hal)) 12
+    :else 0))

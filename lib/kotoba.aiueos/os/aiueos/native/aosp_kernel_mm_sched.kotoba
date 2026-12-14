@@ -1,0 +1,624 @@
+(ns aiueos.native.aosp-kernel-mm-sched
+  ;; KOTOBA-1048 (Track 2 — L2 C-Free Kernel MM & Preemptive SMP Scheduler Core).
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback). Exports <= 8 symbols, <= 5 scalar :i64 parameters per
+  ;; function, zero bit-shift-left, zero internal calls to exported shims,
+  ;; zero heap allocation: compiles verbatim to BOTH aarch64-macos selfhost
+  ;; binaries AND bare-metal x86_64-aiueos-kernel-v1 ELF64 ET_REL objects.
+  ;;
+  ;; Subsystems:
+  ;;   1. PMM & CoW Frame State Machine (4 KiB page granule, reserved/firmware
+  ;;      range exclusion, CoW refcount tracking, fail-closed double-free /
+  ;;      null-frame / reserved-page / pinned-frame refusal).
+  ;;   2. Dynamic VMM / mmap / mprotect W^X & Guard-Page Admission (dual-ISA
+  ;;      canonical user VA ceilings: x86_64 48-bit low half vs aarch64 T0SZ=25
+  ;;      39-bit ceiling; kernel VA overlap refusal; 4 KiB page alignment;
+  ;;      strict W^X & no-W-to-X upgrade; adjacent guard-page reservation).
+  ;;   3. Preemptive Priority / CFS-Style SMP Scheduler & Affinity Core
+  ;;      (task-descriptor state machine, bounded fuel/timeslice quantum,
+  ;;      CPU-affinity & pinned kernel/RT migration refusal, priority-inversion
+  ;;      guard, deterministic next-task selection).
+  ;;
+  ;; Scope ceiling: pure kernel MM/VMM/scheduler decision & state-machine core.
+  ;; Does NOT emit hardware page-table entries, APIC/GIC timer IRQs, or bare-metal
+  ;; context-switch register frames.
+  (:export [pmm-pack-frame
+            pmm-step
+            vmm-user-va-limit
+            vmm-admit-mmap
+            vmm-admit-mprotect
+            sched-pack-task
+            sched-step-task
+            sched-select-next]))
+
+;; ---------------------------------------------------------------------------
+;; Constants & Distinct Fail-Closed Error Codes (negative :i64)
+;;
+;;   PMM Errors (-201..-207):
+;;     -201 : ERR_PMM_INVALID_INPUT      (malformed descriptor, op, or bounds)
+;;     -202 : ERR_PMM_RESERVED_VIOLATION (null pfn 0, low 1MiB, firmware hole, or RESERVED state)
+;;     -203 : ERR_PMM_DOUBLE_FREE        (freeing an already-FREE frame)
+;;     -204 : ERR_PMM_ALREADY_ALLOC      (allocating a non-FREE frame)
+;;     -205 : ERR_PMM_COW_OVERFLOW       (refcount overflow or invalid CoW state)
+;;     -206 : ERR_PMM_PINNED_CONFLICT    (free/CoW/fault on a PINNED frame or bad unpin)
+;;     -207 : ERR_PMM_OUT_OF_RANGE       (pfn >= max-pfn)
+;;
+;;   VMM Errors (-210..-217):
+;;     -210 : ERR_VMM_BAD_ISA            (ISA not in {1=aarch64, 2=x86_64})
+;;     -211 : ERR_VMM_INVALID_ARGS       (bad prot bits, bad map flags, len <= 0)
+;;     -212 : ERR_VMM_UNALIGNED          (va or len not 4 KiB page-aligned)
+;;     -213 : ERR_VMM_KERNEL_OR_OOB_VA   (null page, kernel half, non-canonical, or VA overflow)
+;;     -214 : ERR_VMM_WX_VIOLATION       (PROT_WRITE|PROT_EXEC, W->X upgrade, or exec stack)
+;;     -215 : ERR_VMM_GUARD_VIOLATION    (guard page cannot fit or mprotect on guard page)
+;;     -216 : ERR_VMM_OVERLAP            (requested range or guard page overlaps existing VMA)
+;;     -217 : ERR_VMM_SEALED_IMMUTABLE   (mprotect on sealed immutable mapping)
+;;
+;;   Scheduler Errors (-220..-227):
+;;     -220 : ERR_SCHED_INVALID_TASK     (malformed tid, state, prio, cpu, or affinity)
+;;     -221 : ERR_SCHED_INVALID_OP       (unknown op or out-of-range argument)
+;;     -222 : ERR_SCHED_ILLEGAL_STATE    (invalid task FSM transition or EXITED reuse)
+;;     -223 : ERR_SCHED_BAD_QUANTUM      (fuel/tick <= 0 or > 1024 max bounded quantum)
+;;     -224 : ERR_SCHED_PINNED_MIGRATION (attempted CPU migration of pinned kernel/RT task)
+;;     -225 : ERR_SCHED_AFFINITY_DENIED  (target CPU not permitted by affinity mask)
+;;     -226 : ERR_SCHED_PI_VIOLATION     (illegal priority inversion or exit under PI boost)
+;;     -227 : ERR_SCHED_NO_RUNNABLE      (no eligible runnable task for target CPU)
+;; ---------------------------------------------------------------------------
+
+;; ===========================================================================
+;; Section 1: Physical Memory Manager (PMM) & CoW Frame State Machine
+;; ===========================================================================
+;;
+;; Packed frame-word layout (51 bits, non-negative :i64):
+;;   bits  0..23 : pfn      (0..16777215, 4 KiB granule -> up to 64 GiB)
+;;   bits 24..26 : state    (0=FREE, 1=ALLOC, 2=COW_SHARED, 3=RESERVED, 4=PINNED)
+;;   bits 27..42 : refcount (0..65535)
+;;   bits 43..50 : flags    (1=ZEROED, 2=COW_DIRTY_FAULT, 4=FIRMWARE_RSV, 8=KERNEL_ONLY)
+;;
+;; PMM ops:
+;;   1 = PMM_OP_ALLOC
+;;   2 = PMM_OP_COW_SHARE
+;;   3 = PMM_OP_COW_WRITE_FAULT
+;;   4 = PMM_OP_FREE
+;;   5 = PMM_OP_PIN
+;;   6 = PMM_OP_UNPIN
+
+(defn pmm-pack-impl [pfn :i64 state :i64 refcount :i64 flags :i64] :i64
+  (if (or (< pfn 0) (> pfn 16777215)
+          (< state 0) (> state 4)
+          (< refcount 0) (> refcount 65535)
+          (< flags 0) (> flags 15))
+    -201
+    ;; Enforce structural invariant between state and refcount
+    (if (or (and (= state 0) (not (= refcount 0)))
+            (and (= state 3) (not (= refcount 0)))
+            (and (= state 1) (not (= refcount 1)))
+            (and (= state 2) (< refcount 2))
+            (and (= state 4) (< refcount 1)))
+      -201
+      (bit-or pfn
+        (bit-or (* state 16777216)
+          (bit-or (* refcount 134217728)
+                  (* flags 8796093022208)))))))
+
+(defn pmm-unpack-pfn [fw :i64] :i64
+  (bit-and fw 16777215))
+
+(defn pmm-unpack-state [fw :i64] :i64
+  (bit-and (u64-shift-right fw 24) 7))
+
+(defn pmm-unpack-ref [fw :i64] :i64
+  (bit-and (u64-shift-right fw 27) 65535))
+
+(defn pmm-unpack-flags [fw :i64] :i64
+  (bit-and (u64-shift-right fw 43) 255))
+
+(defn pmm-frame-valid? [fw :i64] :bool
+  (if (< fw 0)
+    false
+    (let [st (pmm-unpack-state fw)
+          rc (pmm-unpack-ref fw)
+          fl (pmm-unpack-flags fw)]
+      (and (<= st 4)
+           (<= fl 15)
+           (or (and (= st 0) (= rc 0))
+               (and (= st 3) (= rc 0))
+               (and (= st 1) (= rc 1))
+               (and (= st 2) (>= rc 2))
+               (and (= st 4) (>= rc 1)))))))
+
+(defn pmm-pfn-reserved? [pfn :i64 rsv-start :i64 rsv-end :i64] :bool
+  ;; Frame 0 (null physical page), low 1 MiB firmware/BIOS/IVT frames (< 256),
+  ;; and explicit firmware/MMIO reserved range [rsv-start, rsv-end) are excluded.
+  (or (= pfn 0)
+      (< pfn 256)
+      (and (< rsv-start rsv-end)
+           (>= pfn rsv-start)
+           (< pfn rsv-end))))
+
+(defn pmm-step-alloc [pfn :i64 st :i64 fl :i64] :i64
+  (cond
+    (= st 3) -202
+    (= st 0) (pmm-pack-impl pfn 1 1 (bit-or (bit-and fl 8) 1))
+    :else -204))
+
+(defn pmm-step-cow-share [pfn :i64 st :i64 rc :i64 fl :i64] :i64
+  (cond
+    (= st 3) -202
+    (= st 4) -206
+    (= st 0) -205
+    (= st 1) (pmm-pack-impl pfn 2 2 (bit-and fl 9))
+    (= st 2) (if (>= rc 65535)
+               -205
+               (pmm-pack-impl pfn 2 (+ rc 1) (bit-and fl 9)))
+    :else -201))
+
+(defn pmm-step-cow-fault [pfn :i64 st :i64 rc :i64 fl :i64] :i64
+  (cond
+    (= st 3) -202
+    (= st 4) -206
+    (= st 0) -205
+    ;; Already exclusive ALLOC -> writable without clone, clear COW_DIRTY_FAULT
+    (= st 1) (pmm-pack-impl pfn 1 1 (bit-and fl 9))
+    ;; Shared CoW -> decrement refcount and set COW_DIRTY_FAULT (2) to signal clone
+    (= st 2) (let [next-rc (- rc 1)
+                   next-fl (bit-or (bit-and fl 9) 2)]
+               (if (= next-rc 1)
+                 (pmm-pack-impl pfn 1 1 next-fl)
+                 (pmm-pack-impl pfn 2 next-rc next-fl)))
+    :else -201))
+
+(defn pmm-step-free [pfn :i64 st :i64 rc :i64 fl :i64] :i64
+  (cond
+    (= st 0) -203
+    (= st 3) -202
+    (= st 4) -206
+    (= st 1) (pmm-pack-impl pfn 0 0 0)
+    (= st 2) (let [next-rc (- rc 1)]
+               (if (= next-rc 1)
+                 (pmm-pack-impl pfn 1 1 (bit-and fl 9))
+                 (pmm-pack-impl pfn 2 next-rc (bit-and fl 9))))
+    :else -201))
+
+(defn pmm-step-pin [pfn :i64 st :i64 fl :i64] :i64
+  (cond
+    (= st 3) -202
+    (= st 1) (pmm-pack-impl pfn 4 1 (bit-and fl 9))
+    :else -206))
+
+(defn pmm-step-unpin [pfn :i64 st :i64 fl :i64] :i64
+  (cond
+    (= st 3) -202
+    (= st 4) (pmm-pack-impl pfn 1 1 (bit-and fl 9))
+    :else -206))
+
+(defn pmm-step-impl [fw :i64 op :i64 rsv-start :i64 rsv-end :i64 max-pfn :i64] :i64
+  (if (or (not (pmm-frame-valid? fw))
+          (< op 1) (> op 6)
+          (< rsv-start 0) (< rsv-end 0) (> rsv-start rsv-end)
+          (<= max-pfn 256) (> max-pfn 16777216))
+    -201
+    (let [pfn (pmm-unpack-pfn fw)
+          st  (pmm-unpack-state fw)
+          rc  (pmm-unpack-ref fw)
+          fl  (pmm-unpack-flags fw)]
+      (if (>= pfn max-pfn)
+        -207
+        (if (or (pmm-pfn-reserved? pfn rsv-start rsv-end)
+                (not (= (bit-and fl 4) 0)))
+          -202
+          (cond
+            (= op 1) (pmm-step-alloc pfn st fl)
+            (= op 2) (pmm-step-cow-share pfn st rc fl)
+            (= op 3) (pmm-step-cow-fault pfn st rc fl)
+            (= op 4) (pmm-step-free pfn st rc fl)
+            (= op 5) (pmm-step-pin pfn st fl)
+            (= op 6) (pmm-step-unpin pfn st fl)
+            :else -201))))))
+
+;; Exported PMM symbols
+(defn pmm-pack-frame [pfn :i64 state :i64 refcount :i64 flags :i64] :i64
+  (pmm-pack-impl pfn state refcount flags))
+
+(defn pmm-step [fw :i64 op :i64 rsv-start :i64 rsv-end :i64 max-pfn :i64] :i64
+  (pmm-step-impl fw op rsv-start rsv-end max-pfn))
+
+;; ===========================================================================
+;; Section 2: Dynamic VMM / mmap / mprotect W^X & Guard-Page Admission
+;; ===========================================================================
+;;
+;; Dual-ISA user VA ceilings (4 KiB page granule, keeping top 4 KiB canonical
+;; guard page below the VA split):
+;;   ISA_AARCH64 (1) : T0SZ=25 -> 39-bit user VA space (0x0000_0080_0000_0000)
+;;                     ceiling = 0x0000_007F_FFFF_F000 = 549755809792
+;;   ISA_X86_64  (2) : 48-bit low canonical half (0x0000_8000_0000_0000)
+;;                     ceiling = 0x0000_7FFF_FFFF_F000 = 140737488351232
+;;
+;; Protection bits (0..7):
+;;   0 = PROT_NONE, 1 = PROT_READ, 2 = PROT_WRITE, 4 = PROT_EXEC
+;;
+;; Map flags (0..127):
+;;   1  = MAP_PRIVATE
+;;   2  = MAP_SHARED
+;;   4  = MAP_ANONYMOUS
+;;   8  = MAP_FIXED_NOREPLACE
+;;   16 = MAP_GUARD_BOTH    (reserves 1 lower + 1 upper 4 KiB guard page)
+;;   32 = MAP_STACK_GUARD   (reserves 1 lower 4 KiB guard page; forbids PROT_EXEC)
+;;   64 = MAP_OVERLAP_HINT  (VMA-tree reports overlap with existing mapping)
+
+(defn vmm-va-limit-impl [isa :i64] :i64
+  (cond
+    (= isa 1) 549755809792
+    (= isa 2) 140737488351232
+    :else -210))
+
+(defn vmm-aligned? [v :i64] :bool
+  (= (bit-and v 4095) 0))
+
+(defn vmm-admit-mmap-impl [isa :i64 va :i64 len :i64 prot :i64 map-flags :i64] :i64
+  (let [limit (vmm-va-limit-impl isa)]
+    (if (< limit 0)
+      limit
+      (if (or (< prot 0) (> prot 7)
+              (< map-flags 0) (> map-flags 127)
+              (<= len 0))
+        -211
+        ;; Require exactly one of MAP_PRIVATE (1) or MAP_SHARED (2)
+        (let [sharing (bit-and map-flags 3)]
+          (if (or (= sharing 0) (= sharing 3))
+            -211
+            (if (or (not (vmm-aligned? va)) (not (vmm-aligned? len)))
+              -212
+              ;; Reject null page (va < 4096), negative/kernel VA, or overflow past limit
+              (if (or (< va 4096)
+                      (>= va limit)
+                      (> len (- limit va)))
+                -213
+                ;; Strict W^X: reject PROT_WRITE | PROT_EXEC
+                (if (= (bit-and prot 6) 6)
+                  -214
+                  ;; Reject executable stack
+                  (let [want-both (not (= (bit-and map-flags 16) 0))
+                        want-stack (not (= (bit-and map-flags 32) 0))]
+                    (if (and want-stack (not (= (bit-and prot 4) 0)))
+                      -214
+                      ;; Guard-page adjacency checks (must stay >= 4096 above null page and <= limit)
+                      (let [need-lo (or want-both want-stack)
+                            need-hi want-both
+                            lo-ok (if need-lo (>= va 8192) true)
+                            hi-ok (if need-hi (<= (+ len 4096) (- limit va)) true)]
+                        (if (or (not lo-ok) (not hi-ok))
+                          -215
+                          ;; Refuse overlapping VMA
+                          (if (not (= (bit-and map-flags 64) 0))
+                            -216
+                            (let [pages (u64-shift-right len 12)
+                                  guards (+ (if need-lo 1 0) (if need-hi 1 0))]
+                              (+ pages guards))))))))))))))))
+
+;; old-vma-word for mprotect (bits 0..6):
+;;   bits 0..2 : old_prot (0..7)
+;;   bit  3 (8): VMA_WAS_WRITABLE (sticky: once writable, cannot upgrade to PROT_EXEC)
+;;   bit  4 (16): VMA_IS_GUARD_PAGE
+;;   bit  5 (32): VMA_SEALED_IMMUTABLE
+;;   bit  6 (64): VMA_IS_STACK
+(defn vmm-admit-mprotect-impl [isa :i64 va :i64 len :i64 old-vma-word :i64 new-prot :i64] :i64
+  (let [limit (vmm-va-limit-impl isa)]
+    (if (< limit 0)
+      limit
+      (if (or (< old-vma-word 0) (> old-vma-word 127)
+              (< new-prot 0) (> new-prot 7)
+              (<= len 0))
+        -211
+        (if (or (not (vmm-aligned? va)) (not (vmm-aligned? len)))
+          -212
+          (if (or (< va 4096)
+                  (>= va limit)
+                  (> len (- limit va)))
+            -213
+            ;; Cannot mprotect a guard page
+            (if (not (= (bit-and old-vma-word 16) 0))
+              -215
+              ;; Cannot mprotect a sealed immutable VMA
+              (if (not (= (bit-and old-vma-word 32) 0))
+                -217
+                ;; Strict W^X: reject PROT_WRITE | PROT_EXEC
+                (if (= (bit-and new-prot 6) 6)
+                  -214
+                  ;; Reject W->X transition (old_prot writable or sticky VMA_WAS_WRITABLE)
+                  ;; and reject PROT_EXEC on stack VMAs
+                  (let [was-w (or (not (= (bit-and old-vma-word 2) 0))
+                                  (not (= (bit-and old-vma-word 8) 0)))
+                        is-stack (not (= (bit-and old-vma-word 64) 0))
+                        wants-x (not (= (bit-and new-prot 4) 0))]
+                    (if (and wants-x (or was-w is-stack))
+                      -214
+                      (let [next-sticky (if (or was-w (not (= (bit-and new-prot 2) 0))) 8 0)
+                            preserved (bit-and old-vma-word 112)]
+                        (bit-or new-prot (bit-or next-sticky preserved))))))))))))))
+
+;; Exported VMM symbols
+(defn vmm-user-va-limit [isa :i64] :i64
+  (vmm-va-limit-impl isa))
+
+(defn vmm-admit-mmap [isa :i64 va :i64 len :i64 prot :i64 map-flags :i64] :i64
+  (vmm-admit-mmap-impl isa va len prot map-flags))
+
+(defn vmm-admit-mprotect [isa :i64 va :i64 len :i64 old-vma-word :i64 new-prot :i64] :i64
+  (vmm-admit-mprotect-impl isa va len old-vma-word new-prot))
+
+;; ===========================================================================
+;; Section 3: Preemptive Priority / CFS-Style SMP Scheduler & Affinity Core
+;; ===========================================================================
+;;
+;; Packed task-word layout (59 bits, non-negative :i64):
+;;   bits  0..11 : tid            (1..4095)
+;;   bits 12..14 : state          (0=NEW, 1=RUNNABLE, 2=RUNNING, 3=BLOCKED, 4=PREEMPTED, 5=EXITED)
+;;   bits 15..17 : prio           (0=IDLE, 1=CFS_LOW, 2=CFS_NORMAL, 3=CFS_HIGH, 4=RT_SOFT, 5=RT_KERNEL_PINNED)
+;;   bits 18..20 : cur_cpu        (0..7)
+;;   bits 21..28 : affinity_mask  (1..255; cur_cpu bit must be set)
+;;   bit  29     : pinned_flag    (0|1; always 1 when prio == 5)
+;;   bit  30     : pi_boosted     (0|1; priority-inheritance boosted)
+;;   bits 31..44 : fuel_remaining (0..16383)
+;;   bits 45..58 : vruntime       (0..16383)
+;;
+;; Scheduler ops for sched-step-task [tw op arg1 arg2]:
+;;   1 = SCHED_OP_ENQUEUE   (arg1 = quantum 1..1024)
+;;   2 = SCHED_OP_TICK      (arg1 = elapsed ticks 1..1024; preempts when fuel hits 0)
+;;   3 = SCHED_OP_MIGRATE   (arg1 = target_cpu 0..7)
+;;   4 = SCHED_OP_PI_GUARD  (arg1 = waiter_prio or restore_prio 0..5, arg2 = 1 boost / 0 release)
+;;   5 = SCHED_OP_BLOCK     (RUNNING -> BLOCKED)
+;;   6 = SCHED_OP_EXIT      (-> EXITED; forbidden while pi_boosted == 1)
+
+(defn sched-cpu-bit [cpu :i64] :i64
+  (cond
+    (= cpu 0) 1
+    (= cpu 1) 2
+    (= cpu 2) 4
+    (= cpu 3) 8
+    (= cpu 4) 16
+    (= cpu 5) 32
+    (= cpu 6) 64
+    (= cpu 7) 128
+    :else 0))
+
+(defn sched-pack-raw [tid :i64 st :i64 pr :i64 cpu-aff-pin :i64 fuel-vrun :i64] :i64
+  ;; cpu-aff-pin = cur_cpu (0..7) | (affinity_mask << 3) | (pinned << 11) | (pi_boosted << 12)
+  ;; fuel-vrun   = fuel (0..16383) | (vruntime << 14)
+  (let [cpu (bit-and cpu-aff-pin 7)
+        aff (bit-and (u64-shift-right cpu-aff-pin 3) 255)
+        pin (bit-and (u64-shift-right cpu-aff-pin 11) 1)
+        pi  (bit-and (u64-shift-right cpu-aff-pin 12) 1)
+        fuel (bit-and fuel-vrun 16383)
+        vrun (bit-and (u64-shift-right fuel-vrun 14) 16383)]
+    (bit-or tid
+      (bit-or (* st 4096)
+        (bit-or (* pr 32768)
+          (bit-or (* cpu 262144)
+            (bit-or (* aff 2097152)
+              (bit-or (* pin 536870912)
+                (bit-or (* pi 1073741824)
+                  (bit-or (* fuel 2147483648)
+                          (* vrun 35184372088832)))))))))))
+
+(defn sched-pack-impl [tid :i64 state :i64 prio-flags :i64 cpu-aff :i64 fuel-vrun :i64] :i64
+  ;; prio-flags: prio (0..5) | (pinned << 3) | (pi_boosted << 4)
+  ;; cpu-aff:    cur_cpu (0..7) | (affinity_mask << 3)
+  ;; fuel-vrun:  fuel (0..16383) | (vruntime << 14)
+  (if (or (< tid 1) (> tid 4095)
+          (< state 0) (> state 5)
+          (< prio-flags 0) (> prio-flags 31)
+          (< cpu-aff 0) (> cpu-aff 2047)
+          (< fuel-vrun 0) (> fuel-vrun 268435455))
+    -220
+    (let [pr  (bit-and prio-flags 7)
+          pin (bit-and (u64-shift-right prio-flags 3) 1)
+          pi  (bit-and (u64-shift-right prio-flags 4) 1)
+          cpu (bit-and cpu-aff 7)
+          aff (bit-and (u64-shift-right cpu-aff 3) 255)
+          cbit (sched-cpu-bit cpu)]
+      (if (or (> pr 5)
+              (= aff 0)
+              (= (bit-and aff cbit) 0)
+              ;; RT_KERNEL_PINNED (prio == 5) must always have pinned_flag == 1
+              (and (= pr 5) (= pin 0)))
+        -220
+        (let [cap (bit-or cpu (bit-or (* aff 8) (bit-or (* pin 2048) (* pi 4096))))]
+          (sched-pack-raw tid state pr cap fuel-vrun))))))
+
+(defn sched-tid [tw :i64] :i64 (bit-and tw 4095))
+(defn sched-state [tw :i64] :i64 (bit-and (u64-shift-right tw 12) 7))
+(defn sched-prio [tw :i64] :i64 (bit-and (u64-shift-right tw 15) 7))
+(defn sched-cpu [tw :i64] :i64 (bit-and (u64-shift-right tw 18) 7))
+(defn sched-aff [tw :i64] :i64 (bit-and (u64-shift-right tw 21) 255))
+(defn sched-pin [tw :i64] :i64 (bit-and (u64-shift-right tw 29) 1))
+(defn sched-pi [tw :i64] :i64 (bit-and (u64-shift-right tw 30) 1))
+(defn sched-fuel [tw :i64] :i64 (bit-and (u64-shift-right tw 31) 16383))
+(defn sched-vrun [tw :i64] :i64 (bit-and (u64-shift-right tw 45) 16383))
+
+(defn sched-task-valid? [tw :i64] :bool
+  (if (< tw 0)
+    false
+    (let [tid (sched-tid tw)
+          st  (sched-state tw)
+          pr  (sched-prio tw)
+          cpu (sched-cpu tw)
+          aff (sched-aff tw)
+          pin (sched-pin tw)]
+      (and (>= tid 1) (<= tid 4095)
+           (<= st 5)
+           (<= pr 5)
+           (> aff 0)
+           (not (= (bit-and aff (sched-cpu-bit cpu)) 0))
+           (or (not (= pr 5)) (= pin 1))))))
+
+(defn sched-repack [tw :i64 next-st :i64 next-pr :i64 next-cpu-pi :i64 next-fv :i64] :i64
+  ;; next-cpu-pi = cpu (0..7) | (pi << 3)
+  (let [tid (sched-tid tw)
+        aff (sched-aff tw)
+        pin (sched-pin tw)
+        cpu (bit-and next-cpu-pi 7)
+        pi  (bit-and (u64-shift-right next-cpu-pi 3) 1)
+        cap (bit-or cpu (bit-or (* aff 8) (bit-or (* pin 2048) (* pi 4096))))]
+    (sched-pack-raw tid next-st next-pr cap next-fv)))
+
+(defn sched-vrun-weight [pr :i64] :i64
+  (cond
+    (= pr 0) 8
+    (= pr 1) 4
+    (= pr 2) 2
+    :else 1))
+
+(defn sched-sat-14 [v :i64] :i64
+  (if (> v 16383) 16383 v))
+
+(defn sched-op-enqueue [tw :i64 quantum :i64] :i64
+  (let [st (sched-state tw)]
+    (if (or (< quantum 1) (> quantum 1024))
+      -223
+      (if (or (= st 0) (= st 3) (= st 4))
+        (let [fv (bit-or quantum (* (sched-vrun tw) 16384))
+              cp (bit-or (sched-cpu tw) (* (sched-pi tw) 8))]
+          (sched-repack tw 1 (sched-prio tw) cp fv))
+        -222))))
+
+(defn sched-op-tick [tw :i64 ticks :i64] :i64
+  (if (or (< ticks 1) (> ticks 1024))
+    -223
+    (if (not (= (sched-state tw) 2))
+      -222
+      (let [pr   (sched-prio tw)
+            fuel (sched-fuel tw)
+            vrun (sched-vrun tw)
+            rem  (if (<= fuel ticks) 0 (- fuel ticks))
+            dv   (* ticks (sched-vrun-weight pr))
+            nv   (sched-sat-14 (+ vrun dv))
+            nst  (if (= rem 0) 4 2)
+            fv   (bit-or rem (* nv 16384))
+            cp   (bit-or (sched-cpu tw) (* (sched-pi tw) 8))]
+        (sched-repack tw nst pr cp fv)))))
+
+(defn sched-op-migrate [tw :i64 target-cpu :i64] :i64
+  (if (or (< target-cpu 0) (> target-cpu 7))
+    -221
+    (let [st  (sched-state tw)
+          pr  (sched-prio tw)
+          pin (sched-pin tw)
+          aff (sched-aff tw)]
+      ;; Pinned kernel/RT tasks may NEVER migrate across CPUs
+      (if (or (= pin 1) (= pr 5))
+        -224
+        (if (or (= st 2) (= st 5))
+          -222
+          (if (= (bit-and aff (sched-cpu-bit target-cpu)) 0)
+            -225
+            (let [fv (bit-or (sched-fuel tw) (* (sched-vrun tw) 16384))
+                  cp (bit-or target-cpu (* (sched-pi tw) 8))]
+              (sched-repack tw st pr cp fv))))))))
+
+(defn sched-op-pi-guard [tw :i64 arg-prio :i64 lock-held :i64] :i64
+  (if (or (< arg-prio 0) (> arg-prio 5)
+          (and (not (= lock-held 0)) (not (= lock-held 1))))
+    -221
+    (let [st (sched-state tw)
+          pr (sched-prio tw)
+          pi (sched-pi tw)
+          fv (bit-or (sched-fuel tw) (* (sched-vrun tw) 16384))]
+      (if (= st 5)
+        -222
+        (if (= lock-held 1)
+          ;; Refuse kernel-RT-pinned waiter blocked on non-pinned lower-class task
+          (if (and (= arg-prio 5) (< pr 4))
+            -226
+            (if (> arg-prio pr)
+              (let [boosted (if (> arg-prio 4) 4 arg-prio)
+                    cp (bit-or (sched-cpu tw) 8)]
+                (sched-repack tw st boosted cp fv))
+              tw))
+          ;; Release PI boost: restore base priority (must be <= current prio)
+          (if (= pi 0)
+            tw
+            (if (> arg-prio pr)
+              -226
+              (let [cp (sched-cpu tw)]
+                (sched-repack tw st arg-prio cp fv)))))))))
+
+(defn sched-op-block [tw :i64] :i64
+  (if (not (= (sched-state tw) 2))
+    -222
+    (let [fv (bit-or (sched-fuel tw) (* (sched-vrun tw) 16384))
+          cp (bit-or (sched-cpu tw) (* (sched-pi tw) 8))]
+      (sched-repack tw 3 (sched-prio tw) cp fv))))
+
+(defn sched-op-exit [tw :i64] :i64
+  (let [st (sched-state tw)]
+    (if (or (= st 0) (= st 5))
+      -222
+      ;; Cannot exit while holding a PI-boosted contended lock
+      (if (= (sched-pi tw) 1)
+        -226
+        (let [fv (* (sched-vrun tw) 16384)
+              cp (sched-cpu tw)]
+          (sched-repack tw 5 (sched-prio tw) cp fv))))))
+
+(defn sched-step-impl [tw :i64 op :i64 arg1 :i64 arg2 :i64] :i64
+  (if (not (sched-task-valid? tw))
+    -220
+    (cond
+      (= op 1) (sched-op-enqueue tw arg1)
+      (= op 2) (sched-op-tick tw arg1)
+      (= op 3) (sched-op-migrate tw arg1)
+      (= op 4) (sched-op-pi-guard tw arg1 arg2)
+      (= op 5) (sched-op-block tw)
+      (= op 6) (sched-op-exit tw)
+      :else -221)))
+
+(defn sched-eligible? [tw :i64 target-cpu :i64] :bool
+  (if (not (sched-task-valid? tw))
+    false
+    (let [st   (sched-state tw)
+          fuel (sched-fuel tw)
+          aff  (sched-aff tw)
+          pin  (sched-pin tw)
+          cpu  (sched-cpu tw)]
+      (and (or (= st 1) (= st 4))
+           (> fuel 0)
+           (not (= (bit-and aff (sched-cpu-bit target-cpu)) 0))
+           (or (= pin 0) (= cpu target-cpu))))))
+
+(defn sched-better-a? [ta :i64 tb :i64 target-cpu :i64] :bool
+  (let [pa (sched-prio ta)
+        pb (sched-prio tb)]
+    (if (not (= pa pb))
+      (> pa pb)
+      (let [va (sched-vrun ta)
+            vb (sched-vrun tb)]
+        (if (not (= va vb))
+          (< va vb)
+          (let [wa (= (sched-cpu ta) target-cpu)
+                wb (= (sched-cpu tb) target-cpu)]
+            (if (not (= wa wb))
+              wa
+              (< (sched-tid ta) (sched-tid tb)))))))))
+
+(defn sched-select-impl [ta :i64 tb :i64 target-cpu :i64] :i64
+  (if (or (< target-cpu 0) (> target-cpu 7))
+    -221
+    (let [ea (sched-eligible? ta target-cpu)
+          eb (sched-eligible? tb target-cpu)]
+      (cond
+        (and ea eb) (if (sched-better-a? ta tb target-cpu)
+                      (sched-tid ta)
+                      (sched-tid tb))
+        ea (sched-tid ta)
+        eb (sched-tid tb)
+        :else -227))))
+
+;; Exported Scheduler symbols
+(defn sched-pack-task [tid :i64 state :i64 prio-flags :i64 cpu-aff :i64 fuel-vrun :i64] :i64
+  (sched-pack-impl tid state prio-flags cpu-aff fuel-vrun))
+
+(defn sched-step-task [tw :i64 op :i64 arg1 :i64 arg2 :i64] :i64
+  (sched-step-impl tw op arg1 arg2))
+
+(defn sched-select-next [ta :i64 tb :i64 target-cpu :i64] :i64
+  (sched-select-impl ta tb target-cpu))
