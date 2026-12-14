@@ -1,0 +1,314 @@
+(ns aiueos.aarch64.a64-el0-sched-gic
+  ;; KOTOBA-1048 (Track 2 — Wave 2D AArch64 Kernel Core: EL0 SVC #0 Trap,
+  ;; GICv3 Distributor/Redistributor IRQ State Machine, Generic Timer & SMP
+  ;; Preemption Runqueue Selector).
+  ;;
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback). Respects Amu kernel-object constraints:
+  ;;   - <= 8 exported symbols, <= 5 parameters per function
+  ;;   - zero internal calls to exported symbols (E7106)
+  ;;   - zero bit-shift-left (uses power-of-2 multiplication)
+  ;;   - pure :i64 / :bool scalar ABI (compiles verbatim to BOTH aarch64-macos
+  ;;     selfhost binaries AND --target aarch64-aiueos-kernel-v1 ELF64 ET_REL).
+  ;;
+  ;; Scope ceiling: deterministic AArch64 EL0 trap-frame validation, GICv3
+  ;; routing/ACK/EOI state machine, CNTV_CTL_EL0 deadline evaluator, and SMP
+  ;; runqueue selector. Does NOT access physical GIC/timer registers or dispatch
+  ;; real EL0 userspace processes.
+  (:export [a64-validate-svc-frame
+            a64-validate-svc-user-buf
+            a64-gicv3-route-irq
+            a64-gicv3-ack-eoi
+            a64-gicv3-prio-admit
+            a64-timer-check-deadline
+            a64-sched-pack-task
+            a64-smp-select-next]))
+
+;; ---------------------------------------------------------------------------
+;; Error codes (negative :i64; >= 0 = valid / admitted / next state).
+;;
+;; -301 : ERR_SVC_BAD_EC            (ESR_EL1.EC != 0x15 SVC64 or IL != 1)
+;; -302 : ERR_SVC_BAD_IMM           (ESR_EL1.ISS != 0; Linux ARM64 requires SVC #0)
+;; -303 : ERR_SVC_PRIV_ESCALATION   (SPSR_EL1 mode != EL0t or AArch32 bit set)
+;; -304 : ERR_SVC_BAD_DAIF          (EL0 SPSR_EL1 masked DAIF bits)
+;; -305 : ERR_SVC_BAD_ELR           (ELR_EL1 unaligned, null page, or >= USER_VA_LIMIT)
+;; -306 : ERR_SVC_BAD_SP            (SP_EL0 not 16B aligned, null page, or >= USER_VA_LIMIT)
+;; -307 : ERR_SVC_BAD_NR            (x8 syscall number outside 0..462)
+;; -308 : ERR_SVC_BAD_USER_PTR      (user pointer/length null, overflow, or kernel VA)
+;; -309 : ERR_SVC_BAD_USER_ALIGN    (user buffer violates requested alignment)
+;; -310 : ERR_GIC_SPURIOUS_OR_OOB   (IRQ ID < 0 or >= 1020, including 1020..1023 spurious)
+;; -311 : ERR_GIC_BAD_GROUP         (Group != 1 Non-Secure Group 1 for EL1)
+;; -312 : ERR_GIC_BAD_PRIORITY      (priority outside 0..240 or PMR outside 0..255)
+;; -313 : ERR_GIC_MASKED_BY_PMR     (IRQ priority >= PMR, masked by CPU interface)
+;; -314 : ERR_GIC_BAD_AFFINITY      (CPU affinity outside 0..255)
+;; -315 : ERR_GIC_NEST_OVERFLOW     (IRQ nesting depth >= 16)
+;; -316 : ERR_GIC_EOI_UNDERFLOW     (EOI with no active IRQ)
+;; -317 : ERR_GIC_EOI_MISMATCH      (EOI IRQ ID != active IRQ ID)
+;; -318 : ERR_GIC_BAD_OP            (unknown ACK/EOI state-machine op)
+;; -320 : ERR_TIMER_INVALID         (invalid CNTV_CTL_EL0 bits or negative counter)
+;; -321 : ERR_TIMER_INCONSISTENT    (ISTATUS=1 while CNTVCT < CVAL)
+;; -322 : ERR_SCHED_BAD_CPU         (cpu-id outside 0..15)
+;; -323 : ERR_SCHED_BAD_PREEMPT     (preempt-flag not 0 or 1)
+;; -324 : ERR_SCHED_BAD_TASK        (invalid task descriptor fields)
+
+;; Constants:
+;;   USER_VA_LIMIT = 2^47 = 140737488355328 (0x0000800000000000; TTBR0 user ceiling)
+;;   MAX_SYSCALL_BUF = 1073741824 (1 GiB)
+;;   ARM64_NR_SYSCALLS_MAX = 462
+;;   ESR_EC_SVC64 = 21 (0x15)
+;;   GIC_SPURIOUS_MIN = 1020
+
+;; ---------------------------------------------------------------------------
+;; 1. EL0 SVC #0 Trap Frame Validator
+(defn validate-svc-frame-core [esr-el1 :i64 spsr-el1 :i64 elr-el1 :i64 sp-el0 :i64 x8-nr :i64] :i64
+  (let [ec (bit-and (u64-shift-right esr-el1 26) 63)
+        il (bit-and (u64-shift-right esr-el1 25) 1)
+        iss (bit-and esr-el1 65535)
+        spsr-mode (bit-and spsr-el1 31)            ;; M[4:0]: must be 0 (AArch64 EL0t)
+        spsr-daif (bit-and (u64-shift-right spsr-el1 6) 15)]
+    (cond
+      (or (< esr-el1 0) (not (= ec 21)) (not (= il 1))) -301
+      (not (= iss 0)) -302
+      (or (< spsr-el1 0) (not (= spsr-mode 0))) -303
+      (not (= spsr-daif 0)) -304
+      (or (< elr-el1 4096) (>= elr-el1 140737488355328) (not (= (bit-and elr-el1 3) 0))) -305
+      (or (< sp-el0 4096) (>= sp-el0 140737488355328) (not (= (bit-and sp-el0 15) 0))) -306
+      (or (< x8-nr 0) (> x8-nr 462)) -307
+      :else 0)))
+
+(defn a64-validate-svc-frame [esr-el1 :i64 spsr-el1 :i64 elr-el1 :i64 sp-el0 :i64 x8-nr :i64] :i64
+  (validate-svc-frame-core esr-el1 spsr-el1 elr-el1 sp-el0 x8-nr))
+
+;; ---------------------------------------------------------------------------
+;; 2. EL0 Syscall User-Pointer / Buffer Range Bounds Validator (x0..x5 args)
+;;
+;; align-flags:
+;;   0 = byte aligned (no extra alignment)
+;;   1 = 4-byte aligned
+;;   2 = 8-byte aligned
+;;   4 = 4KiB page aligned
+(defn validate-svc-user-buf-core [ptr :i64 len :i64 align-flags :i64] :i64
+  (let [align-mask (cond
+                     (= align-flags 0) 0
+                     (= align-flags 1) 3
+                     (= align-flags 2) 7
+                     (= align-flags 4) 4095
+                     :else -1)]
+    (cond
+      (< align-mask 0) -309
+      (or (< ptr 4096) (>= ptr 140737488355328)) -308
+      (or (< len 0) (> len 1073741824)) -308
+      (> (+ ptr len) 140737488355328) -308
+      (not (= (bit-and ptr align-mask) 0)) -309
+      :else 0)))
+
+(defn a64-validate-svc-user-buf [ptr :i64 len :i64 align-flags :i64] :i64
+  (validate-svc-user-buf-core ptr len align-flags))
+
+;; ---------------------------------------------------------------------------
+;; 3. GICv3 Distributor / Redistributor IRQ Router & Priority Mask Gate
+;;
+;; irq-id:
+;;   0..15    : SGI (kind=1, Redistributor)
+;;   16..31   : PPI (kind=2, Redistributor, e.g. 27=CNTV virtual timer)
+;;   32..1019 : SPI (kind=3, Distributor, e.g. 33=PL011 UART)
+;;   >= 1020  : Spurious / special INTID -> ALWAYS refused (-310)
+;;
+;; pmr-word: bits [7:0] = ICC_PMR_EL1 priority mask (0..255).
+;; Returns packed route descriptor: (target-aff << 16) | (kind << 12) | irq-id.
+(defn gicv3-route-core [irq-id :i64 group :i64 prio :i64 target-aff :i64 pmr-word :i64] :i64
+  (let [pmr (bit-and pmr-word 255)]
+    (cond
+      (or (< irq-id 0) (>= irq-id 1020)) -310
+      (not (= group 1)) -311
+      (or (< prio 0) (> prio 240) (< pmr-word 0) (> pmr-word 255)) -312
+      (>= prio pmr) -313
+      (or (< target-aff 0) (> target-aff 255)) -314
+      :else
+        (let [kind (cond
+                     (<= irq-id 15) 1
+                     (<= irq-id 31) 2
+                     :else 3)]
+          (bit-or (* target-aff 65536)
+            (bit-or (* kind 4096) irq-id))))))
+
+(defn a64-gicv3-route-irq [irq-id :i64 group :i64 prio :i64 target-aff :i64 pmr-word :i64] :i64
+  (gicv3-route-core irq-id group prio target-aff pmr-word))
+
+;; ---------------------------------------------------------------------------
+;; 4. GICv3 ACK (ICC_IAR1_EL1) / EOI (ICC_EOIR1_EL1) State Machine
+;;
+;; state word:
+;;   bits  0..11 : active-irq-id (0 when idle)
+;;   bits 16..23 : active-count  (0..16)
+;; op:
+;;   1 = ACK (deliver IRQ from IAR1)
+;;   2 = EOI (complete active IRQ via EOIR1)
+;;
+;; Fail-closed: spurious IDs (>= 1020) are NEVER admitted to ACK or EOI (-310).
+(defn gicv3-ack-eoi-core [state :i64 op :i64 irq-id :i64 pmr :i64] :i64
+  (let [active-irq (bit-and state 4095)
+        active-cnt (bit-and (u64-shift-right state 16) 255)]
+    (cond
+      (or (< state 0) (> active-cnt 16)) -315
+      (or (< irq-id 0) (>= irq-id 1020)) -310
+      (or (< pmr 0) (> pmr 255)) -312
+      (= op 1)
+        (if (>= active-cnt 16)
+          -315
+          (bit-or (* (+ active-cnt 1) 65536) irq-id))
+      (= op 2)
+        (cond
+          (= active-cnt 0) -316
+          (not (= irq-id active-irq)) -317
+          :else (* (- active-cnt 1) 65536))
+      :else -318)))
+
+(defn a64-gicv3-ack-eoi [state :i64 op :i64 irq-id :i64 pmr :i64] :i64
+  (gicv3-ack-eoi-core state op irq-id pmr))
+
+;; ---------------------------------------------------------------------------
+;; 5. GICv3 Priority Preemption Admission
+;;
+;; Returns:
+;;   1 : preempt (irq-prio < pmr AND irq-prio < running-prio)
+;;   0 : masked / deferred
+;;  -312 : invalid priority value outside 0..255
+(defn gicv3-prio-admit-core [irq-prio :i64 pmr :i64 running-prio :i64] :i64
+  (cond
+    (or (< irq-prio 0) (> irq-prio 240)
+        (< pmr 0) (> pmr 255)
+        (< running-prio 0) (> running-prio 255))
+      -312
+    (and (< irq-prio pmr) (< irq-prio running-prio))
+      1
+    :else 0))
+
+(defn a64-gicv3-prio-admit [irq-prio :i64 pmr :i64 running-prio :i64] :i64
+  (gicv3-prio-admit-core irq-prio pmr running-prio))
+
+;; ---------------------------------------------------------------------------
+;; 6. ARM Generic Timer (CNTV_CTL_EL0 / CNTVCT_EL0 / CNTV_CVAL_EL0) Evaluator
+;;
+;; cntv-ctl bits:
+;;   bit 0 (1) : ENABLE
+;;   bit 1 (2) : IMASK
+;;   bit 2 (4) : ISTATUS
+;;
+;; Returns:
+;;   0 = TIMER_IDLE_OR_WAITING (disabled or deadline not reached)
+;;   1 = TIMER_MASKED          (enabled, IMASK=1)
+;;   2 = TIMER_PREEMPT_FIRE    (enabled, IMASK=0, cntvct >= cval -> raise PPI 27)
+;;  -320 = invalid control bits or negative tick
+;;  -321 = inconsistent ISTATUS=1 while cntvct < cval
+(defn timer-check-deadline-core [cntv-ctl :i64 cntvct :i64 cval :i64] :i64
+  (let [enable (bit-and cntv-ctl 1)
+        imask (bit-and (u64-shift-right cntv-ctl 1) 1)
+        istatus (bit-and (u64-shift-right cntv-ctl 2) 1)]
+    (cond
+      (or (< cntv-ctl 0) (> cntv-ctl 7) (< cntvct 0) (< cval 0)) -320
+      (= enable 0) 0
+      (and (= istatus 1) (< cntvct cval)) -321
+      (= imask 1) 1
+      (>= cntvct cval) 2
+      :else 0)))
+
+(defn a64-timer-check-deadline [cntv-ctl :i64 cntvct :i64 cval :i64] :i64
+  (timer-check-deadline-core cntv-ctl cntvct cval))
+
+;; ---------------------------------------------------------------------------
+;; 7. SMP Task Descriptor Packing & Preemption Runqueue Selector
+;;
+;; Packed task descriptor (:i64):
+;;   bits  0..11 : task-id   (0..4095; 0 = none/idle)
+;;   bits 12..19 : slice-rem (0..255 ticks)
+;;   bits 20..23 : state     (0=BLOCKED, 1=RUNNABLE, 2=RUNNING, 3=EXITED)
+;;   bits 24..31 : prio      (0..139; lower value = higher priority)
+;;   bits 32..47 : aff-mask  (16-bit CPU affinity bitmap for CPUs 0..15)
+(defn sched-pack-task-core [task-id :i64 prio :i64 state :i64 slice-rem :i64 aff-mask :i64] :i64
+  (if (or (< task-id 0) (> task-id 4095)
+          (< prio 0) (> prio 139)
+          (< state 0) (> state 3)
+          (< slice-rem 0) (> slice-rem 255)
+          (< aff-mask 0) (> aff-mask 65535))
+    -324
+    (bit-or task-id
+      (bit-or (* slice-rem 4096)
+        (bit-or (* state 1048576)
+          (bit-or (* prio 16777216)
+                  (* aff-mask 4294967296)))))))
+
+(defn a64-sched-pack-task [task-id :i64 prio :i64 state :i64 slice-rem :i64 aff-mask :i64] :i64
+  (sched-pack-task-core task-id prio state slice-rem aff-mask))
+
+(defn task-id-of [t :i64] :i64 (bit-and t 4095))
+(defn task-slice-of [t :i64] :i64 (bit-and (u64-shift-right t 12) 255))
+(defn task-state-of [t :i64] :i64 (bit-and (u64-shift-right t 20) 15))
+(defn task-prio-of [t :i64] :i64 (bit-and (u64-shift-right t 24) 255))
+(defn task-aff-of [t :i64] :i64 (bit-and (u64-shift-right t 32) 65535))
+
+(defn cpu-affine? [aff-mask :i64 cpu-id :i64] :bool
+  (= (bit-and (u64-shift-right aff-mask cpu-id) 1) 1))
+
+(defn task-eligible? [t :i64 cpu-id :i64] :bool
+  (if (<= t 0)
+    false
+    (let [tid (task-id-of t)
+          st (task-state-of t)
+          prio (task-prio-of t)
+          aff (task-aff-of t)]
+      (and (> tid 0)
+           (or (= st 1) (= st 2))
+           (<= prio 139)
+           (cpu-affine? aff cpu-id)))))
+
+;; Compare two eligible candidate descriptors; returns the winning descriptor.
+;; Lower priority number wins; on tie, prefer the candidate that is not cur-id
+;; (round-robin fairness), then smaller task-id.
+(defn pick-better-task [a :i64 b :i64 cur-id :i64 cpu-id :i64] :i64
+  (let [ok-a (task-eligible? a cpu-id)
+        ok-b (task-eligible? b cpu-id)]
+    (cond
+      (and (not ok-a) (not ok-b)) 0
+      (not ok-a) b
+      (not ok-b) a
+      :else
+        (let [pa (task-prio-of a)
+              pb (task-prio-of b)
+              ida (task-id-of a)
+              idb (task-id-of b)]
+          (cond
+            (< pa pb) a
+            (< pb pa) b
+            (and (= ida cur-id) (not (= idb cur-id))) b
+            (and (= idb cur-id) (not (= ida cur-id))) a
+            (<= ida idb) a
+            :else b)))))
+
+(defn smp-select-next-core [cur-task :i64 cand-a :i64 cand-b :i64 cpu-id :i64 preempt-flag :i64] :i64
+  (cond
+    (or (< cpu-id 0) (> cpu-id 15)) -322
+    (and (not (= preempt-flag 0)) (not (= preempt-flag 1))) -323
+    (or (< cur-task 0) (< cand-a 0) (< cand-b 0)) -324
+    :else
+      (let [cur-ok (task-eligible? cur-task cpu-id)
+            cur-id (if cur-ok (task-id-of cur-task) 0)
+            cur-prio (if cur-ok (task-prio-of cur-task) 255)
+            cur-slice (if cur-ok (task-slice-of cur-task) 0)
+            best-cand (pick-better-task cand-a cand-b cur-id cpu-id)]
+        (cond
+          (not cur-ok)
+            (if (> best-cand 0) (task-id-of best-cand) 0)
+          (= best-cand 0)
+            cur-id
+          ;; Current task keeps CPU if not preempted, slice > 0, and no strictly
+          ;; higher-priority candidate is ready.
+          (and (= preempt-flag 0) (> cur-slice 0) (<= cur-prio (task-prio-of best-cand)))
+            cur-id
+          ;; Preemption or timeslice exhaustion: compare current vs best candidate.
+          :else
+            (let [winner (pick-better-task cur-task best-cand cur-id cpu-id)]
+              (if (> winner 0) (task-id-of winner) 0))))))
+
+(defn a64-smp-select-next [cur-task :i64 cand-a :i64 cand-b :i64 cpu-id :i64 preempt-flag :i64] :i64
+  (smp-select-next-core cur-task cand-a cand-b cpu-id preempt-flag))

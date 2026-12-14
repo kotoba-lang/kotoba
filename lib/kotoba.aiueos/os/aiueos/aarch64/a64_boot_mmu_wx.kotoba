@@ -1,0 +1,355 @@
+(ns aiueos.aarch64.a64-boot-mmu-wx
+  ;; KOTOBA-1048 (Track 2 — Wave 2D AArch64 Kernel Core: EL2->EL1 Boot, MMU & W^X).
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback). Respects Amu kernel-object constraints:
+  ;;   - <= 8 exported symbols, <= 5 parameters per function
+  ;;   - zero internal calls to exported symbols (E7106)
+  ;;   - zero bit-shift-left (uses power-of-2 multiplication)
+  ;;   - pure :i64 / :bool scalar ABI (compiles verbatim to BOTH aarch64-macos
+  ;;     selfhost binaries AND --target aarch64-aiueos-kernel-v1 ELF64 ET_REL).
+  ;;
+  ;; Scope ceiling: deterministic AArch64 EL2->EL1 handoff, stage-1 TTBR0/TTBR1
+  ;; 4KiB/16KiB descriptor construction, strict W^X audit, 8/16-bit ASID
+  ;; rollover allocator, and DSB ISH / TLBI / ISB sequence verifier. Does NOT
+  ;; execute privileged MRS/MSR/TLBI instructions on real hardware.
+  (:export [a64-validate-el2-handoff
+            a64-mmu-transition-step
+            a64-build-pte
+            a64-audit-pte-wx
+            a64-validate-ttbr
+            a64-tcr-build
+            a64-asid-alloc
+            a64-tlbi-seq-step]))
+
+;; ---------------------------------------------------------------------------
+;; Error codes (negative :i64; >= 0 = success / encoded descriptor or state).
+;;
+;; -201 : ERR_BOOT_BAD_SPSR_EL2     (not EL1h AArch64 with DAIF masked)
+;; -202 : ERR_BOOT_BAD_HCR_EL2      (RW!=1, VM!=0, TGE!=0, or physical IRQ trap)
+;; -203 : ERR_BOOT_BAD_SCTLR_EL1    (invalid MMU/cache/SA/WXN invariants)
+;; -204 : ERR_MMU_BAD_GRANULE       (granule not 0=4KiB or 1=16KiB)
+;; -205 : ERR_MMU_UNALIGNED_OR_OOB  (PA negative, > 48-bit IPA, or unaligned)
+;; -206 : ERR_MMU_WX_VIOLATION      (writable AND executable — strict W^X refusal)
+;; -207 : ERR_MMU_DEVICE_EXEC       (device MMIO mapped executable)
+;; -208 : ERR_MMU_BAD_PERM          (missing READ bit or unknown permission bits)
+;; -209 : ERR_MMU_USER_PXN_MISSING  (user-accessible page without PXN=1)
+;; -210 : ERR_ASID_BAD_WIDTH        (asid-bits not 8 or 16, or ASID out of range)
+;; -211 : ERR_ASID_CORRUPT_STATE    (corrupt ASID allocator state)
+;; -212 : ERR_ASID_GEN_EXHAUSTED    (ASID generation counter exhausted)
+;; -213 : ERR_TLBI_SEQ_VIOLATION    (out-of-order PTE / DSB ISH / TLBI / ISB step)
+;; -214 : ERR_MMU_BAD_TRANSITION    (illegal MMU off->on boot phase transition)
+;; -215 : ERR_TCR_BAD_CONFIG        (invalid T0SZ/T1SZ/IPS/granule for TCR_EL1)
+
+;; ---------------------------------------------------------------------------
+;; Constants (expressed without bit-shift-left):
+;;   48-bit IPA exclusive ceiling : 2^48 = 281474976710656
+;;   PXN (bit 53)                 : 2^53 = 9007199254740992
+;;   UXN (bit 54)                 : 2^54 = 18014398509481984
+;;   HCR_EL2.RW (bit 31)          : 2^31 = 2147483648
+;;   HCR_EL2.TGE (bit 27)         : 2^27 = 134217728
+;;   SCTLR_EL1.M (bit 0)          : 1
+;;   SCTLR_EL1.C (bit 2)          : 4
+;;   SCTLR_EL1.SA (bit 3)         : 8
+;;   SCTLR_EL1.I (bit 12)         : 4096
+;;   SCTLR_EL1.WXN (bit 19)       : 524288
+
+(defn granule-align-mask [granule :i64] :i64
+  (cond
+    (= granule 0) 4095    ;; 4 KiB
+    (= granule 1) 16383   ;; 16 KiB
+    :else -1))
+
+(defn pa-valid? [pa :i64 granule :i64] :bool
+  (let [mask (granule-align-mask granule)]
+    (and (>= mask 0)
+         (>= pa 0)
+         (< pa 281474976710656)
+         (= (bit-and pa mask) 0))))
+
+;; ---------------------------------------------------------------------------
+;; 1. EL2 -> EL1 boot handoff validation
+;;
+;; SPSR_EL2 invariants for safe EL2 -> EL1h drop:
+;;   - M[3:0] == 5 (0b0101 = EL1h, SP_EL1)
+;;   - M[4]   == 0 (AArch64 execution state)
+;;   - DAIF (bits [9:6]) == 15 (D, A, I, F all masked during early EL1 entry)
+;;   - No unknown/reserved bits outside [9:0] set (i.e. canonical 0x3C5 = 965).
+;;
+;; HCR_EL2 invariants:
+;;   - RW (bit 31) == 1 (EL1 is AArch64)
+;;   - VM (bit 0)  == 0 (stage-2 disabled for bare-metal EL1 kernel)
+;;   - FMO/IMO/AMO (bits 3..5) == 0 (physical interrupts routed to EL1)
+;;   - TGE (bit 27) == 0 (do not trap general EL1/EL0 exceptions to EL2)
+;;
+;; SCTLR_EL1 initial handoff invariants (MMU must start OFF before table build):
+;;   - M (bit 0) == 0, C (bit 2) == 0, I (bit 12) == 0
+;;   - SA (bit 3) == 1 (SP alignment enforcement armed)
+(defn validate-el2-handoff-core [spsr-el2 :i64 hcr-el2 :i64 sctlr-el1 :i64] :i64
+  (let [mode (bit-and spsr-el2 31)
+        daif (bit-and (u64-shift-right spsr-el2 6) 15)
+        spsr-hi (u64-shift-right spsr-el2 10)
+        hcr-rw (bit-and (u64-shift-right hcr-el2 31) 1)
+        hcr-vm (bit-and hcr-el2 1)
+        hcr-irq-trap (bit-and hcr-el2 56)        ;; bits 3,4,5 (FMO|IMO|AMO)
+        hcr-tge (bit-and (u64-shift-right hcr-el2 27) 1)
+        sctlr-mci (bit-and sctlr-el1 4101)       ;; M(1) | C(4) | I(4096)
+        sctlr-sa (bit-and sctlr-el1 8)]
+    (cond
+      (or (< spsr-el2 0) (not (= mode 5)) (not (= daif 15)) (not (= spsr-hi 0)))
+        -201
+      (or (< hcr-el2 0) (not (= hcr-rw 1)) (not (= hcr-vm 0))
+          (not (= hcr-irq-trap 0)) (not (= hcr-tge 0)))
+        -202
+      (or (< sctlr-el1 0) (not (= sctlr-mci 0)) (= sctlr-sa 0))
+        -203
+      :else 0)))
+
+(defn a64-validate-el2-handoff [spsr-el2 :i64 hcr-el2 :i64 sctlr-el1 :i64] :i64
+  (validate-el2-handoff-core spsr-el2 hcr-el2 sctlr-el1))
+
+;; ---------------------------------------------------------------------------
+;; 2. MMU off -> on deterministic transition state machine
+;;
+;; Phases:
+;;   0 = PHASE_EL2_DROPPED   -> requires SCTLR M/C/I=0, transitions to 1
+;;   1 = PHASE_MMU_OFF       -> requires aligned non-zero TTBR0 root PA, -> 2
+;;   2 = PHASE_TABLES_READY  -> requires TLBI+DSB+ISB barrier phase (SCTLR M=0), -> 3
+;;   3 = PHASE_TLBI_SYNCED   -> requires SCTLR M=1, C=1, I=1, SA=1, WXN=1, -> 4 (MMU_ON)
+;; Any skipped step or invalid SCTLR/TTBR fails closed.
+(defn mmu-transition-core [phase :i64 sctlr-el1 :i64 ttbr0-pa :i64 granule :i64] :i64
+  (let [mask (granule-align-mask granule)
+        m-bit (bit-and sctlr-el1 1)
+        c-bit (bit-and (u64-shift-right sctlr-el1 2) 1)
+        sa-bit (bit-and (u64-shift-right sctlr-el1 3) 1)
+        i-bit (bit-and (u64-shift-right sctlr-el1 12) 1)
+        wxn-bit (bit-and (u64-shift-right sctlr-el1 19) 1)]
+    (cond
+      (< mask 0) -204
+      (< sctlr-el1 0) -203
+      (= phase 0)
+        (if (and (= m-bit 0) (= c-bit 0) (= i-bit 0) (= sa-bit 1))
+          1
+          -203)
+      (= phase 1)
+        (if (not (and (> ttbr0-pa 0) (pa-valid? ttbr0-pa granule)))
+          -205
+          (if (= m-bit 0) 2 -203))
+      (= phase 2)
+        (if (and (> ttbr0-pa 0) (pa-valid? ttbr0-pa granule) (= m-bit 0))
+          3
+          -214)
+      (= phase 3)
+        (if (not (and (> ttbr0-pa 0) (pa-valid? ttbr0-pa granule)))
+          -205
+          (if (and (= m-bit 1) (= c-bit 1) (= i-bit 1) (= sa-bit 1) (= wxn-bit 1))
+            4
+            -203))
+      :else -214)))
+
+(defn a64-mmu-transition-step [phase :i64 sctlr-el1 :i64 ttbr0-pa :i64 granule :i64] :i64
+  (mmu-transition-core phase sctlr-el1 ttbr0-pa granule))
+
+;; ---------------------------------------------------------------------------
+;; 3. Stage-1 L3 Page Descriptor Builder (4KiB & 16KiB granules, strict W^X)
+;;
+;; perm bitmask:
+;;   bit 0 (1)  : READ   (required)
+;;   bit 1 (2)  : WRITE
+;;   bit 2 (4)  : EXEC
+;;   bit 3 (8)  : USER   (EL0 accessible)
+;;   bit 4 (16) : DEVICE (MAIR index 0 Device-nGnRnE; else index 1 Normal WB)
+;;
+;; Stage-1 L3 descriptor layout (ARMv8-A):
+;;   bits  [1:0]  : 3 (DESC_PAGE)
+;;   bits  [4:2]  : AttrIndx (0=Device, 1=Normal)
+;;   bits  [7:6]  : AP[2:1] (0=EL1 RW, 1=EL0+EL1 RW, 2=EL1 RO, 3=EL0+EL1 RO)
+;;   bits  [9:8]  : SH (3=Inner Shareable for Normal; 0=Non-shareable for Device)
+;;   bit   10     : AF = 1 (1024)
+;;   bits [47:12] : Output PA (4KiB) or [47:14] (16KiB)
+;;   bit   53     : PXN (9007199254740992)
+;;   bit   54     : UXN (18014398509481984)
+(defn build-pte-core [pa :i64 perm :i64 granule :i64] :i64
+  (let [mask (granule-align-mask granule)
+        rd (bit-and perm 1)
+        wr (bit-and (u64-shift-right perm 1) 1)
+        ex (bit-and (u64-shift-right perm 2) 1)
+        usr (bit-and (u64-shift-right perm 3) 1)
+        dev (bit-and (u64-shift-right perm 4) 1)
+        extra (u64-shift-right perm 5)]
+    (cond
+      (< mask 0) -204
+      (not (pa-valid? pa granule)) -205
+      (or (< perm 0) (not (= extra 0)) (= rd 0)) -208
+      ;; Strict W^X: WRITE and EXEC together are unconditionally refused.
+      (and (= wr 1) (= ex 1)) -206
+      ;; Device MMIO must never be executable.
+      (and (= dev 1) (= ex 1)) -207
+      :else
+        (let [attr-idx (if (= dev 1) 0 1)
+              sh (if (= dev 1) 0 3)
+              ap (cond
+                   (and (= usr 0) (= wr 1)) 0   ;; EL1 RW
+                   (and (= usr 1) (= wr 1)) 1   ;; EL0+EL1 RW
+                   (= usr 0)                2   ;; EL1 RO
+                   :else                    3)  ;; EL0+EL1 RO
+              ;; PXN=0 ONLY for kernel (usr=0) + exec (ex=1).
+              ;; User executable pages ALWAYS have PXN=1 (kernel never executes EL0 text).
+              pxn (if (and (= usr 0) (= ex 1)) 0 1)
+              ;; UXN=0 ONLY for user (usr=1) + exec (ex=1).
+              uxn (if (and (= usr 1) (= ex 1)) 0 1)
+              lo-attrs (bit-or 3
+                         (bit-or (* attr-idx 4)
+                           (bit-or (* ap 64)
+                             (bit-or (* sh 256) 1024))))
+              hi-attrs (bit-or (* pxn 9007199254740992)
+                               (* uxn 18014398509481984))]
+          (bit-or pa (bit-or lo-attrs hi-attrs))))))
+
+(defn a64-build-pte [pa :i64 perm :i64 granule :i64] :i64
+  (build-pte-core pa perm granule))
+
+;; ---------------------------------------------------------------------------
+;; 4. Independent Raw Stage-1 L3 PTE W^X & Alignment Auditor
+;;
+;; Verifies any raw 64-bit descriptor (from TTBR0_EL1 or TTBR1_EL1):
+;;   - bits [1:0] == 3 (valid L3 page descriptor)
+;;   - AF (bit 10) == 1
+;;   - For 16KiB granule, bits [13:12] of PA must be 0
+;;   - Strict W^X: AP[2]==0 (writable) AND (PXN==0 OR UXN==0) -> -206
+;;   - Device NX:  AttrIndx==0 AND (PXN==0 OR UXN==0) -> -207
+;;   - User PXN:   AP[1]==1 (EL0 accessible) AND PXN==0 -> -209
+(defn audit-pte-wx-core [desc :i64 granule :i64] :i64
+  (let [mask (granule-align-mask granule)
+        dtype (bit-and desc 3)
+        attr-idx (bit-and (u64-shift-right desc 2) 7)
+        ap (bit-and (u64-shift-right desc 6) 3)
+        af (bit-and (u64-shift-right desc 10) 1)
+        pa-16k-lo (bit-and (u64-shift-right desc 12) 3)
+        pxn (bit-and (u64-shift-right desc 53) 1)
+        uxn (bit-and (u64-shift-right desc 54) 1)
+        writable (or (= ap 0) (= ap 1))
+        user-access (or (= ap 1) (= ap 3))
+        executable (or (= pxn 0) (= uxn 0))]
+    (cond
+      (< mask 0) -204
+      (or (<= desc 0) (not (= dtype 3)) (not (= af 1))) -205
+      (and (= granule 1) (not (= pa-16k-lo 0))) -205
+      (and writable executable) -206
+      (and (= attr-idx 0) executable) -207
+      (and user-access (= pxn 0)) -209
+      :else 0)))
+
+(defn a64-audit-pte-wx [desc :i64 granule :i64] :i64
+  (audit-pte-wx-core desc granule))
+
+;; ---------------------------------------------------------------------------
+;; 5. TTBR0_EL1 / TTBR1_EL1 Root Table & ASID Validator
+(defn validate-ttbr-core [root-pa :i64 asid :i64 granule :i64 asid-bits :i64] :i64
+  (let [max-asid (cond
+                   (= asid-bits 8) 255
+                   (= asid-bits 16) 65535
+                   :else -1)]
+    (cond
+      (< (granule-align-mask granule) 0) -204
+      (< max-asid 0) -210
+      (or (< asid 0) (> asid max-asid)) -210
+      (or (<= root-pa 0) (not (pa-valid? root-pa granule))) -205
+      :else 0)))
+
+(defn a64-validate-ttbr [root-pa :i64 asid :i64 granule :i64 asid-bits :i64] :i64
+  (validate-ttbr-core root-pa asid granule asid-bits))
+
+;; ---------------------------------------------------------------------------
+;; 6. TCR_EL1 Builder (4KiB / 16KiB granule, 8/16-bit ASID, IPS 32..48-bit)
+;;
+;; Encodes TCR_EL1 bits:
+;;   [5:0]   : T0SZ  (16..39)
+;;   [9:8]   : IRGN0 = 1 (WBWA)
+;;   [11:10] : ORGN0 = 1 (WBWA)
+;;   [13:12] : SH0   = 3 (Inner Shareable)
+;;   [15:14] : TG0   (0=4KiB, 2=16KiB)
+;;   [21:16] : T1SZ  (16..39)
+;;   [25:24] : IRGN1 = 1
+;;   [27:26] : ORGN1 = 1
+;;   [29:28] : SH1   = 3
+;;   [31:30] : TG1   (2=4KiB, 1=16KiB)
+;;   [34:32] : IPS   (0=32b, 1=36b, 2=40b, 3=42b, 4=44b, 5=48b)
+;;   [36]    : AS    (0=8-bit ASID, 1=16-bit ASID)
+(defn tcr-build-core [t0sz :i64 t1sz :i64 granule :i64 asid-bits :i64 ips :i64] :i64
+  (cond
+    (or (< t0sz 16) (> t0sz 39) (< t1sz 16) (> t1sz 39)) -215
+    (< (granule-align-mask granule) 0) -204
+    (and (not (= asid-bits 8)) (not (= asid-bits 16))) -210
+    (or (< ips 0) (> ips 5)) -215
+    :else
+      (let [tg0 (if (= granule 0) 0 2)
+            tg1 (if (= granule 0) 2 1)
+            as-bit (if (= asid-bits 16) 1 0)
+            ;; Lower half: T0SZ | IRGN0(1<<8=256) | ORGN0(1<<10=1024) | SH0(3<<12=12288)
+            lo (bit-or t0sz
+                 (bit-or 13568
+                   (bit-or (* tg0 16384)
+                     (* t1sz 65536))))
+            ;; Upper half: IRGN1(1<<24=16777216) | ORGN1(1<<26=67108864) | SH1(3<<28=805306368)
+            mid (bit-or 889192448 (* tg1 1073741824))
+            hi (bit-or (* ips 4294967296) (* as-bit 68719476736))]
+        (bit-or lo (bit-or mid hi)))))
+
+(defn a64-tcr-build [t0sz :i64 t1sz :i64 granule :i64 asid-bits :i64 ips :i64] :i64
+  (tcr-build-core t0sz t1sz granule asid-bits ips))
+
+;; ---------------------------------------------------------------------------
+;; 7. Bounded ASID Generation / Allocator (8-bit or 16-bit rollover)
+;;
+;; Packed state word (positive :i64):
+;;   bits  0..15 : current ASID (0..max-asid; ASID 0 reserved for kernel init,
+;;                 allocated ASIDs cycle in 1..max-asid)
+;;   bit   16    : need-tlbi-all flag (1 iff rollover just occurred)
+;;   bits 20..51 : generation (1..4294967295)
+(defn asid-alloc-core [state :i64 asid-bits :i64] :i64
+  (let [max-asid (cond
+                   (= asid-bits 8) 255
+                   (= asid-bits 16) 65535
+                   :else -1)]
+    (if (< max-asid 0)
+      -210
+      (if (< state 0)
+        -211
+        (let [cur-asid (bit-and state 65535)
+              gen (bit-and (u64-shift-right state 20) 4294967295)]
+          (cond
+            (or (= gen 0) (> cur-asid max-asid)) -211
+            (< cur-asid max-asid)
+              (bit-or (+ cur-asid 1) (* gen 1048576))
+            ;; Rollover: wrap ASID back to 1, increment generation, set need-tlbi-all (bit 16 = 65536).
+            (>= gen 4294967295) -212
+            :else
+              (bit-or 1 (bit-or 65536 (* (+ gen 1) 1048576)))))))))
+
+(defn a64-asid-alloc [state :i64 asid-bits :i64] :i64
+  (asid-alloc-core state asid-bits))
+
+;; ---------------------------------------------------------------------------
+;; 8. TLB Invalidation + DSB ISH / ISB Break-Before-Make Sequence Verifier
+;;
+;; States:
+;;   0 = SEQ_IDLE
+;;   1 = SEQ_PTE_WRITTEN   (after op 1: WRITE_PTE)
+;;   2 = SEQ_PRE_DSB_DONE  (after op 2: DSB_ISH_PRE)
+;;   3 = SEQ_TLBI_ISSUED   (after op 3: TLBI_VAE1IS / TLBI_VMALLE1IS)
+;;   4 = SEQ_POST_DSB_DONE (after op 4: DSB_ISH_POST)
+;;   5 = SEQ_SYNCED_DONE   (after op 5: ISB -> safe to execute/use new mapping)
+;;
+;; From state 5, op 1 (WRITE_PTE) starts a new cycle (-> 1).
+;; Any out-of-order op fails closed with -213.
+(defn tlbi-seq-core [seq-state :i64 op :i64] :i64
+  (cond
+    (and (or (= seq-state 0) (= seq-state 5)) (= op 1)) 1
+    (and (= seq-state 1) (= op 2)) 2
+    (and (= seq-state 2) (= op 3)) 3
+    (and (= seq-state 3) (= op 4)) 4
+    (and (= seq-state 4) (= op 5)) 5
+    :else -213))
+
+(defn a64-tlbi-seq-step [seq-state :i64 op :i64] :i64
+  (tlbi-seq-core seq-state op))
