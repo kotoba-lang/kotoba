@@ -49,6 +49,35 @@ machine at their required level, with evidence another person can read back. No 
 (P5 real-hardware qualification is still `:spec`), so that score is 0% however many markers QEMU reaches. The two numbers
 measure different things, and the gap between them is the work that KOTOBA-1036 covers.
 
+## Owner confirmation of physical reference machine (2026-12-15, KOTOBA-296)
+
+On **2026-12-15**, the owner confirmed **AMD Ryzen 7 7735HS (`x86_64`)** as the physical reference machine, satisfying
+KOTOBA-296's first acceptance criterion ("confirm reference physical machine").
+
+| Subsystem | Confirmed 7735HS physical reference specification |
+|---|---|
+| CPU | AMD Ryzen 7 7735HS (Rembrandt-R, Zen 3+, 8 cores / 16 threads, x2APIC) |
+| GPU & Display | AMD Radeon 680M (`Yellow Carp`, RDNA2; 12 `amdgpu` firmware blobs per `network-awai/awai-os`) + UEFI GOP linear framebuffer |
+| Storage | 256 GB NVMe (`256,060,514,304` bytes = `500,118,192` sectors), **strict 512e logical sectors** (512-byte; 4Kn refused fail-closed), 14-partition A/B GPT (`EFI`, `super`, `misc`, `persist`, `awai_ab_metadata`, `firmware`, `vendor_boot_a`, `vendor_boot_b`, `boot_a`, `boot_b`, `vbmeta_a`, `vbmeta_b`, `userdata` @ LBA `26877952`, `awai_boot_state` @ LBA `60432384`) |
+| Network | Realtek `r8169` (`0x10EC`) + Intel `e1000e`/`igc` (`0x8086`) |
+| Security | UEFI Secure Boot (`PK-v1`, `KEK-v1`, `db-v1`, `db-v2`), AVB 2.0, W^X MMIO/paging, `kotoba-lang/grant` enforcement |
+| Otehon (read-only oracle) | LineageOS 24 (`network-awai/awai-os`, read-only oracle; strictly zero runtime fallback to AOSP/LineageOS) |
+
+**Physical-machine score remains `0%` (`0 / 100`).** Confirming the reference physical machine does **not** change any
+row's `:status`, `:weight`, `:required-level`, or `:qemu-progress` in
+[`os/aiueos/qualification/chromeos-scorecard-v1.edn`](../os/aiueos/qualification/chromeos-scorecard-v1.edn). No row may be
+flipped to `:pass` at `:device` or `:release` level for physical hardware until an actual physical AMD Ryzen 7 7735HS
+execution run and third-party readback receipt (`KOTOBA-1036`) are attached.
+
+**Strict separation of QEMU/KVM and selfhost evidence from physical hardware acceptance:**
+- Historical QEMU/OVMF VM receipts (`69%` historical ledger / `71` declared VM rows / `80` QEMU-progress / `41%` quoted
+  os-coverage marker share) apply solely to the historical reference-VM ledger and are never counted as physical-hardware
+  readiness.
+- Pure-Kotoba, C-free 7735HS `x86_64` hardware subsystem cores under `os/aiueos/x86_64_7735hs/` (documented in
+  [`docs/7735hs-x86-64-subsystems.md`](7735hs-x86-64-subsystems.md)) emit verified `x86_64-aiueos-kernel-v1` `ELF64 ET_REL`
+  objects and pass Amu selfhost unit/negative-mutation tests, but code artifacts and host/QEMU/KVM runs remain strictly
+  separate from physical-machine acceptance (`0%` until `KOTOBA-1036` passes on physical hardware).
+
 ## Current EDN row state (2026-10-26)
 
 The current EDN declares 55 required rows of total weight 100. Counting its
