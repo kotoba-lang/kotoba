@@ -1,0 +1,1551 @@
+(ns ayatori.foundry
+  "IPLD + Ayatori Foundry Scenario, Main Publication & Dataset Revision Cores.
+
+  Replaces mutable Durable Object storage assumptions with pure, deterministic,
+  content-addressed IPLD commit DAGs, explicit HeadCAS capability separation,
+  fail-closed block verification, and Ayatori datom materialization/querying.
+
+  ## Canonical Immutable IPLD Object Shapes
+
+  1. `:yataverse.foundry.scenario-revision/v1`
+  2. `:yataverse.foundry.publication-revision/v1`
+  3. `:yataverse.foundry.dataset-transaction/v1`
+  4. `:yataverse.foundry.dataset-branch-head/v1`
+  5. `:yataverse.foundry.dataset-schema-version/v1`
+
+  ## Separation of Planes
+
+  - **Immutable Block Plane (`block-source`)**: stores content-addressed IPLD
+    blocks verified by SHA-256 CID on every read and write. Reuses the
+    `ayatori.pack` layout invariant: `:blocks` must be explicitly declared
+    (`:block-per-object` or `:packed-blocks`), and `:packed-blocks` (CARv2
+    `0x0401`) is refused unless `:object` includes `:range-read`.
+  - **Mutable Head Pointer Plane (`head-cas`)**: stores ONLY small head CIDs
+    with atomic compare-and-set. Requires `:capability :conditional-cas`
+    (`:inga-quorum`, `:r2-conditional`, or `:memory-cas`). An
+    `:immutable-range-only` store (such as Backblaze B2, which returns HTTP
+    501 on `If-None-Match`) is refused fail-closed with
+    `:ayatori.foundry/head-cas-unsupported`.
+  - **Query Plane (`materialize-foundry-state`)**: projects verified IPLD
+    commit chains into a 4-covering datom index (`:eavt` / `:aevt` / `:avet` /
+    `:vaet`) with mandatory `visible?` filtering (ADR-2607050500) and owner
+    isolation.
+
+  Pure and dependency-free so it can run under `kbb --backend sci`, nbb/CLJS,
+  and JVM Clojure without external classpath dependencies.")
+
+;; ------------------------------------------------------------------ constants
+
+(def schema-scenario-revision :yataverse.foundry.scenario-revision/v1)
+(def schema-publication-revision :yataverse.foundry.publication-revision/v1)
+(def schema-dataset-transaction :yataverse.foundry.dataset-transaction/v1)
+(def schema-dataset-branch-head :yataverse.foundry.dataset-branch-head/v1)
+(def schema-dataset-schema-version :yataverse.foundry.dataset-schema-version/v1)
+
+(def known-schemas
+  #{schema-scenario-revision
+    schema-publication-revision
+    schema-dataset-transaction
+    schema-dataset-branch-head
+    schema-dataset-schema-version})
+
+(def ^:const main-envelope-cap
+  "Maximum envelope size (bytes/chars) for main ontology revisions (128 KiB)."
+  131072)
+
+(def ^:const pinned-scenario-envelope-cap
+  "Maximum envelope size (bytes/chars) for pinned scenario revisions (256 KiB)."
+  262144)
+
+(def ^:const max-basis-cid-length
+  "Maximum basisCid / parentBasisCid length matching Yataverse contract."
+  128)
+
+(def ^:const max-safe-integer
+  "IEEE-754 max safe integer for epoch-ms timestamps across JS/CLJ."
+  9007199254740991)
+
+(def ^:const carv2-multihash-index-sorted-codec
+  "CARv2 MultihashIndexSorted multicodec identifier (`0x0401`)."
+  0x0401)
+
+(def block-layouts
+  "Declared block storage layouts matching `ayatori.pack/block-layouts`."
+  #{:block-per-object :packed-blocks})
+
+(def conditional-cas-providers
+  "Supported providers for the mutable HeadCAS plane."
+  #{:inga-quorum :r2-conditional :memory-cas})
+
+(def valid-transaction-statuses
+  #{:OPEN :COMMITTED :ABORTED})
+
+(def valid-transaction-types
+  #{:APPEND :UPDATE :SNAPSHOT :DELETE})
+
+(def default-max-chain-depth
+  "Bound on commit-chain traversal during materialization."
+  4096)
+
+;; --------------------------------------------------- portable UTF-8 + SHA-256
+
+(defn- utf8-bytes
+  "Encode string `s` to a vector of unsigned byte values (0..255)."
+  [s]
+  #?(:clj (let [^bytes bs (.getBytes ^String s "UTF-8")
+                n (alength bs)]
+            (loop [i 0 acc (transient [])]
+              (if (< i n)
+                (recur (inc i) (conj! acc (bit-and (int (aget bs i)) 0xff)))
+                (persistent! acc))))
+     :cljs (let [arr (.encode (js/TextEncoder.) s)
+                 n (.-length arr)]
+             (loop [i 0 acc (transient [])]
+               (if (< i n)
+                 (recur (inc i) (conj! acc (aget arr i)))
+                 (persistent! acc))))))
+
+(defn- u32 [x]
+  (unsigned-bit-shift-right (bit-and x 0xffffffff) 0))
+
+(defn- add32
+  ([a b] (u32 (+ a b)))
+  ([a b c] (u32 (+ a b c)))
+  ([a b c d] (u32 (+ a b c d)))
+  ([a b c d e] (u32 (+ a b c d e))))
+
+(defn- rotr32 [x n]
+  (let [ux (u32 x)]
+    (u32 (bit-or (unsigned-bit-shift-right ux n)
+                 (bit-shift-left ux (- 32 n))))))
+
+(def ^:private sha256-k
+  [0x428a2f98 0x71374491 0xb5c0fbcf 0xe9b5dba5 0x3956c25b 0x59f111f1 0x923f82a4 0xab1c5ed5
+   0xd807aa98 0x12835b01 0x243185be 0x550c7dc3 0x72be5d74 0x80deb1fe 0x9bdc06a7 0xc19bf174
+   0xe49b69c1 0xefbe4786 0x0fc19dc6 0x240ca1cc 0x2de92c6f 0x4a7484aa 0x5cb0a9dc 0x76f988da
+   0x983e5152 0xa831c66d 0xb00327c8 0xbf597fc7 0xc6e00bf3 0xd5a79147 0x06ca6351 0x14292967
+   0x27b70a85 0x2e1b2138 0x4d2c6dfc 0x53380d13 0x650a7354 0x766a0abb 0x81c2c92e 0x92722c85
+   0xa2bfe8a1 0xa81a664b 0xc24b8b70 0xc76c51a3 0xd192e819 0xd6990624 0xf40e3585 0x106aa070
+   0x19a4c116 0x1e376c08 0x2748774c 0x34b0bcb5 0x391c0cb3 0x4ed8aa4a 0x5b9cca4f 0x682e6ff3
+   0x748f82ee 0x78a5636f 0x84c87814 0x8cc70208 0x90befffa 0xa4506ceb 0xbef9a3f7 0xc67178f2])
+
+(def ^:private hex-digits "0123456789abcdef")
+
+(defn- u32->hex [w]
+  (let [uw (u32 w)]
+    (apply str
+           (for [shift [28 24 20 16 12 8 4 0]]
+             (let [d (bit-and (unsigned-bit-shift-right uw shift) 0xf)]
+               (subs hex-digits d (inc d)))))))
+
+(defn sha256-hex
+  "Pure FIPS 180-4 SHA-256 over a UTF-8 string or byte sequence, returning
+  64 lowercase hex characters."
+  [input]
+  (let [bs (if (string? input) (utf8-bytes input) (mapv #(bit-and (int %) 0xff) input))
+        bit-len (* (count bs) 8)
+        padded (let [with-one (conj bs 0x80)
+                     rem-len (mod (count with-one) 64)
+                     zeros (if (<= rem-len 56) (- 56 rem-len) (+ 64 (- 56 rem-len)))
+                     with-zeros (into with-one (repeat zeros 0))
+                     hi (u32 (quot bit-len 4294967296))
+                     lo (u32 bit-len)]
+                 (into with-zeros
+                       [(bit-and (unsigned-bit-shift-right hi 24) 0xff)
+                        (bit-and (unsigned-bit-shift-right hi 16) 0xff)
+                        (bit-and (unsigned-bit-shift-right hi 8) 0xff)
+                        (bit-and hi 0xff)
+                        (bit-and (unsigned-bit-shift-right lo 24) 0xff)
+                        (bit-and (unsigned-bit-shift-right lo 16) 0xff)
+                        (bit-and (unsigned-bit-shift-right lo 8) 0xff)
+                        (bit-and lo 0xff)]))
+        nblocks (quot (count padded) 64)]
+    (loop [b 0
+           h0 0x6a09e667 h1 0xbb67ae85 h2 0x3c6ef372 h3 0xa54ff53a
+           h4 0x510e527f h5 0x9b05688c h6 0x1f83d9ab h7 0x5be0cd19]
+      (if (>= b nblocks)
+        (str (u32->hex h0) (u32->hex h1) (u32->hex h2) (u32->hex h3)
+             (u32->hex h4) (u32->hex h5) (u32->hex h6) (u32->hex h7))
+        (let [base (* b 64)
+              w16 (mapv (fn [i]
+                          (let [off (+ base (* i 4))]
+                            (u32 (bit-or (bit-shift-left (nth padded off) 24)
+                                         (bit-shift-left (nth padded (+ off 1)) 16)
+                                         (bit-shift-left (nth padded (+ off 2)) 8)
+                                         (nth padded (+ off 3))))))
+                        (range 16))
+              w (loop [i 16 acc w16]
+                  (if (< i 64)
+                    (let [w15 (nth acc (- i 15))
+                          w2 (nth acc (- i 2))
+                          s0 (u32 (bit-xor (rotr32 w15 7) (rotr32 w15 18) (unsigned-bit-shift-right w15 3)))
+                          s1 (u32 (bit-xor (rotr32 w2 17) (rotr32 w2 19) (unsigned-bit-shift-right w2 10)))
+                          wi (add32 (nth acc (- i 16)) s0 (nth acc (- i 7)) s1)]
+                      (recur (inc i) (conj acc wi)))
+                    acc))
+              [a b2 c d e f g h]
+              (loop [i 0 a h0 b2 h1 c h2 d h3 e h4 f h5 g h6 h h7]
+                (if (< i 64)
+                  (let [s1 (u32 (bit-xor (rotr32 e 6) (rotr32 e 11) (rotr32 e 25)))
+                        ch (u32 (bit-xor (bit-and e f) (bit-and (u32 (bit-not e)) g)))
+                        t1 (add32 h s1 ch (nth sha256-k i) (nth w i))
+                        s0 (u32 (bit-xor (rotr32 a 2) (rotr32 a 13) (rotr32 a 22)))
+                        maj (u32 (bit-xor (bit-and a b2) (bit-and a c) (bit-and b2 c)))
+                        t2 (add32 s0 maj)]
+                    (recur (inc i) (add32 t1 t2) a b2 c (add32 d t1) e f g))
+                  [a b2 c d e f g h]))]
+          (recur (inc b)
+                 (add32 h0 a) (add32 h1 b2) (add32 h2 c) (add32 h3 d)
+                 (add32 h4 e) (add32 h5 f) (add32 h6 g) (add32 h7 h)))))))
+
+;; ----------------------------------------------- canonical IPLD serialization
+
+(defn- key-sort-str [k]
+  (cond
+    (keyword? k) (str "0:" (if-let [ns-part (namespace k)] (str ns-part "/" (name k)) (name k)))
+    (string? k) (str "1:" k)
+    (symbol? k) (str "2:" (str k))
+    :else (str "3:" (pr-str k))))
+
+(defn canonical-encode
+  "Deterministic canonical string representation of an IPLD value (sorted map
+  keys, sorted sets, recursive normalization) so identical logical objects
+  always hash to the exact same CID."
+  [v]
+  (cond
+    (nil? v) "nil"
+    (boolean? v) (if v "true" "false")
+    (number? v) (str v)
+    (string? v) (pr-str v)
+    (keyword? v) (pr-str v)
+    (symbol? v) (pr-str v)
+    (map? v)
+    (let [entries (sort-by (comp key-sort-str key) v)]
+      (str "{"
+           (apply str
+                  (interpose " "
+                             (map (fn [[k val]]
+                                    (str (canonical-encode k) " " (canonical-encode val)))
+                                  entries)))
+           "}"))
+    (vector? v)
+    (str "[" (apply str (interpose " " (map canonical-encode v))) "]")
+    (set? v)
+    (let [encoded (sort (map canonical-encode v))]
+      (str "#{" (apply str (interpose " " encoded)) "}"))
+    (sequential? v)
+    (str "(" (apply str (interpose " " (map canonical-encode v))) ")")
+    :else (pr-str v)))
+
+(defn compute-cid
+  "Compute a deterministic CIDv1-style SHA-256 content address for an IPLD
+  object (DAG-CBOR/canonical EDN payload). Prefix `f01711220` encodes CIDv1
+  (0x01) + dag-cbor (0x71) + sha2-256 (0x12) + 32-byte digest (0x20) in
+  multibase base16lower (`f`)."
+  [obj]
+  (str "f01711220" (sha256-hex (canonical-encode obj))))
+
+(defn verify-block-cid!
+  "Verify that `obj` hashes to `expected-cid` using `cid-fn` (default
+  `compute-cid`). Refuses mismatches fail-closed with `:type :ayatori.foundry/cid-mismatch`."
+  ([expected-cid obj] (verify-block-cid! expected-cid obj compute-cid))
+  ([expected-cid obj cid-fn]
+   (when-not (and (string? expected-cid) (pos? (count expected-cid)))
+     (throw (ex-info "ayatori.foundry: expected non-empty CID string"
+                     {:type :ayatori.foundry/invalid-cid :cid expected-cid})))
+   (when (nil? obj)
+     (throw (ex-info "ayatori.foundry: missing IPLD block for CID"
+                     {:type :ayatori.foundry/missing-block :cid expected-cid})))
+   (let [actual (cid-fn obj)]
+     (when-not (= expected-cid actual)
+       (throw (ex-info "ayatori.foundry: IPLD block CID mismatch (tamper or corruption refused)"
+                       {:type :ayatori.foundry/cid-mismatch
+                        :expected-cid expected-cid
+                        :actual-cid actual})))
+     obj)))
+
+;; ------------------------------------- fail-closed storage & HeadCAS planes
+
+(defn validate-block-profile!
+  "Validate a block storage backend's declared layout profile, matching
+  `ayatori.pack/block-profile!` fail-closed semantics.
+
+  `profile` is `{:blocks <layout> :object #{capabilities}}`.
+  - `:blocks` must be `:block-per-object` or `:packed-blocks` (no default).
+  - `:packed-blocks` (CARv2 `0x0401`) is refused unless `:object` includes
+    `:range-read` (`:type :ayatori/packed-blocks-without-range-read`)."
+  [{:keys [blocks object car-index-codec] :as profile}]
+  (when-not (contains? block-layouts blocks)
+    (throw (ex-info (str "ayatori.foundry: backend must declare :blocks as one of "
+                         (pr-str block-layouts) " -- there is no default")
+                    {:type :ayatori/undeclared-block-layout
+                     :blocks blocks
+                     :profile profile})))
+  (when (and (= :packed-blocks blocks)
+             (not (contains? (set object) :range-read)))
+    (throw (ex-info (str "ayatori.foundry: :packed-blocks requires :range-read on the "
+                         "object plane (CARv2 0x0401 packed reads without Range explode transfer)")
+                    {:type :ayatori/packed-blocks-without-range-read
+                     :object (set object)
+                     :profile profile})))
+  (when (and (= :packed-blocks blocks)
+             (some? car-index-codec)
+             (not= carv2-multihash-index-sorted-codec car-index-codec))
+    (throw (ex-info "ayatori.foundry: unsupported CARv2 index codec (expected 0x0401 MultihashIndexSorted)"
+                    {:type :ayatori.foundry/unsupported-car-index-codec
+                     :expected carv2-multihash-index-sorted-codec
+                     :actual car-index-codec})))
+  profile)
+
+(defn validate-head-cas!
+  "Enforce explicit HeadCAS capability separation fail-closed.
+
+  HeadCAS stores ONLY small mutable head CIDs and requires conditional CAS
+  (`:capability :conditional-cas`, e.g., `:inga-quorum`, `:r2-conditional`,
+  `:memory-cas`). An `:immutable-range-only` store (such as Backblaze B2, which
+  returns HTTP 501 on `If-None-Match`) is ALWAYS refused with
+  `:type :ayatori.foundry/head-cas-unsupported`."
+  [{:keys [capability provider get-head cas-head!] :as head-cas}]
+  (when-not (map? head-cas)
+    (throw (ex-info "ayatori.foundry: head-cas descriptor map is required"
+                    {:type :ayatori.foundry/head-cas-unsupported
+                     :reason :missing-head-cas
+                     :head-cas head-cas})))
+  (when (= :immutable-range-only capability)
+    (throw (ex-info (str "ayatori.foundry: HeadCAS refused on :immutable-range-only backend "
+                         "(e.g. Backblaze B2 returns HTTP 501 on If-None-Match); "
+                         "use a :conditional-cas backend (:inga-quorum, :r2-conditional, :memory-cas)")
+                    {:type :ayatori.foundry/head-cas-unsupported
+                     :capability capability
+                     :provider provider
+                     :http-if-none-match-status (:http-if-none-match-status head-cas)})))
+  (when-not (= :conditional-cas capability)
+    (throw (ex-info "ayatori.foundry: head-cas must declare :capability :conditional-cas"
+                    {:type :ayatori.foundry/head-cas-unsupported
+                     :capability capability
+                     :provider provider})))
+  (when-not (contains? conditional-cas-providers provider)
+    (throw (ex-info (str "ayatori.foundry: unsupported HeadCAS provider " (pr-str provider))
+                    {:type :ayatori.foundry/head-cas-unsupported
+                     :capability capability
+                     :provider provider
+                     :allowed conditional-cas-providers})))
+  (when-not (and (fn? get-head) (fn? cas-head!))
+    (throw (ex-info "ayatori.foundry: conditional HeadCAS must provide :get-head and :cas-head! functions"
+                    {:type :ayatori.foundry/head-cas-unsupported
+                     :capability capability
+                     :provider provider})))
+  head-cas)
+
+(defn immutable-range-only-head-cas
+  "Explicit capability descriptor for an immutable range-read-only object store
+  (e.g., Backblaze B2 S3 gateway, which returns HTTP 501 on `If-None-Match`).
+  Passing this to any CAS operation always fails closed with
+  `:ayatori.foundry/head-cas-unsupported`."
+  ([] (immutable-range-only-head-cas :b2-s3))
+  ([provider]
+   {:capability :immutable-range-only
+    :provider provider
+    :http-if-none-match-status 501
+    :blocks :packed-blocks
+    :object #{:range-read}}))
+
+(defn memory-block-source
+  "Create an in-memory content-addressed IPLD block source with fail-closed
+  CID verification on every read and write.
+
+  Options:
+  - `:profile` — validated via `validate-block-profile!` (defaults to
+    `{:blocks :block-per-object :object #{:range-read}}`).
+  - `:cid-fn` — content-addressing function `(fn [obj] -> cid-str)` (defaults to
+    `compute-cid`).
+  - `:verify-fn` — verification function `(fn [cid obj] -> verified-obj)`
+    (defaults to `verify-block-cid!` with `cid-fn`)."
+  ([] (memory-block-source {}))
+  ([{:keys [profile cid-fn verify-fn]
+     :or {profile {:blocks :block-per-object :object #{:range-read}}
+          cid-fn compute-cid}}]
+   (validate-block-profile! profile)
+   (let [verify! (or verify-fn (fn [cid obj] (verify-block-cid! cid obj cid-fn)))
+         blocks (atom {})]
+     {:profile profile
+      :cid-fn cid-fn
+      :verify-fn verify!
+      :blocks blocks
+      :put-block! (fn [obj]
+                    (let [cid (cid-fn obj)]
+                      (verify! cid obj)
+                      (swap! blocks assoc cid obj)
+                      cid))
+      :get-block (fn [cid]
+                   (when (some? cid)
+                     (let [obj (get @blocks cid)]
+                       (when (nil? obj)
+                         (throw (ex-info "ayatori.foundry: IPLD block not found"
+                                         {:type :ayatori.foundry/missing-block :cid cid})))
+                       (verify! cid obj))))})))
+
+(defn put-verified-block!
+  "Write an immutable IPLD object through `block-source` and verify its CID."
+  [{:keys [put-block! profile] :as block-source} obj]
+  (when profile (validate-block-profile! profile))
+  (when-not (fn? put-block!)
+    (throw (ex-info "ayatori.foundry: block-source requires :put-block!"
+                    {:type :ayatori.foundry/invalid-block-source})))
+  (put-block! obj))
+
+(defn get-verified-block
+  "Read and verify an immutable IPLD block by `cid` through `block-source`.
+  Every dereference runs `:verify-fn` (or `verify-block-cid!`) fail-closed."
+  [{:keys [get-block verify-fn cid-fn profile] :as block-source} cid]
+  (when profile (validate-block-profile! profile))
+  (when-not (fn? get-block)
+    (throw (ex-info "ayatori.foundry: block-source requires :get-block"
+                    {:type :ayatori.foundry/invalid-block-source})))
+  (let [obj (get-block cid)
+        verifier (or verify-fn
+                     (fn [expected loaded]
+                       (verify-block-cid! expected loaded (or cid-fn compute-cid))))]
+    (verifier cid obj)))
+
+(defn memory-head-cas
+  "Create an in-memory conditional HeadCAS store (`:capability :conditional-cas`,
+  `:provider :memory-cas` by default, or `:inga-quorum` / `:r2-conditional` for
+  simulation) backed by an atom with atomic single- and multi-key CAS."
+  ([] (memory-head-cas :memory-cas))
+  ([provider]
+   (let [heads (atom {})
+         cas-fn (fn [expected-map next-map]
+                  (loop []
+                    (let [cur @heads]
+                      (if (every? (fn [[k expected-val]]
+                                    (= (get cur k) expected-val))
+                                  expected-map)
+                        (let [updated (reduce (fn [m [k v]]
+                                                (if (nil? v) (dissoc m k) (assoc m k v)))
+                                              cur
+                                              next-map)]
+                          (if (compare-and-set! heads cur updated)
+                            true
+                            (recur)))
+                        false))))
+         desc {:capability :conditional-cas
+               :provider provider
+               :heads heads
+               :get-head (fn [k] (get @heads k))
+               :cas-head! cas-fn
+               :list-heads (fn
+                             ([] @heads)
+                             ([prefix]
+                              (into {}
+                                    (filter (fn [[k _]]
+                                              (and (string? k)
+                                                   (>= (count k) (count prefix))
+                                                   (= prefix (subs k 0 (count prefix))))))
+                                    @heads)))}]
+     (validate-head-cas! desc))))
+
+;; ---------------------------------------------------------------- key helpers
+
+(defn scenario-head-key [rid] (str "scenario/" rid))
+(defn publication-head-key [rid] (str "publication/" rid))
+(defn dataset-branch-head-key [dataset-rid branch] (str "dataset/" dataset-rid "/branch/" branch))
+(defn dataset-tx-head-key [dataset-rid tx-rid] (str "dataset/" dataset-rid "/tx/" tx-rid))
+(defn dataset-schema-version-key [dataset-rid branch version-id]
+  (str "dataset/" dataset-rid "/schema/" branch "/version/" version-id))
+(defn dataset-schema-latest-key [dataset-rid branch]
+  (str "dataset/" dataset-rid "/schema/" branch "/latest"))
+
+(defn- non-empty-string? [x]
+  (and (string? x) (pos? (count x))))
+
+(defn- safe-integer? [x]
+  (and (integer? x) (<= (- max-safe-integer) x max-safe-integer)))
+
+(defn- monotonic-close-time
+  "Enforce closed-time >= created-time, supporting both ISO-8601 UTC strings
+  (lexicographic, matching Yataverse DO) and integer epoch-ms timestamps."
+  [created-time candidate]
+  (if (neg? (compare candidate created-time))
+    created-time
+    candidate))
+
+;; ---------------------------------------- 1. Foundry Scenario & Publication
+
+(defn get-scenario-revision
+  "Read the verified current scenario revision block for `rid`, or nil."
+  [{:keys [block-source head-cas]} rid]
+  (validate-head-cas! head-cas)
+  (when-let [cid ((:get-head head-cas) (scenario-head-key rid))]
+    {:cid cid :record (get-verified-block block-source cid)}))
+
+(defn get-publication-revision
+  "Read the verified current main publication revision block for `rid`, or nil."
+  [{:keys [block-source head-cas]} rid]
+  (validate-head-cas! head-cas)
+  (when-let [cid ((:get-head head-cas) (publication-head-key rid))]
+    {:cid cid :record (get-verified-block block-source cid)}))
+
+(defn get-main-state
+  "Read verified `{:publication ... :revision ...}` for main coordinator `rid`,
+  matching Yataverse `FoundryScenarioRevision.getMainState()`."
+  [ctx rid]
+  {:publication (get-publication-revision ctx rid)
+   :revision (get-scenario-revision ctx rid)})
+
+(defn- validate-scenario-input!
+  [{:keys [rid revision basis-cid envelope envelope-cid envelope-size expires-at created-at]}]
+  (let [cap (if (nil? expires-at) main-envelope-cap pinned-scenario-envelope-cap)
+        has-envelope? (non-empty-string? envelope)
+        has-envelope-cid? (non-empty-string? envelope-cid)]
+    (when-not (and (non-empty-string? rid)
+                   (non-empty-string? revision)
+                   (or (nil? basis-cid) (non-empty-string? basis-cid))
+                   (or (nil? expires-at) (safe-integer? expires-at))
+                   (or has-envelope? has-envelope-cid?)
+                   (or (not has-envelope?) (<= (count envelope) cap))
+                   (or (nil? envelope-size) (and (integer? envelope-size) (pos? envelope-size) (<= envelope-size cap)))
+                   (some? created-at))
+      (throw (ex-info "ayatori.foundry: invalid scenario revision"
+                      {:type :ayatori.foundry/invalid-scenario-revision
+                       :rid rid
+                       :revision revision
+                       :cap cap
+                       :envelope-length (when (string? envelope) (count envelope))
+                       :envelope-size envelope-size
+                       :expires-at expires-at})))))
+
+(defn compare-and-set-scenario
+  "Pure IPLD + HeadCAS counterpart to `FoundryScenarioRevision.compareAndSet`.
+
+  Arguments (`opts` map):
+  - `:block-source` — verified immutable IPLD block source.
+  - `:head-cas` — conditional HeadCAS store (refuses `:immutable-range-only`).
+  - `:expected` — expected current `:revision` string (or `nil` for initial).
+  - `:expected-cid` — optional expected current head CID (checked if supplied).
+  - `:expected-publication` — expected current publication `:revision` when
+    `:expires-at` is `nil` (default `nil`).
+  - `:now` — current epoch-ms integer for TTL expiry check.
+  - `:next` — scenario revision payload:
+    `{:rid :revision :basis-cid :envelope/:envelope-cid :expires-at
+      :main-publication-revision :created-at :owner}`.
+
+  Returns `{:status :committed|:conflict|:expired ...}`."
+  [{:keys [block-source head-cas expected expected-cid expected-publication now next]
+    :or {expected-publication nil}}]
+  (validate-head-cas! head-cas)
+  (validate-scenario-input! next)
+  (let [{:keys [rid revision basis-cid envelope envelope-cid expires-at
+                main-publication-revision created-at owner]} next
+        s-key (scenario-head-key rid)
+        p-key (publication-head-key rid)
+        current-cid ((:get-head head-cas) s-key)
+        current (when current-cid (get-verified-block block-source current-cid))
+        pub-cid (when (nil? expires-at) ((:get-head head-cas) p-key))
+        pub (when pub-cid (get-verified-block block-source pub-cid))]
+    (cond
+      (or (not= (:revision current) expected)
+          (and (some? expected-cid) (not= current-cid expected-cid)))
+      {:status :conflict
+       :reason :revision-mismatch
+       :expected expected
+       :current (:revision current)
+       :current-cid current-cid}
+
+      (and (nil? expires-at)
+           (not= (:revision pub) expected-publication))
+      {:status :conflict
+       :reason :publication-mismatch
+       :expected-publication expected-publication
+       :current-publication (:revision pub)}
+
+      (and (some? expires-at) (<= expires-at now))
+      {:status :expired
+       :expires-at expires-at
+       :now now}
+
+      :else
+      (do
+        (when (and current
+                   (or (not= expires-at (:expires-at current))
+                       (= revision (:revision current))))
+          (throw (ex-info "ayatori.foundry: invalid scenario revision transition"
+                          {:type :ayatori.foundry/invalid-scenario-transition
+                           :rid rid
+                           :current-revision (:revision current)
+                           :next-revision revision
+                           :current-expires-at (:expires-at current)
+                           :next-expires-at expires-at})))
+        (let [block (cond-> {:schema schema-scenario-revision
+                             :rid rid
+                             :revision revision
+                             :parent-cid current-cid
+                             :basis-cid basis-cid
+                             :envelope-cid envelope-cid
+                             :expires-at expires-at
+                             :created-at created-at}
+                      (some? envelope) (assoc :envelope envelope)
+                      (and (nil? expires-at) (some? main-publication-revision))
+                      (assoc :main-publication-revision main-publication-revision)
+                      (some? owner) (assoc :owner owner))
+              next-cid (put-verified-block! block-source block)
+              expected-heads (cond-> {s-key current-cid}
+                               (nil? expires-at) (assoc p-key pub-cid))]
+          (if ((:cas-head! head-cas) expected-heads {s-key next-cid})
+            {:status :committed
+             :cid next-cid
+             :parent-cid current-cid
+             :record block}
+            {:status :conflict
+             :reason :cas-race
+             :current-cid current-cid}))))))
+
+(defn expire-scenario!
+  "Pure IPLD + HeadCAS counterpart to `FoundryScenarioRevision.alarm()`.
+  Clears the head pointer for a pinned scenario whose `:expires-at <= now`
+  while preserving immutable historical blocks in `block-source`."
+  [{:keys [block-source head-cas]} rid now]
+  (validate-head-cas! head-cas)
+  (let [s-key (scenario-head-key rid)
+        current-cid ((:get-head head-cas) s-key)]
+    (if-not current-cid
+      {:status :noop}
+      (let [current (get-verified-block block-source current-cid)
+            expires-at (:expires-at current)]
+        (cond
+          (nil? expires-at) {:status :permanent :cid current-cid}
+          (> expires-at now) {:status :active :cid current-cid :expires-at expires-at}
+          :else
+          (if ((:cas-head! head-cas) {s-key current-cid} {s-key nil})
+            {:status :expired :previous-cid current-cid :expires-at expires-at}
+            {:status :conflict :current-cid current-cid}))))))
+
+(defn- validate-publication-input!
+  [{:keys [rid revision basis-cid parent-basis-cid published-at]}]
+  (when-not (and (non-empty-string? rid)
+                 (non-empty-string? revision)
+                 (non-empty-string? basis-cid)
+                 (<= (count basis-cid) max-basis-cid-length)
+                 (or (nil? parent-basis-cid)
+                     (and (string? parent-basis-cid)
+                          (<= (count parent-basis-cid) max-basis-cid-length)))
+                 (some? published-at))
+    (throw (ex-info "ayatori.foundry: invalid publication revision"
+                    {:type :ayatori.foundry/invalid-publication-revision
+                     :rid rid
+                     :revision revision
+                     :basis-cid basis-cid
+                     :parent-basis-cid parent-basis-cid}))))
+
+(defn compare-and-set-publication
+  "Pure IPLD + HeadCAS counterpart to
+  `FoundryScenarioRevision.compareAndSetPublication`.
+
+  Checks expected publication revision and main scenario revision, refuses
+  pinned scenarios (`expires-at != nil`), returns `:unchanged` when
+  `{:basis-cid :parent-basis-cid}` did not change, refuses same revision id,
+  writes an immutable `:yataverse.foundry.publication-revision/v1` block, and
+  advances the publication head via conditional CAS.
+
+  Returns `{:status :committed|:conflict|:unchanged ...}`."
+  [{:keys [block-source head-cas expected main-revision next]}]
+  (validate-head-cas! head-cas)
+  (validate-publication-input! next)
+  (let [{:keys [rid revision basis-cid parent-basis-cid published-at]} next
+        s-key (scenario-head-key rid)
+        p-key (publication-head-key rid)
+        pub-cid ((:get-head head-cas) p-key)
+        pub (when pub-cid (get-verified-block block-source pub-cid))
+        sc-cid ((:get-head head-cas) s-key)
+        sc (when sc-cid (get-verified-block block-source sc-cid))]
+    (cond
+      (or (not= (:revision pub) expected)
+          (not= (:revision sc) main-revision))
+      {:status :conflict
+       :expected-publication expected
+       :current-publication (:revision pub)
+       :expected-main-revision main-revision
+       :current-main-revision (:revision sc)}
+
+      (and sc (some? (:expires-at sc)))
+      (throw (ex-info "ayatori.foundry: publication requires a main revision coordinator (pinned scenario refused)"
+                      {:type :ayatori.foundry/pinned-scenario-publication-forbidden
+                       :rid rid
+                       :expires-at (:expires-at sc)}))
+
+      (and pub
+           (= (:basis-cid pub) basis-cid)
+           (= (:parent-basis-cid pub) parent-basis-cid))
+      {:status :unchanged
+       :cid pub-cid
+       :record pub}
+
+      (and pub (= (:revision pub) revision))
+      (throw (ex-info "ayatori.foundry: invalid publication revision transition (same revision)"
+                      {:type :ayatori.foundry/invalid-publication-transition
+                       :rid rid
+                       :revision revision}))
+
+      :else
+      (let [block {:schema schema-publication-revision
+                   :rid rid
+                   :revision revision
+                   :parent-cid pub-cid
+                   :main-revision main-revision
+                   :basis-cid basis-cid
+                   :parent-basis-cid parent-basis-cid
+                   :published-at published-at}
+            next-cid (put-verified-block! block-source block)]
+        (if ((:cas-head! head-cas) {p-key pub-cid s-key sc-cid} {p-key next-cid})
+          {:status :committed
+           :cid next-cid
+           :parent-cid pub-cid
+           :record block}
+          {:status :conflict
+           :reason :cas-race
+           :current-cid pub-cid})))))
+
+;; ------------------------------------- 2. Foundry Dataset Transactions & Heads
+
+(defn- valid-anchor? [anchor]
+  (and (map? anchor)
+       (non-empty-string? (:transaction-rid anchor))
+       (non-empty-string? (:basis-cid anchor))
+       (non-empty-string? (:table anchor))))
+
+(defn- normalize-anchor [anchor]
+  {:transaction-rid (:transaction-rid anchor)
+   :basis-cid (:basis-cid anchor)
+   :table (:table anchor)})
+
+(defn- normalize-draft [draft]
+  (when (some? draft)
+    (let [anchor (normalize-anchor (:anchor draft))]
+      {:basis-cid (:basis-cid draft)
+       :table (or (:table draft) (:table anchor))
+       :anchor anchor
+       :parent-transaction-rid (:parent-transaction-rid draft)})))
+
+(defn- valid-draft? [draft]
+  (and (map? draft)
+       (non-empty-string? (:basis-cid draft))
+       (non-empty-string? (:parent-transaction-rid draft))
+       (valid-anchor? (:anchor draft))))
+
+(defn- same-predecessor? [left right]
+  (and (= (:parent-transaction-rid left) (:parent-transaction-rid right))
+       (= (get-in left [:anchor :transaction-rid]) (get-in right [:anchor :transaction-rid]))
+       (= (get-in left [:anchor :basis-cid]) (get-in right [:anchor :basis-cid]))
+       (= (get-in left [:anchor :table]) (get-in right [:anchor :table]))))
+
+(defn get-dataset-branch-head
+  "Read the verified branch head block for `[dataset-rid branch]`, or nil."
+  [{:keys [block-source head-cas]} dataset-rid branch]
+  (validate-head-cas! head-cas)
+  (when-let [cid ((:get-head head-cas) (dataset-branch-head-key dataset-rid branch))]
+    {:cid cid :record (get-verified-block block-source cid)}))
+
+(defn get-dataset-tx
+  "Owner-isolated read of a verified dataset transaction block, matching
+  `FoundryDatasetRevision.getTransaction(rid, owner)`. Returns nil when absent
+  or owned by another principal."
+  [{:keys [block-source head-cas]} dataset-rid tx-rid owner]
+  (validate-head-cas! head-cas)
+  (when-let [cid ((:get-head head-cas) (dataset-tx-head-key dataset-rid tx-rid))]
+    (let [tx (get-verified-block block-source cid)]
+      (when (= (:owner tx) owner)
+        {:cid cid :record tx}))))
+
+(defn create-dataset-tx
+  "Pure IPLD + HeadCAS counterpart to `FoundryDatasetRevision.create`.
+
+  Checks no active open-tx lock on branch (`:open`), refuses duplicate
+  `rid`, checks `effective-head == parent-transaction-rid` (`:conflict`), writes
+  an immutable `:yataverse.foundry.dataset-transaction/v1` (`:OPEN`) and
+  updated `:yataverse.foundry.dataset-branch-head/v1` carrying `:open-lock-rid`,
+  and atomically commits via HeadCAS (`:created`)."
+  [{:keys [block-source head-cas dataset-rid branch rid owner transaction-type
+           parent-transaction-rid anchor created-time]}]
+  (validate-head-cas! head-cas)
+  (when-not (and (non-empty-string? dataset-rid)
+                 (non-empty-string? branch)
+                 (non-empty-string? rid)
+                 (non-empty-string? owner)
+                 (contains? valid-transaction-types transaction-type)
+                 (non-empty-string? parent-transaction-rid)
+                 (valid-anchor? anchor)
+                 (some? created-time))
+    (throw (ex-info "ayatori.foundry: invalid create-dataset-tx input"
+                    {:type :ayatori.foundry/invalid-dataset-tx
+                     :dataset-rid dataset-rid :branch branch :rid rid
+                     :transaction-type transaction-type})))
+  (let [h-key (dataset-branch-head-key dataset-rid branch)
+        t-key (dataset-tx-head-key dataset-rid rid)
+        head-cid ((:get-head head-cas) h-key)
+        head (when head-cid (get-verified-block block-source head-cid))
+        existing-tx-cid ((:get-head head-cas) t-key)
+        norm-anchor (normalize-anchor anchor)
+        effective-head (or (:head-transaction-rid head) (:transaction-rid norm-anchor))]
+    (cond
+      (some? (:open-lock-rid head))
+      {:status :open
+       :open-lock-rid (:open-lock-rid head)
+       :branch-head head}
+
+      (some? existing-tx-cid)
+      (throw (ex-info "ayatori.foundry: duplicate Dataset transaction RID"
+                      {:type :ayatori.foundry/duplicate-dataset-tx
+                       :dataset-rid dataset-rid
+                       :rid rid}))
+
+      (not= effective-head parent-transaction-rid)
+      {:status :conflict
+       :expected parent-transaction-rid
+       :actual effective-head}
+
+      :else
+      (let [tx-block {:schema schema-dataset-transaction
+                      :rid rid
+                      :dataset-rid dataset-rid
+                      :branch branch
+                      :owner owner
+                      :status :OPEN
+                      :transaction-type transaction-type
+                      :parent-cid (:head-tx-cid head)
+                      :parent-transaction-rid parent-transaction-rid
+                      :anchor norm-anchor
+                      :draft nil
+                      :created-time created-time
+                      :closed-time nil}
+            tx-cid (put-verified-block! block-source tx-block)
+            next-head {:schema schema-dataset-branch-head
+                       :dataset-rid dataset-rid
+                       :branch branch
+                       :head-transaction-rid (:head-transaction-rid head)
+                       :head-tx-cid (:head-tx-cid head)
+                       :open-lock-rid rid
+                       :parent-head-cid head-cid
+                       :updated-time created-time}
+            next-head-cid (put-verified-block! block-source next-head)]
+        (if ((:cas-head! head-cas) {h-key head-cid t-key nil} {h-key next-head-cid t-key tx-cid})
+          {:status :created
+           :tx-cid tx-cid
+           :head-cid next-head-cid
+           :transaction tx-block
+           :branch-head next-head}
+          {:status :conflict
+           :reason :cas-race})))))
+
+(defn save-dataset-tx
+  "Pure IPLD + HeadCAS counterpart to `FoundryDatasetRevision.save`.
+
+  Validates owner match (returns `nil` if absent or mismatched), `:OPEN` status
+  (returns `{:status (:status tx) ...}` if already closed), branch lock match
+  (throws `:ayatori.foundry/inconsistent-dataset-lock`), and predecessor/draft/
+  branch-head CAS (`:conflict`).
+
+  - When `:committed-at` is `nil`: stages an immutable draft transaction block
+    (`:staged`).
+  - When `:committed-at` is provided: validates draft consistency, enforces
+    `closed-time >= created-time`, writes `:COMMITTED` transaction block +
+    advanced branch head with `:open-lock-rid nil`, and commits atomically
+    (`:COMMITTED`)."
+  [{:keys [block-source head-cas dataset-rid rid owner expected-draft draft committed-at]}]
+  (validate-head-cas! head-cas)
+  (when-not (and (non-empty-string? dataset-rid)
+                 (non-empty-string? rid)
+                 (non-empty-string? owner)
+                 (valid-draft? draft))
+    (throw (ex-info "ayatori.foundry: invalid save-dataset-tx input"
+                    {:type :ayatori.foundry/invalid-dataset-tx
+                     :dataset-rid dataset-rid :rid rid})))
+  (let [t-key (dataset-tx-head-key dataset-rid rid)
+        tx-cid ((:get-head head-cas) t-key)
+        tx (when tx-cid (get-verified-block block-source tx-cid))]
+    (when (and tx (= (:owner tx) owner))
+      (if (not= :OPEN (:status tx))
+        {:status (:status tx) :cid tx-cid :transaction tx}
+        (let [branch (:branch tx)
+              h-key (dataset-branch-head-key dataset-rid branch)
+              head-cid ((:get-head head-cas) h-key)
+              head (when head-cid (get-verified-block block-source head-cid))
+              norm-draft (normalize-draft draft)
+              current-draft-basis (get-in tx [:draft :basis-cid])
+              effective-head (or (:head-transaction-rid head)
+                                 (get-in norm-draft [:anchor :transaction-rid]))]
+          (when (not= (:open-lock-rid head) rid)
+            (throw (ex-info "ayatori.foundry: inconsistent Dataset transaction lock"
+                            {:type :ayatori.foundry/inconsistent-dataset-lock
+                             :dataset-rid dataset-rid
+                             :branch branch
+                             :rid rid
+                             :open-lock-rid (:open-lock-rid head)})))
+          (if (or (not= current-draft-basis expected-draft)
+                  (and (:anchor tx)
+                       (:parent-transaction-rid tx)
+                       (not (same-predecessor? {:anchor (:anchor tx)
+                                                :parent-transaction-rid (:parent-transaction-rid tx)}
+                                               norm-draft)))
+                  (not= effective-head (:parent-transaction-rid norm-draft)))
+            {:status :conflict
+             :transaction tx
+             :branch-head head}
+            (if (nil? committed-at)
+              (let [next-tx (assoc tx
+                                   :parent-cid tx-cid
+                                   :anchor (:anchor norm-draft)
+                                   :parent-transaction-rid (:parent-transaction-rid norm-draft)
+                                   :draft norm-draft)
+                    next-tx-cid (put-verified-block! block-source next-tx)]
+                (if ((:cas-head! head-cas) {t-key tx-cid h-key head-cid} {t-key next-tx-cid})
+                  {:status :staged
+                   :tx-cid next-tx-cid
+                   :transaction next-tx}
+                  {:status :conflict :reason :cas-race}))
+              (do
+                (when (and (some? expected-draft)
+                           (not= (:basis-cid norm-draft) expected-draft))
+                  (throw (ex-info "ayatori.foundry: inconsistent Dataset commit CAR"
+                                  {:type :ayatori.foundry/inconsistent-dataset-commit-car
+                                   :expected-draft expected-draft
+                                   :actual-basis-cid (:basis-cid norm-draft)})))
+                (let [closed (monotonic-close-time (:created-time tx) committed-at)
+                      next-tx (assoc tx
+                                     :status :COMMITTED
+                                     :parent-cid tx-cid
+                                     :anchor (:anchor norm-draft)
+                                     :parent-transaction-rid (:parent-transaction-rid norm-draft)
+                                     :draft norm-draft
+                                     :closed-time closed)
+                      next-tx-cid (put-verified-block! block-source next-tx)
+                      next-head {:schema schema-dataset-branch-head
+                                 :dataset-rid dataset-rid
+                                 :branch branch
+                                 :head-transaction-rid rid
+                                 :head-tx-cid next-tx-cid
+                                 :open-lock-rid nil
+                                 :parent-head-cid head-cid
+                                 :updated-time closed}
+                      next-head-cid (put-verified-block! block-source next-head)]
+                  (if ((:cas-head! head-cas)
+                       {t-key tx-cid h-key head-cid}
+                       {t-key next-tx-cid h-key next-head-cid})
+                    {:status :COMMITTED
+                     :tx-cid next-tx-cid
+                     :head-cid next-head-cid
+                     :transaction next-tx
+                     :branch-head next-head}
+                    {:status :conflict :reason :cas-race}))))))))))
+
+(defn publish-implicit-dataset-tx
+  "Pure IPLD + HeadCAS counterpart to `FoundryDatasetRevision.publishImplicit`.
+
+  Requires no open lock (`:open`), no duplicate `rid` and `:status :COMMITTED`
+  (throws `:ayatori.foundry/invalid-implicit-dataset-tx`), and branch head
+  match (`:conflict`). Publishes an immutable committed tx block and advances
+  the branch head atomically (`:committed`)."
+  [{:keys [block-source head-cas dataset-rid branch owner transaction draft]}]
+  (validate-head-cas! head-cas)
+  (when-not (and (non-empty-string? dataset-rid)
+                 (non-empty-string? branch)
+                 (non-empty-string? owner)
+                 (map? transaction)
+                 (non-empty-string? (:rid transaction))
+                 (contains? valid-transaction-types (:transaction-type transaction))
+                 (some? (:created-time transaction))
+                 (some? (:closed-time transaction))
+                 (valid-draft? draft))
+    (throw (ex-info "ayatori.foundry: invalid implicit Dataset transaction"
+                    {:type :ayatori.foundry/invalid-implicit-dataset-tx
+                     :dataset-rid dataset-rid :branch branch :rid (:rid transaction)})))
+  (let [rid (:rid transaction)
+        h-key (dataset-branch-head-key dataset-rid branch)
+        t-key (dataset-tx-head-key dataset-rid rid)
+        head-cid ((:get-head head-cas) h-key)
+        head (when head-cid (get-verified-block block-source head-cid))
+        existing-tx-cid ((:get-head head-cas) t-key)
+        norm-draft (normalize-draft draft)
+        effective-head (or (:head-transaction-rid head)
+                           (get-in norm-draft [:anchor :transaction-rid]))]
+    (cond
+      (some? (:open-lock-rid head))
+      {:status :open
+       :open-lock-rid (:open-lock-rid head)
+       :branch-head head}
+
+      (or (some? existing-tx-cid) (not= :COMMITTED (:status transaction)))
+      (throw (ex-info "ayatori.foundry: invalid implicit Dataset transaction (duplicate rid or non-COMMITTED status)"
+                      {:type :ayatori.foundry/invalid-implicit-dataset-tx
+                       :dataset-rid dataset-rid
+                       :rid rid
+                       :duplicate? (some? existing-tx-cid)
+                       :status (:status transaction)}))
+
+      (not= effective-head (:parent-transaction-rid norm-draft))
+      {:status :conflict
+       :expected (:parent-transaction-rid norm-draft)
+       :actual effective-head}
+
+      :else
+      (let [closed (monotonic-close-time (:created-time transaction) (:closed-time transaction))
+            tx-block {:schema schema-dataset-transaction
+                      :rid rid
+                      :dataset-rid dataset-rid
+                      :branch branch
+                      :owner owner
+                      :status :COMMITTED
+                      :transaction-type (:transaction-type transaction)
+                      :parent-cid (:head-tx-cid head)
+                      :parent-transaction-rid (:parent-transaction-rid norm-draft)
+                      :anchor (:anchor norm-draft)
+                      :draft norm-draft
+                      :created-time (:created-time transaction)
+                      :closed-time closed}
+            tx-cid (put-verified-block! block-source tx-block)
+            next-head {:schema schema-dataset-branch-head
+                       :dataset-rid dataset-rid
+                       :branch branch
+                       :head-transaction-rid rid
+                       :head-tx-cid tx-cid
+                       :open-lock-rid nil
+                       :parent-head-cid head-cid
+                       :updated-time closed}
+            next-head-cid (put-verified-block! block-source next-head)]
+        (if ((:cas-head! head-cas) {h-key head-cid t-key nil} {h-key next-head-cid t-key tx-cid})
+          {:status :committed
+           :tx-cid tx-cid
+           :head-cid next-head-cid
+           :transaction tx-block
+           :branch-head next-head}
+          {:status :conflict :reason :cas-race})))))
+
+(defn abort-dataset-tx
+  "Pure IPLD + HeadCAS counterpart to `FoundryDatasetRevision.abort`.
+
+  Validates owner (returns `nil` otherwise), `:OPEN` status (returns current
+  closed status otherwise), and branch lock match. Closes `:ABORTED` with
+  monotonic `closed-time >= created-time` and releases `:open-lock-rid`."
+  [{:keys [block-source head-cas dataset-rid rid owner closed-time]}]
+  (validate-head-cas! head-cas)
+  (let [t-key (dataset-tx-head-key dataset-rid rid)
+        tx-cid ((:get-head head-cas) t-key)
+        tx (when tx-cid (get-verified-block block-source tx-cid))]
+    (when (and tx (= (:owner tx) owner))
+      (if (not= :OPEN (:status tx))
+        {:status (:status tx) :cid tx-cid :transaction tx}
+        (let [branch (:branch tx)
+              h-key (dataset-branch-head-key dataset-rid branch)
+              head-cid ((:get-head head-cas) h-key)
+              head (when head-cid (get-verified-block block-source head-cid))]
+          (when (not= (:open-lock-rid head) rid)
+            (throw (ex-info "ayatori.foundry: inconsistent Dataset transaction lock"
+                            {:type :ayatori.foundry/inconsistent-dataset-lock
+                             :dataset-rid dataset-rid
+                             :branch branch
+                             :rid rid
+                             :open-lock-rid (:open-lock-rid head)})))
+          (let [closed (monotonic-close-time (:created-time tx) closed-time)
+                next-tx (assoc tx
+                               :status :ABORTED
+                               :parent-cid tx-cid
+                               :draft nil
+                               :closed-time closed)
+                next-tx-cid (put-verified-block! block-source next-tx)
+                next-head {:schema schema-dataset-branch-head
+                           :dataset-rid dataset-rid
+                           :branch branch
+                           :head-transaction-rid (:head-transaction-rid head)
+                           :head-tx-cid (:head-tx-cid head)
+                           :open-lock-rid nil
+                           :parent-head-cid head-cid
+                           :updated-time closed}
+                next-head-cid (put-verified-block! block-source next-head)]
+            (if ((:cas-head! head-cas)
+                 {t-key tx-cid h-key head-cid}
+                 {t-key next-tx-cid h-key next-head-cid})
+              {:status :ABORTED
+               :tx-cid next-tx-cid
+               :head-cid next-head-cid
+               :transaction next-tx
+               :branch-head next-head}
+              {:status :conflict :reason :cas-race})))))))
+
+(defn list-published-dataset-state
+  "Read verified `{:heads {branch head-tx-rid} :transactions [...]}` for
+  `dataset-rid`, matching Yataverse `FoundryDatasetRevision.published()`.
+  Only `:COMMITTED` transactions and non-nil branch heads are returned."
+  [{:keys [block-source head-cas]} dataset-rid]
+  (validate-head-cas! head-cas)
+  (let [list-fn (:list-heads head-cas)
+        branch-prefix (str "dataset/" dataset-rid "/branch/")
+        tx-prefix (str "dataset/" dataset-rid "/tx/")
+        branch-entries (if (fn? list-fn) (list-fn branch-prefix) {})
+        tx-entries (if (fn? list-fn) (list-fn tx-prefix) {})
+        heads (reduce (fn [acc [_ cid]]
+                        (let [h (get-verified-block block-source cid)]
+                          (if-let [hrid (:head-transaction-rid h)]
+                            (assoc acc (:branch h) hrid)
+                            acc)))
+                      {}
+                      branch-entries)
+        transactions (reduce (fn [acc [_ cid]]
+                               (let [tx (get-verified-block block-source cid)]
+                                 (if (= :COMMITTED (:status tx))
+                                   (conj acc {:cid cid :transaction tx})
+                                   acc)))
+                             []
+                             (sort-by key tx-entries))]
+    {:heads heads :transactions transactions}))
+
+;; ------------------------------------------------- 3. Dataset Schema Versions
+
+(defn put-dataset-schema
+  "Pure IPLD + HeadCAS counterpart to `FoundryDatasetRevision.putDatasetSchema`.
+
+  Validates optional `:expected-head` (`{:branch :transaction-rid
+  :original-transaction-rid}`) CAS against the branch head (`:conflict`),
+  stores an immutable `:yataverse.foundry.dataset-schema-version/v1` block
+  linked via `:parent-schema-cid`, and advances the latest schema pointer
+  (`:stored`)."
+  [{:keys [block-source head-cas dataset-rid branch version-id schema-cid
+           columns created-time expected-head envelope]}]
+  (validate-head-cas! head-cas)
+  (when-not (and (non-empty-string? dataset-rid)
+                 (non-empty-string? branch)
+                 (non-empty-string? version-id)
+                 (non-empty-string? schema-cid)
+                 (vector? columns)
+                 (some? created-time))
+    (throw (ex-info "ayatori.foundry: invalid dataset schema version"
+                    {:type :ayatori.foundry/invalid-dataset-schema
+                     :dataset-rid dataset-rid
+                     :branch branch
+                     :version-id version-id})))
+  (let [check-branch (or (:branch expected-head) branch)
+        h-key (dataset-branch-head-key dataset-rid check-branch)
+        head-cid (when expected-head ((:get-head head-cas) h-key))
+        head (when head-cid (get-verified-block block-source head-cid))
+        effective-head (when expected-head
+                         (or (:head-transaction-rid head)
+                             (:original-transaction-rid expected-head)))]
+    (if (and expected-head (not= effective-head (:transaction-rid expected-head)))
+      {:status :conflict
+       :expected (:transaction-rid expected-head)
+       :actual effective-head}
+      (let [latest-key (dataset-schema-latest-key dataset-rid branch)
+            ver-key (dataset-schema-version-key dataset-rid branch version-id)
+            prev-cid ((:get-head head-cas) latest-key)
+            block (cond-> {:schema schema-dataset-schema-version
+                           :dataset-rid dataset-rid
+                           :branch branch
+                           :version-id version-id
+                           :schema-cid schema-cid
+                           :columns columns
+                           :parent-schema-cid prev-cid
+                           :created-time created-time}
+                    (some? envelope) (assoc :envelope envelope))
+            next-cid (put-verified-block! block-source block)
+            expected-heads (cond-> {latest-key prev-cid}
+                             expected-head (assoc h-key head-cid))]
+        (if ((:cas-head! head-cas) expected-heads {latest-key next-cid ver-key next-cid})
+          {:status :stored
+           :cid next-cid
+           :parent-schema-cid prev-cid
+           :record block}
+          {:status :conflict :reason :cas-race})))))
+
+(defn latest-dataset-schema
+  "Read the verified latest `:yataverse.foundry.dataset-schema-version/v1` block
+  for `[dataset-rid branch]`, or by explicit `version-id` if supplied."
+  ([ctx dataset-rid branch]
+   (latest-dataset-schema ctx dataset-rid branch nil))
+  ([{:keys [block-source head-cas]} dataset-rid branch version-id]
+   (validate-head-cas! head-cas)
+   (let [k (if (some? version-id)
+             (dataset-schema-version-key dataset-rid branch version-id)
+             (dataset-schema-latest-key dataset-rid branch))]
+     (when-let [cid ((:get-head head-cas) k)]
+       {:cid cid :record (get-verified-block block-source cid)}))))
+
+;; ------------------------------------- 4. Ayatori Datom Projection & Querying
+
+(defn foundry-entity-id
+  "Deterministic entity keyword for a verified Foundry IPLD block by schema
+  kind and CID."
+  [schema cid]
+  (let [ns-part (case schema
+                  :yataverse.foundry.scenario-revision/v1 "foundry.scenario"
+                  :yataverse.foundry.publication-revision/v1 "foundry.publication"
+                  :yataverse.foundry.dataset-transaction/v1 "foundry.dataset.tx"
+                  :yataverse.foundry.dataset-branch-head/v1 "foundry.dataset.branch"
+                  :yataverse.foundry.dataset-schema-version/v1 "foundry.dataset.schema"
+                  "foundry.block")]
+    (keyword ns-part cid)))
+
+(defn- parent-cid-of [block]
+  (case (:schema block)
+    :yataverse.foundry.scenario-revision/v1 (:parent-cid block)
+    :yataverse.foundry.publication-revision/v1 (:parent-cid block)
+    :yataverse.foundry.dataset-transaction/v1 (:parent-cid block)
+    :yataverse.foundry.dataset-branch-head/v1 (:parent-head-cid block)
+    :yataverse.foundry.dataset-schema-version/v1 (:parent-schema-cid block)
+    nil))
+
+(defn- linked-cids-of [block]
+  (let [parent (parent-cid-of block)
+        head-tx (when (= (:schema block) schema-dataset-branch-head)
+                  (:head-tx-cid block))]
+    (vec (remove nil? [parent head-tx]))))
+
+(defn- block->datoms
+  "Project one verified Foundry IPLD block into deterministic `{:s :p :o}`
+  datoms plus optional `:ref? true` markers for VAET (`refs-to`) indexing."
+  [cid block head-cids]
+  (let [schema (:schema block)
+        e (foundry-entity-id schema cid)
+        is-head? (contains? head-cids cid)
+        base (cond-> [{:s e :p :foundry/cid :o cid}
+                      {:s e :p :foundry/schema :o schema}]
+               is-head? (conj {:s e :p :foundry/head? :o true}))
+        emit (fn [acc p v & {:keys [ref?]}]
+               (if (some? v)
+                 (conj acc (cond-> {:s e :p p :o v} ref? (assoc :ref? true)))
+                 acc))]
+    (case schema
+      :yataverse.foundry.scenario-revision/v1
+      (-> base
+          (emit :foundry.scenario/cid cid)
+          (emit :foundry.scenario/rid (:rid block))
+          (emit :foundry.scenario/revision (:revision block))
+          (emit :foundry.scenario/parent-cid (:parent-cid block) :ref? true)
+          (emit :foundry.scenario/basis-cid (:basis-cid block))
+          (emit :foundry.scenario/envelope-cid (:envelope-cid block))
+          (emit :foundry.scenario/envelope (:envelope block))
+          (emit :foundry.scenario/expires-at (:expires-at block))
+          (emit :foundry.scenario/main-publication-revision (:main-publication-revision block))
+          (emit :foundry.scenario/owner (:owner block))
+          (emit :foundry.scenario/created-at (:created-at block))
+          (emit :foundry.scenario/head? (when is-head? true)))
+
+      :yataverse.foundry.publication-revision/v1
+      (-> base
+          (emit :foundry.publication/cid cid)
+          (emit :foundry.publication/rid (:rid block))
+          (emit :foundry.publication/revision (:revision block))
+          (emit :foundry.publication/parent-cid (:parent-cid block) :ref? true)
+          (emit :foundry.publication/main-revision (:main-revision block))
+          (emit :foundry.publication/basis-cid (:basis-cid block))
+          (emit :foundry.publication/parent-basis-cid (:parent-basis-cid block))
+          (emit :foundry.publication/published-at (:published-at block))
+          (emit :foundry.publication/head? (when is-head? true)))
+
+      :yataverse.foundry.dataset-transaction/v1
+      (-> base
+          (emit :foundry.dataset.tx/cid cid)
+          (emit :foundry.dataset.tx/rid (:rid block))
+          (emit :foundry.dataset.tx/dataset-rid (:dataset-rid block))
+          (emit :foundry.dataset.tx/branch (:branch block))
+          (emit :foundry.dataset.tx/owner (:owner block))
+          (emit :foundry.dataset.tx/status (:status block))
+          (emit :foundry.dataset.tx/transaction-type (:transaction-type block))
+          (emit :foundry.dataset.tx/parent-cid (:parent-cid block) :ref? true)
+          (emit :foundry.dataset.tx/parent-transaction-rid (:parent-transaction-rid block))
+          (emit :foundry.dataset.tx/anchor (:anchor block))
+          (emit :foundry.dataset.tx/anchor-transaction-rid (get-in block [:anchor :transaction-rid]))
+          (emit :foundry.dataset.tx/anchor-basis-cid (get-in block [:anchor :basis-cid]))
+          (emit :foundry.dataset.tx/anchor-table (get-in block [:anchor :table]))
+          (emit :foundry.dataset.tx/draft (:draft block))
+          (emit :foundry.dataset.tx/draft-basis-cid (get-in block [:draft :basis-cid]))
+          (emit :foundry.dataset.tx/created-time (:created-time block))
+          (emit :foundry.dataset.tx/closed-time (:closed-time block)))
+
+      :yataverse.foundry.dataset-branch-head/v1
+      (-> base
+          (emit :foundry.dataset.branch/cid cid)
+          (emit :foundry.dataset.branch/dataset-rid (:dataset-rid block))
+          (emit :foundry.dataset.branch/branch (:branch block))
+          (emit :foundry.dataset.branch/head-transaction-rid (:head-transaction-rid block))
+          (emit :foundry.dataset.branch/head-tx-cid (:head-tx-cid block) :ref? true)
+          (emit :foundry.dataset.branch/open-lock-rid (:open-lock-rid block))
+          (emit :foundry.dataset.branch/parent-head-cid (:parent-head-cid block) :ref? true)
+          (emit :foundry.dataset.branch/updated-time (:updated-time block))
+          (emit :foundry.dataset.branch/head? (when is-head? true)))
+
+      :yataverse.foundry.dataset-schema-version/v1
+      (let [with-scalars (-> base
+                             (emit :foundry.dataset.schema/cid cid)
+                             (emit :foundry.dataset.schema/dataset-rid (:dataset-rid block))
+                             (emit :foundry.dataset.schema/branch (:branch block))
+                             (emit :foundry.dataset.schema/version-id (:version-id block))
+                             (emit :foundry.dataset.schema/schema-cid (:schema-cid block))
+                             (emit :foundry.dataset.schema/columns (:columns block))
+                             (emit :foundry.dataset.schema/parent-schema-cid (:parent-schema-cid block) :ref? true)
+                             (emit :foundry.dataset.schema/created-time (:created-time block))
+                             (emit :foundry.dataset.schema/latest? (when is-head? true)))]
+        (reduce (fn [acc col]
+                  (conj acc {:s e :p :foundry.dataset.schema/column :o col}))
+                with-scalars
+                (:columns block)))
+
+      (throw (ex-info "ayatori.foundry: unknown Foundry IPLD block schema"
+                      {:type :ayatori.foundry/unknown-schema
+                       :cid cid
+                       :schema schema})))))
+
+(defn- assert-datom
+  "Insert `{:s :p :o :ref?}` into the 4-covering index (`:eavt`, `:aevt`,
+  `:avet`, `:vaet`)."
+  [idx {:keys [s p o ref?]}]
+  (let [idx (-> idx
+                (update-in [:eavt s p] (fnil conj #{}) o)
+                (update-in [:aevt p s] (fnil conj #{}) o)
+                (update-in [:avet p o] (fnil conj #{}) s))]
+    (if ref?
+      (update-in idx [:vaet o p] (fnil conj #{}) s)
+      idx)))
+
+(defn materialize-foundry-state
+  "Walk verified IPLD commit chains starting from `root-cids` (or all current
+  heads from `:head-cas` when `:roots` is omitted) through `:block-source`,
+  verifying every block's CID fail-closed, and project into a pure Ayatori
+  4-covering datom db `{:eavt :aevt :avet :vaet :entities :verified-cids}`.
+
+  Per ADR-2607050500, `materialize-foundry-state` intentionally takes NO
+  `visible?` predicate: the resulting db value is shared safely across
+  principals, and every access path (`entity-attrs`, `by-predicate`,
+  `by-predicate-value`, `refs-to`, `datoms`, `query-foundry-datoms`) requires
+  and enforces `visible?`."
+  [{:keys [block-source head-cas roots max-blocks]
+    :or {max-blocks default-max-chain-depth}}]
+  (let [initial-roots (vec (distinct (remove nil?
+                                             (or roots
+                                                 (when (and head-cas (fn? (:list-heads head-cas)))
+                                                   (vals ((:list-heads head-cas))))))))
+        head-set (set initial-roots)]
+    (loop [queue initial-roots
+           visited #{}
+           db {:eavt {} :aevt {} :avet {} :vaet {} :entities {} :verified-cids []}]
+      (if (empty? queue)
+        db
+        (let [cid (first queue)
+              rest-q (subvec queue 1)]
+          (if (contains? visited cid)
+            (recur rest-q visited db)
+            (do
+              (when (>= (count visited) max-blocks)
+                (throw (ex-info "ayatori.foundry: commit-chain traversal exceeded max-blocks"
+                                {:type :ayatori.foundry/max-blocks-exceeded
+                                 :max-blocks max-blocks
+                                 :cid cid})))
+              (let [block (get-verified-block block-source cid)
+                    e (foundry-entity-id (:schema block) cid)
+                    ds (block->datoms cid block head-set)
+                    db' (-> (reduce assert-datom db ds)
+                            (assoc-in [:entities e] (assoc block :cid cid))
+                            (update :verified-cids conj cid))
+                    next-cids (remove visited (linked-cids-of block))]
+                (recur (into rest-q next-cids)
+                       (conj visited cid)
+                       db')))))))))
+
+;; ------------------------------------- access paths (ADR-2607050500 visible?)
+
+(defn- check-visible! [visible?]
+  (when-not (ifn? visible?)
+    (throw (ex-info "ayatori.foundry: visible? predicate is required (ADR-2607050500)"
+                    {:type :ayatori.foundry/missing-visible-predicate}))))
+
+(defn- prune [m]
+  (into {} (remove (comp empty? val)) m))
+
+(defn owner-visible?
+  "Build a `visible?` predicate for `subject` over a materialized Foundry `db`.
+
+  - Private/uncommitted dataset transactions (`:OPEN` / `:ABORTED`) are visible
+    ONLY to their `:owner`.
+  - Committed dataset transactions are visible to all readers when
+    `:include-published?` is true (default), while `:foundry.dataset.tx/draft`
+    and `:foundry.dataset.tx/draft-basis-cid` remain owner-only unless
+    `:expose-published-draft?` is true.
+  - Scenarios carrying an `:owner` are visible ONLY to that `:owner`."
+  ([db subject] (owner-visible? db subject {}))
+  ([db subject {:keys [include-published? expose-published-draft?]
+                :or {include-published? true expose-published-draft? false}}]
+   (let [entities (:entities db)
+         private-draft-attrs #{:foundry.dataset.tx/draft :foundry.dataset.tx/draft-basis-cid}]
+     (fn [{:keys [s p]}]
+       (let [ent (get entities s)]
+         (cond
+           (nil? ent) false
+
+           (= (:schema ent) schema-dataset-transaction)
+           (cond
+             (= (:owner ent) subject) true
+             (and include-published? (= :COMMITTED (:status ent)))
+             (or expose-published-draft? (not (contains? private-draft-attrs p)))
+             :else false)
+
+           (and (= (:schema ent) schema-scenario-revision)
+                (some? (:owner ent)))
+           (= (:owner ent) subject)
+
+           :else true))))))
+
+(defn entity-attrs
+  "All `{p #{o ...}}` for subject `s`, filtered by required `visible?` (EAVT).
+  Prunes empty sets so invisible attributes cannot be probed."
+  [db s visible?]
+  (check-visible! visible?)
+  (prune
+   (into {}
+         (map (fn [[p os]]
+                [p (into #{} (filter #(visible? {:s s :p p :o %})) os)]))
+         (get-in db [:eavt s]))))
+
+(defn by-predicate
+  "All `{s #{o ...}}` for predicate `p`, filtered by required `visible?` (AEVT)."
+  [db p visible?]
+  (check-visible! visible?)
+  (prune
+   (into {}
+         (map (fn [[s os]]
+                [s (into #{} (filter #(visible? {:s s :p p :o %})) os)]))
+         (get-in db [:aevt p]))))
+
+(defn by-predicate-value
+  "All subjects `s` holding `[s p o]`, filtered by required `visible?` (AVET)."
+  [db p o visible?]
+  (check-visible! visible?)
+  (into #{}
+        (filter #(visible? {:s % :p p :o o}))
+        (get-in db [:avet p o])))
+
+(defn refs-to
+  "All `{p #{s ...}}` whose verified IPLD reference points to `o`, filtered by
+  required `visible?` (VAET)."
+  [db o visible?]
+  (check-visible! visible?)
+  (prune
+   (into {}
+         (map (fn [[p ss]]
+                [p (into #{} (filter #(visible? {:s % :p p :o o})) ss)]))
+         (get-in db [:vaet o]))))
+
+(defn datoms
+  "All `{:s :p :o}` datoms in `db` visible under required `visible?`."
+  [db visible?]
+  (check-visible! visible?)
+  (filter visible?
+          (for [[s pm] (:eavt db)
+                [p os] pm
+                o os]
+            {:s s :p p :o o})))
+
+;; ------------------------------------- pure Datalog query over visible datoms
+
+(defn- qvar? [x]
+  (and (symbol? x)
+       (let [nm (name x)]
+         (and (pos? (count nm)) (= "?" (subs nm 0 1))))))
+
+(defn- wildcard? [x]
+  (= '_ x))
+
+(def ^:private pred-ops
+  {'= = 'not= not= '< < '<= <= '> > '>= >=})
+
+(defn- resolve-term [env term]
+  (if (qvar? term)
+    (get env term ::unbound)
+    term))
+
+(defn- match-pattern
+  "Match `[e a v]` against `visible-datoms`, extending binding map `env`."
+  [visible-datoms env [pe pa pv]]
+  (let [re (resolve-term env pe)
+        ra (resolve-term env pa)
+        rv (resolve-term env pv)]
+    (reduce
+     (fn [acc {:keys [s p o]}]
+       (if (and (or (= re ::unbound) (wildcard? pe) (= re s))
+                (or (= ra ::unbound) (wildcard? pa) (= ra p))
+                (or (= rv ::unbound) (wildcard? pv) (= rv o)))
+         (let [env' (cond-> env
+                      (and (qvar? pe) (= re ::unbound)) (assoc pe s)
+                      (and (qvar? pa) (= ra ::unbound)) (assoc pa p)
+                      (and (qvar? pv) (= rv ::unbound)) (assoc pv o))]
+           ;; Handle repeated variable in same pattern (e.g. [?x :p ?x])
+           (if (and (or (not (qvar? pe)) (= (get env' pe) s))
+                    (or (not (qvar? pa)) (= (get env' pa) p))
+                    (or (not (qvar? pv)) (= (get env' pv) o)))
+             (conj acc env')
+             acc))
+         acc))
+     []
+     visible-datoms)))
+
+(defn- eval-pred-clause [env [call]]
+  (let [[op & args] call
+        f (get pred-ops op)]
+    (when-not f
+      (throw (ex-info (str "ayatori.foundry: unsupported query predicate " (pr-str op))
+                      {:type :ayatori.foundry/unsupported-query-predicate :op op})))
+    (let [vals (mapv #(resolve-term env %) args)]
+      (when (some #{::unbound} vals)
+        (throw (ex-info "ayatori.foundry: unbound variable in predicate clause"
+                        {:type :ayatori.foundry/unbound-query-var :clause call})))
+      (boolean (apply f vals)))))
+
+(defn- eval-clauses [visible-datoms envs clauses]
+  (reduce
+   (fn [cur-envs clause]
+     (cond
+       (and (seq? clause) (= 'not (first clause)))
+       (let [sub-clauses (rest clause)]
+         (filterv (fn [env]
+                    (empty? (eval-clauses visible-datoms [env] sub-clauses)))
+                  cur-envs))
+
+       (and (vector? clause) (= 1 (count clause)) (seq? (first clause)))
+       (filterv #(eval-pred-clause % clause) cur-envs)
+
+       (and (vector? clause) (= 3 (count clause)))
+       (vec (mapcat #(match-pattern visible-datoms % clause) cur-envs))
+
+       :else
+       (throw (ex-info "ayatori.foundry: malformed query clause"
+                       {:type :ayatori.foundry/malformed-query-clause :clause clause}))))
+   envs
+   clauses))
+
+(defn query-foundry-datoms
+  "Evaluate a Datomic-shaped map query `{:find [...] :where [...]}` strictly
+  over the `visible?`-filtered datoms of `db`.
+
+  - Refuses non-map query forms (e.g. vector form) matching `ayatori.query/q`.
+  - Requires `visible?` (ADR-2607050500).
+  - Evaluates `(not ...)` clauses ONLY against visible datoms so a caller
+    cannot probe redacted/private records owned by another principal."
+  [db query-map visible?]
+  (check-visible! visible?)
+  (when-not (and (map? query-map)
+                 (vector? (:find query-map))
+                 (seq (:find query-map))
+                 (vector? (:where query-map)))
+    (throw (ex-info "ayatori.foundry: query-foundry-datoms requires map form {:find [...] :where [...]}"
+                    {:type :ayatori.foundry/invalid-query
+                     :query query-map})))
+  (let [vis (vec (datoms db visible?))
+        envs (eval-clauses vis [{}] (:where query-map))
+        find-vars (:find query-map)]
+    (into #{}
+          (map (fn [env]
+                 (mapv (fn [sym]
+                         (let [v (get env sym ::unbound)]
+                           (when (= v ::unbound)
+                             (throw (ex-info "ayatori.foundry: unbound :find variable"
+                                             {:type :ayatori.foundry/unbound-query-var
+                                              :var sym})))
+                           v))
+                       find-vars)))
+          envs)))
