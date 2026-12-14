@@ -1,0 +1,668 @@
+(ns ayatori.foundry-test
+  "Dependency-free tests for `ayatori.foundry` (IPLD commit DAGs, HeadCAS
+  capability boundaries, Foundry scenario/publication/dataset state machines,
+  tamper refusal, and Ayatori datom materialization with `visible?` isolation).
+
+  Deliberately carries zero reader conditionals so `ayatori.suite`'s
+  top-level `(deftest` swallow-check validates every test form."
+  (:require [ayatori.foundry :as f]
+            [kotoba.test :refer [deftest is testing throws?]]))
+
+(defn- ex-type? [expected-type]
+  (fn [e] (= expected-type (:type (ex-data e)))))
+
+(defn- make-ctx
+  ([] (make-ctx {}))
+  ([{:keys [profile provider]
+     :or {profile {:blocks :packed-blocks
+                   :object #{:range-read}
+                   :car-index-codec f/carv2-multihash-index-sorted-codec}
+          provider :memory-cas}}]
+   {:block-source (f/memory-block-source {:profile profile})
+    :head-cas (f/memory-head-cas provider)}))
+
+(def ^:private sample-anchor
+  {:transaction-rid "ri.foundry.main.transaction.0000"
+   :basis-cid "bafy-anchor-basis-0000"
+   :table "orders"})
+
+(deftest sha256-and-canonical-cid-determinism
+  (testing "pure SHA-256 matches FIPS 180-4 NIST test vectors"
+    (is (= "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+           (f/sha256-hex "")))
+    (is (= "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+           (f/sha256-hex "abc")))
+    (is (= "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+           (f/sha256-hex "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))))
+  (testing "canonical encoding and CID are independent of map insertion order"
+    (let [a {:b 2 :a 1 :nested {:z "last" :a "first"}}
+          b {:nested {:a "first" :z "last"} :a 1 :b 2}]
+      (is (= (f/canonical-encode a) (f/canonical-encode b)))
+      (is (= (f/compute-cid a) (f/compute-cid b))))))
+
+(deftest block-profile-and-carv2-layout-invariants
+  (testing "undeclared or unknown block layout is refused fail-closed"
+    (is (throws? #(f/validate-block-profile! {})
+                 (ex-type? :ayatori/undeclared-block-layout)))
+    (is (throws? #(f/validate-block-profile! {:blocks :unknown :object #{:range-read}})
+                 (ex-type? :ayatori/undeclared-block-layout))))
+  (testing ":packed-blocks without :range-read is refused fail-closed"
+    (is (throws? #(f/validate-block-profile! {:blocks :packed-blocks :object #{}})
+                 (ex-type? :ayatori/packed-blocks-without-range-read)))
+    (is (throws? #(f/memory-block-source {:profile {:blocks :packed-blocks :object #{:get}}})
+                 (ex-type? :ayatori/packed-blocks-without-range-read))))
+  (testing ":packed-blocks with :range-read and CARv2 0x0401 index codec is accepted"
+    (let [profile {:blocks :packed-blocks
+                   :object #{:range-read}
+                   :car-index-codec 0x0401}]
+      (is (= profile (f/validate-block-profile! profile)))))
+  (testing "unsupported CARv2 index codec is refused"
+    (is (throws? #(f/validate-block-profile! {:blocks :packed-blocks
+                                              :object #{:range-read}
+                                              :car-index-codec 0x0400})
+                 (ex-type? :ayatori.foundry/unsupported-car-index-codec)))))
+
+(deftest head-cas-immutable-range-only-refusal
+  (let [block-source (f/memory-block-source)
+        b2-head-cas (f/immutable-range-only-head-cas :b2-s3)]
+    (testing "immutable-range-only (Backblaze B2 HTTP 501) is refused across all CAS operations"
+      (is (throws? #(f/validate-head-cas! b2-head-cas)
+                   (ex-type? :ayatori.foundry/head-cas-unsupported)))
+      (is (throws? #(f/compare-and-set-scenario
+                     {:block-source block-source
+                      :head-cas b2-head-cas
+                      :expected nil
+                      :now 1000
+                      :next {:rid "main" :revision "rev-1" :basis-cid "bafy-b1"
+                             :envelope "enc-1" :expires-at nil :created-at 1000}})
+                   (ex-type? :ayatori.foundry/head-cas-unsupported)))
+      (is (throws? #(f/compare-and-set-publication
+                     {:block-source block-source
+                      :head-cas b2-head-cas
+                      :expected nil
+                      :main-revision nil
+                      :next {:rid "main" :revision "pub-1" :basis-cid "bafy-b1" :published-at 1000}})
+                   (ex-type? :ayatori.foundry/head-cas-unsupported)))
+      (is (throws? #(f/create-dataset-tx
+                     {:block-source block-source
+                      :head-cas b2-head-cas
+                      :dataset-rid "ri.foundry.main.dataset.1"
+                      :branch "master"
+                      :rid "ri.foundry.main.transaction.1"
+                      :owner "alice"
+                      :transaction-type :APPEND
+                      :parent-transaction-rid (:transaction-rid sample-anchor)
+                      :anchor sample-anchor
+                      :created-time "2026-12-15T00:00:00Z"})
+                   (ex-type? :ayatori.foundry/head-cas-unsupported)))
+      (is (throws? #(f/put-dataset-schema
+                     {:block-source block-source
+                      :head-cas b2-head-cas
+                      :dataset-rid "ri.foundry.main.dataset.1"
+                      :branch "master"
+                      :version-id "v1"
+                      :schema-cid "bafy-schema-1"
+                      :columns [{:name "id" :type "STRING"}]
+                      :created-time "2026-12-15T00:00:00Z"})
+                   (ex-type? :ayatori.foundry/head-cas-unsupported))))
+    (testing "conditional CAS providers (:inga-quorum, :r2-conditional, :memory-cas) are accepted"
+      (doseq [p [:inga-quorum :r2-conditional :memory-cas]]
+        (let [hc (f/memory-head-cas p)]
+          (is (= :conditional-cas (:capability hc)))
+          (is (= p (:provider hc))))))))
+
+(deftest scenario-revision-roundtrip-conflicts-expiry-and-caps
+  (let [ctx (make-ctx)]
+    (testing "main scenario positive commit chain and CAS conflict"
+      (let [r1 (f/compare-and-set-scenario
+                (assoc ctx
+                       :expected nil
+                       :expected-publication nil
+                       :now 1000
+                       :next {:rid "main"
+                              :revision "rev-1"
+                              :basis-cid "bafy-basis-1"
+                              :envelope "ciphertext-1"
+                              :expires-at nil
+                              :created-at 1000}))]
+        (is (= :committed (:status r1)))
+        (is (nil? (:parent-cid r1)))
+        (is (= f/schema-scenario-revision (get-in r1 [:record :schema])))
+
+        (let [conflict (f/compare-and-set-scenario
+                        (assoc ctx
+                               :expected "wrong-rev"
+                               :expected-publication nil
+                               :now 2000
+                               :next {:rid "main"
+                                      :revision "rev-2"
+                                      :basis-cid "bafy-basis-2"
+                                      :envelope "ciphertext-2"
+                                      :expires-at nil
+                                      :created-at 2000}))]
+          (is (= :conflict (:status conflict))))
+
+        (let [pub-conflict (f/compare-and-set-scenario
+                            (assoc ctx
+                                   :expected "rev-1"
+                                   :expected-publication "pub-missing"
+                                   :now 2000
+                                   :next {:rid "main"
+                                          :revision "rev-2"
+                                          :basis-cid "bafy-basis-2"
+                                          :envelope "ciphertext-2"
+                                          :expires-at nil
+                                          :created-at 2000}))]
+          (is (= :conflict (:status pub-conflict)))
+          (is (= :publication-mismatch (:reason pub-conflict))))
+
+        (let [r2 (f/compare-and-set-scenario
+                  (assoc ctx
+                         :expected "rev-1"
+                         :expected-cid (:cid r1)
+                         :expected-publication nil
+                         :now 2000
+                         :next {:rid "main"
+                                :revision "rev-2"
+                                :basis-cid "bafy-basis-2"
+                                :envelope "ciphertext-2"
+                                :expires-at nil
+                                :created-at 2000}))]
+          (is (= :committed (:status r2)))
+          (is (= (:cid r1) (:parent-cid r2)))
+          (is (= "rev-2" (get-in (f/get-scenario-revision ctx "main") [:record :revision]))))
+
+        (testing "monotonic transition refuses same revision or switching expires-at category"
+          (is (throws? #(f/compare-and-set-scenario
+                         (assoc ctx
+                                :expected "rev-2"
+                                :expected-publication nil
+                                :now 3000
+                                :next {:rid "main"
+                                       :revision "rev-2"
+                                       :basis-cid "bafy-basis-2"
+                                       :envelope "ciphertext-2"
+                                       :expires-at nil
+                                       :created-at 3000}))
+                       (ex-type? :ayatori.foundry/invalid-scenario-transition)))
+          (is (throws? #(f/compare-and-set-scenario
+                         (assoc ctx
+                                :expected "rev-2"
+                                :now 3000
+                                :next {:rid "main"
+                                       :revision "rev-3"
+                                       :basis-cid "bafy-basis-3"
+                                       :envelope "ciphertext-3"
+                                       :expires-at 999999
+                                       :created-at 3000}))
+                       (ex-type? :ayatori.foundry/invalid-scenario-transition))))))
+
+    (testing "pinned scenario TTL expiry and alarm expiration"
+      (let [expired-res (f/compare-and-set-scenario
+                         (assoc ctx
+                                :expected nil
+                                :now 5000
+                                :next {:rid "ri.foundry.main.scenario.expired"
+                                       :revision "srev-1"
+                                       :basis-cid "bafy-s1"
+                                       :envelope "pin-env-1"
+                                       :expires-at 5000
+                                       :created-at 4000}))]
+        (is (= :expired (:status expired-res))))
+
+      (let [ok-pin (f/compare-and-set-scenario
+                    (assoc ctx
+                           :expected nil
+                           :now 5000
+                           :next {:rid "ri.foundry.main.scenario.live"
+                                  :revision "srev-1"
+                                  :basis-cid "bafy-s1"
+                                  :envelope "pin-env-1"
+                                  :expires-at 10000
+                                  :created-at 5000}))]
+        (is (= :committed (:status ok-pin)))
+        (is (= :active (:status (f/expire-scenario! ctx "ri.foundry.main.scenario.live" 9999))))
+        (is (= :expired (:status (f/expire-scenario! ctx "ri.foundry.main.scenario.live" 10000))))
+        (is (nil? (f/get-scenario-revision ctx "ri.foundry.main.scenario.live")))))
+
+    (testing "envelope caps (128 KiB main / 256 KiB pinned) enforced fail-closed"
+      (let [over-main (apply str (repeat (inc f/main-envelope-cap) "a"))
+            exact-main (apply str (repeat f/main-envelope-cap "a"))
+            over-pin (apply str (repeat (inc f/pinned-scenario-envelope-cap) "b"))]
+        (is (throws? #(f/compare-and-set-scenario
+                       (assoc ctx
+                              :expected nil
+                              :now 1000
+                              :next {:rid "main-cap" :revision "r1" :envelope over-main
+                                     :expires-at nil :created-at 1000}))
+                     (ex-type? :ayatori.foundry/invalid-scenario-revision)))
+        (is (= :committed
+               (:status (f/compare-and-set-scenario
+                         (assoc ctx
+                                :expected nil
+                                :now 1000
+                                :next {:rid "main-cap-ok" :revision "r1" :envelope exact-main
+                                       :expires-at nil :created-at 1000})))))
+        (is (= :committed
+               (:status (f/compare-and-set-scenario
+                         (assoc ctx
+                                :expected nil
+                                :now 1000
+                                :next {:rid "pin-cap-ok" :revision "r1" :envelope over-main
+                                       :expires-at 90000 :created-at 1000})))))
+        (is (throws? #(f/compare-and-set-scenario
+                       (assoc ctx
+                              :expected nil
+                              :now 1000
+                              :next {:rid "pin-cap-bad" :revision "r1" :envelope over-pin
+                                     :expires-at 90000 :created-at 1000}))
+                     (ex-type? :ayatori.foundry/invalid-scenario-revision)))))))
+
+(deftest main-publication-roundtrip-unchanged-conflict-and-pinned-refusal
+  (let [ctx (make-ctx)]
+    (testing "initial publication and unchanged short-circuit"
+      (let [p1 (f/compare-and-set-publication
+                (assoc ctx
+                       :expected nil
+                       :main-revision nil
+                       :next {:rid "main"
+                              :revision "pub-1"
+                              :basis-cid "bafy-snap-1"
+                              :parent-basis-cid nil
+                              :published-at 1000}))]
+        (is (= :committed (:status p1)))
+        (is (= f/schema-publication-revision (get-in p1 [:record :schema])))
+
+        (let [unchanged (f/compare-and-set-publication
+                         (assoc ctx
+                                :expected "pub-1"
+                                :main-revision nil
+                                :next {:rid "main"
+                                       :revision "pub-2"
+                                       :basis-cid "bafy-snap-1"
+                                       :parent-basis-cid nil
+                                       :published-at 2000}))]
+          (is (= :unchanged (:status unchanged)))
+          (is (= (:cid p1) (:cid unchanged))))
+
+        (let [conflict (f/compare-and-set-publication
+                        (assoc ctx
+                               :expected "pub-wrong"
+                               :main-revision nil
+                               :next {:rid "main"
+                                      :revision "pub-2"
+                                      :basis-cid "bafy-snap-2"
+                                      :parent-basis-cid "bafy-snap-1"
+                                      :published-at 2000}))]
+          (is (= :conflict (:status conflict))))
+
+        (testing "same publication revision id with changed basis is refused"
+          (is (throws? #(f/compare-and-set-publication
+                         (assoc ctx
+                                :expected "pub-1"
+                                :main-revision nil
+                                :next {:rid "main"
+                                       :revision "pub-1"
+                                       :basis-cid "bafy-snap-2"
+                                       :parent-basis-cid "bafy-snap-1"
+                                       :published-at 2000}))
+                       (ex-type? :ayatori.foundry/invalid-publication-transition))))
+
+        (let [p2 (f/compare-and-set-publication
+                  (assoc ctx
+                         :expected "pub-1"
+                         :main-revision nil
+                         :next {:rid "main"
+                                :revision "pub-2"
+                                :basis-cid "bafy-snap-2"
+                                :parent-basis-cid "bafy-snap-1"
+                                :published-at 2500}))]
+          (is (= :committed (:status p2)))
+          (is (= (:cid p1) (:parent-cid p2)))
+          (is (= "pub-2" (get-in (f/get-main-state ctx "main") [:publication :record :revision]))))))
+
+    (testing "publication against a pinned scenario coordinator is refused fail-closed"
+      (f/compare-and-set-scenario
+       (assoc ctx
+              :expected nil
+              :now 1000
+              :next {:rid "ri.foundry.main.scenario.pinned"
+                     :revision "srev-1"
+                     :basis-cid "bafy-s1"
+                     :envelope "env-pin"
+                     :expires-at 50000
+                     :created-at 1000}))
+      (is (throws? #(f/compare-and-set-publication
+                     (assoc ctx
+                            :expected nil
+                            :main-revision "srev-1"
+                            :next {:rid "ri.foundry.main.scenario.pinned"
+                                   :revision "pub-bad"
+                                   :basis-cid "bafy-snap-9"
+                                   :published-at 2000}))
+                   (ex-type? :ayatori.foundry/pinned-scenario-publication-forbidden))))
+
+    (testing "basis-cid exceeding 128 chars is refused"
+      (is (throws? #(f/compare-and-set-publication
+                     (assoc ctx
+                            :expected nil
+                            :main-revision nil
+                            :next {:rid "main-bad-cid"
+                                   :revision "pub-1"
+                                   :basis-cid (apply str (repeat 129 "x"))
+                                   :published-at 1000}))
+                   (ex-type? :ayatori.foundry/invalid-publication-revision))))))
+
+(deftest dataset-tx-branch-lock-stage-commit-abort-and-owner-isolation
+  (let [ctx (make-ctx)
+        ds "ri.foundry.main.dataset.orders"
+        branch "master"
+        tx1 "ri.foundry.main.transaction.0001"
+        tx2 "ri.foundry.main.transaction.0002"
+        tx3 "ri.foundry.main.transaction.0003"
+        draft1 {:basis-cid "bafy-draft-1"
+                :table "orders"
+                :anchor sample-anchor
+                :parent-transaction-rid (:transaction-rid sample-anchor)}]
+    (testing "create acquires branch open-lock; second open tx sees :open"
+      (let [c1 (f/create-dataset-tx
+                (assoc ctx
+                       :dataset-rid ds :branch branch :rid tx1 :owner "alice"
+                       :transaction-type :APPEND
+                       :parent-transaction-rid (:transaction-rid sample-anchor)
+                       :anchor sample-anchor
+                       :created-time "2026-12-15T01:00:00Z"))]
+        (is (= :created (:status c1)))
+        (is (= tx1 (get-in c1 [:branch-head :open-lock-rid])))
+        (is (= :open
+               (:status (f/create-dataset-tx
+                         (assoc ctx
+                                :dataset-rid ds :branch branch :rid tx2 :owner "bob"
+                                :transaction-type :UPDATE
+                                :parent-transaction-rid (:transaction-rid sample-anchor)
+                                :anchor sample-anchor
+                                :created-time "2026-12-15T01:01:00Z")))))))
+
+    (testing "owner isolation: bob cannot read, save, or abort alice's tx"
+      (is (some? (f/get-dataset-tx ctx ds tx1 "alice")))
+      (is (nil? (f/get-dataset-tx ctx ds tx1 "bob")))
+      (is (nil? (f/save-dataset-tx
+                 (assoc ctx :dataset-rid ds :rid tx1 :owner "bob"
+                        :expected-draft nil :draft draft1))))
+      (is (nil? (f/abort-dataset-tx
+                 (assoc ctx :dataset-rid ds :rid tx1 :owner "bob"
+                        :closed-time "2026-12-15T01:02:00Z")))))
+
+    (testing "alice stages draft, hits conflict on stale expected-draft, and commits with monotonic closed-time"
+      (let [st (f/save-dataset-tx
+                (assoc ctx :dataset-rid ds :rid tx1 :owner "alice"
+                       :expected-draft nil :draft draft1))]
+        (is (= :staged (:status st)))
+        (is (= "bafy-draft-1" (get-in st [:transaction :draft :basis-cid]))))
+
+      (is (= :conflict
+             (:status (f/save-dataset-tx
+                       (assoc ctx :dataset-rid ds :rid tx1 :owner "alice"
+                              :expected-draft nil :draft draft1)))))
+
+      (is (throws? #(f/save-dataset-tx
+                     (assoc ctx :dataset-rid ds :rid tx1 :owner "alice"
+                            :expected-draft "bafy-draft-1"
+                            :draft (assoc draft1 :basis-cid "bafy-draft-different")
+                            :committed-at "2026-12-15T01:05:00Z"))
+                   (ex-type? :ayatori.foundry/inconsistent-dataset-commit-car)))
+
+      ;; Pass a clock-skewed committed-at earlier than created-time -> clamped to created-time
+      (let [cm (f/save-dataset-tx
+                (assoc ctx :dataset-rid ds :rid tx1 :owner "alice"
+                       :expected-draft "bafy-draft-1"
+                       :draft draft1
+                       :committed-at "2026-12-15T00:30:00Z"))]
+        (is (= :COMMITTED (:status cm)))
+        (is (= "2026-12-15T01:00:00Z" (get-in cm [:transaction :closed-time])))
+        (is (= tx1 (get-in cm [:branch-head :head-transaction-rid])))
+        (is (nil? (get-in cm [:branch-head :open-lock-rid]))))
+
+      ;; Already-closed save/abort returns :COMMITTED
+      (is (= :COMMITTED
+             (:status (f/save-dataset-tx
+                       (assoc ctx :dataset-rid ds :rid tx1 :owner "alice"
+                              :expected-draft "bafy-draft-1" :draft draft1)))))
+      (is (= :COMMITTED
+             (:status (f/abort-dataset-tx
+                       (assoc ctx :dataset-rid ds :rid tx1 :owner "alice"
+                              :closed-time "2026-12-15T02:00:00Z"))))))
+
+    (testing "duplicate tx RID refused, stale parent-transaction-rid conflicts, abort releases lock"
+      (is (throws? #(f/create-dataset-tx
+                     (assoc ctx
+                            :dataset-rid ds :branch branch :rid tx1 :owner "alice"
+                            :transaction-type :APPEND
+                            :parent-transaction-rid tx1
+                            :anchor sample-anchor
+                            :created-time "2026-12-15T02:00:00Z"))
+                   (ex-type? :ayatori.foundry/duplicate-dataset-tx)))
+
+      (is (= :conflict
+             (:status (f/create-dataset-tx
+                       (assoc ctx
+                              :dataset-rid ds :branch branch :rid tx2 :owner "bob"
+                              :transaction-type :UPDATE
+                              :parent-transaction-rid (:transaction-rid sample-anchor)
+                              :anchor sample-anchor
+                              :created-time "2026-12-15T02:00:00Z")))))
+
+      (is (= :created
+             (:status (f/create-dataset-tx
+                       (assoc ctx
+                              :dataset-rid ds :branch branch :rid tx2 :owner "bob"
+                              :transaction-type :SNAPSHOT
+                              :parent-transaction-rid tx1
+                              :anchor sample-anchor
+                              :created-time "2026-12-15T02:05:00Z")))))
+
+      (let [ab (f/abort-dataset-tx
+                (assoc ctx :dataset-rid ds :rid tx2 :owner "bob"
+                       :closed-time "2026-12-15T02:00:00Z"))]
+        (is (= :ABORTED (:status ab)))
+        (is (= "2026-12-15T02:05:00Z" (get-in ab [:transaction :closed-time])))
+        (is (= tx1 (get-in ab [:branch-head :head-transaction-rid])))
+        (is (nil? (get-in ab [:branch-head :open-lock-rid])))))
+
+    (testing "publish-implicit-dataset-tx advances head and enforces invariants"
+      (let [draft3 {:basis-cid "bafy-implicit-3"
+                    :table "orders"
+                    :anchor sample-anchor
+                    :parent-transaction-rid tx1}]
+        (is (throws? #(f/publish-implicit-dataset-tx
+                       (assoc ctx
+                              :dataset-rid ds :branch branch :owner "alice"
+                              :transaction {:rid tx3 :status :OPEN :transaction-type :DELETE
+                                            :created-time "2026-12-15T03:00:00Z"
+                                            :closed-time "2026-12-15T03:00:01Z"}
+                              :draft draft3))
+                     (ex-type? :ayatori.foundry/invalid-implicit-dataset-tx)))
+        (let [imp (f/publish-implicit-dataset-tx
+                   (assoc ctx
+                          :dataset-rid ds :branch branch :owner "alice"
+                          :transaction {:rid tx3 :status :COMMITTED :transaction-type :DELETE
+                                        :created-time "2026-12-15T03:00:00Z"
+                                        :closed-time "2026-12-15T03:00:01Z"}
+                          :draft draft3))]
+          (is (= :committed (:status imp)))
+          (is (= tx3 (get-in imp [:branch-head :head-transaction-rid]))))
+        (let [pub (f/list-published-dataset-state ctx ds)]
+          (is (= {branch tx3} (:heads pub)))
+          (is (= 2 (count (:transactions pub)))))))))
+
+(deftest dataset-schema-version-cas-and-history
+  (let [ctx (make-ctx)
+        ds "ri.foundry.main.dataset.orders"
+        branch "master"]
+    (testing "schema put with matching expected-head succeeds; stale expected-head conflicts"
+      (let [s1 (f/put-dataset-schema
+                (assoc ctx
+                       :dataset-rid ds :branch branch
+                       :version-id "v1"
+                       :schema-cid "bafy-schema-v1"
+                       :columns [{:name "order_id" :type "STRING"}
+                                 {:name "amount" :type "DOUBLE"}]
+                       :created-time "2026-12-15T01:00:00Z"
+                       :expected-head {:branch branch
+                                       :transaction-rid "tx-orig"
+                                       :original-transaction-rid "tx-orig"}))]
+        (is (= :stored (:status s1)))
+        (is (nil? (:parent-schema-cid s1)))
+
+        (is (= :conflict
+               (:status (f/put-dataset-schema
+                         (assoc ctx
+                                :dataset-rid ds :branch branch
+                                :version-id "v2"
+                                :schema-cid "bafy-schema-v2"
+                                :columns [{:name "order_id" :type "STRING"}]
+                                :created-time "2026-12-15T01:05:00Z"
+                                :expected-head {:branch branch
+                                                :transaction-rid "tx-stale"
+                                                :original-transaction-rid "tx-orig"})))))
+
+        (let [s2 (f/put-dataset-schema
+                  (assoc ctx
+                         :dataset-rid ds :branch branch
+                         :version-id "v2"
+                         :schema-cid "bafy-schema-v2"
+                         :columns [{:name "order_id" :type "STRING"}
+                                   {:name "amount" :type "DOUBLE"}
+                                   {:name "currency" :type "STRING"}]
+                         :created-time "2026-12-15T01:10:00Z"))]
+          (is (= :stored (:status s2)))
+          (is (= (:cid s1) (:parent-schema-cid s2)))
+          (is (= "v2" (get-in (f/latest-dataset-schema ctx ds branch) [:record :version-id])))
+          (is (= "v1" (get-in (f/latest-dataset-schema ctx ds branch "v1") [:record :version-id]))))))))
+
+(deftest materialize-datoms-visibility-redaction-and-tamper-refusal
+  (let [ctx (make-ctx)
+        ds "ri.foundry.main.dataset.orders"
+        branch-a "branch-a"
+        branch-b "branch-b"
+        ;; 1. Main scenario + publication chain
+        sc1 (f/compare-and-set-scenario
+             (assoc ctx :expected nil :expected-publication nil :now 1000
+                    :next {:rid "main" :revision "rev-1" :basis-cid "bafy-m1"
+                           :envelope "env-1" :expires-at nil :created-at 1000}))
+        pub1 (f/compare-and-set-publication
+              (assoc ctx :expected nil :main-revision "rev-1"
+                     :next {:rid "main" :revision "pub-1" :basis-cid "bafy-m1"
+                            :parent-basis-cid nil :published-at 1100}))
+        ;; 2. Alice commits tx-a1 on branch-a
+        _ (f/create-dataset-tx
+           (assoc ctx :dataset-rid ds :branch branch-a :rid "tx-a1" :owner "alice"
+                  :transaction-type :APPEND
+                  :parent-transaction-rid (:transaction-rid sample-anchor)
+                  :anchor sample-anchor :created-time "2026-12-15T01:00:00Z"))
+        tx-a1-commit (f/save-dataset-tx
+                      (assoc ctx :dataset-rid ds :rid "tx-a1" :owner "alice"
+                             :expected-draft nil
+                             :draft {:basis-cid "bafy-alice-commit"
+                                     :table "orders"
+                                     :anchor sample-anchor
+                                     :parent-transaction-rid (:transaction-rid sample-anchor)}
+                             :committed-at "2026-12-15T01:01:00Z"))
+        ;; 3. Bob opens and stages a PRIVATE draft on branch-b (NOT committed)
+        _ (f/create-dataset-tx
+           (assoc ctx :dataset-rid ds :branch branch-b :rid "tx-b1" :owner "bob"
+                  :transaction-type :UPDATE
+                  :parent-transaction-rid (:transaction-rid sample-anchor)
+                  :anchor sample-anchor :created-time "2026-12-15T01:02:00Z"))
+        tx-b1-stage (f/save-dataset-tx
+                     (assoc ctx :dataset-rid ds :rid "tx-b1" :owner "bob"
+                            :expected-draft nil
+                            :draft {:basis-cid "bafy-bob-secret-draft"
+                                    :table "orders"
+                                    :anchor sample-anchor
+                                    :parent-transaction-rid (:transaction-rid sample-anchor)}))
+        ;; 4. Dataset schema version
+        sch1 (f/put-dataset-schema
+              (assoc ctx :dataset-rid ds :branch branch-a :version-id "v1"
+                     :schema-cid "bafy-schema-1"
+                     :columns [{:name "id" :type "STRING"}]
+                     :created-time "2026-12-15T01:03:00Z"))
+        db (f/materialize-foundry-state ctx)
+        all-visible (constantly true)
+        alice-vis (f/owner-visible? db "alice")
+        bob-vis (f/owner-visible? db "bob")
+        bob-tx-entity (f/foundry-entity-id f/schema-dataset-transaction (:tx-cid tx-b1-stage))
+        alice-tx-entity (f/foundry-entity-id f/schema-dataset-transaction (:tx-cid tx-a1-commit))]
+
+    (testing "all 5 IPLD schemas materialize with covering indexes and VAET refs-to"
+      (is (contains? (f/by-predicate-value db :foundry.scenario/revision "rev-1" all-visible)
+                     (f/foundry-entity-id f/schema-scenario-revision (:cid sc1))))
+      (is (contains? (f/by-predicate-value db :foundry.publication/revision "pub-1" all-visible)
+                     (f/foundry-entity-id f/schema-publication-revision (:cid pub1))))
+      (is (contains? (f/by-predicate-value db :foundry.dataset.schema/version-id "v1" all-visible)
+                     (f/foundry-entity-id f/schema-dataset-schema-version (:cid sch1))))
+      (let [refs (f/refs-to db (:tx-cid tx-a1-commit) all-visible)]
+        (is (contains? (:foundry.dataset.branch/head-tx-cid refs)
+                       (f/foundry-entity-id f/schema-dataset-branch-head (:head-cid tx-a1-commit))))))
+
+    (testing "visible? is required on every access path and query"
+      (is (throws? #(f/entity-attrs db alice-tx-entity nil)
+                   (ex-type? :ayatori.foundry/missing-visible-predicate)))
+      (is (throws? #(f/by-predicate db :foundry.dataset.tx/rid nil)
+                   (ex-type? :ayatori.foundry/missing-visible-predicate)))
+      (is (throws? #(f/by-predicate-value db :foundry.dataset.tx/rid "tx-a1" nil)
+                   (ex-type? :ayatori.foundry/missing-visible-predicate)))
+      (is (throws? #(f/refs-to db (:tx-cid tx-a1-commit) nil)
+                   (ex-type? :ayatori.foundry/missing-visible-predicate)))
+      (is (throws? #(f/query-foundry-datoms db '{:find [?e] :where [[?e :foundry/cid _]]} nil)
+                   (ex-type? :ayatori.foundry/missing-visible-predicate))))
+
+    (testing "owner visibility redacts Bob's private draft from Alice (including under `not`)"
+      ;; Bob sees his own staged draft
+      (is (= #{"bafy-bob-secret-draft"}
+             (:foundry.dataset.tx/draft-basis-cid (f/entity-attrs db bob-tx-entity bob-vis))))
+      (is (= #{["tx-b1" "bafy-bob-secret-draft"]}
+             (f/query-foundry-datoms
+              db
+              '{:find [?rid ?draft]
+                :where [[?e :foundry.dataset.tx/rid ?rid]
+                        [?e :foundry.dataset.tx/draft-basis-cid ?draft]]}
+              bob-vis)))
+      ;; Alice cannot see Bob's open tx via entity-attrs, by-predicate-value, or query
+      (is (= {} (f/entity-attrs db bob-tx-entity alice-vis)))
+      (is (= #{} (f/by-predicate-value db :foundry.dataset.tx/draft-basis-cid "bafy-bob-secret-draft" alice-vis)))
+      ;; Alice sees only her own committed tx draft, never Bob's
+      (is (= #{["tx-a1" "bafy-alice-commit"]}
+             (f/query-foundry-datoms
+              db
+              '{:find [?rid ?draft]
+                :where [[?e :foundry.dataset.tx/rid ?rid]
+                        [?e :foundry.dataset.tx/draft-basis-cid ?draft]]}
+              alice-vis)))
+      ;; Bob sees Alice's committed tx rid (published), but NOT Alice's private draft field
+      (is (= #{["tx-a1"] ["tx-b1"]}
+             (f/query-foundry-datoms
+              db
+              '{:find [?rid]
+                :where [[?e :foundry.dataset.tx/rid ?rid]]}
+              bob-vis)))
+      ;; Negation probe by Alice cannot distinguish Bob's hidden tx from non-existence
+      (is (= #{["tx-a1"]}
+             (f/query-foundry-datoms
+              db
+              '{:find [?rid]
+                :where [[?e :foundry.dataset.tx/rid ?rid]
+                        (not [?e :foundry.dataset.tx/owner "bob"])]}
+              alice-vis)))
+      ;; Vector query form refused fail-closed
+      (is (throws? #(f/query-foundry-datoms db '[:find ?e :where [?e :foundry/cid _]] alice-vis)
+                   (ex-type? :ayatori.foundry/invalid-query))))
+
+    (testing "tampered IPLD block in block-source is refused fail-closed with :ayatori.foundry/cid-mismatch"
+      (let [blocks-atom (:blocks (:block-source ctx))
+            target-cid (:cid sc1)]
+        (swap! blocks-atom update target-cid assoc :envelope "TAMPERED-BYTES")
+        (is (throws? #(f/get-scenario-revision ctx "main")
+                     (ex-type? :ayatori.foundry/cid-mismatch)))
+        (is (throws? #(f/materialize-foundry-state ctx)
+                     (ex-type? :ayatori.foundry/cid-mismatch)))))))

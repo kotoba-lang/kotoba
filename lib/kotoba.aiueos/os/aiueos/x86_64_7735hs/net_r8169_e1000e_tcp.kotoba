@@ -1,0 +1,294 @@
+(ns aiueos.x86-64-7735hs.net-r8169-e1000e-tcp
+  ;; KOTOBA-1045 / KOTOBA-1036 / KOTOBA-1048 / KOTOBA-296
+  ;; AMD Ryzen 7 7735HS Realtek r8169 (0x10EC) & Intel e1000e/igc (0x8086)
+  ;; RX/TX Descriptor Ring Core + Deterministic DHCPv4/IPv4/TCP/TLS 1.3 Stack.
+  ;;
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback). Exports <= 8 symbols, <= 5 parameters per symbol,
+  ;; pure i64/bool word ABI: compiles verbatim to BOTH aarch64-macos selfhost
+  ;; binaries AND bare-metal x86_64-aiueos-kernel-v1 ELF64 kernel objects.
+  ;;
+  ;; Enforces:
+  ;;   1. Green-Cross (ADR-2608130100) default-deny network egress unless BOTH
+  ;;      CAP_NET_EGRESS (0x4000) and CAP_GREEN_CROSS_NET_REVIEWED (0x10000)
+  ;;      are explicitly granted (0x14000 = 81920).
+  ;;   2. Realtek r8169 & Intel e1000e/igc PCI ID + link-speed + 256B DMA ring
+  ;;      + 60..1514B Ethernet frame length admission.
+  ;;   3. Deterministic DHCPv4 lease state machine (refuses bad XID, zero,
+  ;;      broadcast, loopback, multicast IPs, and invalid lease durations).
+  ;;   4. Bounded IPv4 header + TCP state machine (refuses SYN+FIN/SYN+RST/
+  ;;      FIN+RST, MSS > 1460, out-of-window packets).
+  ;;   5. TLS 1.3 record & handshake policy gate (refuses TLS <= 1.2 downgrade,
+  ;;      enforces post-quantum hybrid X25519MLKEM768 = 0x11EC when required).
+  ;;
+  ;; Scope ceiling: pure NIC ring, link-state, and protocol state-machine core.
+  ;; Does NOT perform live NIC MMIO/DMA or claim physical qualification (0%).
+  (:export [nic-verify-driver
+            nic-ring-step
+            dhcpv4-step
+            ipv4-verify-header
+            tcp-state-step
+            tls13-verify-record
+            net-pack-ring-state
+            net-pack-tls-policy]))
+
+;; ---------------------------------------------------------------------------
+;; Error codes (negative i64; >= 0 indicates valid admission / state):
+;;   -410 : ERR_NET_GREEN_CROSS_DENIED (ADR-2608130100 egress review missing)
+;;   -411 : ERR_NIC_UNSUPPORTED        (unknown vendor/device ID)
+;;   -412 : ERR_NIC_BAD_LINK_STATE     (invalid link_up or speed for NIC family)
+;;   -413 : ERR_NIC_BAD_DMA            (ring DMA unaligned or invalid ring_size)
+;;   -414 : ERR_NIC_BAD_FRAME_LEN      (Ethernet frame outside 60..1514 bytes)
+;;   -415 : ERR_NIC_LINK_DOWN          (TX attempted while link is down)
+;;   -416 : ERR_NIC_RING_FULL          (TX ring full)
+;;   -417 : ERR_NIC_RING_EMPTY         (RX/TX reap on empty ring)
+;;   -418 : ERR_NIC_BAD_OP             (unknown ring op or corrupt ring state)
+;;   -420 : ERR_DHCP_XID_MISMATCH      (DHCPv4 XID mismatch)
+;;   -421 : ERR_DHCP_BAD_LEASE         (invalid offered IPv4 or lease duration)
+;;   -422 : ERR_DHCP_BAD_TRANSITION    (illegal DHCPv4 state/event transition)
+;;   -423 : ERR_IPV4_BAD_HEADER        (ver!=4, ihl outside 5..15, evil bit set)
+;;   -424 : ERR_IPV4_BAD_LEN_TTL       (total_len < ihl*4, > 1500, or ttl == 0)
+;;   -425 : ERR_IPV4_BAD_CHECKSUM      (IPv4 header checksum != 0)
+;;   -426 : ERR_IPV4_UNSUPPORTED_PROTO (protocol not ICMP/TCP/UDP)
+;;   -430 : ERR_TCP_ILLEGAL_FLAGS      (SYN+FIN, SYN+RST, FIN+RST, or 0)
+;;   -431 : ERR_TCP_BAD_MSS            (payload length outside 0..1460)
+;;   -432 : ERR_TCP_OUT_OF_WINDOW      (sequence outside receive window)
+;;   -433 : ERR_TCP_BAD_TRANSITION     (illegal TCP state transition)
+;;   -440 : ERR_TLS_BAD_RECORD_TYPE    (unknown TLS record content type)
+;;   -441 : ERR_TLS_DOWNGRADE_REFUSED  (TLS version != 1.3 / 0x0304 refused)
+;;   -442 : ERR_TLS_BAD_FRAG_LEN       (fragment length outside 1..16384)
+;;   -443 : ERR_TLS_PQ_FLOOR_REQUIRED  (non-PQ KEX refused when require_pq=1)
+
+;; ---------------------------------------------------------------------------
+;; 1. Realtek r8169 & Intel e1000e/igc Driver & Link-State Validator
+
+(defn nic-family-of [vendor :i64 device :i64] :i64
+  (cond
+    ;; Realtek r8169 family (0x10EC = 4332): RTL8168/8169 (1G), RTL8125/8126 (2.5G+)
+    (and (= vendor 4332)
+         (or (= device 33128) (= device 33129) (= device 33061) (= device 33062))) 1
+    ;; Intel e1000e family (0x8086 = 32902): 82574L / I219-LM / I219-V (1G)
+    (and (= vendor 32902)
+         (or (= device 4307) (= device 5559) (= device 5560) (= device 3406) (= device 3407))) 2
+    ;; Intel igc family (0x8086 = 32902): I225 / I226 (2.5G)
+    (and (= vendor 32902)
+         (or (= device 5618) (= device 5619) (= device 4699) (= device 4700))) 3
+    :else 0))
+
+(defn supports-2500m? [vendor :i64 device :i64] :bool
+  (or (and (= vendor 4332) (or (= device 33061) (= device 33062)))
+      (and (= vendor 32902) (or (= device 5618) (= device 5619) (= device 4699) (= device 4700)))))
+
+(defn speed-valid? [vendor :i64 device :i64 speed :i64] :bool
+  (or (= speed 10) (= speed 100) (= speed 1000)
+      (and (= speed 2500) (supports-2500m? vendor device))))
+
+;; Returns driver family (1=r8169, 2=e1000e, 3=igc) when link is up,
+;; 0 when link is cleanly down, or negative error.
+;; Requires Green-Cross 0x14000 (81920) in grant-mask!
+(defn nic-verify-driver-impl [vendor :i64 device :i64 link-speed-mbps :i64 link-up :i64 grant-mask :i64] :i64
+  (let [fam (nic-family-of vendor device)]
+    (cond
+      (not (= (bit-and grant-mask 81920) 81920)) -410
+      (= fam 0) -411
+      (and (not (= link-up 0)) (not (= link-up 1))) -412
+      (= link-up 0) 0
+      (not (speed-valid? vendor device link-speed-mbps)) -412
+      :else fam)))
+
+(defn nic-verify-driver [vendor :i64 device :i64 link-speed-mbps :i64 link-up :i64 grant-mask :i64] :i64
+  (nic-verify-driver-impl vendor device link-speed-mbps link-up grant-mask))
+
+;; ---------------------------------------------------------------------------
+;; 2. RX/TX Descriptor Ring State Machine (r8169 & e1000e/igc)
+
+(defn ring-pow2? [n :i64] :bool
+  (and (>= n 16) (<= n 2048) (= (bit-and n (- n 1)) 0)))
+
+(defn pack-ring-impl [head :i64 tail :i64 ring-size :i64 link-up :i64 pkt-count :i64] :i64
+  (if (or (not (ring-pow2? ring-size))
+          (< head 0) (>= head ring-size)
+          (< tail 0) (>= tail ring-size)
+          (and (not (= link-up 0)) (not (= link-up 1)))
+          (< pkt-count 0) (> pkt-count 4095))
+    -1
+    (bit-or head
+      (bit-or (* tail 4096)
+        (bit-or (* ring-size 16777216)
+          (bit-or (* link-up 68719476736)
+                  (* pkt-count 137438953472)))))))
+
+(defn net-pack-ring-state [head :i64 tail :i64 ring-size :i64 link-up :i64 pkt-count :i64] :i64
+  (pack-ring-impl head tail ring-size link-up pkt-count))
+
+;; op: 1 = TX_ENQUEUE, 2 = RX_COMPLETE/TX_REAP, 3 = RING_USED_COUNT
+(defn nic-ring-step-impl [ring-state :i64 op :i64 frame-len :i64 driver-family :i64 dma-aligned-ok :i64] :i64
+  (if (or (< ring-state 0) (< driver-family 1) (> driver-family 3))
+    -418
+    (let [head (bit-and ring-state 4095)
+          tail (bit-and (u64-shift-right ring-state 12) 4095)
+          rsize (bit-and (u64-shift-right ring-state 24) 4095)
+          link-up (bit-and (u64-shift-right ring-state 36) 1)
+          pkts (bit-and (u64-shift-right ring-state 37) 4095)
+          mask (- rsize 1)]
+      (cond
+        (or (not (= dma-aligned-ok 1)) (not (ring-pow2? rsize))) -413
+        (or (>= head rsize) (>= tail rsize)) -418
+        (= op 3) (bit-and (- tail head) mask)
+        (or (< frame-len 60) (> frame-len 1514)) -414
+        (= op 1)
+        (let [next-tail (bit-and (+ tail 1) mask)
+              next-pkts (if (< pkts 4095) (+ pkts 1) pkts)]
+          (cond
+            (not (= link-up 1)) -415
+            (= next-tail head) -416
+            :else (pack-ring-impl head next-tail rsize link-up next-pkts)))
+        (= op 2)
+        (if (= head tail)
+          -417
+          (let [next-head (bit-and (+ head 1) mask)]
+            (pack-ring-impl next-head tail rsize link-up pkts)))
+        :else -418))))
+
+(defn nic-ring-step [ring-state :i64 op :i64 frame-len :i64 driver-family :i64 dma-aligned-ok :i64] :i64
+  (nic-ring-step-impl ring-state op frame-len driver-family dma-aligned-ok))
+
+;; ---------------------------------------------------------------------------
+;; 3. Deterministic DHCPv4 Client State Machine
+
+;; Valid unicast IPv4 host address check (big-endian 32-bit unsigned):
+;;   refuses 0.0.0.0, 255.255.255.255, 127.0.0.0/8 loopback, and >= 224.0.0.0.
+(defn valid-unicast-ipv4? [ip :i64] :bool
+  (if (or (<= ip 0) (>= ip 4294967295))
+    false
+    (let [oct0 (bit-and (u64-shift-right ip 24) 255)
+          oct3 (bit-and ip 255)]
+      (and (> oct0 0)
+           (not (= oct0 127))
+           (< oct0 224)
+           (not (= oct3 0))
+           (not (= oct3 255))))))
+
+;; States: 0=INIT, 1=SELECTING, 2=REQUESTING, 3=BOUND, 4=RENEWING, 5=REBINDING
+;; Events: 1=DISCOVER_TX, 2=OFFER_RX, 3=ACK_RX, 4=NAK_RX, 5=T1, 6=T2, 7=EXPIRE
+(defn dhcpv4-step-impl [state :i64 event :i64 xid-match :i64 offered-ip :i64 lease-sec :i64] :i64
+  (cond
+    (and (or (= event 2) (= event 3) (= event 4)) (not (= xid-match 1))) -420
+    (and (or (= event 2) (= event 3))
+         (or (not (valid-unicast-ipv4? offered-ip))
+             (< lease-sec 60) (> lease-sec 2592000))) -421
+    (and (= state 0) (= event 1)) 1
+    (and (= state 1) (= event 2)) 2
+    (and (= state 2) (= event 3)) 3
+    (and (= state 2) (= event 4)) 0
+    (and (= state 3) (= event 5)) 4
+    (and (= state 4) (= event 3)) 3
+    (and (= state 4) (= event 6)) 5
+    (and (= state 4) (= event 4)) 0
+    (and (= state 5) (= event 3)) 3
+    (and (or (= state 3) (= state 4) (= state 5)) (= event 7)) 0
+    (and (= state 5) (= event 4)) 0
+    :else -422))
+
+(defn dhcpv4-step [state :i64 event :i64 xid-match :i64 offered-ip :i64 lease-sec :i64] :i64
+  (dhcpv4-step-impl state event xid-match offered-ip lease-sec))
+
+;; ---------------------------------------------------------------------------
+;; 4. Bounded IPv4 Header & TCP State Machine
+
+;; ver-ihl-ttl:
+;;   bits  0..3  : version (must be 4)
+;;   bits  4..7  : ihl     (5..15 -> 20..60 bytes)
+;;   bits  8..15 : ttl     (1..255)
+;;   bits 16..18 : flags   (bit 0 = reserved evil bit; MUST be 0)
+;; Returns IPv4 payload length (total-len - ihl*4) on success.
+(defn ipv4-verify-header-impl [ver-ihl-ttl :i64 total-len :i64 proto :i64 hdr-chk-sum :i64] :i64
+  (let [ver (bit-and ver-ihl-ttl 15)
+        ihl (bit-and (u64-shift-right ver-ihl-ttl 4) 15)
+        ttl (bit-and (u64-shift-right ver-ihl-ttl 8) 255)
+        evil-bit (bit-and (u64-shift-right ver-ihl-ttl 16) 1)
+        hdr-bytes (* ihl 4)]
+    (cond
+      (or (not (= ver 4)) (< ihl 5) (> ihl 15) (not (= evil-bit 0))) -423
+      (or (< total-len hdr-bytes) (> total-len 1500) (<= ttl 0)) -424
+      (not (= (bit-and hdr-chk-sum 65535) 0)) -425
+      (and (not (= proto 1)) (not (= proto 6)) (not (= proto 17))) -426
+      :else (- total-len hdr-bytes))))
+
+(defn ipv4-verify-header [ver-ihl-ttl :i64 total-len :i64 proto :i64 hdr-chk-sum :i64] :i64
+  (ipv4-verify-header-impl ver-ihl-ttl total-len proto hdr-chk-sum))
+
+;; TCP States:
+;;   0=CLOSED, 1=SYN_SENT, 2=ESTABLISHED, 3=FIN_WAIT_1,
+;;   4=FIN_WAIT_2, 5=TIME_WAIT, 6=CLOSE_WAIT, 7=LAST_ACK
+;; TCP Flags: 1=FIN, 2=SYN, 4=RST, 16=ACK
+(defn tcp-state-step-impl [state :i64 tcp-flags :i64 seq-in-window :i64 payload-len :i64] :i64
+  (let [fin (bit-and tcp-flags 1)
+        syn (bit-and (u64-shift-right tcp-flags 1) 1)
+        rst (bit-and (u64-shift-right tcp-flags 2) 1)
+        ack (bit-and (u64-shift-right tcp-flags 4) 1)]
+    (cond
+      (or (<= tcp-flags 0) (> tcp-flags 63)
+          (and (= syn 1) (= fin 1))
+          (and (= syn 1) (= rst 1))
+          (and (= fin 1) (= rst 1))) -430
+      (or (< payload-len 0) (> payload-len 1460)) -431
+      (and (> state 0) (not (= seq-in-window 1))) -432
+      (and (> state 0) (= rst 1)) 0
+      (and (= state 0) (= syn 1) (= ack 0) (= payload-len 0)) 1
+      (and (= state 1) (= syn 1) (= ack 1) (= payload-len 0)) 2
+      (and (= state 2) (= ack 1) (= syn 0) (= fin 0)) 2
+      (and (= state 2) (= fin 1) (= ack 1)) 6
+      (and (= state 2) (= fin 1) (= ack 0)) 3
+      (and (= state 3) (= ack 1) (= fin 0)) 4
+      (and (= state 3) (= fin 1) (= ack 1)) 5
+      (and (= state 4) (= fin 1) (= ack 1)) 5
+      (and (= state 5) (= ack 1) (= payload-len 0)) 0
+      (and (= state 6) (= fin 1) (= ack 1)) 7
+      (and (= state 7) (= ack 1) (= fin 0)) 0
+      :else -433)))
+
+(defn tcp-state-step [state :i64 tcp-flags :i64 seq-in-window :i64 payload-len :i64] :i64
+  (tcp-state-step-impl state tcp-flags seq-in-window payload-len))
+
+;; ---------------------------------------------------------------------------
+;; 5. TLS 1.3 Record & Post-Quantum Hybrid KEX Gate
+
+(defn net-pack-tls-policy-impl [kex-group :i64 require-pq :i64 green-cross-ok :i64] :i64
+  (if (or (< kex-group 0) (> kex-group 65535)
+          (and (not (= require-pq 0)) (not (= require-pq 1)))
+          (and (not (= green-cross-ok 0)) (not (= green-cross-ok 1))))
+    -1
+    (bit-or kex-group
+      (bit-or (* require-pq 65536)
+              (* green-cross-ok 131072)))))
+
+(defn net-pack-tls-policy [kex-group :i64 require-pq :i64 green-cross-ok :i64] :i64
+  (net-pack-tls-policy-impl kex-group require-pq green-cross-ok))
+
+;; TLS 1.3 record verifier:
+;;   record-type : 20=CCS, 21=Alert, 22=Handshake, 23=AppData
+;;   legacy-ver  : 0x0303 (771) or 0x0301 (769, Handshake ClientHello only)
+;;   neg-ver     : MUST be 0x0304 (772 = TLS 1.3); any downgrade -> -441
+;;   frag-len    : 1..16384 bytes
+;;   policy-word : kex_group (29=X25519, 4588=0x11EC X25519MLKEM768),
+;;                 bit 16 = require_pq, bit 17 = green_cross_reviewed
+(defn tls13-verify-record-impl [record-type :i64 legacy-ver :i64 neg-ver :i64 frag-len :i64 policy-word :i64] :i64
+  (if (< policy-word 0)
+    -410
+    (let [kex (bit-and policy-word 65535)
+          req-pq (bit-and (u64-shift-right policy-word 16) 1)
+          gc-ok (bit-and (u64-shift-right policy-word 17) 1)]
+      (cond
+        (not (= gc-ok 1)) -410
+        (or (< record-type 20) (> record-type 23)) -440
+        (or (not (= neg-ver 772))
+            (and (not (= legacy-ver 771))
+                 (not (and (= record-type 22) (= legacy-ver 769))))) -441
+        (or (< frag-len 1) (> frag-len 16384)) -442
+        (and (= req-pq 1) (not (= kex 4588))) -443
+        (and (= req-pq 0) (not (= kex 29)) (not (= kex 4588))) -443
+        :else 0))))
+
+(defn tls13-verify-record [record-type :i64 legacy-ver :i64 neg-ver :i64 frag-len :i64 policy-word :i64] :i64
+  (tls13-verify-record-impl record-type legacy-ver neg-ver frag-len policy-word))

@@ -1,0 +1,290 @@
+(ns aiueos.x86-64-7735hs.acpi-pcie-ecam
+  ;; KOTOBA-1045 / KOTOBA-1036 / KOTOBA-1048 / KOTOBA-296
+  ;; AMD Ryzen 7 7735HS (Rembrandt-R, Zen 3+, x86_64) ACPI & PCIe ECAM Core.
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback). Exports <= 8 symbols, <= 5 parameters per symbol,
+  ;; pure i64/bool word ABI: compiles verbatim to BOTH aarch64-macos selfhost
+  ;; binaries AND bare-metal x86_64-aiueos-kernel-v1 ELF64 kernel objects.
+  ;;
+  ;; Subsystems:
+  ;;   1. ACPI RSDP v2, XSDT, MADT, and MCFG table header/checksum validators.
+  ;;   2. AMD Ryzen 7 7735HS Zen 3+ 8C/16T x2APIC topology & MSR 0x1B validator.
+  ;;   3. PCIe ECAM segment & BDF config-space offset bounds calculator.
+  ;;   4. Authoritative 7735HS PCIe device classifier (Rembrandt-R Root Complex,
+  ;;      NVMe 01:08:02, Realtek r8169 0x10EC, Intel e1000e/igc 0x8086,
+  ;;      AMD Radeon 680M Yellow Carp 0x1002, xHCI 0C:03:30) + BAR W^X gate.
+  ;;
+  ;; Scope ceiling: pure hardware-table validation, topology admission, and
+  ;; PCIe ECAM/BAR W^X decision core. Does NOT perform live physical MMIO or
+  ;; claim physical-machine qualification (KOTOBA-1036 stays at 0%).
+  (:export [acpi-verify-rsdp
+            acpi-verify-sdt
+            zen3p-verify-x2apic
+            mcfg-verify-segment
+            pcie-ecam-offset
+            pcie-pack-id
+            pcie-classify-7735hs
+            pcie-verify-bar-wx]))
+
+;; ---------------------------------------------------------------------------
+;; Error codes (negative i64; >= 0 indicates valid admission / value):
+;;   -251 : ERR_ACPI_RSDP_BAD_SIG
+;;   -252 : ERR_ACPI_RSDP_BAD_REV_LEN
+;;   -253 : ERR_ACPI_RSDP_BAD_CHECKSUM
+;;   -254 : ERR_ACPI_RSDP_BAD_XSDT_ADDR
+;;   -255 : ERR_ACPI_SDT_BAD_SIG
+;;   -256 : ERR_ACPI_SDT_BAD_LEN
+;;   -257 : ERR_ACPI_SDT_BAD_REV
+;;   -258 : ERR_ACPI_SDT_BAD_CHECKSUM
+;;   -259 : ERR_ACPI_SDT_BAD_KIND
+;;   -260 : ERR_ZEN3P_BAD_TOPOLOGY
+;;   -261 : ERR_ZEN3P_BAD_APIC_ID
+;;   -262 : ERR_ZEN3P_X2APIC_DISABLED
+;;   -263 : ERR_ZEN3P_LAPIC_DISABLED
+;;   -264 : ERR_MCFG_BAD_ECAM_BASE
+;;   -265 : ERR_MCFG_BAD_BUS_RANGE
+;;   -266 : ERR_PCIE_BAD_BDF
+;;   -267 : ERR_PCIE_BAD_REG
+;;   -270 : ERR_PCIE_EMPTY_SLOT
+;;   -271 : ERR_PCIE_UNSUPPORTED_DEVICE
+;;   -272 : ERR_PCIE_BAD_BAR
+;;   -273 : ERR_PCIE_MMIO_WX_REFUSED
+;;   -274 : ERR_PCIE_UNGRANTED
+
+;; ---------------------------------------------------------------------------
+;; 1. ACPI RSDP v2 & SDT (XSDT / MADT / MCFG) Validators
+
+;; Physical address ceiling: 48-bit x86_64 physical address space (256 TiB - 1).
+(defn phys48-valid? [addr :i64] :bool
+  (and (> addr 0) (<= addr 281474976710655)))
+
+;; Verify ACPI RSDP v2 table:
+;;   sig-lo      = 0x20445352 (541348690 = "RSD ")
+;;   sig-hi      = 0x20525450 (542266448 = "PTR ")
+;;   rev-len-chk = bits 0..7 rev (>= 2), bits 8..23 length (== 36),
+;;                 bits 24..31 v1_chk (0 mod 256), bits 32..39 v2_chk (0 mod 256)
+;;   xsdt-addr   = 8-byte aligned 48-bit physical address > 0
+(defn acpi-verify-rsdp-impl [sig-lo :i64 sig-hi :i64 rev-len-chk :i64 xsdt-addr :i64] :i64
+  (let [rev (bit-and rev-len-chk 255)
+        length (bit-and (u64-shift-right rev-len-chk 8) 65535)
+        v1-chk (bit-and (u64-shift-right rev-len-chk 24) 255)
+        v2-chk (bit-and (u64-shift-right rev-len-chk 32) 255)]
+    (cond
+      (or (not (= sig-lo 541348690))
+          (not (= sig-hi 542266448))) -251
+      (or (< rev 2) (not (= length 36))) -252
+      (or (not (= v1-chk 0)) (not (= v2-chk 0))) -253
+      (or (not (phys48-valid? xsdt-addr))
+          (not (= (bit-and xsdt-addr 7) 0))) -254
+      :else 0)))
+
+(defn acpi-verify-rsdp [sig-lo :i64 sig-hi :i64 rev-len-chk :i64 xsdt-addr :i64] :i64
+  (acpi-verify-rsdp-impl sig-lo sig-hi rev-len-chk xsdt-addr))
+
+;; Verify ACPI SDT header for:
+;;   kind 1 = XSDT ("XSDT" = 0x54445358 = 1413763928, rev >= 1, len >= 44, (len-36)%8==0)
+;;   kind 2 = MADT ("APIC" = 0x43495041 = 1128878145, rev >= 3, len >= 44)
+;;   kind 3 = MCFG ("MCFG" = 0x4746434D = 1195787085, rev >= 1, len >= 60, (len-44)%16==0)
+;; Returns entry count for XSDT/MCFG or 0 for MADT.
+(defn acpi-verify-sdt-impl [sig32 :i64 length :i64 rev :i64 chk-sum :i64 kind :i64] :i64
+  (cond
+    (not (= (bit-and chk-sum 255) 0)) -258
+    (or (<= length 36) (> length 65536)) -256
+    (= kind 1)
+    (cond
+      (not (= sig32 1413763928)) -255
+      (< rev 1) -257
+      (or (< length 44) (not (= (bit-and (- length 36) 7) 0))) -256
+      :else (u64-shift-right (- length 36) 3))
+    (= kind 2)
+    (cond
+      (not (= sig32 1128878145)) -255
+      (< rev 3) -257
+      (< length 44) -256
+      :else 0)
+    (= kind 3)
+    (cond
+      (not (= sig32 1195787085)) -255
+      (< rev 1) -257
+      (or (< length 60) (not (= (bit-and (- length 44) 15) 0))) -256
+      :else (u64-shift-right (- length 44) 4))
+    :else -259))
+
+(defn acpi-verify-sdt [sig32 :i64 length :i64 rev :i64 chk-sum :i64 kind :i64] :i64
+  (acpi-verify-sdt-impl sig32 length rev chk-sum kind))
+
+;; ---------------------------------------------------------------------------
+;; 2. AMD Ryzen 7 7735HS Zen 3+ 8C/16T x2APIC Topology Validator
+
+;; Verify 7735HS Zen 3+ 8 cores / 2 threads per core (16 logical CPUs),
+;; x2APIC APIC ID in 0..15, IA32_APIC_BASE MSR (0x1B) EN(bit11)|EXTD(bit10),
+;; and MADT LAPIC enabled flag (bit 0).
+;; Returns packed (core_id | (thread_id << 8) | (16 << 16)) on success.
+(defn zen3p-verify-x2apic-impl [cores :i64 threads-per-core :i64 apic-id :i64 apic-base-msr :i64 madt-flags :i64] :i64
+  (let [base-page (bit-and (u64-shift-right apic-base-msr 12) 1048575)
+        x2apic-bits (bit-and apic-base-msr 3072)
+        lapic-enabled (bit-and madt-flags 1)]
+    (cond
+      (or (not (= cores 8)) (not (= threads-per-core 2))) -260
+      (or (< apic-id 0) (> apic-id 15)) -261
+      (or (not (= x2apic-bits 3072)) (= base-page 0)) -262
+      (not (= lapic-enabled 1)) -263
+      :else (let [core-id (u64-shift-right apic-id 1)
+                  thread-id (bit-and apic-id 1)]
+              (bit-or core-id
+                (bit-or (* thread-id 256)
+                        (* 16 65536)))))))
+
+(defn zen3p-verify-x2apic [cores :i64 threads-per-core :i64 apic-id :i64 apic-base-msr :i64 madt-flags :i64] :i64
+  (zen3p-verify-x2apic-impl cores threads-per-core apic-id apic-base-msr madt-flags))
+
+;; ---------------------------------------------------------------------------
+;; 3. PCIe ECAM Segment & BDF Offset Validator
+
+;; Validate MCFG ECAM segment allocation:
+;;   ecam-base  : 1 MiB aligned 48-bit physical address > 0
+;;   seg-group  : 0..65535
+;;   start-bus  : 0..255, end-bus: start-bus..255
+;;   ECAM window = ecam-base + bus_count * 1 MiB <= 48-bit limit.
+(defn mcfg-verify-segment-impl [ecam-base :i64 seg-group :i64 start-bus :i64 end-bus :i64] :i64
+  (cond
+    (or (< seg-group 0) (> seg-group 65535)
+        (< start-bus 0) (> start-bus 255)
+        (< end-bus start-bus) (> end-bus 255)) -265
+    (or (not (phys48-valid? ecam-base))
+        (not (= (bit-and ecam-base 1048575) 0))) -264
+    :else (let [bus-count (+ (- end-bus start-bus) 1)
+                span (* bus-count 1048576)
+                end-addr (+ ecam-base (- span 1))]
+            (if (> end-addr 281474976710655)
+              -264
+              bus-count))))
+
+(defn mcfg-verify-segment [ecam-base :i64 seg-group :i64 start-bus :i64 end-bus :i64] :i64
+  (mcfg-verify-segment-impl ecam-base seg-group start-bus end-bus))
+
+;; Compute PCIe ECAM byte offset for (bus, dev, fn, reg) bounded by max-bus.
+(defn pcie-ecam-offset-impl [bus :i64 dev :i64 fn-num :i64 reg :i64 max-bus :i64] :i64
+  (cond
+    (or (< max-bus 0) (> max-bus 255)
+        (< bus 0) (> bus max-bus)
+        (< dev 0) (> dev 31)
+        (< fn-num 0) (> fn-num 7)) -266
+    (or (< reg 0) (> reg 4092)
+        (not (= (bit-and reg 3) 0))) -267
+    :else (bit-or (* bus 1048576)
+            (bit-or (* dev 32768)
+              (bit-or (* fn-num 4096) reg)))))
+
+(defn pcie-ecam-offset [bus :i64 dev :i64 fn-num :i64 reg :i64 max-bus :i64] :i64
+  (pcie-ecam-offset-impl bus dev fn-num reg max-bus))
+
+;; ---------------------------------------------------------------------------
+;; 4. Authoritative 7735HS PCIe Device Classifier & BAR W^X Gate
+
+;; Pack PCI vendor/device/class/subclass/progif into a single positive i64:
+;;   bits  0..15 : vendor
+;;   bits 16..31 : device
+;;   bits 32..39 : class-code
+;;   bits 40..47 : subclass
+;;   bits 48..55 : progif
+(defn pcie-pack-id-impl [vendor :i64 device :i64 class-code :i64 subclass :i64 progif :i64] :i64
+  (if (or (< vendor 0) (> vendor 65535)
+          (< device 0) (> device 65535)
+          (< class-code 0) (> class-code 255)
+          (< subclass 0) (> subclass 255)
+          (< progif 0) (> progif 255))
+    -1
+    (bit-or vendor
+      (bit-or (* device 65536)
+        (bit-or (* class-code 4294967296)
+          (bit-or (* subclass 1099511627776)
+                  (* progif 281474976710656)))))))
+
+(defn pcie-pack-id [vendor :i64 device :i64 class-code :i64 subclass :i64 progif :i64] :i64
+  (pcie-pack-id-impl vendor device class-code subclass progif))
+
+(defn rembrandt-root-dev? [dev :i64 cls :i64 sub :i64] :bool
+  (and (or (= dev 5301)   ;; 0x14B5 Rembrandt Root Complex / Host Bridge
+           (= dev 5304)   ;; 0x14B8 Rembrandt PCIe GPP Bridge
+           (= dev 5305)   ;; 0x14B9 Rembrandt PCIe Internal Bridge
+           (= dev 5306))  ;; 0x14BA Rembrandt IOMMU
+       (or (and (= cls 6) (= sub 0))
+           (and (= cls 6) (= sub 4))
+           (and (= cls 8) (= sub 6)))))
+
+(defn realtek-r8169-dev? [dev :i64] :bool
+  (or (= dev 33128)  ;; 0x8168 RTL8111/8168
+      (= dev 33129)  ;; 0x8169 RTL8169
+      (= dev 33061)  ;; 0x8125 RTL8125 2.5GbE
+      (= dev 33062))) ;; 0x8126 RTL8126 5GbE
+
+(defn intel-nic-dev? [dev :i64] :bool
+  (or (= dev 4307)   ;; 0x10D3 82574L (e1000e)
+      (= dev 5559)   ;; 0x15B7 I219-LM (e1000e)
+      (= dev 5560)   ;; 0x15B8 I219-V  (e1000e)
+      (= dev 3406)   ;; 0x0D4E I219-LM (e1000e)
+      (= dev 3407)   ;; 0x0D4F I219-V  (e1000e)
+      (= dev 5618)   ;; 0x15F2 I225-LM (igc)
+      (= dev 5619)   ;; 0x15F3 I225-V  (igc)
+      (= dev 4699)   ;; 0x125B I226-LM (igc)
+      (= dev 4700))) ;; 0x125C I226-V  (igc)
+
+(defn amd-680m-dev? [dev :i64] :bool
+  (or (= dev 5761)   ;; 0x1681 Rembrandt / Radeon 680M (Yellow Carp)
+      (= dev 5709))) ;; 0x164D Yellow Carp RDNA2 iGPU
+
+;; Device class IDs returned by pcie-classify-7735hs:
+;;   1 = DEV_AMD_REMBRANDT_ROOT
+;;   2 = DEV_NVME_CTRL         (class 01:08:02)
+;;   3 = DEV_NET_REALTEK_R8169 (0x10EC)
+;;   4 = DEV_NET_INTEL_NIC     (0x8086 e1000e/igc)
+;;   5 = DEV_GPU_AMD_680M_YC   (0x1002 Yellow Carp)
+;;   6 = DEV_USB_XHCI          (class 0C:03:30)
+(defn pcie-classify-7735hs-impl [pci-id-word :i64] :i64
+  (if (< pci-id-word 0)
+    -270
+    (let [vendor (bit-and pci-id-word 65535)
+          dev (bit-and (u64-shift-right pci-id-word 16) 65535)
+          cls (bit-and (u64-shift-right pci-id-word 32) 255)
+          sub (bit-and (u64-shift-right pci-id-word 40) 255)
+          pif (bit-and (u64-shift-right pci-id-word 48) 255)]
+      (cond
+        (or (= vendor 0) (= vendor 65535)) -270
+        (and (= vendor 4130) (rembrandt-root-dev? dev cls sub)) 1
+        (and (= cls 1) (= sub 8) (= pif 2)) 2
+        (and (= vendor 4332) (= cls 2) (= sub 0) (realtek-r8169-dev? dev)) 3
+        (and (= vendor 32902) (= cls 2) (= sub 0) (intel-nic-dev? dev)) 4
+        (and (= vendor 4098) (= cls 3) (or (= sub 0) (= sub 128)) (amd-680m-dev? dev)) 5
+        (and (= cls 12) (= sub 3) (= pif 48)) 6
+        :else -271))))
+
+(defn pcie-classify-7735hs [pci-id-word :i64] :i64
+  (pcie-classify-7735hs-impl pci-id-word))
+
+(defn pow2-positive? [v :i64] :bool
+  (and (> v 0) (= (bit-and v (- v 1)) 0)))
+
+;; Verify PCIe MMIO BAR aperture, W^X non-executable protection, and grant cap:
+;;   bar-flags  : bit 0 = I/O space (refused), bits 1..2 = type (0=32b, 2=64b)
+;;   page-prot  : bit 0 = READ, bit 1 = WRITE, bit 2 = EXEC (ANY EXEC REFUSED!)
+;;   grant-mask : bit 0 = CAP_PCI_MMIO (must be set)
+(defn pcie-verify-bar-wx-impl [bar-base :i64 bar-size :i64 bar-flags :i64 page-prot :i64 grant-mask :i64] :i64
+  (let [io-space (bit-and bar-flags 1)
+        mem-type (bit-and (u64-shift-right bar-flags 1) 3)]
+    (cond
+      (= (bit-and grant-mask 1) 0) -274
+      (or (< page-prot 0) (> page-prot 7)
+          (not (= (bit-and page-prot 4) 0))) -273
+      (or (not (= io-space 0))
+          (and (not (= mem-type 0)) (not (= mem-type 2)))
+          (< bar-size 4096)
+          (> bar-size 17179869184)
+          (not (pow2-positive? bar-size))
+          (not (phys48-valid? bar-base))
+          (not (= (bit-and bar-base (- bar-size 1)) 0))
+          (> (+ bar-base (- bar-size 1)) 281474976710655)) -272
+      :else 0)))
+
+(defn pcie-verify-bar-wx [bar-base :i64 bar-size :i64 bar-flags :i64 page-prot :i64 grant-mask :i64] :i64
+  (pcie-verify-bar-wx-impl bar-base bar-size bar-flags page-prot grant-mask))
