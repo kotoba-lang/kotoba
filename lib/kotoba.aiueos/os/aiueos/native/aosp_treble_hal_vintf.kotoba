@@ -1,0 +1,437 @@
+(ns aiueos.native.aosp-treble-hal-vintf
+  ;; KOTOBA-1049 (Track 3 — L5 Treble VINTF / AIDL / HIDL HAL Admission Core).
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback). Exports <= 8 symbols, <= 5 scalar :i64 parameters per
+  ;; function, zero bit-shift-left, zero internal calls to exported shims,
+  ;; zero heap allocation: compiles verbatim to BOTH aarch64-macos selfhost
+  ;; binaries AND bare-metal x86_64-aiueos-kernel-v1 ELF64 ET_REL objects.
+  ;;
+  ;; Subsystems:
+  ;;   1. VINTF Compatibility Matrix & HAL Interface Version Negotiation
+  ;;      (AIDL/HIDL major/minor pairs vs OS FCM matrix, deprecated transport
+  ;;      refusal, vendor-framework ABI & FCM skew refusal fail-closed).
+  ;;   2. Capability-Gated HAL Service Broker:
+  ;;      - Graphics HAL (Gralloc / HWComposer / Vulkan): pixel format, bpp,
+  ;;        64-byte stride alignment, 64 MiB surface byte budget, strict W^X
+  ;;        DMA-BUF handle validation.
+  ;;      - Audio HAL (AAudio): sample rate, channel count, PCM format, burst
+  ;;        frame alignment & 256 KiB buffer bounds, playback/capture caps.
+  ;;      - Connectivity HAL (Wi-Fi / Bluetooth / eSIM): strict Green-Cross
+  ;;        default-deny egress-off (ADR-2608130100) + Credential Card raw
+  ;;        export refusal (ADR-0093).
+  ;;      - Sensors / Power / Thermal HAL: strict intersection of kotoba.grant
+  ;;        x host-policy x PrivacyGuard deny mask x hardware sensor kill-switch.
+  ;;
+  ;; Scope ceiling: pure L5 VINTF/HAL policy and admission decision core.
+  ;; Does NOT implement hardware DRM/KMS/Vulkan drivers, ALSA/DSP streams,
+  ;; Wi-Fi/BT/modem firmware, or Android VTS harness execution.
+  (:export [vintf-pack-ver
+            vintf-pack-matrix
+            vintf-negotiate
+            hal-pack-gfx
+            hal-graphics-admit
+            hal-audio-admit
+            hal-connectivity-admit
+            hal-sensor-power-admit]))
+
+;; ---------------------------------------------------------------------------
+;; Constants & Distinct Fail-Closed Error Codes (negative :i64)
+;;
+;;   VINTF Matrix Errors (-501..-505):
+;;     -501 : ERR_VINTF_INVALID_INPUT        (bad transport/domain/word/flags)
+;;     -502 : ERR_VINTF_DOMAIN_MISMATCH      (vendor HAL domain != matrix domain)
+;;     -503 : ERR_VINTF_DEPRECATED_TRANSPORT (disallowed HIDL or deprecated flag)
+;;     -504 : ERR_VINTF_VERSION_MISMATCH     (major/minor out of matrix bounds, or AIDL minor != 0)
+;;     -505 : ERR_VINTF_ABI_SKEW             (FCM skew > 2 or > os_fcm, non-64-bit, unlocked VNDK, unreviewed)
+;;
+;;   Graphics HAL Errors (-510..-515):
+;;     -510 : ERR_HAL_GFX_INVALID_FMT        (bad width/height/pixel_fmt/bpp/usage)
+;;     -511 : ERR_HAL_GFX_CAP_DENIED         (missing Gralloc/HWC/Vulkan kotoba.grant bit)
+;;     -512 : ERR_HAL_GFX_BAD_STRIDE         (stride < width*bpp, unaligned mod 64, or stride bloat)
+;;     -513 : ERR_HAL_GFX_BUDGET_EXCEEDED    (framebuffer stride*height > 64 MiB)
+;;     -514 : ERR_HAL_GFX_WX_DMABUF          (DMA-BUF requests PROT_EXEC; W^X violation)
+;;     -515 : ERR_HAL_GFX_BAD_DMABUF         (missing valid handle bit, revoked, or bad flags)
+;;
+;;   Audio HAL Errors (-520..-524):
+;;     -520 : ERR_HAL_AUDIO_BAD_RATE         (unsupported AAudio sample rate)
+;;     -521 : ERR_HAL_AUDIO_BAD_CHANNELS     (channels outside 1..8)
+;;     -522 : ERR_HAL_AUDIO_CAP_DENIED       (missing AUDIO_OUT / AUDIO_IN grant)
+;;     -523 : ERR_HAL_AUDIO_BUFFER_BOUNDS    (bad frames_per_burst or burst > 256 KiB)
+;;     -524 : ERR_HAL_AUDIO_BAD_FORMAT       (invalid PCM bps, direction, or flags)
+;;
+;;   Connectivity HAL Errors (-530..-535):
+;;     -530 : ERR_HAL_CONN_INVALID           (bad radio kind, op flags, or masks)
+;;     -531 : ERR_HAL_CONN_CAP_DENIED        (radio cap missing after app & host intersection)
+;;     -532 : ERR_HAL_CONN_GREEN_CROSS_DENY  (ADR-2608130100 default egress-off / missing review)
+;;     -534 : ERR_HAL_CONN_UNREVIEWED        (unreviewed fallback provider flag set)
+;;     -535 : ERR_HAL_CONN_CRED_LEAK         (ADR-0093 raw Wi-Fi/BT/eSIM credential export refused)
+;;
+;;   Sensors / Power / Thermal HAL Errors (-540..-543):
+;;     -540 : ERR_HAL_SP_INVALID             (bad domain-op, negative masks, or bad kill-switch)
+;;     -541 : ERR_HAL_SP_CAP_DENIED          (missing kotoba.grant after app & host intersection)
+;;     -542 : ERR_HAL_SP_PRIVACY_GUARD_DENY  (denied by PrivacyGuard policy)
+;;     -543 : ERR_HAL_SP_KILL_SWITCH         (blocked by hardware sensor kill-switch)
+;;
+;;   kotoba.grant HAL Capability Bitmask (0..65535):
+;;     0x0001 (1)    : CAP_HAL_GRAPHICS_ALLOC
+;;     0x0002 (2)    : CAP_HAL_GRAPHICS_COMPOSE
+;;     0x0004 (4)    : CAP_HAL_AUDIO_OUT
+;;     0x0008 (8)    : CAP_HAL_AUDIO_IN
+;;     0x0010 (16)   : CAP_HAL_CONN_WIFI
+;;     0x0020 (32)   : CAP_HAL_CONN_BT
+;;     0x0040 (64)   : CAP_HAL_CONN_ESIM
+;;     0x0080 (128)  : CAP_HAL_GREEN_CROSS_NET   (ADR-2608130100 explicit egress-on bit)
+;;     0x0100 (256)  : CAP_HAL_SENSORS_IMU
+;;     0x0200 (512)  : CAP_HAL_SENSORS_BIO
+;;     0x0400 (1024) : CAP_HAL_POWER_HINT
+;;     0x0800 (2048) : CAP_HAL_THERMAL_READ
+;;     0x1000 (4096) : CAP_HAL_THERMAL_THROTTLE
+;; ---------------------------------------------------------------------------
+
+;; ===========================================================================
+;; Section 1: VINTF Compatibility Matrix & HAL Interface Version Negotiation
+;; ===========================================================================
+;;
+;; vendor-ver-word (bits 0..30):
+;;   bits  0..2  : transport  (1=AIDL, 2=HIDL)
+;;   bits  3..6  : hal_domain (1=GRAPHICS, 2=AUDIO, 3=CONNECTIVITY, 4=SENSORS, 5=POWER_THERMAL)
+;;   bits  7..14 : major      (1..255)
+;;   bits 15..22 : minor      (0..255; must be 0 for AIDL)
+;;   bits 23..30 : fcm_level  (1..255)
+;;
+;; os-matrix-word (bits 0..38):
+;;   bits  0..2  : allowed_transports bitmask (1=AIDL_OK, 2=HIDL_OK, 3=BOTH)
+;;   bits  3..6  : hal_domain (1..5)
+;;   bits  7..14 : min_major  (1..255)
+;;   bits 15..22 : max_major  (min_major..255)
+;;   bits 23..30 : min_minor  (0..255)
+;;   bits 31..38 : os_fcm     (1..255)
+;;
+;; vendor-abi-flags (bits 0..3):
+;;   1 = VINTF_ABI_64BIT            (required)
+;;   2 = VINTF_ABI_VNDK_LOCKED      (required)
+;;   4 = VINTF_ABI_DEPRECATED_FLAG  (must be 0)
+;;   8 = VINTF_ABI_UNREVIEWED_BLOB  (must be 0; Green-Cross)
+
+(defn vintf-pack-ver-impl [transport :i64 domain :i64 major :i64 minor :i64 fcm :i64] :i64
+  (if (or (< transport 1) (> transport 2)
+          (< domain 1) (> domain 5)
+          (< major 1) (> major 255)
+          (< minor 0) (> minor 255)
+          (< fcm 1) (> fcm 255))
+    -501
+    (bit-or transport
+      (bit-or (* domain 8)
+        (bit-or (* major 128)
+          (bit-or (* minor 32768)
+                  (* fcm 8388608)))))))
+
+(defn vintf-pack-matrix-impl [domain-trans :i64 min-maj :i64 max-maj :i64 min-min :i64 os-fcm :i64] :i64
+  ;; domain-trans = hal_domain (1..5) | (allowed_transports (1..3) * 16)
+  (let [dom (bit-and domain-trans 15)
+        atr (bit-and (u64-shift-right domain-trans 4) 15)]
+    (if (or (< domain-trans 0) (> domain-trans 63)
+            (< dom 1) (> dom 5)
+            (< atr 1) (> atr 3)
+            (< min-maj 1) (> min-maj 255)
+            (< max-maj min-maj) (> max-maj 255)
+            (< min-min 0) (> min-min 255)
+            (< os-fcm 1) (> os-fcm 255))
+      -501
+      (bit-or atr
+        (bit-or (* dom 8)
+          (bit-or (* min-maj 128)
+            (bit-or (* max-maj 32768)
+              (bit-or (* min-min 8388608)
+                      (* os-fcm 2147483648)))))))))
+
+(defn vintf-negotiate-impl [vendor-w :i64 matrix-w :i64 abi-flags :i64] :i64
+  (if (or (< vendor-w 0) (< matrix-w 0)
+          (< abi-flags 0) (> abi-flags 15))
+    -501
+    (let [v-trans (bit-and vendor-w 7)
+          v-dom   (bit-and (u64-shift-right vendor-w 3) 15)
+          v-maj   (bit-and (u64-shift-right vendor-w 7) 255)
+          v-min   (bit-and (u64-shift-right vendor-w 15) 255)
+          v-fcm   (bit-and (u64-shift-right vendor-w 23) 255)
+          m-atr   (bit-and matrix-w 7)
+          m-dom   (bit-and (u64-shift-right matrix-w 3) 15)
+          m-minmj (bit-and (u64-shift-right matrix-w 7) 255)
+          m-maxmj (bit-and (u64-shift-right matrix-w 15) 255)
+          m-minmn (bit-and (u64-shift-right matrix-w 23) 255)
+          m-fcm   (bit-and (u64-shift-right matrix-w 31) 255)]
+      (if (or (< v-trans 1) (> v-trans 2)
+              (< v-dom 1) (> v-dom 5)
+              (< m-atr 1) (> m-atr 3)
+              (< m-dom 1) (> m-dom 5)
+              (< v-maj 1) (< m-minmj 1) (> m-minmj m-maxmj)
+              (< v-fcm 1) (< m-fcm 1))
+        -501
+        ;; 1. Domain match
+        (if (not (= v-dom m-dom))
+          -502
+          ;; 2. Transport allowlist & deprecation check
+          (let [t-bit (if (= v-trans 1) 1 2)
+                is-dep (not (= (bit-and abi-flags 4) 0))]
+            (if (or (= (bit-and m-atr t-bit) 0) is-dep)
+              -503
+              ;; 3. Vendor-framework ABI & FCM skew check
+              ;;    Require 64-bit (1) + VNDK-locked (2), forbid unreviewed (8),
+              ;;    and enforce os_fcm - 2 <= vendor_fcm <= os_fcm.
+              (let [has-64   (not (= (bit-and abi-flags 1) 0))
+                    has-vndk (not (= (bit-and abi-flags 2) 0))
+                    unrev    (not (= (bit-and abi-flags 8) 0))
+                    fcm-ok   (and (<= v-fcm m-fcm) (>= (+ v-fcm 2) m-fcm))]
+                (if (or (not has-64) (not has-vndk) unrev (not fcm-ok))
+                  -505
+                  ;; 4. AIDL / HIDL major-minor version window
+                  (if (= v-trans 1)
+                    ;; AIDL requires minor == 0 and m-minmj <= v-maj <= m-maxmj
+                    (if (or (not (= v-min 0)) (< v-maj m-minmj) (> v-maj m-maxmj))
+                      -504
+                      (* v-maj 256))
+                    ;; HIDL requires exact major in [m-minmj, m-maxmj] and v-min >= m-minmn
+                    (if (or (< v-maj m-minmj) (> v-maj m-maxmj) (< v-min m-minmn))
+                      -504
+                      (+ (* v-maj 256) v-min))))))))))))
+
+(defn vintf-pack-ver [transport :i64 domain :i64 major :i64 minor :i64 fcm :i64] :i64
+  (vintf-pack-ver-impl transport domain major minor fcm))
+
+(defn vintf-pack-matrix [domain-trans :i64 min-maj :i64 max-maj :i64 min-min :i64 os-fcm :i64] :i64
+  (vintf-pack-matrix-impl domain-trans min-maj max-maj min-min os-fcm))
+
+(defn vintf-negotiate [vendor-w :i64 matrix-w :i64 abi-flags :i64] :i64
+  (vintf-negotiate-impl vendor-w matrix-w abi-flags))
+
+;; ===========================================================================
+;; Section 2: Graphics HAL (Gralloc / HWComposer / Vulkan)
+;; ===========================================================================
+;;
+;; fmt-stride-word (bits 0..30):
+;;   bits  0..3  : pixel_fmt    (1=RGBA_8888, 2=RGBX_8888, 3=RGB_565, 4=RGBA_1010102, 5=RGBA_FP16, 6=NV12_YUV)
+;;   bits  4..23 : stride_bytes (0..1048575; must be >= width*bpp, mod 64 == 0, <= width*bpp + 4096)
+;;   bits 24..27 : bpp          (bytes/pixel: must match pixel_fmt exactly)
+;;   bits 28..30 : usage_kind   (1=GRALLOC_ALLOC, 2=HWC_COMPOSE, 3=VULKAN_SWAPCHAIN)
+;;
+;; buf-flags (DMA-BUF flags, bits 0..5):
+;;   1  = DMABUF_VALID_HANDLE    (required)
+;;   2  = DMABUF_PROT_READ
+;;   4  = DMABUF_PROT_WRITE
+;;   8  = DMABUF_PROT_EXEC       (FORBIDDEN: strict W^X DMA-BUF -> -514)
+;;   16 = DMABUF_UNCACHED_OR_WC
+;;   32 = DMABUF_REVOKED_OR_STALE (FORBIDDEN -> -515)
+
+(defn gfx-expected-bpp [fmt :i64] :i64
+  (cond
+    (= fmt 1) 4
+    (= fmt 2) 4
+    (= fmt 3) 2
+    (= fmt 4) 4
+    (= fmt 5) 8
+    (= fmt 6) 2
+    :else -1))
+
+(defn gfx-required-cap [usage :i64] :i64
+  (cond
+    (= usage 1) 1
+    (= usage 2) 2
+    (= usage 3) 3
+    :else -1))
+
+(defn hal-pack-gfx-impl [pixel-fmt :i64 stride-bytes :i64 bpp :i64 usage-kind :i64] :i64
+  (if (or (< pixel-fmt 1) (> pixel-fmt 6)
+          (< stride-bytes 0) (> stride-bytes 1048575)
+          (< bpp 1) (> bpp 8)
+          (< usage-kind 1) (> usage-kind 3))
+    -510
+    (bit-or pixel-fmt
+      (bit-or (* stride-bytes 16)
+        (bit-or (* bpp 16777216)
+                (* usage-kind 268435456))))))
+
+(defn hal-graphics-admit-impl [width :i64 height :i64 fmt-word :i64 buf-flags :i64 grant-mask :i64] :i64
+  ;; Bound resolution up to 8K UHD (7680x4320)
+  (if (or (< width 1) (> width 7680)
+          (< height 1) (> height 4320)
+          (< fmt-word 0))
+    -510
+    (let [fmt    (bit-and fmt-word 15)
+          stride (bit-and (u64-shift-right fmt-word 4) 1048575)
+          bpp    (bit-and (u64-shift-right fmt-word 24) 15)
+          usage  (bit-and (u64-shift-right fmt-word 28) 7)
+          exp-bpp (gfx-expected-bpp fmt)
+          req-cap (gfx-required-cap usage)]
+      (if (or (< exp-bpp 0) (not (= bpp exp-bpp)) (< req-cap 0))
+        -510
+        ;; Capability check
+        (if (or (< grant-mask 0) (not (= (bit-and grant-mask req-cap) req-cap)))
+          -511
+          ;; DMA-BUF validation: reject unknown flags, W^X PROT_EXEC, missing valid, or revoked
+          (if (or (< buf-flags 0) (> buf-flags 63))
+            -515
+            (if (not (= (bit-and buf-flags 8) 0))
+              -514
+              (if (or (= (bit-and buf-flags 1) 0)
+                      (not (= (bit-and buf-flags 32) 0)))
+                -515
+                ;; Stride validation: >= width*bpp, 64-byte aligned, <= width*bpp + 4096
+                (let [row-bytes (* width bpp)]
+                  (if (or (< stride row-bytes)
+                          (not (= (bit-and stride 63) 0))
+                          (> stride (+ row-bytes 4096)))
+                    -512
+                    ;; Framebuffer byte budget <= 64 MiB (67108864 bytes)
+                    (let [total-bytes (* stride height)]
+                      (if (or (<= total-bytes 0) (> total-bytes 67108864))
+                        -513
+                        total-bytes))))))))))))
+
+(defn hal-pack-gfx [pixel-fmt :i64 stride-bytes :i64 bpp :i64 usage-kind :i64] :i64
+  (hal-pack-gfx-impl pixel-fmt stride-bytes bpp usage-kind))
+
+(defn hal-graphics-admit [width :i64 height :i64 fmt-word :i64 buf-flags :i64 grant-mask :i64] :i64
+  (hal-graphics-admit-impl width height fmt-word buf-flags grant-mask))
+
+;; ===========================================================================
+;; Section 3: Audio HAL (AAudio)
+;; ===========================================================================
+;;
+;; format-dir (bits 0..7):
+;;   bits 0..2 : pcm_bps   (2=PCM_I16, 3=PCM_I24, 4=PCM_FLOAT32)
+;;   bits 3..5 : direction (1=OUT, 2=IN, 3=DUPLEX)
+;;   bits 6..7 : flags     (0..3: bit 0=LOW_LATENCY, bit 1=EXCLUSIVE_MMAP)
+
+(defn audio-rate-valid? [rate :i64] :bool
+  (or (= rate 8000)
+      (= rate 16000)
+      (= rate 24000)
+      (= rate 44100)
+      (= rate 48000)
+      (= rate 96000)
+      (= rate 192000)))
+
+(defn audio-required-cap [dir :i64] :i64
+  (cond
+    (= dir 1) 4
+    (= dir 2) 8
+    (= dir 3) 12
+    :else -1))
+
+(defn hal-audio-admit-impl [sample-rate :i64 channels :i64 format-dir :i64 frames-per-burst :i64 grant-mask :i64] :i64
+  (if (not (audio-rate-valid? sample-rate))
+    -520
+    (if (or (< channels 1) (> channels 8))
+      -521
+      (if (or (< format-dir 0) (> format-dir 255))
+        -524
+        (let [bps (bit-and format-dir 7)
+              dir (bit-and (u64-shift-right format-dir 3) 7)
+              req-cap (audio-required-cap dir)]
+          (if (or (< bps 2) (> bps 4) (< req-cap 0))
+            -524
+            (if (or (< grant-mask 0) (not (= (bit-and grant-mask req-cap) req-cap)))
+              -522
+              ;; Bounded burst: 32..8192 frames, 16-frame aligned, <= 256 KiB (262144 bytes)
+              (if (or (< frames-per-burst 32)
+                      (> frames-per-burst 8192)
+                      (not (= (bit-and frames-per-burst 15) 0)))
+                -523
+                (let [burst-bytes (* (* frames-per-burst channels) bps)]
+                  (if (or (<= burst-bytes 0) (> burst-bytes 262144))
+                    -523
+                    burst-bytes))))))))))
+
+(defn hal-audio-admit [sample-rate :i64 channels :i64 format-dir :i64 frames-per-burst :i64 grant-mask :i64] :i64
+  (hal-audio-admit-impl sample-rate channels format-dir frames-per-burst grant-mask))
+
+;; ===========================================================================
+;; Section 4: Connectivity HAL (Wi-Fi / Bluetooth / eSIM — Green-Cross)
+;; ===========================================================================
+;;
+;; radio-kind: 1=WIFI (cap 16), 2=BLUETOOTH (cap 32), 3=ESIM (cap 64)
+;; op-flags (bits 0..3, must be non-zero):
+;;   1 = CONN_OP_SCAN_PASSIVE
+;;   2 = CONN_OP_EGRESS_DATA
+;;   4 = CONN_OP_UNREVIEWED_FALLBACK  (ALWAYS refused -> -534)
+;;   8 = CONN_OP_RAW_CRED_EXPORT      (ALWAYS refused ADR-0093 -> -535)
+;;
+;; Green-Cross Default-Deny Egress-Off (ADR-2608130100):
+;;   Requires BOTH:
+;;     - green-cross-reviewed == 1
+;;     - CAP_HAL_GREEN_CROSS_NET (128) survives (app-grant & host-policy-mask)
+;;   in addition to the radio-specific capability surviving intersection.
+
+(defn conn-radio-cap [radio-kind :i64] :i64
+  (cond
+    (= radio-kind 1) 16
+    (= radio-kind 2) 32
+    (= radio-kind 3) 64
+    :else -1))
+
+(defn hal-connectivity-admit-impl [radio-kind :i64 op-flags :i64 app-grant :i64 host-policy :i64 gc-reviewed :i64] :i64
+  (let [rcap (conn-radio-cap radio-kind)]
+    (if (or (< rcap 0)
+            (<= op-flags 0) (> op-flags 15)
+            (< app-grant 0) (< host-policy 0)
+            (and (not (= gc-reviewed 0)) (not (= gc-reviewed 1))))
+      -530
+      ;; Unconditional refusal of unreviewed fallback providers (ADR-2608130100)
+      (if (not (= (bit-and op-flags 4) 0))
+        -534
+        ;; Unconditional refusal of raw Wi-Fi PSK / BT LTK / eSIM key export (ADR-0093)
+        (if (not (= (bit-and op-flags 8) 0))
+          -535
+          (let [eff (bit-and app-grant host-policy)]
+            ;; Radio capability must survive intersection
+            (if (not (= (bit-and eff rcap) rcap))
+              -531
+              ;; Strict Green-Cross egress-off by default unless explicitly reviewed AND granted
+              (if (or (not (= gc-reviewed 1))
+                      (= (bit-and eff 128) 0))
+                -532
+                (bit-or rcap 128)))))))))
+
+(defn hal-connectivity-admit [radio-kind :i64 op-flags :i64 app-grant :i64 host-policy :i64 gc-reviewed :i64] :i64
+  (hal-connectivity-admit-impl radio-kind op-flags app-grant host-policy gc-reviewed))
+
+;; ===========================================================================
+;; Section 5: Sensors / Power / Thermal HAL (PrivacyGuard & kotoba.grant)
+;; ===========================================================================
+;;
+;; domain-op:
+;;   1 = HAL_OP_SENSOR_IMU       (cap 256,  subject to sensor kill-switch)
+;;   2 = HAL_OP_SENSOR_BIO       (cap 512,  subject to sensor kill-switch)
+;;   3 = HAL_OP_POWER_HINT       (cap 1024)
+;;   4 = HAL_OP_THERMAL_READ     (cap 2048)
+;;   5 = HAL_OP_THERMAL_THROTTLE (cap 4096)
+
+(defn sp-required-cap [domain-op :i64] :i64
+  (cond
+    (= domain-op 1) 256
+    (= domain-op 2) 512
+    (= domain-op 3) 1024
+    (= domain-op 4) 2048
+    (= domain-op 5) 4096
+    :else -1))
+
+(defn hal-sensor-power-admit-impl [domain-op :i64 app-grant :i64 host-policy :i64 pg-deny :i64 kill-switch :i64] :i64
+  (let [rcap (sp-required-cap domain-op)]
+    (if (or (< rcap 0)
+            (< app-grant 0) (< host-policy 0) (< pg-deny 0)
+            (and (not (= kill-switch 0)) (not (= kill-switch 1))))
+      -540
+      ;; 1. Intersect kotoba.grant x host-policy (default-deny; PrivacyGuard can never widen)
+      (let [eff-grant (bit-and app-grant host-policy)]
+        (if (not (= (bit-and eff-grant rcap) rcap))
+          -541
+          ;; 2. Hardware sensor kill-switch blocks IMU and Bio sensors unconditionally
+          (if (and (= kill-switch 1) (or (= domain-op 1) (= domain-op 2)))
+            -543
+            ;; 3. PrivacyGuard deny override
+            (if (not (= (bit-and pg-deny rcap) 0))
+              -542
+              (bit-and (bit-and eff-grant (bit-not pg-deny)) rcap))))))))
+
+(defn hal-sensor-power-admit [domain-op :i64 app-grant :i64 host-policy :i64 pg-deny :i64 kill-switch :i64] :i64
+  (hal-sensor-power-admit-impl domain-op app-grant host-policy pg-deny kill-switch))
