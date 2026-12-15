@@ -18,8 +18,10 @@ import { spawnSync } from "node:child_process";
 import {
   accessSync,
   constants as fsConstants,
+  existsSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   closeSync,
@@ -89,6 +91,70 @@ export interface LspHover {
 export interface LspTextEdit {
   range: LspRange;
   newText: string;
+}
+
+export interface LspSymbolInformation {
+  name: string;
+  kind: number;
+  containerName?: string;
+  location: LspLocation;
+}
+
+export interface LspCompletionItem {
+  label: string;
+  kind: number;
+  detail?: string;
+  documentation?: {
+    kind: "markdown";
+    value: string;
+  };
+  insertText?: string;
+  sortText?: string;
+}
+
+export interface LspParameterInformation {
+  label: string;
+  documentation?: string;
+}
+
+export interface LspSignatureInformation {
+  label: string;
+  documentation?: {
+    kind: "markdown";
+    value: string;
+  };
+  parameters: LspParameterInformation[];
+}
+
+export interface LspSignatureHelp {
+  signatures: LspSignatureInformation[];
+  activeSignature: number;
+  activeParameter: number;
+}
+
+export interface LspWorkspaceEdit {
+  changes: Record<string, LspTextEdit[]>;
+}
+
+export interface LspPrepareRenameResult {
+  range: LspRange;
+  placeholder: string;
+}
+
+export interface LspCodeAction {
+  title: string;
+  kind: "quickfix";
+  diagnostics?: LspDiagnostic[];
+  isPreferred?: boolean;
+  edit?: LspWorkspaceEdit;
+}
+
+export interface LspInlayHint {
+  position: LspPosition;
+  label: string;
+  kind: 1 | 2; // 1 = Type, 2 = Parameter
+  paddingLeft?: boolean;
+  paddingRight?: boolean;
 }
 
 export interface TextDocumentIndex {
@@ -933,20 +999,52 @@ export function parseKotobaTokens(tokens: Token[], doc: TextDocumentIndex): Pars
 // Semantic Analysis: Symbols, Arity, Ambient Capability Checks, Hover & Def
 // ---------------------------------------------------------------------------
 
+export interface ParamSpec {
+  name: string;
+  type?: string;
+}
+
+export interface NamespaceRequire {
+  targetNs: string;
+  alias?: string;
+  refers: string[];
+  nsRange: LspRange;
+  nsStart: number;
+  nsEnd: number;
+  aliasRange?: LspRange;
+}
+
 export interface SymbolDefinition {
   name: string;
+  namespaceName?: string;
   kind: "namespace" | "function" | "value" | "local";
   lspKind: number;
   signature: string;
   docString?: string;
+  params?: ParamSpec[];
   minArity?: number;
   maxArity?: number;
   returnType?: string;
+  effectRow?: string[];
   isPrivate: boolean;
   range: LspRange;
   selectionRange: LspRange;
   scopeStart: number;
   scopeEnd: number;
+}
+
+export interface SymbolOccurrence {
+  text: string;
+  qualifier?: string;
+  localName: string;
+  start: number;
+  end: number;
+  nameStart: number;
+  nameEnd: number;
+  range: LspRange;
+  nameRange: LspRange;
+  isDefinition: boolean;
+  isRequireNs?: boolean;
 }
 
 export interface DocumentAnalysis {
@@ -956,7 +1054,11 @@ export interface DocumentAnalysis {
   forms: SExprNode[];
   hasDelimiterErrors: boolean;
   diagnostics: LspDiagnostic[];
+  namespaceName?: string;
+  exports: Set<string>;
+  requires: NamespaceRequire[];
   symbols: SymbolDefinition[];
+  occurrences: SymbolOccurrence[];
   documentSymbols: LspDocumentSymbol[];
   declaredCapabilities: Set<string>;
 }
@@ -1088,6 +1190,179 @@ const BANNED_HOST_INTEROP_EXACT = new Set([
   "load-file",
   "slurp",
   "spit",
+]);
+
+export interface ForbiddenAmbientLintRule {
+  code: string;
+  message: string;
+  replacementHead?: string;
+  requiredCap?: string;
+  quickFixTitle: string;
+}
+
+const FORBIDDEN_AMBIENT_LINT_HEADS: Record<string, ForbiddenAmbientLintRule> = {
+  "process/exec": {
+    code: "KTB-L001",
+    message: "Forbidden ambient process/shell head 'process/exec': migrate to explicit capability-gated 'proc/spawn'",
+    replacementHead: "proc/spawn",
+    requiredCap: "proc/spawn",
+    quickFixTitle: "Migrate 'process/exec' to capability-gated 'proc/spawn'",
+  },
+  "os/system": {
+    code: "KTB-L001",
+    message: "Forbidden ambient process/shell head 'os/system': migrate to explicit capability-gated 'proc/spawn'",
+    replacementHead: "proc/spawn",
+    requiredCap: "proc/spawn",
+    quickFixTitle: "Migrate 'os/system' to capability-gated 'proc/spawn'",
+  },
+  "cmd/run": {
+    code: "KTB-L001",
+    message: "Forbidden ambient process/shell head 'cmd/run': migrate to explicit capability-gated 'proc/spawn'",
+    replacementHead: "proc/spawn",
+    requiredCap: "proc/spawn",
+    quickFixTitle: "Migrate 'cmd/run' to capability-gated 'proc/spawn'",
+  },
+  "exec/sh": {
+    code: "KTB-L001",
+    message: "Forbidden ambient shell head 'exec/sh': shell execution is forbidden; migrate to 'proc/spawn'",
+    replacementHead: "proc/spawn",
+    requiredCap: "proc/spawn",
+    quickFixTitle: "Migrate 'exec/sh' to capability-gated 'proc/spawn'",
+  },
+  "shell/exec": {
+    code: "KTB-L001",
+    message: "Forbidden ambient shell head 'shell/exec': shell execution is forbidden; migrate to 'proc/spawn'",
+    replacementHead: "proc/spawn",
+    requiredCap: "proc/spawn",
+    quickFixTitle: "Migrate 'shell/exec' to capability-gated 'proc/spawn'",
+  },
+  "env/get-secret": {
+    code: "KTB-L002",
+    message: "Forbidden ambient secret read 'env/get-secret': secrets must arrive via ADR-0093 credential card handle",
+    replacementHead: "cred/use-handle",
+    quickFixTitle: "Migrate 'env/get-secret' to ADR-0093 'cred/use-handle'",
+  },
+  "secret/read": {
+    code: "KTB-L002",
+    message: "Forbidden ambient secret read 'secret/read': secrets must arrive via ADR-0093 credential card handle",
+    replacementHead: "cred/use-handle",
+    quickFixTitle: "Migrate 'secret/read' to ADR-0093 'cred/use-handle'",
+  },
+  "keychain/get": {
+    code: "KTB-L002",
+    message: "Forbidden ambient keychain access 'keychain/get': use ADR-0093 credential card handle",
+    replacementHead: "cred/use-handle",
+    quickFixTitle: "Migrate 'keychain/get' to ADR-0093 'cred/use-handle'",
+  },
+  "http/unsafe-get": {
+    code: "KTB-L003",
+    message: "Forbidden unreviewed network head 'http/unsafe-get': violates Green-Cross egress-off policy",
+    replacementHead: "net/reviewed-get",
+    requiredCap: "net/egress",
+    quickFixTitle: "Migrate 'http/unsafe-get' to Green-Cross 'net/reviewed-get'",
+  },
+  "net/raw-socket": {
+    code: "KTB-L003",
+    message: "Forbidden ambient raw socket head 'net/raw-socket': violates Green-Cross egress-off policy",
+    replacementHead: "net/reviewed-connect",
+    requiredCap: "net/egress",
+    quickFixTitle: "Migrate 'net/raw-socket' to Green-Cross 'net/reviewed-connect'",
+  },
+  "curl/fetch": {
+    code: "KTB-L003",
+    message: "Forbidden ambient fetch head 'curl/fetch': migrate to Green-Cross reviewed 'net/reviewed-get'",
+    replacementHead: "net/reviewed-get",
+    requiredCap: "net/egress",
+    quickFixTitle: "Migrate 'curl/fetch' to Green-Cross 'net/reviewed-get'",
+  },
+  "time/now-unchecked": {
+    code: "KTB-L004",
+    message: "Forbidden ambient wall-clock read 'time/now-unchecked': pass explicit monotonic clock capability",
+    replacementHead: "clock/monotonic-ns",
+    requiredCap: "clock/read",
+    quickFixTitle: "Migrate 'time/now-unchecked' to explicit 'clock/monotonic-ns'",
+  },
+  "rand/unseeded": {
+    code: "KTB-L004",
+    message: "Forbidden ambient unseeded RNG 'rand/unseeded': pass explicit deterministic seed",
+    replacementHead: "rng/next-seeded",
+    quickFixTitle: "Migrate 'rand/unseeded' to deterministic 'rng/next-seeded'",
+  },
+  "math/random": {
+    code: "KTB-L004",
+    message: "Forbidden ambient unseeded RNG 'math/random': pass explicit deterministic seed",
+    replacementHead: "rng/next-seeded",
+    quickFixTitle: "Migrate 'math/random' to deterministic 'rng/next-seeded'",
+  },
+  "fs/rm-rf": {
+    code: "KTB-L005",
+    message: "Forbidden destructive ambient filesystem head 'fs/rm-rf': use bounded capability-gated 'fs/delete-bounded'",
+    replacementHead: "fs/delete-bounded",
+    requiredCap: "fs/write",
+    quickFixTitle: "Migrate 'fs/rm-rf' to bounded 'fs/delete-bounded'",
+  },
+  "fs/write-unchecked": {
+    code: "KTB-L005",
+    message: "Forbidden unchecked filesystem write 'fs/write-unchecked': migrate to capability-gated 'fs/write'",
+    replacementHead: "fs/write",
+    requiredCap: "fs/write",
+    quickFixTitle: "Migrate 'fs/write-unchecked' to capability-gated 'fs/write'",
+  },
+  "file/delete-tree": {
+    code: "KTB-L005",
+    message: "Forbidden destructive filesystem head 'file/delete-tree': migrate to bounded 'fs/delete-bounded'",
+    replacementHead: "fs/delete-bounded",
+    requiredCap: "fs/write",
+    quickFixTitle: "Migrate 'file/delete-tree' to bounded 'fs/delete-bounded'",
+  },
+  "reflect/invoke": {
+    code: "KTB-L006",
+    message: "Forbidden dynamic reflection bypass 'reflect/invoke': static Kotoba dispatch required",
+    quickFixTitle: "Remove forbidden 'reflect/invoke' call",
+  },
+  "unsafe/coerce": {
+    code: "KTB-L006",
+    message: "Forbidden type-safety bypass 'unsafe/coerce': explicit typed conversion required",
+    quickFixTitle: "Remove forbidden 'unsafe/coerce' call",
+  },
+  "ffi/dlopen": {
+    code: "KTB-L006",
+    message: "Forbidden ambient dynamic library loader 'ffi/dlopen': static Amu FFI boundary required",
+    quickFixTitle: "Remove forbidden 'ffi/dlopen' call",
+  },
+};
+
+const KNOWN_CAPABILITY_KEYWORDS = [
+  ":io/write",
+  ":io/read",
+  ":fs/read",
+  ":fs/write",
+  ":net/egress",
+  ":proc/spawn",
+  ":clock/read",
+  ":env/read",
+];
+
+const RESERVED_SPECIAL_FORMS = new Set([
+  "ns",
+  "defn",
+  "defn-",
+  "def",
+  "def-",
+  "let",
+  "loop",
+  "recur",
+  "if",
+  "when",
+  "cond",
+  "do",
+  "fn",
+  "and",
+  "or",
+  "not",
+  "true",
+  "false",
+  "nil",
 ]);
 
 function atomSymbol(node: SExprNode | undefined): string | null {
@@ -1243,6 +1518,138 @@ function formatArity(min: number, max: number): string {
   return `${min}..${max}`;
 }
 
+function extractNamespaceMetadata(
+  forms: SExprNode[],
+  doc: TextDocumentIndex,
+): { namespaceName?: string; exports: Set<string>; requires: NamespaceRequire[] } {
+  let namespaceName: string | undefined;
+  const exports = new Set<string>();
+  const requires: NamespaceRequire[] = [];
+
+  const addExportNode = (node: SExprNode): void => {
+    const sym = atomSymbol(node);
+    if (sym) exports.add(sym);
+  };
+
+  const parseRequireSpec = (spec: SExprNode): void => {
+    const bareSym = atomSymbol(spec);
+    if (bareSym) {
+      requires.push({
+        targetNs: bareSym,
+        refers: [],
+        nsRange: makeRange(doc, spec.start, spec.end),
+        nsStart: spec.start,
+        nsEnd: spec.end,
+      });
+      return;
+    }
+    if (spec.kind === "vector" && spec.items.length >= 1) {
+      const nsNode = spec.items[0];
+      const targetNs = atomSymbol(nsNode);
+      if (!targetNs) return;
+      let alias: string | undefined;
+      let aliasRange: LspRange | undefined;
+      const refers: string[] = [];
+      for (let i = 1; i < spec.items.length; i++) {
+        const kw = atomKeyword(spec.items[i]);
+        if (kw === ":as" && i + 1 < spec.items.length) {
+          const aliasNode = spec.items[i + 1];
+          const aliasSym = atomSymbol(aliasNode);
+          if (aliasSym) {
+            alias = aliasSym;
+            aliasRange = makeRange(doc, aliasNode.start, aliasNode.end);
+          }
+          i++;
+        } else if (kw === ":refer" && i + 1 < spec.items.length) {
+          const refNode = spec.items[i + 1];
+          if (refNode.kind === "vector") {
+            for (const item of refNode.items) {
+              const s = atomSymbol(item);
+              if (s) refers.push(s);
+            }
+          }
+          i++;
+        }
+      }
+      requires.push({
+        targetNs,
+        alias,
+        refers,
+        nsRange: makeRange(doc, nsNode.start, nsNode.end),
+        nsStart: nsNode.start,
+        nsEnd: nsNode.end,
+        aliasRange,
+      });
+    }
+  };
+
+  for (const form of forms) {
+    if (form.kind !== "list" || form.items.length < 2) continue;
+    if (atomSymbol(form.items[0]) !== "ns") continue;
+    const nsSym = atomSymbol(form.items[1]);
+    if (nsSym && !namespaceName) {
+      namespaceName = nsSym;
+    }
+    for (let i = 2; i < form.items.length; i++) {
+      const clause = form.items[i];
+      if (clause.kind === "list" && clause.items.length >= 2) {
+        const key = atomKeyword(clause.items[0]);
+        if (key === ":export") {
+          for (let j = 1; j < clause.items.length; j++) {
+            const entry = clause.items[j];
+            if (entry.kind === "vector" || entry.kind === "set") {
+              for (const item of entry.items) addExportNode(item);
+            } else {
+              addExportNode(entry);
+            }
+          }
+        } else if (key === ":require") {
+          for (let j = 1; j < clause.items.length; j++) {
+            parseRequireSpec(clause.items[j]);
+          }
+        }
+      } else if (clause.kind === "map") {
+        for (let j = 0; j + 1 < clause.items.length; j += 2) {
+          const k = atomKeyword(clause.items[j]);
+          if (k === ":kotoba/export" || k === ":export") {
+            const v = clause.items[j + 1];
+            if (v.kind === "vector" || v.kind === "set") {
+              for (const item of v.items) addExportNode(item);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { namespaceName, exports, requires };
+}
+
+function collectBodyEffects(nodes: SExprNode[], effects: Set<string>): void {
+  for (const node of nodes) {
+    if (node.kind === "reader") {
+      if (node.prefix.text === "#_" || node.prefix.text === "'" || node.prefix.text === "`") continue;
+      if (node.target) collectBodyEffects([node.target], effects);
+      continue;
+    }
+    if (node.kind === "list" && node.items.length > 0) {
+      const head = atomSymbol(node.items[0]);
+      if (head) {
+        const slashIdx = head.indexOf("/");
+        if (slashIdx > 0) {
+          const prefix = head.slice(0, slashIdx);
+          if (CAPABILITY_PREFIXES.has(prefix)) {
+            effects.add(`:${head}`);
+          }
+        }
+      }
+      collectBodyEffects(node.items, effects);
+    } else if (node.kind === "vector" || node.kind === "map" || node.kind === "set" || node.kind === "cond") {
+      collectBodyEffects(node.items, effects);
+    }
+  }
+}
+
 export function analyzeKotobaSource(source: string): DocumentAnalysis {
   const sha256 = createHash("sha256").update(source).digest("hex");
   const doc = buildTextDocument(source);
@@ -1251,8 +1658,18 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
 
   const diagnostics: LspDiagnostic[] = [...tokDiags, ...parseDiags];
   const symbols: SymbolDefinition[] = [];
+  const occurrences: SymbolOccurrence[] = [];
   const documentSymbols: LspDocumentSymbol[] = [];
   const declaredCapabilities = extractDeclaredCapabilities(forms);
+  const { namespaceName, exports: explicitExports, requires } = extractNamespaceMetadata(forms, doc);
+  const exportsSet = new Set<string>(explicitExports);
+  const seenTopLevelDefs = new Map<string, SymbolDefinition>();
+  const defTokenStarts = new Set<number>();
+  const requireNsStarts = new Set<number>();
+
+  for (const req of requires) {
+    requireNsStarts.add(req.nsStart);
+  }
 
   // Pass 1: collect top-level definitions (ns, defn, defn-, def, def-)
   const topLevelFunctions = new Map<string, SymbolDefinition>();
@@ -1275,15 +1692,20 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
       }
       const nsNode = form.items[1];
       const nsName = atomSymbol(nsNode)!;
+      defTokenStarts.add(nsNode.start);
       const docStr = form.items.length >= 3 ? atomString(form.items[2]) ?? undefined : undefined;
       const fullRange = makeRange(doc, form.start, form.end);
       const selRange = makeRange(doc, nsNode.start, nsNode.end);
       const sym: SymbolDefinition = {
         name: nsName,
+        namespaceName: nsName,
         kind: "namespace",
         lspKind: SYMBOL_KIND_NAMESPACE,
         signature: `(ns ${nsName})`,
         docString: docStr,
+        effectRow: Array.from(declaredCapabilities)
+          .sort()
+          .map((c) => `:${c}`),
         isPrivate: false,
         range: fullRange,
         selectionRange: selRange,
@@ -1312,6 +1734,7 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
       }
       const nameNode = form.items[1];
       const fnName = atomSymbol(nameNode)!;
+      defTokenStarts.add(nameNode.start);
       let idx = 2;
       let docStr: string | undefined;
       if (idx < form.items.length && atomString(form.items[idx]) !== null) {
@@ -1349,25 +1772,56 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
       }
 
       const parsedParams = parseParamVector(paramVec);
+      const hasTypedParams = parsedParams.params.some((p) => p.type !== undefined);
+      if (hasTypedParams && !returnType && idx < form.items.length) {
+        diagnostics.push({
+          range: makeRange(doc, paramVec.start, paramVec.end),
+          severity: SEVERITY_RANK.hint,
+          code: "KTB-L008",
+          source: "kotoba-lsp",
+          message: `Typed function '${fnName}' is missing an explicit return type keyword (e.g. :i64)`,
+        });
+      }
+
+      const bodyEffects = new Set<string>();
+      collectBodyEffects(form.items.slice(idx), bodyEffects);
+
       const retPart = returnType ? ` ${returnType}` : "";
       const signature = `(${head} ${fnName} ${parsedParams.signaturePart}${retPart})`;
       const fullRange = makeRange(doc, form.start, form.end);
       const selRange = makeRange(doc, nameNode.start, nameNode.end);
       const fnSym: SymbolDefinition = {
         name: fnName,
+        namespaceName,
         kind: "function",
         lspKind: SYMBOL_KIND_FUNCTION,
         signature,
         docString: docStr,
+        params: parsedParams.params.map((p) => ({ name: p.name, type: p.type })),
         minArity: parsedParams.minArity,
         maxArity: parsedParams.maxArity,
         returnType,
+        effectRow: Array.from(bodyEffects).sort(),
         isPrivate,
         range: fullRange,
         selectionRange: selRange,
         scopeStart: 0,
         scopeEnd: source.length,
       };
+      if (seenTopLevelDefs.has(fnName)) {
+        diagnostics.push({
+          range: selRange,
+          severity: SEVERITY_RANK.warning,
+          code: "KTB-L007",
+          source: "kotoba-lsp",
+          message: `Duplicate top-level definition '${fnName}' in namespace`,
+        });
+      } else {
+        seenTopLevelDefs.set(fnName, fnSym);
+      }
+      if (!isPrivate && explicitExports.size === 0) {
+        exportsSet.add(fnName);
+      }
       symbols.push(fnSym);
       topLevelFunctions.set(fnName, fnSym);
       documentSymbols.push({
@@ -1380,11 +1834,14 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
 
       // Register parameter symbols scoped to this defn
       for (const p of parsedParams.params) {
+        defTokenStarts.add(p.node.start);
         symbols.push({
           name: p.name,
+          namespaceName,
           kind: "local",
           lspKind: SYMBOL_KIND_VARIABLE,
           signature: p.type ? `param ${p.name} ${p.type}` : `param ${p.name}`,
+          returnType: p.type,
           isPrivate: true,
           range: makeRange(doc, p.node.start, p.node.end),
           selectionRange: makeRange(doc, p.node.start, p.node.end),
@@ -1406,21 +1863,38 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
       }
       const nameNode = form.items[1];
       const defName = atomSymbol(nameNode)!;
+      defTokenStarts.add(nameNode.start);
       const docStr = form.items.length === 4 ? atomString(form.items[2]) ?? undefined : undefined;
       const fullRange = makeRange(doc, form.start, form.end);
       const selRange = makeRange(doc, nameNode.start, nameNode.end);
       const sym: SymbolDefinition = {
         name: defName,
+        namespaceName,
         kind: "value",
         lspKind: SYMBOL_KIND_CONSTANT,
         signature: `(${head} ${defName})`,
         docString: docStr,
+        effectRow: [],
         isPrivate,
         range: fullRange,
         selectionRange: selRange,
         scopeStart: 0,
         scopeEnd: source.length,
       };
+      if (seenTopLevelDefs.has(defName)) {
+        diagnostics.push({
+          range: selRange,
+          severity: SEVERITY_RANK.warning,
+          code: "KTB-L007",
+          source: "kotoba-lsp",
+          message: `Duplicate top-level definition '${defName}' in namespace`,
+        });
+      } else {
+        seenTopLevelDefs.set(defName, sym);
+      }
+      if (!isPrivate && explicitExports.size === 0) {
+        exportsSet.add(defName);
+      }
       symbols.push(sym);
       documentSymbols.push({
         name: defName,
@@ -1532,9 +2006,11 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
           walk(bindings[b + 1], nextLocals, false);
           const bindName = atomSymbol(bindings[b]);
           if (bindName) {
+            defTokenStarts.add(bindings[b].start);
             nextLocals.add(bindName);
             symbols.push({
               name: bindName,
+              namespaceName,
               kind: "local",
               lspKind: SYMBOL_KIND_VARIABLE,
               signature: `${head} binding ${bindName}`,
@@ -1585,12 +2061,15 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
       } else {
         const parsed = parseParamVector(node.items[idx]);
         for (const p of parsed.params) {
+          defTokenStarts.add(p.node.start);
           nextLocals.add(p.name);
           symbols.push({
             name: p.name,
+            namespaceName,
             kind: "local",
             lspKind: SYMBOL_KIND_VARIABLE,
             signature: p.type ? `param ${p.name} ${p.type}` : `param ${p.name}`,
+            returnType: p.type,
             isPrivate: true,
             range: makeRange(doc, p.node.start, p.node.end),
             selectionRange: makeRange(doc, p.node.start, p.node.end),
@@ -1607,31 +2086,43 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     }
 
     if (head) {
-      // 1. Check banned legacy host-interop escape hatches (always fail-closed)
-      const isBannedHost =
-        BANNED_HOST_INTEROP_EXACT.has(head) ||
-        BANNED_HOST_INTEROP_PREFIXES.some((prefix) => head.startsWith(prefix));
-      if (isBannedHost) {
+      // 0. Check KTB-L001..L006 forbidden ambient heads (with deterministic quick-fixes)
+      const lintRule = FORBIDDEN_AMBIENT_LINT_HEADS[head];
+      if (lintRule) {
         diagnostics.push({
           range: makeRange(doc, headNode.start, headNode.end),
           severity: SEVERITY_RANK.error,
-          code: "KOTOBA-CAP-002",
+          code: lintRule.code,
           source: "kotoba-lsp",
-          message: `Disallowed host interop or ambient bypass '${head}': Kotoba forbids implicit JVM/JS/KBB host authority`,
+          message: lintRule.message,
         });
       } else {
-        // 2. Check ambient capability calls (deny-by-default unless declared in ns :capabilities)
-        const slashIdx = head.indexOf("/");
-        if (slashIdx > 0) {
-          const nsPrefix = head.slice(0, slashIdx);
-          if (CAPABILITY_PREFIXES.has(nsPrefix) && !isCapabilityGranted(declaredCapabilities, head)) {
-            diagnostics.push({
-              range: makeRange(doc, headNode.start, headNode.end),
-              severity: SEVERITY_RANK.error,
-              code: "KOTOBA-CAP-001",
-              source: "kotoba-lsp",
-              message: `Ambient capability '${head}' requires explicit declaration ':${head}' in (ns ... (:capabilities [...]))`,
-            });
+        // 1. Check banned legacy host-interop escape hatches (always fail-closed)
+        const isBannedHost =
+          BANNED_HOST_INTEROP_EXACT.has(head) ||
+          BANNED_HOST_INTEROP_PREFIXES.some((prefix) => head.startsWith(prefix));
+        if (isBannedHost) {
+          diagnostics.push({
+            range: makeRange(doc, headNode.start, headNode.end),
+            severity: SEVERITY_RANK.error,
+            code: "KOTOBA-CAP-002",
+            source: "kotoba-lsp",
+            message: `Disallowed host interop or ambient bypass '${head}': Kotoba forbids implicit JVM/JS/KBB host authority`,
+          });
+        } else {
+          // 2. Check ambient capability calls (deny-by-default unless declared in ns :capabilities)
+          const slashIdx = head.indexOf("/");
+          if (slashIdx > 0) {
+            const nsPrefix = head.slice(0, slashIdx);
+            if (CAPABILITY_PREFIXES.has(nsPrefix) && !isCapabilityGranted(declaredCapabilities, head)) {
+              diagnostics.push({
+                range: makeRange(doc, headNode.start, headNode.end),
+                severity: SEVERITY_RANK.error,
+                code: "KOTOBA-CAP-001",
+                source: "kotoba-lsp",
+                message: `Ambient capability '${head}' requires explicit declaration ':${head}' in (ns ... (:capabilities [...]))`,
+              });
+            }
           }
         }
       }
@@ -1676,6 +2167,30 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     walk(form, new Set(), false);
   }
 
+  // Build symbol occurrences index for references, rename, and cross-file navigation
+  for (const tok of tokens) {
+    if (tok.kind !== "symbol") continue;
+    const slashIdx = tok.text.indexOf("/");
+    const hasQualifier = slashIdx > 0 && slashIdx < tok.text.length - 1;
+    const qualifier = hasQualifier ? tok.text.slice(0, slashIdx) : undefined;
+    const localName = hasQualifier ? tok.text.slice(slashIdx + 1) : tok.text;
+    const nameStart = hasQualifier ? tok.start + slashIdx + 1 : tok.start;
+    const nameEnd = tok.end;
+    occurrences.push({
+      text: tok.text,
+      qualifier,
+      localName,
+      start: tok.start,
+      end: tok.end,
+      nameStart,
+      nameEnd,
+      range: makeRange(doc, tok.start, tok.end),
+      nameRange: makeRange(doc, nameStart, nameEnd),
+      isDefinition: defTokenStarts.has(tok.start),
+      isRequireNs: requireNsStarts.has(tok.start),
+    });
+  }
+
   // Sort diagnostics by severity rank then position (matching lib/kotoba.lsp diagnostics-by-severity)
   diagnostics.sort((a, b) => {
     if (a.severity !== b.severity) return a.severity - b.severity;
@@ -1690,15 +2205,313 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     forms,
     hasDelimiterErrors,
     diagnostics,
+    namespaceName,
+    exports: exportsSet,
+    requires,
     symbols,
+    occurrences,
     documentSymbols,
     declaredCapabilities,
   };
 }
 
 // ---------------------------------------------------------------------------
-// Hover, Definition, and Formatting providers
+// Multi-file Workspace Index & LSP v2 Providers
 // ---------------------------------------------------------------------------
+
+export interface WorkspaceDocumentEntry {
+  uri: string;
+  text: string;
+  analysis: DocumentAnalysis;
+  isOpen: boolean;
+}
+
+export interface ResolvedWorkspaceSymbol {
+  uri: string;
+  definition: SymbolDefinition;
+  analysis: DocumentAnalysis;
+  token: Token;
+  isCrossFile: boolean;
+}
+
+const SKIP_INDEX_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "_native",
+  "target",
+  ".jvm-analysis",
+  "dist",
+  "build",
+]);
+
+const MAX_WORKSPACE_INDEX_FILES = 400;
+
+export class WorkspaceIndex {
+  private readonly entries = new Map<string, WorkspaceDocumentEntry>();
+  private readonly nsToUri = new Map<string, string>();
+  private readonly indexedRoots = new Set<string>();
+
+  public upsertDocument(uri: string, text: string, analysis: DocumentAnalysis, isOpen: boolean): void {
+    const prev = this.entries.get(uri);
+    if (prev?.analysis.namespaceName && this.nsToUri.get(prev.analysis.namespaceName) === uri) {
+      this.nsToUri.delete(prev.analysis.namespaceName);
+    }
+    this.entries.set(uri, { uri, text, analysis, isOpen });
+    if (analysis.namespaceName) {
+      this.nsToUri.set(analysis.namespaceName, uri);
+    }
+  }
+
+  public closeDocument(uri: string): void {
+    const existing = this.entries.get(uri);
+    if (!existing) return;
+    // If file exists on disk under an indexed root, refresh from disk; otherwise remove
+    if (uri.startsWith("file://")) {
+      try {
+        const fsPath = fileURLToPath(uri);
+        if (existsSync(fsPath)) {
+          const st = statSync(fsPath);
+          if (st.isFile() && st.size <= 512 * 1024) {
+            const diskText = readFileSync(fsPath, "utf8");
+            const diskAnalysis = analyzeKotobaSource(diskText);
+            this.upsertDocument(uri, diskText, diskAnalysis, false);
+            return;
+          }
+        }
+      } catch {
+        // Fall through to removal
+      }
+    }
+    if (existing.analysis.namespaceName && this.nsToUri.get(existing.analysis.namespaceName) === uri) {
+      this.nsToUri.delete(existing.analysis.namespaceName);
+    }
+    this.entries.delete(uri);
+  }
+
+  public indexDirectory(rootDir: string, maxFiles: number = MAX_WORKSPACE_INDEX_FILES): number {
+    const absRoot = resolve(rootDir);
+    if (!existsSync(absRoot)) {
+      return 0;
+    }
+    if (this.indexedRoots.has(absRoot)) return 0;
+    this.indexedRoots.add(absRoot);
+
+    let indexed = 0;
+    const queue: string[] = [absRoot];
+    while (queue.length > 0 && indexed < maxFiles) {
+      const dir = queue.shift()!;
+      let entries;
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (indexed >= maxFiles) break;
+        if (entry.isSymbolicLink()) continue;
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (!SKIP_INDEX_DIRS.has(entry.name) && !entry.name.startsWith(".")) {
+            queue.push(full);
+          }
+        } else if (entry.isFile() && entry.name.endsWith(".kotoba")) {
+          const uri = pathToFileURL(full).href;
+          if (this.entries.get(uri)?.isOpen) continue;
+          try {
+            const st = statSync(full);
+            if (st.size > 512 * 1024) continue;
+            const text = readFileSync(full, "utf8");
+            const analysis = analyzeKotobaSource(text);
+            this.upsertDocument(uri, text, analysis, false);
+            indexed++;
+          } catch {
+            // Skip unreadable file
+          }
+        }
+      }
+    }
+    return indexed;
+  }
+
+  public getEntry(uri: string): WorkspaceDocumentEntry | undefined {
+    return this.entries.get(uri);
+  }
+
+  public getByNamespace(nsName: string): WorkspaceDocumentEntry | undefined {
+    const uri = this.nsToUri.get(nsName);
+    return uri ? this.entries.get(uri) : undefined;
+  }
+
+  public allEntries(): WorkspaceDocumentEntry[] {
+    return Array.from(this.entries.values()).sort((a, b) => a.uri.localeCompare(b.uri));
+  }
+
+  public resolveExportedSymbol(
+    targetNs: string,
+    symName: string,
+  ): { uri: string; definition: SymbolDefinition; analysis: DocumentAnalysis } | null {
+    const entry = this.getByNamespace(targetNs);
+    if (!entry) return null;
+    for (const sym of entry.analysis.symbols) {
+      if (sym.kind === "local" || sym.kind === "namespace") continue;
+      if (sym.name === symName && !sym.isPrivate) {
+        return { uri: entry.uri, definition: sym, analysis: entry.analysis };
+      }
+    }
+    return null;
+  }
+
+  public resolveSymbolInContext(
+    uri: string,
+    analysis: DocumentAnalysis,
+    pos: LspPosition,
+  ): ResolvedWorkspaceSymbol | null {
+    const tok = tokenAtPosition(analysis, pos);
+    if (!tok || tok.kind !== "symbol") return null;
+    const offset = positionToOffset(analysis.doc, pos);
+
+    // 1. Check if token is a namespace symbol inside (:require [target.ns ...])
+    for (const req of analysis.requires) {
+      if (tok.start === req.nsStart && tok.end === req.nsEnd) {
+        const targetEntry = this.getByNamespace(req.targetNs);
+        if (targetEntry) {
+          const nsDef = targetEntry.analysis.symbols.find((s) => s.kind === "namespace");
+          if (nsDef) {
+            return {
+              uri: targetEntry.uri,
+              definition: nsDef,
+              analysis: targetEntry.analysis,
+              token: tok,
+              isCrossFile: targetEntry.uri !== uri,
+            };
+          }
+        }
+      }
+    }
+
+    // 2. Qualified symbol: alias/name or full.ns/name
+    const slashIdx = tok.text.indexOf("/");
+    if (slashIdx > 0 && slashIdx < tok.text.length - 1) {
+      const qual = tok.text.slice(0, slashIdx);
+      const localName = tok.text.slice(slashIdx + 1);
+      const reqMatch = analysis.requires.find((r) => r.alias === qual || r.targetNs === qual);
+      const targetNs = reqMatch ? reqMatch.targetNs : qual;
+      const resolved = this.resolveExportedSymbol(targetNs, localName);
+      if (resolved) {
+        return {
+          uri: resolved.uri,
+          definition: resolved.definition,
+          analysis: resolved.analysis,
+          token: tok,
+          isCrossFile: resolved.uri !== uri,
+        };
+      }
+      return null;
+    }
+
+    // 3. Lexical local or same-file top-level definition
+    const localResolved = resolveSymbolAtPosition(analysis, pos);
+    if (localResolved?.definition) {
+      return {
+        uri,
+        definition: localResolved.definition,
+        analysis,
+        token: tok,
+        isCrossFile: false,
+      };
+    }
+
+    // 4. Referred symbol via (:require [target.ns :refer [sym]])
+    for (const req of analysis.requires) {
+      if (req.refers.includes(tok.text)) {
+        const resolved = this.resolveExportedSymbol(req.targetNs, tok.text);
+        if (resolved) {
+          return {
+            uri: resolved.uri,
+            definition: resolved.definition,
+            analysis: resolved.analysis,
+            token: tok,
+            isCrossFile: resolved.uri !== uri,
+          };
+        }
+      }
+    }
+
+    // 5. Fallback: unique exported symbol across workspace if unambiguous
+    let uniqueMatch: { uri: string; definition: SymbolDefinition; analysis: DocumentAnalysis } | null = null;
+    for (const entry of this.allEntries()) {
+      if (entry.uri === uri) continue;
+      for (const sym of entry.analysis.symbols) {
+        if (sym.kind === "local" || sym.kind === "namespace" || sym.isPrivate) continue;
+        if (sym.name === tok.text && entry.analysis.exports.has(sym.name)) {
+          if (uniqueMatch) {
+            uniqueMatch = null; // ambiguous
+            return null;
+          }
+          uniqueMatch = { uri: entry.uri, definition: sym, analysis: entry.analysis };
+        }
+      }
+    }
+    if (uniqueMatch) {
+      return {
+        uri: uniqueMatch.uri,
+        definition: uniqueMatch.definition,
+        analysis: uniqueMatch.analysis,
+        token: tok,
+        isCrossFile: true,
+      };
+    }
+
+    // Avoid unused variable warning on offset
+    void offset;
+    return null;
+  }
+
+  public searchWorkspaceSymbols(query: string): LspSymbolInformation[] {
+    const q = query.trim().toLowerCase();
+    const results: Array<{ score: number; info: LspSymbolInformation }> = [];
+    for (const entry of this.allEntries()) {
+      const ns = entry.analysis.namespaceName;
+      for (const sym of entry.analysis.symbols) {
+        if (sym.kind === "local") continue;
+        const nameLower = sym.name.toLowerCase();
+        const fqLower = ns && sym.kind !== "namespace" ? `${ns}/${sym.name}`.toLowerCase() : nameLower;
+        let score = -1;
+        if (q === "") {
+          score = 2;
+        } else if (nameLower === q || fqLower === q) {
+          score = 0;
+        } else if (nameLower.startsWith(q)) {
+          score = 1;
+        } else if (nameLower.includes(q) || fqLower.includes(q)) {
+          score = 2;
+        }
+        if (score >= 0) {
+          results.push({
+            score,
+            info: {
+              name: sym.name,
+              kind: sym.lspKind,
+              ...(ns && sym.kind !== "namespace" ? { containerName: ns } : {}),
+              location: {
+                uri: entry.uri,
+                range: sym.selectionRange,
+              },
+            },
+          });
+        }
+      }
+    }
+    results.sort((a, b) => {
+      if (a.score !== b.score) return a.score - b.score;
+      const nameCmp = a.info.name.localeCompare(b.info.name);
+      if (nameCmp !== 0) return nameCmp;
+      return a.info.location.uri.localeCompare(b.info.location.uri);
+    });
+    return results.map((r) => r.info);
+  }
+}
 
 export function tokenAtPosition(analysis: DocumentAnalysis, pos: LspPosition): Token | null {
   const offset = positionToOffset(analysis.doc, pos);
@@ -1736,7 +2549,46 @@ export function resolveSymbolAtPosition(
   return { token: tok, definition: best };
 }
 
-export function computeHover(analysis: DocumentAnalysis, pos: LspPosition): LspHover | null {
+function formatHoverMarkdown(def: SymbolDefinition, defAnalysis: DocumentAnalysis): string {
+  const parts = [`\`\`\`kotoba\n${def.signature}\n\`\`\``];
+  if (def.docString) {
+    parts.push(def.docString);
+  }
+  const metaParts: string[] = [];
+  if (def.namespaceName && def.kind !== "namespace") {
+    metaParts.push(`Namespace: \`${def.namespaceName}\``);
+  }
+  if (def.kind === "function" || def.kind === "value") {
+    metaParts.push(`Visibility: \`${def.isPrivate ? "private" : "public"}\``);
+  }
+  if (def.kind === "function" && def.minArity !== undefined && def.maxArity !== undefined) {
+    metaParts.push(`Arity: \`${formatArity(def.minArity, def.maxArity)}\``);
+  }
+  if (def.returnType) {
+    metaParts.push(`Type: \`${def.returnType}\``);
+  }
+  if (def.kind === "function" || def.kind === "namespace") {
+    const effects =
+      def.effectRow && def.effectRow.length > 0
+        ? def.effectRow
+        : def.kind === "namespace"
+          ? Array.from(defAnalysis.declaredCapabilities)
+              .sort()
+              .map((c) => `:${c}`)
+          : [];
+    metaParts.push(effects.length > 0 ? `Effect row: \`[${effects.join(" ")}]\`` : "Effect row: `pure`");
+  }
+  metaParts.push(`Defined at line ${def.selectionRange.start.line + 1}`);
+  parts.push(metaParts.join(" | "));
+  return parts.join("\n\n");
+}
+
+export function computeHover(
+  analysis: DocumentAnalysis,
+  pos: LspPosition,
+  uri?: string,
+  workspace?: WorkspaceIndex,
+): LspHover | null {
   const tok = tokenAtPosition(analysis, pos);
   if (!tok) return null;
 
@@ -1757,24 +2609,22 @@ export function computeHover(analysis: DocumentAnalysis, pos: LspPosition): LspH
     };
   }
 
-  const resolved = resolveSymbolAtPosition(analysis, pos);
-  if (resolved?.definition) {
-    const def = resolved.definition;
-    const parts = [`\`\`\`kotoba\n${def.signature}\n\`\`\``];
-    if (def.docString) {
-      parts.push(def.docString);
+  if (workspace && uri) {
+    const wsResolved = workspace.resolveSymbolInContext(uri, analysis, pos);
+    if (wsResolved) {
+      return {
+        contents: { kind: "markdown", value: formatHoverMarkdown(wsResolved.definition, wsResolved.analysis) },
+        range,
+      };
     }
-    if (def.kind === "function" && def.minArity !== undefined && def.maxArity !== undefined) {
-      parts.push(
-        `Arity: \`${formatArity(def.minArity, def.maxArity)}\` | Defined at line ${def.selectionRange.start.line + 1}`,
-      );
-    } else {
-      parts.push(`Defined at line ${def.selectionRange.start.line + 1}`);
+  } else {
+    const resolved = resolveSymbolAtPosition(analysis, pos);
+    if (resolved?.definition) {
+      return {
+        contents: { kind: "markdown", value: formatHoverMarkdown(resolved.definition, analysis) },
+        range,
+      };
     }
-    return {
-      contents: { kind: "markdown", value: parts.join("\n\n") },
-      range,
-    };
   }
 
   if (tok.text in BUILTIN_DOCS) {
@@ -1795,13 +2645,836 @@ export function computeDefinition(
   uri: string,
   analysis: DocumentAnalysis,
   pos: LspPosition,
+  workspace?: WorkspaceIndex,
 ): LspLocation | null {
+  if (workspace) {
+    const resolved = workspace.resolveSymbolInContext(uri, analysis, pos);
+    if (resolved) {
+      return {
+        uri: resolved.uri,
+        range: resolved.definition.selectionRange,
+      };
+    }
+    return null;
+  }
   const resolved = resolveSymbolAtPosition(analysis, pos);
   if (!resolved?.definition) return null;
   return {
     uri,
     range: resolved.definition.selectionRange,
   };
+}
+
+function isOccurrenceBoundByLocal(analysis: DocumentAnalysis, occ: SymbolOccurrence): boolean {
+  if (occ.qualifier) return false;
+  for (const sym of analysis.symbols) {
+    if (sym.kind === "local" && sym.name === occ.localName) {
+      if (occ.start >= sym.scopeStart && occ.end <= sym.scopeEnd) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function computeReferences(
+  uri: string,
+  analysis: DocumentAnalysis,
+  pos: LspPosition,
+  includeDeclaration: boolean,
+  workspace: WorkspaceIndex,
+): LspLocation[] {
+  const resolved = workspace.resolveSymbolInContext(uri, analysis, pos);
+  if (!resolved) return [];
+
+  const targetDef = resolved.definition;
+  const targetUri = resolved.uri;
+  const targetNs = resolved.analysis.namespaceName;
+  const locations: LspLocation[] = [];
+
+  if (targetDef.kind === "local") {
+    // Only search within the local symbol's lexical scope in the same document
+    for (const occ of analysis.occurrences) {
+      if (occ.qualifier || occ.localName !== targetDef.name) continue;
+      if (occ.start < targetDef.scopeStart || occ.end > targetDef.scopeEnd) continue;
+      if (!includeDeclaration && occ.isDefinition) continue;
+      locations.push({ uri, range: occ.nameRange });
+    }
+    return locations;
+  }
+
+  // Top-level symbol or namespace: search across all indexed documents
+  for (const entry of workspace.allEntries()) {
+    const docAnalysis = entry.analysis;
+    const isDefiningDoc = entry.uri === targetUri;
+
+    // Determine which qualifiers/refers in this doc bind to targetNs
+    const matchingAliases = new Set<string>();
+    let isReferredHere = false;
+    if (targetNs) {
+      matchingAliases.add(targetNs);
+      for (const req of docAnalysis.requires) {
+        if (req.targetNs === targetNs) {
+          if (req.alias) matchingAliases.add(req.alias);
+          if (req.refers.includes(targetDef.name)) isReferredHere = true;
+        }
+      }
+    }
+
+    for (const occ of docAnalysis.occurrences) {
+      if (targetDef.kind === "namespace") {
+        if (occ.text === targetDef.name && (occ.isDefinition || occ.isRequireNs)) {
+          if (!includeDeclaration && isDefiningDoc && occ.isDefinition) continue;
+          locations.push({ uri: entry.uri, range: occ.range });
+        }
+        continue;
+      }
+
+      if (occ.localName !== targetDef.name) continue;
+
+      if (occ.qualifier) {
+        if (matchingAliases.has(occ.qualifier)) {
+          locations.push({ uri: entry.uri, range: occ.nameRange });
+        }
+      } else if (isDefiningDoc) {
+        if (isOccurrenceBoundByLocal(docAnalysis, occ)) continue;
+        if (!includeDeclaration && occ.isDefinition) continue;
+        locations.push({ uri: entry.uri, range: occ.nameRange });
+      } else if (isReferredHere) {
+        if (isOccurrenceBoundByLocal(docAnalysis, occ)) continue;
+        locations.push({ uri: entry.uri, range: occ.nameRange });
+      }
+    }
+  }
+
+  return locations;
+}
+
+const COMPLETION_KIND_FUNCTION = 3;
+const COMPLETION_KIND_VARIABLE = 6;
+const COMPLETION_KIND_MODULE = 9;
+const COMPLETION_KIND_KEYWORD = 14;
+const COMPLETION_KIND_CONSTANT = 21;
+
+export function computeCompletion(
+  uri: string,
+  analysis: DocumentAnalysis,
+  pos: LspPosition,
+  workspace: WorkspaceIndex,
+): LspCompletionItem[] {
+  const offset = positionToOffset(analysis.doc, pos);
+  const source = analysis.doc.source;
+
+  // Scan backwards to find the typed token prefix
+  let start = offset;
+  while (start > 0) {
+    const ch = source.charCodeAt(start - 1);
+    if (isWhitespace(ch) || isDelimiterChar(ch)) break;
+    start--;
+  }
+  const prefix = source.slice(start, offset);
+
+  const items: LspCompletionItem[] = [];
+  const seen = new Set<string>();
+  const addItem = (item: LspCompletionItem): void => {
+    if (seen.has(item.label)) return;
+    seen.add(item.label);
+    items.push(item);
+  };
+
+  // 1. Capability keyword completion when typing ':'
+  if (prefix.startsWith(":")) {
+    for (const kw of KNOWN_CAPABILITY_KEYWORDS) {
+      if (kw.startsWith(prefix)) {
+        addItem({
+          label: kw,
+          kind: COMPLETION_KIND_KEYWORD,
+          detail: "Kotoba capability grant",
+          sortText: `0_${kw}`,
+        });
+      }
+    }
+    for (const ty of [":i64", ":bool", ":string", ":document", ":bytes", ":option"]) {
+      if (ty.startsWith(prefix)) {
+        addItem({
+          label: ty,
+          kind: COMPLETION_KIND_KEYWORD,
+          detail: "Kotoba primitive type",
+          sortText: `1_${ty}`,
+        });
+      }
+    }
+    return items;
+  }
+
+  // 2. Qualified completion: `alias/` or `ns.name/`
+  const slashIdx = prefix.indexOf("/");
+  if (slashIdx > 0) {
+    const qual = prefix.slice(0, slashIdx);
+    const memberPrefix = prefix.slice(slashIdx + 1);
+    const req = analysis.requires.find((r) => r.alias === qual || r.targetNs === qual);
+    const targetNs = req ? req.targetNs : qual;
+    const targetEntry = workspace.getByNamespace(targetNs);
+    if (targetEntry) {
+      for (const sym of targetEntry.analysis.symbols) {
+        if (sym.kind === "local" || sym.kind === "namespace" || sym.isPrivate) continue;
+        if (!targetEntry.analysis.exports.has(sym.name)) continue;
+        if (memberPrefix && !sym.name.startsWith(memberPrefix)) continue;
+        addItem({
+          label: `${qual}/${sym.name}`,
+          kind: sym.kind === "function" ? COMPLETION_KIND_FUNCTION : COMPLETION_KIND_CONSTANT,
+          detail: sym.signature,
+          documentation: {
+            kind: "markdown",
+            value: formatHoverMarkdown(sym, targetEntry.analysis),
+          },
+          sortText: `0_${sym.name}`,
+        });
+      }
+    }
+    return items;
+  }
+
+  // 3. Lexical locals in scope
+  for (const sym of analysis.symbols) {
+    if (sym.kind !== "local") continue;
+    if (offset >= sym.scopeStart && offset <= sym.scopeEnd) {
+      if (!prefix || sym.name.startsWith(prefix)) {
+        addItem({
+          label: sym.name,
+          kind: COMPLETION_KIND_VARIABLE,
+          detail: sym.signature,
+          sortText: `0_${sym.name}`,
+        });
+      }
+    }
+  }
+
+  // 4. Same-file top-level definitions
+  for (const sym of analysis.symbols) {
+    if (sym.kind === "local" || sym.kind === "namespace") continue;
+    if (!prefix || sym.name.startsWith(prefix)) {
+      addItem({
+        label: sym.name,
+        kind: sym.kind === "function" ? COMPLETION_KIND_FUNCTION : COMPLETION_KIND_CONSTANT,
+        detail: sym.signature,
+        documentation: {
+          kind: "markdown",
+          value: formatHoverMarkdown(sym, analysis),
+        },
+        sortText: `1_${sym.name}`,
+      });
+    }
+  }
+
+  // 5. Required aliases and referred symbols from other workspace files
+  for (const req of analysis.requires) {
+    if (req.alias && (!prefix || req.alias.startsWith(prefix))) {
+      addItem({
+        label: req.alias,
+        kind: COMPLETION_KIND_MODULE,
+        detail: `alias -> ${req.targetNs}`,
+        sortText: `2_${req.alias}`,
+      });
+    }
+    const targetEntry = workspace.getByNamespace(req.targetNs);
+    if (targetEntry) {
+      for (const refName of req.refers) {
+        if (prefix && !refName.startsWith(prefix)) continue;
+        const def = targetEntry.analysis.symbols.find(
+          (s) => s.name === refName && s.kind !== "local" && !s.isPrivate,
+        );
+        if (def) {
+          addItem({
+            label: def.name,
+            kind: def.kind === "function" ? COMPLETION_KIND_FUNCTION : COMPLETION_KIND_CONSTANT,
+            detail: `${def.signature} (from ${req.targetNs})`,
+            documentation: {
+              kind: "markdown",
+              value: formatHoverMarkdown(def, targetEntry.analysis),
+            },
+            sortText: `2_${def.name}`,
+          });
+        }
+      }
+    }
+  }
+
+  // 6. Builtin special forms & core functions
+  for (const [name, info] of Object.entries(BUILTIN_DOCS)) {
+    if (!prefix || name.startsWith(prefix)) {
+      addItem({
+        label: name,
+        kind: COMPLETION_KIND_KEYWORD,
+        detail: info.signature,
+        documentation: {
+          kind: "markdown",
+          value: `\`\`\`kotoba\n${info.signature}\n\`\`\`\n\n${info.description}`,
+        },
+        sortText: `3_${name}`,
+      });
+    }
+  }
+
+  // Avoid unused uri lint
+  void uri;
+  return items;
+}
+
+export function computeSignatureHelp(
+  uri: string,
+  analysis: DocumentAnalysis,
+  pos: LspPosition,
+  workspace: WorkspaceIndex,
+): LspSignatureHelp | null {
+  const offset = positionToOffset(analysis.doc, pos);
+
+  // Scan code tokens before cursor to find the innermost open list `(` and count completed args
+  const codeTokens = analysis.tokens.filter((t) => t.kind !== "comment");
+  interface CallFrame {
+    openStart: number;
+    callee?: string;
+    argCount: number;
+    hasCurrentArgToken: boolean;
+  }
+  const stack: CallFrame[] = [];
+
+  for (const tok of codeTokens) {
+    if (tok.start >= offset) break;
+    if (tok.kind === "lparen" || tok.kind === "lcond") {
+      stack.push({ openStart: tok.start, argCount: 0, hasCurrentArgToken: false });
+      continue;
+    }
+    if (tok.kind === "lbracket" || tok.kind === "lbrace" || tok.kind === "lset") {
+      stack.push({ openStart: tok.start, callee: undefined, argCount: -1, hasCurrentArgToken: false });
+      continue;
+    }
+    if (tok.kind === "rparen" || tok.kind === "rbracket" || tok.kind === "rbrace") {
+      if (tok.end <= offset && stack.length > 0) {
+        stack.pop();
+        if (stack.length > 0 && stack[stack.length - 1].argCount >= 0 && stack[stack.length - 1].callee) {
+          stack[stack.length - 1].argCount++;
+        }
+      }
+      continue;
+    }
+    if (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      if (top.argCount >= 0) {
+        if (top.callee === undefined && tok.kind === "symbol") {
+          top.callee = tok.text;
+        } else if (top.callee !== undefined) {
+          if (tok.end <= offset) {
+            top.argCount++;
+          } else {
+            top.hasCurrentArgToken = true;
+          }
+        }
+      }
+    }
+  }
+
+  // Find innermost frame with a callee
+  let callFrame: CallFrame | null = null;
+  for (let i = stack.length - 1; i >= 0; i--) {
+    if (stack[i].callee && stack[i].argCount >= 0) {
+      callFrame = stack[i];
+      break;
+    }
+  }
+  if (!callFrame || !callFrame.callee) return null;
+
+  const calleeName = callFrame.callee;
+  // Determine whether cursor is starting/typing the next argument vs sitting at end of previous arg
+  const prevChar = offset > 0 ? analysis.doc.source.charCodeAt(offset - 1) : 0;
+  const afterSpace = isWhitespace(prevChar);
+  const activeParamRaw =
+    callFrame.argCount === 0
+      ? 0
+      : afterSpace || callFrame.hasCurrentArgToken
+        ? callFrame.argCount
+        : Math.max(0, callFrame.argCount - 1);
+
+  // Resolve callee: same-file, qualified, referred, or builtin
+  let resolvedDef: SymbolDefinition | null = null;
+  let resolvedAnalysis: DocumentAnalysis = analysis;
+
+  const slashIdx = calleeName.indexOf("/");
+  if (slashIdx > 0 && slashIdx < calleeName.length - 1) {
+    const qual = calleeName.slice(0, slashIdx);
+    const localName = calleeName.slice(slashIdx + 1);
+    const req = analysis.requires.find((r) => r.alias === qual || r.targetNs === qual);
+    const targetNs = req ? req.targetNs : qual;
+    const hit = workspace.resolveExportedSymbol(targetNs, localName);
+    if (hit) {
+      resolvedDef = hit.definition;
+      resolvedAnalysis = hit.analysis;
+    }
+  } else {
+    resolvedDef =
+      analysis.symbols.find((s) => s.kind === "function" && s.name === calleeName) ?? null;
+    if (!resolvedDef) {
+      for (const req of analysis.requires) {
+        if (req.refers.includes(calleeName)) {
+          const hit = workspace.resolveExportedSymbol(req.targetNs, calleeName);
+          if (hit) {
+            resolvedDef = hit.definition;
+            resolvedAnalysis = hit.analysis;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (resolvedDef && resolvedDef.kind === "function") {
+    const params = resolvedDef.params ?? [];
+    const paramInfos: LspParameterInformation[] = params.map((p) => ({
+      label: p.type ? `${p.name} ${p.type}` : p.name,
+      documentation: p.type ? `Parameter \`${p.name}\` of type \`${p.type}\`` : `Parameter \`${p.name}\``,
+    }));
+    const activeParameter =
+      paramInfos.length === 0 ? 0 : Math.min(activeParamRaw, paramInfos.length - 1);
+    return {
+      signatures: [
+        {
+          label: resolvedDef.signature,
+          documentation: {
+            kind: "markdown",
+            value: formatHoverMarkdown(resolvedDef, resolvedAnalysis),
+          },
+          parameters: paramInfos,
+        },
+      ],
+      activeSignature: 0,
+      activeParameter,
+    };
+  }
+
+  if (calleeName in BUILTIN_DOCS) {
+    const info = BUILTIN_DOCS[calleeName];
+    return {
+      signatures: [
+        {
+          label: info.signature,
+          documentation: { kind: "markdown", value: info.description },
+          parameters: [],
+        },
+      ],
+      activeSignature: 0,
+      activeParameter: activeParamRaw,
+    };
+  }
+
+  void uri;
+  return null;
+}
+
+const VALID_KOTOBA_SYMBOL_RE = /^[a-zA-Z_*+!?<>=][a-zA-Z0-9_*+!?<>=\-]*$/;
+
+export function computePrepareRename(
+  uri: string,
+  analysis: DocumentAnalysis,
+  pos: LspPosition,
+  workspace: WorkspaceIndex,
+): LspPrepareRenameResult | null {
+  const tok = tokenAtPosition(analysis, pos);
+  if (!tok || tok.kind !== "symbol") return null;
+  if (RESERVED_SPECIAL_FORMS.has(tok.text) || tok.text in BUILTIN_DOCS) return null;
+
+  const resolved = workspace.resolveSymbolInContext(uri, analysis, pos);
+  if (!resolved) return null;
+  if (resolved.definition.kind === "namespace") return null;
+
+  const slashIdx = tok.text.indexOf("/");
+  if (slashIdx > 0 && slashIdx < tok.text.length - 1) {
+    const nameStart = tok.start + slashIdx + 1;
+    return {
+      range: makeRange(analysis.doc, nameStart, tok.end),
+      placeholder: tok.text.slice(slashIdx + 1),
+    };
+  }
+
+  return {
+    range: makeRange(analysis.doc, tok.start, tok.end),
+    placeholder: tok.text,
+  };
+}
+
+export function computeRename(
+  uri: string,
+  analysis: DocumentAnalysis,
+  pos: LspPosition,
+  newName: string,
+  workspace: WorkspaceIndex,
+): { ok: true; edit: LspWorkspaceEdit } | { ok: false; message: string } {
+  const trimmed = newName.trim();
+  if (!VALID_KOTOBA_SYMBOL_RE.test(trimmed) || RESERVED_SPECIAL_FORMS.has(trimmed)) {
+    return {
+      ok: false,
+      message: `Invalid Kotoba symbol name '${newName}' for rename`,
+    };
+  }
+
+  const prep = computePrepareRename(uri, analysis, pos, workspace);
+  if (!prep) {
+    return {
+      ok: false,
+      message: "Symbol at position cannot be renamed",
+    };
+  }
+
+  const refs = computeReferences(uri, analysis, pos, true, workspace);
+  const changes: Record<string, LspTextEdit[]> = {};
+  for (const loc of refs) {
+    if (!changes[loc.uri]) changes[loc.uri] = [];
+    changes[loc.uri].push({
+      range: loc.range,
+      newText: trimmed,
+    });
+  }
+
+  // Deterministic edit ordering (descending offset per file avoids overlap on sequential application)
+  for (const fileUri of Object.keys(changes)) {
+    changes[fileUri].sort((a, b) => {
+      if (a.range.start.line !== b.range.start.line) return b.range.start.line - a.range.start.line;
+      return b.range.start.character - a.range.start.character;
+    });
+  }
+
+  return { ok: true, edit: { changes } };
+}
+
+function rangesIntersect(a: LspRange, b: LspRange): boolean {
+  if (posLt(a.end, b.start)) return false;
+  if (posLt(b.end, a.start)) return false;
+  return true;
+}
+
+function buildCapabilityGrantEdit(analysis: DocumentAnalysis, capKeyword: string): LspTextEdit | null {
+  const nsForm = analysis.forms.find(
+    (f) => f.kind === "list" && f.items.length >= 2 && atomSymbol(f.items[0]) === "ns",
+  );
+  if (!nsForm || nsForm.kind !== "list") return null;
+
+  // Check if (:capabilities [...]) clause already exists
+  for (let i = 2; i < nsForm.items.length; i++) {
+    const clause = nsForm.items[i];
+    if (clause.kind === "list" && clause.items.length >= 2 && atomKeyword(clause.items[0]) === ":capabilities") {
+      const vec = clause.items[1];
+      if (vec.kind === "vector" && vec.closeToken) {
+        const insertPos = offsetToPosition(analysis.doc, vec.closeToken.start);
+        const prefix = vec.items.length > 0 ? " " : "";
+        return {
+          range: { start: insertPos, end: insertPos },
+          newText: `${prefix}${capKeyword}`,
+        };
+      }
+    }
+  }
+
+  if (nsForm.closeToken) {
+    const insertPos = offsetToPosition(analysis.doc, nsForm.closeToken.start);
+    return {
+      range: { start: insertPos, end: insertPos },
+      newText: `\n  (:capabilities [${capKeyword}])`,
+    };
+  }
+  return null;
+}
+
+function findEnclosingCallRange(analysis: DocumentAnalysis, targetRange: LspRange): LspRange | null {
+  const targetStart = positionToOffset(analysis.doc, targetRange.start);
+  const targetEnd = positionToOffset(analysis.doc, targetRange.end);
+  let match: LspRange | null = null;
+  const search = (node: SExprNode): void => {
+    if (node.kind === "list" && node.items.length > 0) {
+      const head = node.items[0];
+      if (head.start === targetStart && head.end === targetEnd) {
+        match = makeRange(analysis.doc, node.start, node.end);
+        return;
+      }
+      for (const item of node.items) search(item);
+    } else if (node.kind === "vector" || node.kind === "map" || node.kind === "set" || node.kind === "cond") {
+      for (const item of node.items) search(item);
+    } else if (node.kind === "reader" && node.target) {
+      search(node.target);
+    }
+  };
+  for (const form of analysis.forms) search(form);
+  return match;
+}
+
+export function computeCodeActions(
+  uri: string,
+  analysis: DocumentAnalysis,
+  range: LspRange,
+  contextDiagnostics?: LspDiagnostic[],
+): LspCodeAction[] {
+  const actions: LspCodeAction[] = [];
+  const relevantDiags = analysis.diagnostics.filter((d) => rangesIntersect(d.range, range));
+  // Also consider context diagnostics if any weren't already matched
+  if (contextDiagnostics) {
+    for (const cd of contextDiagnostics) {
+      const exists = relevantDiags.some(
+        (d) =>
+          d.code === cd.code &&
+          d.range.start.line === cd.range.start.line &&
+          d.range.start.character === cd.range.start.character,
+      );
+      if (!exists && rangesIntersect(cd.range, range)) {
+        relevantDiags.push(cd);
+      }
+    }
+  }
+
+  for (const diag of relevantDiags) {
+    // 1. KTB-L001..KTB-L006 forbidden ambient heads
+    if (
+      diag.code === "KTB-L001" ||
+      diag.code === "KTB-L002" ||
+      diag.code === "KTB-L003" ||
+      diag.code === "KTB-L004" ||
+      diag.code === "KTB-L005" ||
+      diag.code === "KTB-L006"
+    ) {
+      const startOff = positionToOffset(analysis.doc, diag.range.start);
+      const endOff = positionToOffset(analysis.doc, diag.range.end);
+      const headText = analysis.doc.source.slice(startOff, endOff);
+      const rule = FORBIDDEN_AMBIENT_LINT_HEADS[headText];
+      if (rule?.replacementHead) {
+        const edits: LspTextEdit[] = [{ range: diag.range, newText: rule.replacementHead }];
+        if (rule.requiredCap && !analysis.declaredCapabilities.has(rule.requiredCap)) {
+          const capEdit = buildCapabilityGrantEdit(analysis, `:${rule.requiredCap}`);
+          if (capEdit) edits.push(capEdit);
+        }
+        actions.push({
+          title: rule.quickFixTitle,
+          kind: "quickfix",
+          diagnostics: [diag],
+          isPreferred: true,
+          edit: { changes: { [uri]: edits } },
+        });
+      }
+      const callRange = findEnclosingCallRange(analysis, diag.range);
+      if (callRange) {
+        actions.push({
+          title: `Remove forbidden ambient call '${headText}'`,
+          kind: "quickfix",
+          diagnostics: [diag],
+          isPreferred: !rule?.replacementHead,
+          edit: { changes: { [uri]: [{ range: callRange, newText: "nil" }] } },
+        });
+      }
+      continue;
+    }
+
+    // 2. KTB-L008 missing explicit return type hint
+    if (diag.code === "KTB-L008") {
+      const insertPos = diag.range.end;
+      actions.push({
+        title: "Insert explicit ':i64' return type annotation",
+        kind: "quickfix",
+        diagnostics: [diag],
+        isPreferred: true,
+        edit: {
+          changes: {
+            [uri]: [{ range: { start: insertPos, end: insertPos }, newText: " :i64" }],
+          },
+        },
+      });
+      continue;
+    }
+
+    // 3. KOTOBA-CAP-001 undeclared ambient capability -> declare in (ns ... (:capabilities [...]))
+    if (diag.code === "KOTOBA-CAP-001") {
+      const startOff = positionToOffset(analysis.doc, diag.range.start);
+      const endOff = positionToOffset(analysis.doc, diag.range.end);
+      const headText = analysis.doc.source.slice(startOff, endOff);
+      const capEdit = buildCapabilityGrantEdit(analysis, `:${headText}`);
+      if (capEdit) {
+        actions.push({
+          title: `Declare capability ':${headText}' in (ns ... (:capabilities [...]))`,
+          kind: "quickfix",
+          diagnostics: [diag],
+          isPreferred: true,
+          edit: { changes: { [uri]: [capEdit] } },
+        });
+      }
+      continue;
+    }
+
+    // 4. KOTOBA-CAP-002 disallowed JVM/JS/KBB host interop -> remove call
+    if (diag.code === "KOTOBA-CAP-002") {
+      const callRange = findEnclosingCallRange(analysis, diag.range);
+      if (callRange) {
+        actions.push({
+          title: "Remove disallowed legacy host-interop call",
+          kind: "quickfix",
+          diagnostics: [diag],
+          isPreferred: true,
+          edit: { changes: { [uri]: [{ range: callRange, newText: "nil" }] } },
+        });
+      }
+      continue;
+    }
+
+    // 5. KOTOBA-SYN-004 unclosed delimiter -> append expected closing delimiter
+    if (diag.code === "KOTOBA-SYN-004") {
+      const m = diag.message.match(/missing '([)\]}])'/);
+      if (m) {
+        const closeChar = m[1];
+        const eofPos = offsetToPosition(analysis.doc, analysis.doc.source.length);
+        actions.push({
+          title: `Insert missing closing delimiter '${closeChar}'`,
+          kind: "quickfix",
+          diagnostics: [diag],
+          isPreferred: true,
+          edit: {
+            changes: {
+              [uri]: [{ range: { start: eofPos, end: eofPos }, newText: closeChar }],
+            },
+          },
+        });
+      }
+      continue;
+    }
+
+    // 6. KOTOBA-SYN-003 mismatched closing delimiter -> replace with expected delimiter
+    if (diag.code === "KOTOBA-SYN-003") {
+      const m = diag.message.match(/expected '([)\]}])'/);
+      if (m) {
+        const expectedChar = m[1];
+        actions.push({
+          title: `Replace mismatched delimiter with '${expectedChar}'`,
+          kind: "quickfix",
+          diagnostics: [diag],
+          isPreferred: true,
+          edit: {
+            changes: {
+              [uri]: [{ range: diag.range, newText: expectedChar }],
+            },
+          },
+        });
+      }
+      continue;
+    }
+  }
+
+  return actions;
+}
+
+export function computeInlayHints(
+  uri: string,
+  analysis: DocumentAnalysis,
+  range: LspRange,
+  workspace: WorkspaceIndex,
+): LspInlayHint[] {
+  const hints: LspInlayHint[] = [];
+
+  const lookupFn = (head: string): SymbolDefinition | null => {
+    const slashIdx = head.indexOf("/");
+    if (slashIdx > 0 && slashIdx < head.length - 1) {
+      const qual = head.slice(0, slashIdx);
+      const localName = head.slice(slashIdx + 1);
+      const req = analysis.requires.find((r) => r.alias === qual || r.targetNs === qual);
+      const targetNs = req ? req.targetNs : qual;
+      return workspace.resolveExportedSymbol(targetNs, localName)?.definition ?? null;
+    }
+    const localFn = analysis.symbols.find((s) => s.kind === "function" && s.name === head);
+    if (localFn) return localFn;
+    for (const req of analysis.requires) {
+      if (req.refers.includes(head)) {
+        const hit = workspace.resolveExportedSymbol(req.targetNs, head);
+        if (hit && hit.definition.kind === "function") return hit.definition;
+      }
+    }
+    return null;
+  };
+
+  const visit = (node: SExprNode): void => {
+    const nodeRange = makeRange(analysis.doc, node.start, node.end);
+    if (!rangesIntersect(nodeRange, range)) return;
+
+    if (node.kind === "reader") {
+      if (node.prefix.text === "#_" || node.prefix.text === "'" || node.prefix.text === "`") return;
+      if (node.target) visit(node.target);
+      return;
+    }
+
+    if (node.kind === "vector" || node.kind === "map" || node.kind === "set" || node.kind === "cond") {
+      for (const item of node.items) visit(item);
+      return;
+    }
+
+    if (node.kind !== "list" || node.items.length === 0) return;
+
+    const head = atomSymbol(node.items[0]);
+    if (head === "ns") return;
+
+    // Type inlay hints for `let` / `loop` bindings initialized from typed function calls
+    if ((head === "let" || head === "loop") && node.items.length >= 2 && node.items[1].kind === "vector") {
+      const bindings = node.items[1].items;
+      for (let b = 0; b + 1 < bindings.length; b += 2) {
+        const bindSym = atomSymbol(bindings[b]);
+        const initExpr = bindings[b + 1];
+        if (bindSym && initExpr.kind === "list" && initExpr.items.length > 0) {
+          const callHead = atomSymbol(initExpr.items[0]);
+          if (callHead) {
+            const callee = lookupFn(callHead);
+            if (callee?.returnType) {
+              const bindEnd = offsetToPosition(analysis.doc, bindings[b].end);
+              if (withinRange(range, bindEnd) || rangesIntersect({ start: bindEnd, end: bindEnd }, range)) {
+                hints.push({
+                  position: bindEnd,
+                  label: callee.returnType,
+                  kind: 1,
+                  paddingLeft: true,
+                });
+              }
+            }
+          }
+        }
+        visit(initExpr);
+      }
+      for (let i = 2; i < node.items.length; i++) visit(node.items[i]);
+      return;
+    }
+
+    // Parameter inlay hints on calls with >= 2 arguments to known functions
+    if (head && !RESERVED_SPECIAL_FORMS.has(head)) {
+      const callee = lookupFn(head);
+      if (callee?.params && node.items.length >= 3) {
+        const args = node.items.slice(1);
+        for (let i = 0; i < args.length && i < callee.params.length; i++) {
+          const arg = args[i];
+          const pName = callee.params[i].name;
+          // Skip redundant hint if the argument is already the exact same symbol name
+          if (atomSymbol(arg) === pName) continue;
+          const argPos = offsetToPosition(analysis.doc, arg.start);
+          if (rangesIntersect({ start: argPos, end: argPos }, range)) {
+            hints.push({
+              position: argPos,
+              label: `${pName}:`,
+              kind: 2,
+              paddingRight: true,
+            });
+          }
+        }
+      }
+    }
+
+    for (let i = 1; i < node.items.length; i++) {
+      visit(node.items[i]);
+    }
+  };
+
+  for (const form of analysis.forms) {
+    visit(form);
+  }
+
+  void uri;
+  return hints;
 }
 
 /**
@@ -2111,6 +3784,7 @@ export class KotobaLspServer {
   private readonly sourcePaths: string[];
   private readonly amuRunOnChange: boolean;
   public readonly cache: DiagnosticCache;
+  public readonly workspace: WorkspaceIndex;
   private readonly documents = new Map<string, OpenDocumentState>();
   private initialized = false;
   private shutdownRequested = false;
@@ -2122,6 +3796,10 @@ export class KotobaLspServer {
     this.sourcePaths = options.sourcePaths ?? [];
     this.amuRunOnChange = options.amuRunOnChange ?? false;
     this.cache = new DiagnosticCache(options.cacheMaxEntries ?? 512);
+    this.workspace = new WorkspaceIndex();
+    for (const sp of this.sourcePaths) {
+      this.workspace.indexDirectory(sp);
+    }
   }
 
   public analyzeWithCache(text: string, runAmu: boolean): DocumentAnalysis {
@@ -2207,6 +3885,27 @@ export class KotobaLspServer {
 
     if (method === "initialize") {
       this.initialized = true;
+      // Index workspace roots from initialize params if provided
+      const rootUri = typeof params.rootUri === "string" ? params.rootUri : null;
+      if (rootUri && rootUri.startsWith("file://")) {
+        try {
+          this.workspace.indexDirectory(fileURLToPath(rootUri));
+        } catch {
+          // Ignore invalid rootUri
+        }
+      }
+      const folders = params.workspaceFolders as Array<{ uri?: string }> | undefined;
+      if (Array.isArray(folders)) {
+        for (const folder of folders) {
+          if (typeof folder?.uri === "string" && folder.uri.startsWith("file://")) {
+            try {
+              this.workspace.indexDirectory(fileURLToPath(folder.uri));
+            } catch {
+              // Ignore invalid folder uri
+            }
+          }
+        }
+      }
       if (id !== undefined) {
         this.send({
           jsonrpc: "2.0",
@@ -2221,12 +3920,28 @@ export class KotobaLspServer {
               },
               hoverProvider: true,
               documentSymbolProvider: true,
+              workspaceSymbolProvider: true,
               definitionProvider: true,
+              referencesProvider: true,
+              completionProvider: {
+                triggerCharacters: ["/", ":", "("],
+                resolveProvider: false,
+              },
+              signatureHelpProvider: {
+                triggerCharacters: [" ", "("],
+              },
+              renameProvider: {
+                prepareProvider: true,
+              },
+              codeActionProvider: {
+                codeActionKinds: ["quickfix"],
+              },
               documentFormattingProvider: true,
+              inlayHintProvider: true,
             },
             serverInfo: {
               name: "kotoba-lsp-server",
-              version: "0.1.0",
+              version: "0.2.0",
             },
           },
         });
@@ -2264,6 +3979,7 @@ export class KotobaLspServer {
       const version = typeof td.version === "number" ? td.version : 0;
       const analysis = this.analyzeWithCache(td.text, this.amuRunOnChange);
       this.documents.set(td.uri, { uri: td.uri, version, text: td.text, analysis });
+      this.workspace.upsertDocument(td.uri, td.text, analysis, true);
       this.publishDiagnostics(td.uri, version, analysis.diagnostics);
       return;
     }
@@ -2278,6 +3994,7 @@ export class KotobaLspServer {
       const version = typeof td.version === "number" ? td.version : (prev?.version ?? 0) + 1;
       const analysis = this.analyzeWithCache(nextText, this.amuRunOnChange);
       this.documents.set(td.uri, { uri: td.uri, version, text: nextText, analysis });
+      this.workspace.upsertDocument(td.uri, nextText, analysis, true);
       this.publishDiagnostics(td.uri, version, analysis.diagnostics);
       return;
     }
@@ -2291,6 +4008,7 @@ export class KotobaLspServer {
       const version = prev?.version ?? 0;
       const analysis = this.analyzeWithCache(text, Boolean(this.amuBinary));
       this.documents.set(td.uri, { uri: td.uri, version, text, analysis });
+      this.workspace.upsertDocument(td.uri, text, analysis, true);
       this.publishDiagnostics(td.uri, version, analysis.diagnostics);
       return;
     }
@@ -2299,16 +4017,26 @@ export class KotobaLspServer {
       const td = params.textDocument as { uri?: string } | undefined;
       if (!td?.uri) return;
       this.documents.delete(td.uri);
+      this.workspace.closeDocument(td.uri);
       this.publishDiagnostics(td.uri, undefined, []);
       return;
     }
 
     // Requests
+    if (method === "workspace/symbol") {
+      const query = typeof params.query === "string" ? params.query : "";
+      const result = this.workspace.searchWorkspaceSymbols(query);
+      if (id !== undefined) {
+        this.send({ jsonrpc: "2.0", id, result });
+      }
+      return;
+    }
+
     if (method === "textDocument/hover") {
       const td = params.textDocument as { uri?: string } | undefined;
       const pos = params.position as LspPosition | undefined;
       const docState = td?.uri ? this.documents.get(td.uri) : undefined;
-      const result = docState && pos ? computeHover(docState.analysis, pos) : null;
+      const result = docState && td?.uri && pos ? computeHover(docState.analysis, pos, td.uri, this.workspace) : null;
       if (id !== undefined) {
         this.send({ jsonrpc: "2.0", id, result });
       }
@@ -2329,7 +4057,111 @@ export class KotobaLspServer {
       const td = params.textDocument as { uri?: string } | undefined;
       const pos = params.position as LspPosition | undefined;
       const docState = td?.uri ? this.documents.get(td.uri) : undefined;
-      const result = docState && td?.uri && pos ? computeDefinition(td.uri, docState.analysis, pos) : null;
+      const result =
+        docState && td?.uri && pos ? computeDefinition(td.uri, docState.analysis, pos, this.workspace) : null;
+      if (id !== undefined) {
+        this.send({ jsonrpc: "2.0", id, result });
+      }
+      return;
+    }
+
+    if (method === "textDocument/references") {
+      const td = params.textDocument as { uri?: string } | undefined;
+      const pos = params.position as LspPosition | undefined;
+      const ctx = params.context as { includeDeclaration?: boolean } | undefined;
+      const docState = td?.uri ? this.documents.get(td.uri) : undefined;
+      const includeDeclaration = ctx?.includeDeclaration ?? true;
+      const result =
+        docState && td?.uri && pos
+          ? computeReferences(td.uri, docState.analysis, pos, includeDeclaration, this.workspace)
+          : [];
+      if (id !== undefined) {
+        this.send({ jsonrpc: "2.0", id, result });
+      }
+      return;
+    }
+
+    if (method === "textDocument/completion") {
+      const td = params.textDocument as { uri?: string } | undefined;
+      const pos = params.position as LspPosition | undefined;
+      const docState = td?.uri ? this.documents.get(td.uri) : undefined;
+      const result =
+        docState && td?.uri && pos ? computeCompletion(td.uri, docState.analysis, pos, this.workspace) : [];
+      if (id !== undefined) {
+        this.send({ jsonrpc: "2.0", id, result });
+      }
+      return;
+    }
+
+    if (method === "textDocument/signatureHelp") {
+      const td = params.textDocument as { uri?: string } | undefined;
+      const pos = params.position as LspPosition | undefined;
+      const docState = td?.uri ? this.documents.get(td.uri) : undefined;
+      const result =
+        docState && td?.uri && pos ? computeSignatureHelp(td.uri, docState.analysis, pos, this.workspace) : null;
+      if (id !== undefined) {
+        this.send({ jsonrpc: "2.0", id, result });
+      }
+      return;
+    }
+
+    if (method === "textDocument/prepareRename") {
+      const td = params.textDocument as { uri?: string } | undefined;
+      const pos = params.position as LspPosition | undefined;
+      const docState = td?.uri ? this.documents.get(td.uri) : undefined;
+      const result =
+        docState && td?.uri && pos ? computePrepareRename(td.uri, docState.analysis, pos, this.workspace) : null;
+      if (id !== undefined) {
+        this.send({ jsonrpc: "2.0", id, result });
+      }
+      return;
+    }
+
+    if (method === "textDocument/rename") {
+      const td = params.textDocument as { uri?: string } | undefined;
+      const pos = params.position as LspPosition | undefined;
+      const newName = typeof params.newName === "string" ? params.newName : "";
+      const docState = td?.uri ? this.documents.get(td.uri) : undefined;
+      if (!docState || !td?.uri || !pos) {
+        if (id !== undefined) {
+          this.send({ jsonrpc: "2.0", id, result: null });
+        }
+        return;
+      }
+      const outcome = computeRename(td.uri, docState.analysis, pos, newName, this.workspace);
+      if (id !== undefined) {
+        if (outcome.ok) {
+          this.send({ jsonrpc: "2.0", id, result: outcome.edit });
+        } else {
+          this.send({ jsonrpc: "2.0", id, error: { code: -32602, message: outcome.message } });
+        }
+      }
+      return;
+    }
+
+    if (method === "textDocument/codeAction") {
+      const td = params.textDocument as { uri?: string } | undefined;
+      const range = params.range as LspRange | undefined;
+      const ctx = params.context as { diagnostics?: LspDiagnostic[] } | undefined;
+      const docState = td?.uri ? this.documents.get(td.uri) : undefined;
+      const result =
+        docState && td?.uri && range
+          ? computeCodeActions(td.uri, docState.analysis, range, ctx?.diagnostics)
+          : [];
+      if (id !== undefined) {
+        this.send({ jsonrpc: "2.0", id, result });
+      }
+      return;
+    }
+
+    if (method === "textDocument/inlayHint") {
+      const td = params.textDocument as { uri?: string } | undefined;
+      const range = params.range as LspRange | undefined;
+      const docState = td?.uri ? this.documents.get(td.uri) : undefined;
+      const result =
+        docState && td?.uri && range
+          ? computeInlayHints(td.uri, docState.analysis, range, this.workspace)
+          : [];
       if (id !== undefined) {
         this.send({ jsonrpc: "2.0", id, result });
       }
