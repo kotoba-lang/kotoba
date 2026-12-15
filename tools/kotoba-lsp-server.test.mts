@@ -407,7 +407,7 @@ test("LSP stdio end-to-end: syntax, unclosed-paren, arity, and ambient-capabilit
   }
 });
 
-test("LSP stdio incremental edit-to-diagnostic latency benchmark (n = 15, median < 100 ms) + SHA-256 cache", async () => {
+test("LSP stdio incremental edit-to-diagnostic latency benchmark (n = 20, median < 5 ms) + SHA-256 cache", async () => {
   const client = new StdioLspTestClient();
   try {
     await client.request("initialize", { processId: process.pid, rootUri: null, capabilities: {} });
@@ -435,8 +435,8 @@ test("LSP stdio incremental edit-to-diagnostic latency benchmark (n = 15, median
     const first = await openDiag;
     assert.deepEqual((first.params as { diagnostics: unknown[] }).diagnostics, []);
 
-    // Measure n = 15 real incremental didChange -> publishDiagnostics roundtrips over stdio
-    const iterations = 15;
+    // Measure n = 20 real incremental didChange -> publishDiagnostics roundtrips over stdio
+    const iterations = 20;
     const latenciesMs: number[] = [];
     let currentLine5 = "  (compute 10 20))";
 
@@ -477,10 +477,10 @@ test("LSP stdio incremental edit-to-diagnostic latency benchmark (n = 15, median
 
     const sorted = [...latenciesMs].sort((a, b) => a - b);
     const medianMs = sorted[Math.floor(sorted.length / 2)];
-    assert.ok(latenciesMs.length >= 10, `Expected n >= 10 samples, got ${latenciesMs.length}`);
+    assert.ok(latenciesMs.length >= 20, `Expected n >= 20 samples, got ${latenciesMs.length}`);
     assert.ok(
-      medianMs < 100,
-      `Expected median incremental edit-to-diagnostic latency < 100 ms, got ${medianMs.toFixed(3)} ms`,
+      medianMs < 5,
+      `Expected median incremental edit-to-diagnostic latency < 5 ms, got ${medianMs.toFixed(3)} ms`,
     );
 
     // Verify SHA-256 cache hits on repeated content directly
@@ -591,5 +591,282 @@ test("LSP refuses invalid or legacy --amu-bin executables fail-closed (zero KBB/
     assert.match(stderr, /E_INVALID_AMU_BINARY/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LSP v2 stdio end-to-end: workspace index, cross-file def/refs, completion, signatureHelp, rich hover, rename, codeAction, inlayHint", async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), "kotoba-lsp-v2-ws-"));
+  const mathPath = join(wsDir, "math.kotoba");
+  const appPath = join(wsDir, "app.kotoba");
+  const mathUri = `file://${mathPath}`;
+  const appUri = `file://${appPath}`;
+
+  const mathSource = [
+    "(ns kotoba.ws.math",
+    "  (:capabilities [:io/write])",
+    "  (:export [add scale emit-sum]))",
+    "",
+    '(defn add "Add two i64 integers." [a :i64 b :i64] :i64',
+    "  (+ a b))",
+    "",
+    '(defn scale "Scale value by factor." [x :i64 factor :i64] :i64',
+    "  (* x factor))",
+    "",
+    '(defn emit-sum "Log and return sum." [a :i64 b :i64] :i64',
+    '  (io/write "sum")',
+    "  (add a b))",
+    "",
+    "(defn- hidden-helper [x :i64] :i64",
+    "  x)",
+    "",
+  ].join("\n");
+
+  const appSource = [
+    "(ns kotoba.ws.app",
+    "  (:require [kotoba.ws.math :as m :refer [scale]]))",
+    "",
+    "(defn run [seed :i64] :i64",
+    "  (let [total (m/add seed 10)",
+    "        scaled (scale total 2)]",
+    "    scaled))",
+    "",
+  ].join("\n");
+
+  writeFileSync(mathPath, mathSource, "utf8");
+  writeFileSync(appPath, appSource, "utf8");
+
+  const client = new StdioLspTestClient();
+  try {
+    const initResp = await client.request("initialize", {
+      processId: process.pid,
+      rootUri: `file://${wsDir}`,
+      capabilities: {},
+    });
+    const initResult = initResp.result as {
+      capabilities: {
+        workspaceSymbolProvider: boolean;
+        referencesProvider: boolean;
+        completionProvider: { triggerCharacters: string[] };
+        signatureHelpProvider: { triggerCharacters: string[] };
+        renameProvider: { prepareProvider: boolean };
+        codeActionProvider: { codeActionKinds: string[] };
+        inlayHintProvider: boolean;
+      };
+      serverInfo: { name: string; version: string };
+    };
+    assert.equal(initResult.serverInfo.name, "kotoba-lsp-server");
+    assert.equal(initResult.serverInfo.version, "0.2.0");
+    assert.equal(initResult.capabilities.workspaceSymbolProvider, true);
+    assert.equal(initResult.capabilities.referencesProvider, true);
+    assert.deepEqual(initResult.capabilities.completionProvider.triggerCharacters, ["/", ":", "("]);
+    assert.equal(initResult.capabilities.renameProvider.prepareProvider, true);
+    assert.deepEqual(initResult.capabilities.codeActionProvider.codeActionKinds, ["quickfix"]);
+    assert.equal(initResult.capabilities.inlayHintProvider, true);
+    client.notify("initialized", {});
+
+    // Open app.kotoba (math.kotoba is already indexed from disk via rootUri!)
+    const appDiagPromise = client.waitForDiagnostics(appUri, 1);
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: appUri, languageId: "kotoba", version: 1, text: appSource },
+    });
+    assert.deepEqual(((await appDiagPromise).params as { diagnostics: unknown[] }).diagnostics, []);
+
+    // 1. workspace/symbol finds symbols across both math.kotoba (disk-indexed) and app.kotoba (open)
+    const wsSymResp = await client.request("workspace/symbol", { query: "add" });
+    const wsSyms = wsSymResp.result as Array<{ name: string; containerName?: string; location: { uri: string } }>;
+    assert.ok(wsSyms.some((s) => s.name === "add" && s.containerName === "kotoba.ws.math"));
+
+    // 2. Cross-file textDocument/definition on `m/add` (line 4, col 17) -> math.kotoba line 4
+    const defResp = await client.request("textDocument/definition", {
+      textDocument: { uri: appUri },
+      position: { line: 4, character: 17 },
+    });
+    const defLoc = defResp.result as { uri: string; range: { start: { line: number; character: number } } };
+    assert.ok(defLoc.uri.endsWith("math.kotoba"));
+    assert.equal(defLoc.range.start.line, 4);
+    assert.equal(defLoc.range.start.character, 6);
+
+    // Cross-file definition on `:refer`'d `scale` (line 5, col 16) -> math.kotoba line 7
+    const referDefResp = await client.request("textDocument/definition", {
+      textDocument: { uri: appUri },
+      position: { line: 5, character: 16 },
+    });
+    const referLoc = referDefResp.result as { uri: string; range: { start: { line: number } } };
+    assert.ok(referLoc.uri.endsWith("math.kotoba"));
+    assert.equal(referLoc.range.start.line, 7);
+
+    // 3. Cross-file textDocument/references on `m/add` returns math.kotoba export + def + emit-sum call + app.kotoba call
+    const refsResp = await client.request("textDocument/references", {
+      textDocument: { uri: appUri },
+      position: { line: 4, character: 17 },
+      context: { includeDeclaration: true },
+    });
+    const refs = refsResp.result as Array<{ uri: string; range: { start: { line: number } } }>;
+    assert.equal(refs.length, 4);
+    assert.ok(refs.some((r) => r.uri.endsWith("math.kotoba") && r.range.start.line === 2));
+    assert.ok(refs.some((r) => r.uri.endsWith("math.kotoba") && r.range.start.line === 4));
+    assert.ok(refs.some((r) => r.uri.endsWith("math.kotoba") && r.range.start.line === 12));
+    assert.ok(refs.some((r) => r.uri.endsWith("app.kotoba") && r.range.start.line === 4));
+
+    const refsNoDeclResp = await client.request("textDocument/references", {
+      textDocument: { uri: appUri },
+      position: { line: 4, character: 17 },
+      context: { includeDeclaration: false },
+    });
+    assert.equal((refsNoDeclResp.result as unknown[]).length, 3);
+
+    // 4. Rich cross-file hover with arity, return type, docstring, and effect-row
+    const hoverResp = await client.request("textDocument/hover", {
+      textDocument: { uri: appUri },
+      position: { line: 4, character: 17 },
+    });
+    const hoverVal = (hoverResp.result as { contents: { value: string } }).contents.value;
+    assert.match(hoverVal, /\(defn add \[a :i64 b :i64\] :i64\)/);
+    assert.match(hoverVal, /Add two i64 integers\./);
+    assert.match(hoverVal, /Effect row: `pure`/);
+    assert.match(hoverVal, /Namespace: `kotoba\.ws\.math`/);
+
+    // Also open math.kotoba and check hover on effectful `emit-sum` shows `[:io/write]` effect row
+    const mathDiagPromise = client.waitForDiagnostics(mathUri, 1);
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: mathUri, languageId: "kotoba", version: 1, text: mathSource },
+    });
+    assert.deepEqual(((await mathDiagPromise).params as { diagnostics: unknown[] }).diagnostics, []);
+    const effHoverResp = await client.request("textDocument/hover", {
+      textDocument: { uri: mathUri },
+      position: { line: 10, character: 8 },
+    });
+    assert.match(
+      (effHoverResp.result as { contents: { value: string } }).contents.value,
+      /Effect row: `\[:io\/write\]`/,
+    );
+
+    // 5. Context-aware completion: `m/` lists exported symbols (and excludes private `hidden-helper`)
+    const compUri = "file:///workspace/comp.kotoba";
+    const compSrc = [
+      "(ns kotoba.ws.comp",
+      "  (:capabilities [:io/])",
+      "  (:require [kotoba.ws.math :as m]))",
+      "(defn f [x :i64] :i64",
+      "  (m/",
+      "  ))",
+      "",
+    ].join("\n");
+    const compDiag = client.waitForDiagnostics(compUri, 1);
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: compUri, languageId: "kotoba", version: 1, text: compSrc },
+    });
+    await compDiag;
+
+    const qualCompResp = await client.request("textDocument/completion", {
+      textDocument: { uri: compUri },
+      position: { line: 4, character: 5 },
+    });
+    const qualLabels = (qualCompResp.result as Array<{ label: string }>).map((c) => c.label);
+    assert.ok(qualLabels.includes("m/add"));
+    assert.ok(qualLabels.includes("m/scale"));
+    assert.ok(!qualLabels.includes("m/hidden-helper"));
+
+    const capCompResp = await client.request("textDocument/completion", {
+      textDocument: { uri: compUri },
+      position: { line: 1, character: 22 },
+    });
+    const capLabels = (capCompResp.result as Array<{ label: string }>).map((c) => c.label);
+    assert.ok(capLabels.includes(":io/write"));
+
+    // 6. signatureHelp inside `(m/add seed 10)` at second argument
+    const sigResp = await client.request("textDocument/signatureHelp", {
+      textDocument: { uri: appUri },
+      position: { line: 4, character: 27 },
+    });
+    const sig = sigResp.result as {
+      activeSignature: number;
+      activeParameter: number;
+      signatures: Array<{ label: string; parameters: Array<{ label: string }> }>;
+    };
+    assert.equal(sig.activeSignature, 0);
+    assert.equal(sig.activeParameter, 1);
+    assert.match(sig.signatures[0].label, /defn add/);
+    assert.deepEqual(
+      sig.signatures[0].parameters.map((p) => p.label),
+      ["a :i64", "b :i64"],
+    );
+
+    // 7. prepareRename & cross-file rename preserving alias prefix `m/`
+    const prepResp = await client.request("textDocument/prepareRename", {
+      textDocument: { uri: appUri },
+      position: { line: 4, character: 17 },
+    });
+    const prep = prepResp.result as { placeholder: string; range: { start: { character: number }; end: { character: number } } };
+    assert.equal(prep.placeholder, "add");
+    assert.equal(prep.range.end.character - prep.range.start.character, 3);
+
+    const renameResp = await client.request("textDocument/rename", {
+      textDocument: { uri: appUri },
+      position: { line: 4, character: 17 },
+      newName: "sum-i64",
+    });
+    const wsEdit = renameResp.result as { changes: Record<string, Array<{ newText: string }>> };
+    const changedUris = Object.keys(wsEdit.changes);
+    assert.equal(changedUris.length, 2);
+    assert.ok(changedUris.some((u) => u.endsWith("math.kotoba") && wsEdit.changes[u].length === 3));
+    assert.ok(changedUris.some((u) => u.endsWith("app.kotoba") && wsEdit.changes[u].length === 1));
+    assert.equal(wsEdit.changes[appUri][0].newText, "sum-i64");
+
+    // Invalid rename newName fails closed with -32602
+    const badRename = await client.request("textDocument/rename", {
+      textDocument: { uri: appUri },
+      position: { line: 4, character: 17 },
+      newName: "bad name",
+    });
+    assert.equal(badRename.error?.code, -32602);
+
+    // 8. inlayHint emits parameter hints and let return-type hints
+    const hintsResp = await client.request("textDocument/inlayHint", {
+      textDocument: { uri: appUri },
+      range: { start: { line: 0, character: 0 }, end: { line: 7, character: 0 } },
+    });
+    const hints = hintsResp.result as Array<{ label: string; kind: number }>;
+    assert.ok(hints.some((h) => h.kind === 1 && h.label === ":i64"));
+    assert.ok(hints.some((h) => h.kind === 2 && h.label === "a:"));
+    assert.ok(hints.some((h) => h.kind === 2 && h.label === "b:"));
+    assert.ok(hints.some((h) => h.kind === 2 && h.label === "factor:"));
+
+    // 9. codeAction quick-fixes for KTB-L001..L008 + unclosed delimiter
+    const fixUri = "file:///workspace/fixes.kotoba";
+    const fixSrc = [
+      "(ns kotoba.ws.fixes)",
+      "(defn typed-no-ret [x :i64]",
+      '  (process/exec "ls")',
+      '  (fs/rm-rf "/tmp/x")',
+      "  (+ x 1)",
+    ].join("\n");
+    const fixDiagPromise = client.waitForDiagnostics(fixUri, 1);
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: fixUri, languageId: "kotoba", version: 1, text: fixSrc },
+    });
+    const fixDiags = ((await fixDiagPromise).params as { diagnostics: Array<{ code: string }> }).diagnostics;
+    const codes = new Set(fixDiags.map((d) => d.code));
+    assert.ok(codes.has("KTB-L001"));
+    assert.ok(codes.has("KTB-L005"));
+    assert.ok(codes.has("KTB-L008"));
+    assert.ok(codes.has("KOTOBA-SYN-004"));
+
+    const caResp = await client.request("textDocument/codeAction", {
+      textDocument: { uri: fixUri },
+      range: { start: { line: 0, character: 0 }, end: { line: 5, character: 0 } },
+      context: { diagnostics: fixDiags },
+    });
+    const actions = caResp.result as Array<{ title: string; kind: string; edit?: { changes: Record<string, unknown[]> } }>;
+    assert.ok(actions.some((a) => a.kind === "quickfix" && a.title.includes("proc/spawn") && Boolean(a.edit)));
+    assert.ok(actions.some((a) => a.kind === "quickfix" && a.title.includes("fs/delete-bounded") && Boolean(a.edit)));
+    assert.ok(actions.some((a) => a.kind === "quickfix" && a.title.includes(":i64") && Boolean(a.edit)));
+    assert.ok(actions.some((a) => a.kind === "quickfix" && a.title.includes("closing delimiter") && Boolean(a.edit)));
+
+    const exitCode = await client.closeGracefully();
+    assert.equal(exitCode, 0);
+  } finally {
+    client.kill();
+    rmSync(wsDir, { recursive: true, force: true });
   }
 });

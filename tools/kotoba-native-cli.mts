@@ -12,20 +12,40 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   analyzeKotobaSource,
+  computeCodeActions,
   detectNativeAmuBinary,
+  formatKotobaSource,
   startStdioServer,
   verifyNativeAmuBinary,
   type NativeAmuBinaryInfo,
 } from "./kotoba-lsp-server.mts";
 
-export type NativeCliCommand = "check" | "compile" | "run" | "lsp" | "doctor" | "help";
+export type NativeCliCommand =
+  | "check"
+  | "compile"
+  | "run"
+  | "fmt"
+  | "lint"
+  | "test"
+  | "pkg-verify"
+  | "lsp"
+  | "doctor"
+  | "help";
 
 export const ALLOWED_RUNTIME_PROFILES = new Set([
   "amu-program",
@@ -56,12 +76,18 @@ const FORBIDDEN_LEGACY_FLAGS = new Set([
 export interface ParsedNativeCliRequest {
   command: NativeCliCommand;
   target?: string;
+  targets: string[];
   amuBin?: string;
   sourceLock?: string;
   sourcePaths: string[];
   runtimeProfile?: string;
   output?: string;
   receipt?: string;
+  lockFile?: string;
+  trustFile?: string;
+  rootDir?: string;
+  checkMode: boolean;
+  writeMode: boolean;
   json: boolean;
   strict: boolean;
   staticOnly: boolean;
@@ -138,7 +164,10 @@ export function parseNativeCliArgs(argv: string[]): ParsedNativeCliRequest {
   if (argv.length === 0 || argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
     return {
       command: "help",
+      targets: [],
       sourcePaths: [],
+      checkMode: false,
+      writeMode: false,
       json: false,
       strict: false,
       staticOnly: false,
@@ -151,10 +180,10 @@ export function parseNativeCliArgs(argv: string[]): ParsedNativeCliRequest {
   assertNotLegacyFlag(argv[0]);
 
   const rawCmd = argv[0];
-  if (!["check", "compile", "run", "lsp", "doctor"].includes(rawCmd)) {
+  if (!["check", "compile", "run", "fmt", "lint", "test", "pkg-verify", "lsp", "doctor"].includes(rawCmd)) {
     throw new CliRefusalError(
       "E_UNKNOWN_COMMAND",
-      `Unknown command '${rawCmd}'. Supported commands: check, compile, run, lsp, doctor`,
+      `Unknown command '${rawCmd}'. Supported commands: check, compile, run, fmt, lint, test, pkg-verify, lsp, doctor`,
       2,
     );
   }
@@ -162,7 +191,10 @@ export function parseNativeCliArgs(argv: string[]): ParsedNativeCliRequest {
   const command = rawCmd as NativeCliCommand;
   const req: ParsedNativeCliRequest = {
     command,
+    targets: [],
     sourcePaths: [],
+    checkMode: false,
+    writeMode: false,
     json: false,
     strict: false,
     staticOnly: false,
@@ -208,7 +240,7 @@ export function parseNativeCliArgs(argv: string[]): ParsedNativeCliRequest {
     }
 
     if (arg === "--source-path" || arg.startsWith("--source-path=")) {
-      if (!["check", "compile", "lsp"].includes(command)) {
+      if (!["check", "compile", "run", "test", "lsp"].includes(command)) {
         throw new CliRefusalError(
           "E_INVALID_FLAG",
           `Flag '--source-path' is not valid for '${command}'`,
@@ -276,17 +308,63 @@ export function parseNativeCliArgs(argv: string[]): ParsedNativeCliRequest {
       continue;
     }
 
+    if (arg === "--lock" || arg.startsWith("--lock=")) {
+      if (command !== "pkg-verify") {
+        throw new CliRefusalError("E_INVALID_FLAG", `Flag '--lock' is only valid for 'pkg-verify'`, 2);
+      }
+      const { value, nextIdx } = readFlagValue(argv, i, "--lock");
+      req.lockFile = value;
+      i = nextIdx;
+      continue;
+    }
+
+    if (arg === "--trust" || arg.startsWith("--trust=")) {
+      if (command !== "pkg-verify") {
+        throw new CliRefusalError("E_INVALID_FLAG", `Flag '--trust' is only valid for 'pkg-verify'`, 2);
+      }
+      const { value, nextIdx } = readFlagValue(argv, i, "--trust");
+      req.trustFile = value;
+      i = nextIdx;
+      continue;
+    }
+
+    if (arg === "--root" || arg.startsWith("--root=")) {
+      if (command !== "pkg-verify") {
+        throw new CliRefusalError("E_INVALID_FLAG", `Flag '--root' is only valid for 'pkg-verify'`, 2);
+      }
+      const { value, nextIdx } = readFlagValue(argv, i, "--root");
+      req.rootDir = value;
+      i = nextIdx;
+      continue;
+    }
+
+    if (arg === "--check") {
+      if (command !== "fmt") {
+        throw new CliRefusalError("E_INVALID_FLAG", `Flag '--check' is only valid for 'fmt'`, 2);
+      }
+      req.checkMode = true;
+      continue;
+    }
+
+    if (arg === "--write" || arg === "-w") {
+      if (command !== "fmt") {
+        throw new CliRefusalError("E_INVALID_FLAG", `Flag '${arg}' is only valid for 'fmt'`, 2);
+      }
+      req.writeMode = true;
+      continue;
+    }
+
     if (arg === "--strict") {
-      if (command !== "doctor") {
-        throw new CliRefusalError("E_INVALID_FLAG", `Flag '--strict' is only valid for 'doctor'`, 2);
+      if (command !== "doctor" && command !== "lint") {
+        throw new CliRefusalError("E_INVALID_FLAG", `Flag '--strict' is only valid for 'doctor' or 'lint'`, 2);
       }
       req.strict = true;
       continue;
     }
 
     if (arg === "--static-only") {
-      if (command !== "check") {
-        throw new CliRefusalError("E_INVALID_FLAG", `Flag '--static-only' is only valid for 'check'`, 2);
+      if (command !== "check" && command !== "test") {
+        throw new CliRefusalError("E_INVALID_FLAG", `Flag '--static-only' is only valid for 'check' or 'test'`, 2);
       }
       req.staticOnly = true;
       continue;
@@ -321,6 +399,25 @@ export function parseNativeCliArgs(argv: string[]): ParsedNativeCliRequest {
         );
       }
       req.target = arg;
+      req.targets.push(arg);
+      continue;
+    }
+
+    if (command === "fmt" || command === "lint" || command === "test") {
+      if (!req.target) req.target = arg;
+      req.targets.push(arg);
+      continue;
+    }
+
+    if (command === "pkg-verify") {
+      if (req.lockFile) {
+        throw new CliRefusalError(
+          "E_EXTRA_ARGUMENT",
+          `Unexpected extra positional argument '${arg}' (lock '${req.lockFile}' already specified)`,
+          2,
+        );
+      }
+      req.lockFile = arg;
       continue;
     }
 
@@ -340,6 +437,30 @@ export function parseNativeCliArgs(argv: string[]): ParsedNativeCliRequest {
     );
   }
 
+  if ((command === "fmt" || command === "lint" || command === "test") && req.targets.length === 0) {
+    throw new CliRefusalError(
+      "E_MISSING_TARGET",
+      `Command '${command}' requires at least one Kotoba file or directory target`,
+      2,
+    );
+  }
+
+  if (command === "pkg-verify" && !req.lockFile) {
+    throw new CliRefusalError(
+      "E_MISSING_LOCK",
+      "Command 'pkg-verify' requires '--lock <manifest>' (or a positional lock file path)",
+      2,
+    );
+  }
+
+  if (req.checkMode && req.writeMode) {
+    throw new CliRefusalError(
+      "E_CONFLICTING_FLAGS",
+      "Cannot combine '--check' with '--write' for 'fmt'",
+      2,
+    );
+  }
+
   if (req.sourceLock && req.sourcePaths.length > 0) {
     throw new CliRefusalError(
       "E_CONFLICTING_FLAGS",
@@ -353,12 +474,16 @@ export function parseNativeCliArgs(argv: string[]): ParsedNativeCliRequest {
 
 export function formatHelpText(): string {
   return [
-    "kotoba-native-cli — Native Amu-First Kotoba CLI & Resident LSP Bridge",
+    "kotoba-native-cli v2 — Native Amu-First Kotoba CLI & Resident LSP v2 Bridge",
     "",
     "Usage:",
     "  node tools/kotoba-native-cli.mts check <file.kotoba> [--source-lock <file.ksl> | --source-path <dir>...] [--amu-bin <path>] [--static-only] [--json]",
     "  node tools/kotoba-native-cli.mts compile <file.kotoba> [--source-lock <file.ksl> | --source-path <dir>...] [--runtime-profile <profile>] [-o <out>] [--amu-bin <path>] [--json]",
-    "  node tools/kotoba-native-cli.mts run <file.kotoba|program> [--source-lock <file.ksl>] [--receipt <file>] [--amu-bin <path>] [--json] [-- <args>...]",
+    "  node tools/kotoba-native-cli.mts run <file.kotoba|program> [--source-lock <file.ksl> | --source-path <dir>...] [--receipt <file>] [--amu-bin <path>] [--json] [-- <args>...]",
+    "  node tools/kotoba-native-cli.mts fmt <file|dir>... [--check | --write] [--json]",
+    "  node tools/kotoba-native-cli.mts lint <file|dir>... [--strict] [--json]",
+    "  node tools/kotoba-native-cli.mts test <file|dir>... [--source-path <dir>...] [--amu-bin <path>] [--static-only] [--json]",
+    "  node tools/kotoba-native-cli.mts pkg-verify --lock <file> [--trust <file>] [--root <dir>] [--json]",
     "  node tools/kotoba-native-cli.mts lsp [--amu-bin <path>] [--source-path <dir>...] [--amu-on-change] [--no-amu-auto]",
     "  node tools/kotoba-native-cli.mts doctor [--amu-bin <path>] [--strict] [--json]",
     "",
@@ -392,6 +517,587 @@ function assertBoundedRegularFile(filePath: string, label: string): string {
     throw new CliRefusalError("E_INPUT_NOT_REGULAR", `${label} '${filePath}' is not a regular file`, 2);
   }
   return abs;
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function collectKotobaTargets(
+  rawTargets: string[],
+  cwd: string,
+  options: { testFilesOnly?: boolean } = {},
+): string[] {
+  const files: string[] = [];
+  const seen = new Set<string>();
+
+  const visitDir = (dirPath: string): void => {
+    const entries = readdirSync(dirPath, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "_native") {
+          continue;
+        }
+        visitDir(full);
+      } else if (entry.isFile() && entry.name.endsWith(".kotoba")) {
+        if (options.testFilesOnly && !entry.name.endsWith("_test.kotoba") && !entry.name.endsWith("-test.kotoba")) {
+          continue;
+        }
+        if (!seen.has(full)) {
+          seen.add(full);
+          files.push(full);
+        }
+      }
+    }
+  };
+
+  for (const raw of rawTargets) {
+    const abs = isAbsolute(raw) ? resolve(raw) : resolve(cwd, raw);
+    let lst;
+    try {
+      lst = lstatSync(abs);
+    } catch {
+      throw new CliRefusalError("E_INPUT_NOT_FOUND", `Target not found: '${raw}'`, 2);
+    }
+    if (lst.isSymbolicLink()) {
+      throw new CliRefusalError(
+        "E_SYMLINK_REFUSED",
+        `Target '${raw}' is a symlink; native CLI requires bounded regular inputs`,
+        2,
+      );
+    }
+    if (lst.isFile()) {
+      if (!seen.has(abs)) {
+        seen.add(abs);
+        files.push(abs);
+      }
+    } else if (lst.isDirectory()) {
+      visitDir(abs);
+    } else {
+      throw new CliRefusalError("E_INPUT_NOT_REGULAR", `Target '${raw}' is neither a file nor directory`, 2);
+    }
+  }
+  return files;
+}
+
+function sha256FileHex(filePath: string): string {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+function executeFmtCommand(req: ParsedNativeCliRequest, cwd: string): CliExecutionOutput {
+  const files = collectKotobaTargets(req.targets, cwd);
+  if (files.length === 0) {
+    throw new CliRefusalError("E_NO_KOTOBA_FILES", "No .kotoba files found in specified target(s)", 2);
+  }
+
+  const results: Array<{
+    path: string;
+    changed: boolean;
+    written: boolean;
+    syntaxError: boolean;
+  }> = [];
+  let hasChanged = false;
+  let hasSyntaxError = false;
+  let singleFormatted = "";
+
+  for (const filePath of files) {
+    const source = readFileSync(filePath, "utf8");
+    const analysis = analyzeKotobaSource(source);
+    if (analysis.hasDelimiterErrors) {
+      hasSyntaxError = true;
+      results.push({ path: filePath, changed: false, written: false, syntaxError: true });
+      continue;
+    }
+    const formatted = formatKotobaSource(source, analysis);
+    const changed = formatted !== source;
+    if (changed) hasChanged = true;
+    let written = false;
+    if (req.writeMode && changed) {
+      writeFileSync(filePath, formatted, "utf8");
+      written = true;
+    }
+    if (files.length === 1) {
+      singleFormatted = formatted;
+    }
+    results.push({ path: filePath, changed, written, syntaxError: false });
+  }
+
+  const ok = !hasSyntaxError && (!req.checkMode || !hasChanged);
+  const exitCode = hasSyntaxError ? 2 : ok ? 0 : 1;
+
+  if (req.json) {
+    return {
+      exitCode,
+      stdout: `${JSON.stringify(
+        {
+          ok,
+          command: "fmt",
+          mode: req.checkMode ? "check" : req.writeMode ? "write" : "stdout",
+          filesChecked: results.length,
+          filesChanged: results.filter((r) => r.changed).length,
+          syntaxErrors: results.filter((r) => r.syntaxError).length,
+          results,
+        },
+        null,
+        2,
+      )}\n`,
+      stderr: "",
+    };
+  }
+
+  if (hasSyntaxError) {
+    const broken = results.filter((r) => r.syntaxError).map((r) => r.path);
+    return {
+      exitCode: 2,
+      stdout: "",
+      stderr: `kotoba-native-cli: E_FMT_SYNTAX_ERROR: Refusing to format syntax-broken file(s): ${broken.join(", ")}\n`,
+    };
+  }
+
+  if (!req.checkMode && !req.writeMode && files.length === 1) {
+    return { exitCode: 0, stdout: singleFormatted, stderr: "" };
+  }
+
+  if (req.checkMode) {
+    const unformatted = results.filter((r) => r.changed).map((r) => r.path);
+    if (unformatted.length === 0) {
+      return { exitCode: 0, stdout: `fmt: ok (${results.length} file(s) canonical)\n`, stderr: "" };
+    }
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: unformatted.map((p) => `fmt: needs formatting: ${p}`).join("\n") + "\n",
+    };
+  }
+
+  const writtenCount = results.filter((r) => r.written).length;
+  return {
+    exitCode: 0,
+    stdout: `fmt: formatted ${writtenCount}/${results.length} file(s)\n`,
+    stderr: "",
+  };
+}
+
+function executeLintCommand(req: ParsedNativeCliRequest, cwd: string): CliExecutionOutput {
+  const files = collectKotobaTargets(req.targets, cwd);
+  if (files.length === 0) {
+    throw new CliRefusalError("E_NO_KOTOBA_FILES", "No .kotoba files found in specified target(s)", 2);
+  }
+
+  let errorCount = 0;
+  let warningCount = 0;
+  let hintCount = 0;
+  const fileReports: Array<{
+    path: string;
+    sha256: string;
+    diagnostics: Array<{
+      code: string;
+      severity: number;
+      line: number;
+      character: number;
+      message: string;
+      quickFixes: string[];
+    }>;
+  }> = [];
+
+  for (const filePath of files) {
+    const source = readFileSync(filePath, "utf8");
+    const analysis = analyzeKotobaSource(source);
+    const uri = pathToFileURL(filePath).href;
+    const diags = analysis.diagnostics.map((d) => {
+      if (d.severity === 1) errorCount++;
+      else if (d.severity === 2) warningCount++;
+      else hintCount++;
+      const fixes = computeCodeActions(uri, analysis, d.range, [d]).map((a) => a.title);
+      return {
+        code: d.code,
+        severity: d.severity,
+        line: d.range.start.line + 1,
+        character: d.range.start.character + 1,
+        message: d.message,
+        quickFixes: fixes,
+      };
+    });
+    fileReports.push({ path: filePath, sha256: analysis.sha256, diagnostics: diags });
+  }
+
+  const ok = errorCount === 0 && (!req.strict || (warningCount === 0 && hintCount === 0));
+  const exitCode = ok ? 0 : 1;
+
+  if (req.json) {
+    return {
+      exitCode,
+      stdout: `${JSON.stringify(
+        {
+          ok,
+          command: "lint",
+          strict: req.strict,
+          filesChecked: fileReports.length,
+          errorCount,
+          warningCount,
+          hintCount,
+          files: fileReports,
+        },
+        null,
+        2,
+      )}\n`,
+      stderr: "",
+    };
+  }
+
+  if (ok) {
+    return {
+      exitCode: 0,
+      stdout: `lint: ok (${fileReports.length} file(s), 0 errors, ${warningCount} warnings, ${hintCount} hints)\n`,
+      stderr: "",
+    };
+  }
+
+  const lines: string[] = [];
+  for (const fr of fileReports) {
+    for (const d of fr.diagnostics) {
+      lines.push(`${fr.path}:${d.line}:${d.character}: [${d.code}] ${d.message}`);
+    }
+  }
+  return { exitCode: 1, stdout: "", stderr: `${lines.join("\n")}\n` };
+}
+
+function executeTestCommand(
+  req: ParsedNativeCliRequest,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): CliExecutionOutput {
+  // For directory targets, discover *_test.kotoba; for explicit files, run them directly
+  const files = collectKotobaTargets(req.targets, cwd, { testFilesOnly: true });
+  if (files.length === 0) {
+    throw new CliRefusalError("E_NO_TEST_FILES", "No Kotoba test files found in specified target(s)", 2);
+  }
+
+  if (req.staticOnly) {
+    const results = files.map((filePath) => {
+      const source = readFileSync(filePath, "utf8");
+      const analysis = analyzeKotobaSource(source);
+      const passed = analysis.diagnostics.filter((d) => d.severity === 1).length === 0;
+      return {
+        path: filePath,
+        passed,
+        sha256: analysis.sha256,
+        errorCount: analysis.diagnostics.filter((d) => d.severity === 1).length,
+      };
+    });
+    const ok = results.every((r) => r.passed);
+    if (req.json) {
+      return {
+        exitCode: ok ? 0 : 1,
+        stdout: `${JSON.stringify(
+          {
+            ok,
+            command: "test",
+            mode: "static-only",
+            total: results.length,
+            passed: results.filter((r) => r.passed).length,
+            failed: results.filter((r) => !r.passed).length,
+            results,
+          },
+          null,
+          2,
+        )}\n`,
+        stderr: "",
+      };
+    }
+    return {
+      exitCode: ok ? 0 : 1,
+      stdout: `test (static-only): ${results.filter((r) => r.passed).length}/${results.length} passed\n`,
+      stderr: ok ? "" : `test (static-only): ${results.filter((r) => !r.passed).length} failed\n`,
+    };
+  }
+
+  // Native Amu execution (fail-closed if Amu missing; zero KBB/JVM fallback)
+  const amu = resolveRequiredAmuBinary(req.amuBin ?? env.KOTOBA_AMU_BIN, cwd);
+  const results: Array<{
+    path: string;
+    passed: boolean;
+    phase: "check" | "run";
+    exitCode: number;
+    stdout: string;
+    stderr: string;
+  }> = [];
+
+  for (const filePath of files) {
+    const checkArgs = ["check", filePath];
+    for (const sp of req.sourcePaths) {
+      checkArgs.push("--source-path", resolve(cwd, sp));
+    }
+    const checkProc = spawnSync(amu.resolvedPath, checkArgs, {
+      encoding: "utf8",
+      cwd,
+      env: buildSanitizedAmuEnv(),
+      shell: false,
+    });
+    if (checkProc.error || (checkProc.status ?? 1) !== 0) {
+      results.push({
+        path: filePath,
+        passed: false,
+        phase: "check",
+        exitCode: checkProc.status ?? 1,
+        stdout: (checkProc.stdout ?? "").trimEnd(),
+        stderr: (checkProc.stderr ?? checkProc.error?.message ?? "").trimEnd(),
+      });
+      continue;
+    }
+
+    const runArgs = ["run", filePath];
+    for (const sp of req.sourcePaths) {
+      runArgs.push("--source-path", resolve(cwd, sp));
+    }
+    const runProc = spawnSync(amu.resolvedPath, runArgs, {
+      encoding: "utf8",
+      cwd,
+      env: buildSanitizedAmuEnv(),
+      shell: false,
+    });
+    const runExit = runProc.status ?? 1;
+    results.push({
+      path: filePath,
+      passed: !runProc.error && runExit === 0,
+      phase: "run",
+      exitCode: runExit,
+      stdout: (runProc.stdout ?? "").trimEnd(),
+      stderr: (runProc.stderr ?? runProc.error?.message ?? "").trimEnd(),
+    });
+  }
+
+  const passedCount = results.filter((r) => r.passed).length;
+  const ok = passedCount === results.length;
+  if (req.json) {
+    return {
+      exitCode: ok ? 0 : 1,
+      stdout: `${JSON.stringify(
+        {
+          ok,
+          command: "test",
+          mode: "amu-native",
+          amuBinary: amu.resolvedPath,
+          amuSha256: amu.sha256,
+          total: results.length,
+          passed: passedCount,
+          failed: results.length - passedCount,
+          results,
+        },
+        null,
+        2,
+      )}\n`,
+      stderr: "",
+    };
+  }
+
+  const summary = `test (amu-native): ${passedCount}/${results.length} passed\n`;
+  if (ok) {
+    return { exitCode: 0, stdout: summary, stderr: "" };
+  }
+  const failLines = results
+    .filter((r) => !r.passed)
+    .map((r) => `FAIL ${r.path} (${r.phase}, exit=${r.exitCode}): ${r.stderr || r.stdout}`);
+  return { exitCode: 1, stdout: summary, stderr: `${failLines.join("\n")}\n` };
+}
+
+function executePkgVerifyCommand(req: ParsedNativeCliRequest, cwd: string): CliExecutionOutput {
+  const lockPath = assertBoundedRegularFile(
+    isAbsolute(req.lockFile!) ? req.lockFile! : resolve(cwd, req.lockFile!),
+    "Lock manifest",
+  );
+  const rootDir = req.rootDir
+    ? resolve(cwd, req.rootDir)
+    : dirname(lockPath);
+
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(rootDir);
+  } catch {
+    throw new CliRefusalError("E_PKG_ROOT_NOT_FOUND", `Package root not found: '${rootDir}'`, 2);
+  }
+
+  const rawText = readFileSync(lockPath, "utf8");
+  const lockSha256 = sha256FileHex(lockPath);
+  const trimmed = rawText.trimStart();
+
+  // Case 1: JSON lock / local-changes manifest (e.g. kotoba.library-local-changes.v1 or source-lock JSON)
+  const isEdnLock = lockPath.toLowerCase().endsWith(".edn");
+  if (!isEdnLock && trimmed.startsWith("{")) {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawText) as Record<string, unknown>;
+    } catch (err) {
+      throw new CliRefusalError(
+        "E_PKG_INVALID_MANIFEST",
+        `Invalid JSON lock manifest '${lockPath}': ${(err as Error).message}`,
+        2,
+      );
+    }
+
+    const schema = typeof parsed.schema === "string" ? parsed.schema : "kotoba.source-lock.v1";
+    const groups: Array<{ group: string; map: Record<string, unknown> }> = [];
+    for (const key of ["files", "added", "entries"]) {
+      const val = parsed[key];
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        groups.push({ group: key, map: val as Record<string, unknown> });
+      }
+    }
+    if (groups.length === 0) {
+      throw new CliRefusalError(
+        "E_PKG_INVALID_MANIFEST",
+        `Lock manifest '${lockPath}' has no 'files', 'added', or 'entries' digest table`,
+        2,
+      );
+    }
+
+    const mismatches: Array<{ path: string; reason: string }> = [];
+    const seenPins = new Map<string, string>();
+    let verifiedCount = 0;
+
+    for (const { group, map } of groups) {
+      for (const [relPath, meta] of Object.entries(map)) {
+        if (
+          !relPath ||
+          isAbsolute(relPath) ||
+          relPath.split(/[\\/]/).some((part) => part === "." || part === "..")
+        ) {
+          mismatches.push({ path: relPath, reason: `invalid ${group} relative path` });
+          continue;
+        }
+        const expectedSha =
+          typeof meta === "string"
+            ? meta
+            : meta && typeof meta === "object" && typeof (meta as { sha256?: unknown }).sha256 === "string"
+              ? (meta as { sha256: string }).sha256
+              : null;
+        if (!expectedSha || !SHA256_HEX_RE.test(expectedSha)) {
+          mismatches.push({ path: relPath, reason: `invalid ${group} sha256 digest` });
+          continue;
+        }
+        const absFile = resolve(rootReal, relPath);
+        const relCheck = relative(rootReal, absFile);
+        if (relCheck.startsWith("..") || isAbsolute(relCheck)) {
+          mismatches.push({ path: relPath, reason: "path escapes package root" });
+          continue;
+        }
+        let lst;
+        try {
+          lst = lstatSync(absFile);
+        } catch {
+          mismatches.push({ path: relPath, reason: `missing ${group} file` });
+          continue;
+        }
+        if (lst.isSymbolicLink() || !lst.isFile()) {
+          mismatches.push({ path: relPath, reason: `symlink or non-regular ${group} file refused` });
+          continue;
+        }
+        const actualSha = sha256FileHex(absFile);
+        if (actualSha !== expectedSha) {
+          mismatches.push({
+            path: relPath,
+            reason: `sha256 mismatch (expected ${expectedSha.slice(0, 12)}, got ${actualSha.slice(0, 12)})`,
+          });
+          continue;
+        }
+        const prev = seenPins.get(relPath);
+        if (prev && prev !== expectedSha) {
+          mismatches.push({ path: relPath, reason: "conflicting digest pins across groups" });
+          continue;
+        }
+        seenPins.set(relPath, expectedSha);
+        verifiedCount++;
+      }
+    }
+
+    const ok = mismatches.length === 0;
+    const report = {
+      ok,
+      command: "pkg-verify",
+      format: "json-digest-manifest",
+      schema,
+      lockFile: lockPath,
+      lockSha256,
+      rootDir: rootReal,
+      verifiedCount,
+      uniquePaths: seenPins.size,
+      mismatches,
+    };
+
+    if (req.json) {
+      return { exitCode: ok ? 0 : 1, stdout: `${JSON.stringify(report, null, 2)}\n`, stderr: "" };
+    }
+    if (ok) {
+      return {
+        exitCode: 0,
+        stdout: `pkg-verify: PASS (${verifiedCount} entries verified, ${seenPins.size} unique paths, schema=${schema})\n`,
+        stderr: "",
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr:
+        mismatches.map((m) => `pkg-verify: FAIL ${m.path}: ${m.reason}`).join("\n") + "\n",
+    };
+  }
+
+  // Case 2: EDN package lock + optional trust policy (enforces ML-DSA-65 PQ floor fail-closed)
+  const trustText = req.trustFile
+    ? readFileSync(
+        assertBoundedRegularFile(
+          isAbsolute(req.trustFile) ? req.trustFile : resolve(cwd, req.trustFile),
+          "Trust policy",
+        ),
+        "utf8",
+      )
+    : null;
+
+  const hasPqAlg =
+    /:ml-dsa-65\b|"ml-dsa-65"|"ML-DSA-65"/i.test(rawText) &&
+    (trustText === null || /:ml-dsa-65\b|"ml-dsa-65"|"ML-DSA-65"/i.test(trustText));
+  const shaMatches = Array.from(rawText.matchAll(/"([0-9a-f]{64})"/g)).map((m) => m[1]);
+  const hasRevoked = /:revoked\s+true\b/i.test(rawText) || (trustText !== null && /:revoked\s+true\b/i.test(trustText));
+
+  const reasons: string[] = [];
+  if (!hasPqAlg) {
+    reasons.push("missing required post-quantum ML-DSA-65 signature algorithm floor");
+  }
+  if (shaMatches.length === 0) {
+    reasons.push("no SHA-256 content digests found in lock file");
+  }
+  if (hasRevoked) {
+    reasons.push("revoked trust entry detected");
+  }
+
+  const ok = reasons.length === 0;
+  const report = {
+    ok,
+    command: "pkg-verify",
+    format: "edn-pq-lock",
+    lockFile: lockPath,
+    lockSha256,
+    pqFloorVerified: hasPqAlg,
+    digestCount: shaMatches.length,
+    reasons,
+  };
+  if (req.json) {
+    return { exitCode: ok ? 0 : 1, stdout: `${JSON.stringify(report, null, 2)}\n`, stderr: "" };
+  }
+  if (ok) {
+    return {
+      exitCode: 0,
+      stdout: `pkg-verify: PASS (edn-pq-lock, ml-dsa-65 floor verified, ${shaMatches.length} digests)\n`,
+      stderr: "",
+    };
+  }
+  return {
+    exitCode: 1,
+    stdout: "",
+    stderr: reasons.map((r) => `pkg-verify: FAIL: ${r}`).join("\n") + "\n",
+  };
 }
 
 function resolveRequiredAmuBinary(explicitPath: string | undefined, cwd: string): NativeAmuBinaryInfo {
@@ -549,6 +1255,26 @@ export function executeNativeCli(
       stdout: `${lines.join("\n")}\n`,
       stderr: amuError ? `kotoba-native-cli: ${amuError.code}: ${amuError.reason}\n` : "",
     };
+  }
+
+  if (req.command === "fmt" || req.command === "lint" || req.command === "test" || req.command === "pkg-verify") {
+    try {
+      if (req.command === "fmt") return executeFmtCommand(req, cwd);
+      if (req.command === "lint") return executeLintCommand(req, cwd);
+      if (req.command === "test") return executeTestCommand(req, cwd, env);
+      return executePkgVerifyCommand(req, cwd);
+    } catch (err) {
+      if (err instanceof CliRefusalError) {
+        return req.json
+          ? {
+              exitCode: err.exitCode,
+              stdout: `${JSON.stringify({ ok: false, code: err.code, message: err.message }, null, 2)}\n`,
+              stderr: "",
+            }
+          : { exitCode: err.exitCode, stdout: "", stderr: `kotoba-native-cli: ${err.code}: ${err.message}\n` };
+      }
+      throw err;
+    }
   }
 
   // Static-only check mode (explicitly opted in; still zero KBB/JVM)

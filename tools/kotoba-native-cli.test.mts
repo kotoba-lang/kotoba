@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -261,4 +262,189 @@ test("kotoba-native-cli process entrypoint executes doctor cleanly", () => {
   assert.equal(proc.status, 0);
   assert.match(proc.stdout, /Kotoba Native CLI Doctor/);
   assert.match(proc.stdout, /fail-closed-no-kbb-no-jvm/);
+});
+
+test("kotoba-native-cli v2 fmt, lint, test, and pkg-verify subcommands operate fail-closed", () => {
+  const dir = mkdtempSync(join(tmpdir(), "kotoba-cli-v2-test-"));
+  const messyFile = join(dir, "messy.kotoba");
+  const brokenSyntax = join(dir, "broken.kotoba");
+  const lintBad = join(dir, "lint_bad.kotoba");
+  const cleanTestFile = join(dir, "sample_test.kotoba");
+  const lockJson = join(dir, "manifest.json");
+  const ednGood = join(dir, "good.lock.edn");
+  const ednBad = join(dir, "bad.lock.edn");
+
+  writeFileSync(messyFile, "(ns demo.fmt)\n(defn f [x :i64] :i64\n(+ x 1))  \n", "utf8");
+  writeFileSync(brokenSyntax, "(ns demo.broken\n(defn f [x] (+ x 1)\n", "utf8");
+  writeFileSync(
+    lintBad,
+    [
+      "(ns demo.lint)",
+      '(defn danger [x :i64]',
+      '  (process/exec "id")',
+      '  (env/get-secret "TOKEN")',
+      '  (http/unsafe-get "https://example.com")',
+      "  (time/now-unchecked)",
+      '  (fs/rm-rf "/tmp/x")',
+      '  (reflect/invoke "x")',
+      "  x)",
+      "(defn danger [x :i64] :i64 x)",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  writeFileSync(
+    cleanTestFile,
+    "(ns demo.sample-test)\n(defn main [] :i64\n  0)\n",
+    "utf8",
+  );
+
+  try {
+    // 1. fmt --check catches unformatted file (exit 1), --write fixes it (exit 0), re-check passes
+    const fmtCheck1 = executeNativeCli(["fmt", messyFile, "--check", "--json"], { cwd: dir });
+    assert.equal(fmtCheck1.exitCode, 1);
+    assert.equal(JSON.parse(fmtCheck1.stdout).filesChanged, 1);
+
+    const fmtWrite = executeNativeCli(["fmt", messyFile, "--write", "--json"], { cwd: dir });
+    assert.equal(fmtWrite.exitCode, 0);
+    assert.equal(readFileSync(messyFile, "utf8"), "(ns demo.fmt)\n(defn f [x :i64] :i64\n  (+ x 1))\n");
+
+    const fmtCheck2 = executeNativeCli(["fmt", messyFile, "--check", "--json"], { cwd: dir });
+    assert.equal(fmtCheck2.exitCode, 0);
+
+    // fmt refuses syntax-broken file fail-closed (exit 2)
+    const fmtBroken = executeNativeCli(["fmt", brokenSyntax, "--check", "--json"], { cwd: dir });
+    assert.equal(fmtBroken.exitCode, 2);
+
+    // 2. lint catches KTB-L001..L008 with quick-fix titles and passes on clean file
+    const lintRes = executeNativeCli(["lint", lintBad, "--strict", "--json"], { cwd: dir });
+    assert.equal(lintRes.exitCode, 1);
+    const lintBody = JSON.parse(lintRes.stdout) as {
+      ok: boolean;
+      errorCount: number;
+      warningCount: number;
+      hintCount: number;
+      files: Array<{ diagnostics: Array<{ code: string; quickFixes: string[] }> }>;
+    };
+    assert.equal(lintBody.ok, false);
+    const lintCodes = new Set(lintBody.files[0].diagnostics.map((d) => d.code));
+    for (const code of [
+      "KTB-L001",
+      "KTB-L002",
+      "KTB-L003",
+      "KTB-L004",
+      "KTB-L005",
+      "KTB-L006",
+      "KTB-L007",
+      "KTB-L008",
+    ]) {
+      assert.ok(lintCodes.has(code), `Expected lint code ${code}`);
+    }
+    assert.ok(
+      lintBody.files[0].diagnostics.some((d) => d.code === "KTB-L001" && d.quickFixes.length > 0),
+    );
+
+    const lintClean = executeNativeCli(["lint", cleanTestFile, "--strict", "--json"], { cwd: dir });
+    assert.equal(lintClean.exitCode, 0);
+
+    // 3. test --static-only discovers *_test.kotoba in dir; native test refuses missing Amu fail-closed
+    const testStatic = executeNativeCli(["test", dir, "--static-only", "--json"], { cwd: dir });
+    assert.equal(testStatic.exitCode, 0);
+    assert.equal(JSON.parse(testStatic.stdout).passed, 1);
+
+    const testNoAmu = executeNativeCli(["test", cleanTestFile, "--json"], { cwd: dir, env: {} });
+    assert.equal(testNoAmu.exitCode, 2);
+    assert.equal(JSON.parse(testNoAmu.stdout).code, "E_AMU_BINARY_NOT_FOUND");
+
+    // 4. pkg-verify JSON digest manifest (pass + tamper refusal) and real repo local-changes.json
+    const goodSha = createHash("sha256").update(readFileSync(cleanTestFile)).digest("hex");
+    writeFileSync(
+      lockJson,
+      JSON.stringify({
+        schema: "kotoba.library-local-changes.v1",
+        files: { "sample_test.kotoba": { sha256: goodSha } },
+        added: {},
+      }),
+      "utf8",
+    );
+    const pkgOk = executeNativeCli(["pkg-verify", "--lock", lockJson, "--root", dir, "--json"], { cwd: dir });
+    assert.equal(pkgOk.exitCode, 0);
+    assert.equal(JSON.parse(pkgOk.stdout).verifiedCount, 1);
+
+    // Tamper file -> fail closed
+    writeFileSync(cleanTestFile, "(ns demo.sample-test)\n(defn main [] :i64 99)\n", "utf8");
+    const pkgTampered = executeNativeCli(["pkg-verify", "--lock", lockJson, "--root", dir, "--json"], { cwd: dir });
+    assert.equal(pkgTampered.exitCode, 1);
+    assert.equal(JSON.parse(pkgTampered.stdout).ok, false);
+
+    // Verify real lib/kotoba.aiueos/local-changes.json
+    const aiueosManifest = join(REPO_ROOT, "lib", "kotoba.aiueos", "local-changes.json");
+    if (existsSync(aiueosManifest)) {
+      const repoPkg = executeNativeCli(
+        ["pkg-verify", "--lock", aiueosManifest, "--root", join(REPO_ROOT, "lib", "kotoba.aiueos"), "--json"],
+        { cwd: REPO_ROOT },
+      );
+      assert.equal(repoPkg.exitCode, 0);
+      assert.equal(JSON.parse(repoPkg.stdout).ok, true);
+    }
+
+    // EDN PQ lock: accepts ML-DSA-65 + SHA-256, refuses classical-only
+    writeFileSync(ednGood, `{:alg :ml-dsa-65 :sha256 "${goodSha}"}\n`, "utf8");
+    writeFileSync(ednBad, `{:alg :ed25519 :sha256 "${goodSha}"}\n`, "utf8");
+    assert.equal(executeNativeCli(["pkg-verify", "--lock", ednGood, "--json"], { cwd: dir }).exitCode, 0);
+    assert.equal(executeNativeCli(["pkg-verify", "--lock", ednBad, "--json"], { cwd: dir }).exitCode, 1);
+
+    // Legacy fallback flags refused on all new v2 subcommands
+    for (const cmd of ["fmt", "lint", "test", "pkg-verify"]) {
+      const ref = executeNativeCli([cmd, "--kbb", "--json"], { cwd: dir });
+      assert.equal(ref.exitCode, 2);
+      assert.equal(JSON.parse(ref.stdout).code, "E_LEGACY_FALLBACK_REFUSED");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("kotoba-native-cli v2 native Amu end-to-end check/test when amu-cli.macho is present", (t) => {
+  const candidates = [
+    process.env.KOTOBA_AMU_BIN,
+    "/Volumes/Extreme SSD/261201-development/worktrees/amu-aiueos-a64-kernel-t1/seed/bootstrap/aarch64-macos/amu-cli.macho",
+  ].filter((p): p is string => Boolean(p));
+
+  const amuCli = candidates.find((p) => existsSync(p));
+  if (!amuCli) {
+    t.skip("amu-cli.macho not present on this host");
+    return;
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "kotoba-cli-amu-e2e-"));
+  const prog = join(dir, "add_test.kotoba");
+  writeFileSync(
+    prog,
+    [
+      "(ns demo.add-test)",
+      "(defn add [a :i64 b :i64] :i64",
+      "  (+ a b))",
+      "(defn main [] :i64",
+      "  (if (= (add 20 22) 42) 0 1))",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  try {
+    const docRes = executeNativeCli(["doctor", "--amu-bin", amuCli, "--strict", "--json"], { cwd: dir });
+    assert.equal(docRes.exitCode, 0);
+    assert.equal(JSON.parse(docRes.stdout).amu.status, "verified");
+
+    const chkRes = executeNativeCli(["check", prog, "--amu-bin", amuCli, "--json"], { cwd: dir });
+    assert.equal(chkRes.exitCode, 0);
+    assert.equal(JSON.parse(chkRes.stdout).ok, true);
+
+    const testRes = executeNativeCli(["test", prog, "--amu-bin", amuCli, "--json"], { cwd: dir });
+    assert.equal(testRes.exitCode, 0);
+    assert.equal(JSON.parse(testRes.stdout).mode, "amu-native");
+    assert.equal(JSON.parse(testRes.stdout).passed, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
