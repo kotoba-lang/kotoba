@@ -1098,16 +1098,16 @@ python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_model_mapping_
   776eb094e302e7b909218df2a96bef104a2290813904b903fde0aaeed894a684 \
   kotoba_aiueos_model_mapping_plan
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_model_handoff_validate_object" \
-  057a0ba7a1d150b5eeca2a3e3d8c95642e3aa140181f6f20d5cdbb2f2a8a6c10 \
+  fc34c6054c740d9556714bed215fb303a0f18ff0cf149d0ac9d2244ef7973906 \
   kotoba_aiueos_model_handoff_validate
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_device_worker_poll_object" \
-  5d31e51fe0416756a5c2911760e2fa7ac4f9408ae675cf231fa729b4f15f424d \
+  2333bb323bf6206864c9b3125b66de088e8eacf24804de4919432baf2628f22e \
   kotoba_aiueos_device_worker_poll_response
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_job_protocol_object" \
-  c8df3c8f8d4ea5534ad879f6a94eff9f1c0281ab44a456ed58c229c53456187b \
+  75692585d5f1ae1257fc616d50f38892ae9ab230b089554405f1973cd391d20a \
   kotoba_aiueos_job_protocol
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_micro_infer_next_object" \
-  52dcbd0c677e9d619fb91090526e9bbe863624235ab22c359b2a515261ad4eed \
+  b5da176cb7d692773241f240d71f915053ddd74fa7b3e9def6a85ca96d97e01a \
   kotoba_aiueos_micro_infer_next
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_aes128_gcm_selftest_object" \
   406ac2bf1e2ee781e829ad49ccea22065b98b1606c6adfb076147e102c0a2621 \
@@ -1209,13 +1209,13 @@ python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_device_worker_
   22c34dad88cb82a46c3a39e366f35101f99a0e5cdb0d21d98e5f17435e54ac7d \
   kotoba_aiueos_device_worker_canonical
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_sha256_stream_object" \
-  116e6521295545a5090bd7f6fa5c2e9ed5c9d02df590fbda3a7ef170667606dd \
+  ec63886e99a41a32cd7e0591cb2b49746bd0dcd6670a343101b687040142aaa0 \
   kotoba_aiueos_sha256_stream
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_sha256_region_object" \
-  1e9f85cb3c43d8523ff8590818294ec4910dfee3a296bc59db3456cf08333835 \
+  01891ab41f30bbc7101f6b561faead722110c007b5c17965bf86dfc7f9e8712a \
   kotoba_aiueos_sha256_region
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_device_worker_digest_object" \
-  69ff3682122313c00b61fb0362cfce40fc7c76065d7e327d829c9f8cb4d5c914 \
+  bad36860d49dbc664f91c617ee85d3476cf1b2fb874d61ca46893bdeb6f209ab \
   kotoba_aiueos_device_worker_digest
 if [ -n "$ecdsa_sign_link" ]; then
   python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_ecdsa_sign_object" \
