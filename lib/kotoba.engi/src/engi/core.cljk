@@ -22,6 +22,21 @@
      :engi/self-sig <Ed25519 sig> :engi/counter-sig <Ed25519 sig or nil>
      :engi/ts <ms>}
 
+  escrow entries (AWAI-4492; ADR 0031 D2/D13 in network-awai-apex), written
+  to the REQUESTER's own graph, same fields as a transfer entry:
+    :engi/kind \"escrow-hold\"     the requester's credit line is debited into a
+                                 hold. :engi/transfer-id is the escrow id (the
+                                 hold's op hash), :engi/counterparty the
+                                 provider, :engi/amount the held amount.
+    :engi/kind \"escrow-release\"  settlement: :engi/amount (<= the hold) moves
+                                 to the provider, whose own chain records it as
+                                 an ordinary \"credit\" under the same
+                                 transfer-id; the rest of the hold returns to
+                                 the requester. Countersigned by the provider.
+    :engi/kind \"escrow-refund\"   cancel: the whole hold returns to the
+                                 requester. Countersigned by the provider.
+  A hold is closed by exactly one release or one refund.
+
   warrant (fork/violation evidence):
     {:db/id \"engi/warrant/<uuid>\" :engi/kind \"warrant\"
      :engi/evidence-tx-a <eid> :engi/evidence-tx-b <eid>
@@ -86,7 +101,13 @@
    :engi/created-at created-at})
 
 (defn genesis? [entity] (= "genesis" (:engi/kind entity)))
-(defn tx-entry? [entity] (contains? #{"debit" "credit"} (:engi/kind entity)))
+(def escrow-kinds #{"escrow-hold" "escrow-release" "escrow-refund"})
+(def chain-kinds
+  "Every kind that is a link of an agent's source chain."
+  (into #{"debit" "credit"} escrow-kinds))
+
+(defn tx-entry? [entity] (contains? chain-kinds (:engi/kind entity)))
+(defn escrow? [entity] (contains? escrow-kinds (:engi/kind entity)))
 (defn warrant? [entity] (= "warrant" (:engi/kind entity)))
 (defn debit? [entity] (= "debit" (:engi/kind entity)))
 (defn credit? [entity] (= "credit" (:engi/kind entity)))
@@ -116,8 +137,8 @@
   default to nil and the caller assocs them in later."
   [{:keys [seq]} prev-hash
    {:keys [id kind counterparty amount memo transfer-id ts self-sig counter-sig]}]
-  (when-not (contains? #{"debit" "credit"} kind)
-    (throw (ex-info "engi/kind must be \"debit\" or \"credit\"" {:kind kind})))
+  (when-not (contains? chain-kinds kind)
+    (throw (ex-info "engi/kind must be \"debit\", \"credit\" or an escrow kind" {:kind kind})))
   {:db/id (or id (str "engi/tx/" (random-uuid)))
    :engi/kind kind
    :engi/seq (inc seq)
@@ -142,11 +163,20 @@
 
 ;; ── balance replay ─────────────────────────────────────────────────────────
 
-(defn- delta [entry]
-  (case (:engi/kind entry)
-    "credit" (:engi/amount entry)
-    "debit" (- (:engi/amount entry))
-    0))
+(defn- delta
+  "The balance change of `entry`, given `holds` (`{transfer-id held-amount}`
+  of the holds opened earlier on this chain). A hold debits the credit line;
+  a release returns what it does not pay out; a refund returns the hold."
+  [holds entry]
+  (let [amount (:engi/amount entry)
+        held (get holds (:engi/transfer-id entry) 0)]
+    (case (:engi/kind entry)
+      "credit" amount
+      "debit" (- amount)
+      "escrow-hold" (- amount)
+      "escrow-release" (- held amount)
+      "escrow-refund" held
+      0)))
 
 (defn fold-balance
   "Replay one agent's tx entries (any order — sorted here by `:engi/seq`) and
@@ -204,8 +234,8 @@
      ;; replay balance + credit-limit floor at every step
      (let [{:keys [balance spendable]}
            (reduce
-            (fn [{:keys [balance spendable]} entry]
-              (let [d (delta entry)
+            (fn [{:keys [balance spendable holds]} entry]
+              (let [d (delta holds entry)
                     pending? (and (credit? entry)
                                   (contains? pending-transfer-ids (:engi/transfer-id entry)))
                     balance' (+ balance d)]
@@ -213,8 +243,12 @@
                   (note! {:type :credit-limit-breach :entry (:db/id entry)
                           :balance balance' :credit-limit credit-limit}))
                 {:balance balance'
-                 :spendable (+ spendable (if pending? 0 d))}))
-            {:balance 0 :spendable 0} tx-entries)]
+                 :spendable (+ spendable (if pending? 0 d))
+                 :holds (case (:engi/kind entry)
+                          "escrow-hold" (assoc holds (:engi/transfer-id entry) (:engi/amount entry))
+                          ("escrow-release" "escrow-refund") (dissoc holds (:engi/transfer-id entry))
+                          holds)}))
+            {:balance 0 :spendable 0 :holds {}} tx-entries)]
        {:balance balance
         :spendable-balance spendable
         :violations @violations
