@@ -3,9 +3,11 @@
 
   gen-deps-bundle.py libs            rewrite every lib/*/deps.edn sibling git pin to {:local/root "../X"}
   gen-deps-bundle.py check           exit 1 if any lib/*/deps.edn still pins this monorepo by git
-  gen-deps-bundle.py bundle NAME CONSUMER_DEPS_EDN
+  gen-deps-bundle.py bundle NAME CONSUMER_DEPS_EDN [MORE_DEPS_EDN ...] [--skip LIB,LIB]
                                      write bundles/NAME/deps.edn with one :local/root per monorepo lib
-                                     that CONSUMER_DEPS_EDN pins by git
+                                     that the given deps.edn files pin by git (the consumer and the
+                                     local siblings it pulls), minus the libs the consumer
+                                     excludes from those siblings (--skip)
 
 A consumer then needs one coordinate, {:git/url ".../kotoba.git" :git/sha S :deps/root "bundles/NAME"},
 and tools.deps makes one checkout per sha instead of one per lib.
@@ -54,12 +56,16 @@ def check():
     sys.exit(1 if bad or missing else 0)
 
 
-def bundle(name, consumer):
+def bundle(name, files, skip):
     found = {}
-    for m in DEP.finditer(pathlib.Path(consumer).read_text()):
-        found[m.group(1)] = m.group(2)
+    for n, f in enumerate(files):
+        text = pathlib.Path(f).read_text()
+        aliases = text.find("\n :aliases")
+        for m in DEP.finditer(text if aliases < 0 else text[:aliases]):
+            if n == 0 or m.group(1) not in skip:  # --skip filters the siblings, not the consumer
+                found[m.group(1)] = m.group(2)
     if not found:
-        sys.exit(f"no kotoba monorepo git coordinates in {consumer}")
+        sys.exit(f"no kotoba monorepo git coordinates in {files}")
     width = max(len(k) for k in found)
     rows = [f'        {k.ljust(width)} {{:local/root "../../lib/{v}"}}' for k, v in sorted(found.items())]
     out = ROOT / "bundles" / name / "deps.edn"
@@ -79,7 +85,12 @@ if __name__ == "__main__":
         libs()
     elif cmd == ["check"]:
         check()
-    elif cmd == ["bundle"] and len(sys.argv) == 4:
-        bundle(sys.argv[2], sys.argv[3])
+    elif cmd == ["bundle"] and len(sys.argv) >= 4:
+        rest, skip = sys.argv[3:], set()
+        if "--skip" in rest:
+            i = rest.index("--skip")
+            skip = {x if "/" in x else "io.github.kotoba-lang/" + x for x in rest[i + 1].split(",")}
+            rest = rest[:i] + rest[i + 2:]
+        bundle(sys.argv[2], rest, skip)
     else:
         sys.exit(__doc__)
