@@ -1,0 +1,169 @@
+(ns kotoba.sonzai.exec
+  "2-phase capability-gated execution, branch/scenario overlays, immutable
+  snapshots, CARv1 persistence, and deterministic `:cid/receipt` generation."
+  (:require [ipld.core :as ipld]
+            [kotoba.ontology-runtime :as ont]
+            [kotoba.sonzai.compute :as compute]
+            [kotoba.sonzai.sform :as sform]
+            [multiformats.core :as mf]))
+
+;; Snapshot, branch, scenario & CARv1 persistence delegation
+(defn empty-snapshot [sch] (ont/empty-snapshot sch))
+(defn apply-edits [snapshot edits] (ont/apply-edits snapshot edits))
+(defn put-objects [snapshot obj-type objs] (ont/put-objects snapshot obj-type objs))
+(defn put-links [snapshot link-type edges] (ont/put-links snapshot link-type edges))
+(defn get-object
+  ([snapshot obj-type pk] (ont/get-object snapshot obj-type pk))
+  ([snapshot obj-type pk visible?] (ont/get-object snapshot obj-type pk visible?)))
+(defn create-branch [snapshot branch-name] (ont/create-branch snapshot branch-name))
+(defn checkout-branch [snapshot branch-name] (ont/checkout-branch snapshot branch-name))
+(defn with-scenario [snapshot scenario-name edits] (ont/with-scenario snapshot scenario-name edits))
+(defn overlay-diff [scenario-snapshot] (ont/overlay-diff scenario-snapshot))
+(defn commit-to-block-store!
+  ([snapshot block-store] (ont/commit-to-block-store! snapshot block-store))
+  ([snapshot block-store opts] (ont/commit-to-block-store! snapshot block-store opts)))
+(defn load-from-block-store
+  ([sch block-store root-cid] (ont/load-from-block-store sch block-store root-cid))
+  ([sch block-store root-cid opts] (ont/load-from-block-store sch block-store root-cid opts)))
+(defn export-car-snapshot
+  ([snapshot] (ont/export-car-snapshot snapshot))
+  ([snapshot opts] (ont/export-car-snapshot snapshot opts)))
+(defn load-from-car-snapshot
+  ([sch car-bytes] (ont/load-from-car-snapshot sch car-bytes))
+  ([sch car-bytes opts] (ont/load-from-car-snapshot sch car-bytes opts)))
+
+;; ---------------------------------------------------------------------------
+;; 2-Phase Capability-Gated Action Validation & Execution
+;; ---------------------------------------------------------------------------
+
+(defn- key-str [k]
+  (if (keyword? k) (name k) (str k)))
+
+(defn- compute-receipt-cid [payload]
+  (let [bytes (ipld/encode payload)]
+    (mf/cidv1-dag-cbor bytes)))
+
+(defn- canonical-params [params]
+  (into (sorted-map) (map (fn [[k v]] [(key-str k) (if (keyword? v) (key-str v) v)])) (or params {})))
+
+(defn- check-preconditions [action-name params opts]
+  (let [{:keys [authority-source cid-slots hw-claim grant-context]
+         :or {authority-source :host-grant-intersection}} opts]
+    (cond
+      (= authority-source :cid-possession)
+      [{:kind :data-as-authority
+        :action (key-str action-name)
+        :message "CID possession cannot mint write authority (Data != Authority)"}]
+
+      (not (#{:host-grant-intersection :pure-no-authority} authority-source))
+      [{:kind :invalid-authority-source
+        :authority-source authority-source
+        :message "unsupported authority-source"}]
+
+      :else
+      (let [cid-failures
+            (vec (keep (fn [[expected-kind slot]]
+                         (let [res (sform/validate-cid-slot expected-kind slot)]
+                           (when-not (:ok? res)
+                             {:kind (:reason res)
+                              :expected expected-kind
+                              :slot slot
+                              :message (or (:message res) "invalid CID slot")})))
+                       cid-slots))
+            hw-failures
+            (if hw-claim
+              (let [res (compute/check-kotoba-296-ceiling hw-claim)]
+                (if (:ok? res)
+                  []
+                  [{:kind (:reason res)
+                    :message (or (:message res) "KOTOBA-296 ceiling violation")}]))
+              [])
+            grant-failures
+            (if grant-context
+              (let [res (compute/grant-intersect-5way grant-context)]
+                (if (:ok? res)
+                  []
+                  [{:kind (:reason res)
+                    :message "5-way kotoba.grant intersection failed"}]))
+              [])]
+        (vec (concat cid-failures hw-failures grant-failures))))))
+
+(defn validate-action
+  "Phase 1: Pure validation of capability, Data != Authority, CID-kind slots,
+  KOTOBA-296 hardware ceiling, 5-way grant intersection, and Ontology Runtime
+  action criteria. Emits deterministic `:validation-ticket` without mutation."
+  ([snapshot action-name params capability]
+   (validate-action snapshot action-name params capability nil))
+  ([snapshot action-name params capability opts]
+   (let [pre-failures (check-preconditions action-name params opts)]
+     (if (seq pre-failures)
+       {:result :invalid
+        :failed-criteria pre-failures
+        :edits []
+        :commit (:commit-cid snapshot)}
+       (let [res (ont/validate-action snapshot action-name params capability opts)]
+         (if (= :valid (:result res))
+           (let [ticket (compute-receipt-cid {"kind" "sonzai-validation-ticket-v1"
+                                              "action" (key-str action-name)
+                                              "commit" (:commit-cid snapshot)
+                                              "params" (canonical-params params)
+                                              "editsCount" (count (:edits res))})]
+             (assoc res
+                    :commit (:commit-cid snapshot)
+                    :validation-ticket {:cid/kind :cid/admission :cid ticket}))
+           (assoc res :commit (:commit-cid snapshot))))))))
+
+(defn execute-action
+  "Phase 2: Execute a validated action (or evaluate with `{:validate-only? true}`)
+  against `snapshot`, returning a new immutable snapshot and a deterministic
+  `:cid/receipt`."
+  ([snapshot action-name params capability]
+   (execute-action snapshot action-name params capability nil))
+  ([snapshot action-name params capability {:keys [validate-only? validation-ticket] :as opts}]
+   (let [validation (validate-action snapshot action-name params capability opts)]
+     (cond
+       (not= :valid (:result validation))
+       (assoc validation :snapshot snapshot)
+
+       (and validation-ticket
+            (not= (:cid validation-ticket) (get-in validation [:validation-ticket :cid])))
+       {:result :invalid
+        :failed-criteria [{:kind :invalid-validation-ticket
+                           :message "validation-ticket mismatch"}]
+        :edits []
+        :commit (:commit-cid snapshot)
+        :snapshot snapshot}
+
+       validate-only?
+       (let [rcpt-cid (compute-receipt-cid {"kind" "sonzai-action-receipt-v1"
+                                            "mode" "validate-only"
+                                            "action" (key-str action-name)
+                                            "commit" (:commit-cid snapshot)
+                                            "ticket" (get-in validation [:validation-ticket :cid])})]
+         (assoc validation
+                :snapshot snapshot
+                :validate-only? true
+                :receipt {:cid/kind :cid/receipt
+                          :cid rcpt-cid
+                          :action (key-str action-name)
+                          :validate-only? true
+                          :commit-cid (:commit-cid snapshot)}))
+
+       :else
+       (let [applied (ont/apply-action snapshot action-name params capability opts)]
+         (if (= :valid (:result applied))
+           (let [rcpt-cid (compute-receipt-cid {"kind" "sonzai-action-receipt-v1"
+                                                "mode" "validate-and-execute"
+                                                "action" (key-str action-name)
+                                                "parentCommit" (:commit-cid snapshot)
+                                                "commit" (:commit applied)
+                                                "ticket" (get-in validation [:validation-ticket :cid])})]
+             (assoc applied
+                    :validate-only? false
+                    :validation-ticket (:validation-ticket validation)
+                    :receipt {:cid/kind :cid/receipt
+                              :cid rcpt-cid
+                              :action (key-str action-name)
+                              :validate-only? false
+                              :commit-cid (:commit applied)}))
+           applied))))))

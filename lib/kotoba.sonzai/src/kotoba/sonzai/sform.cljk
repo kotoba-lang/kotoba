@@ -1,0 +1,404 @@
+(ns kotoba.sonzai.sform
+  "Pure Kotoba S-expression type descriptors, L0 lexical purity scanner,
+  closed-head L1 OaC validator, disjoint typed CID-slot guards, and canonical
+  DAG-CBOR Ontology CID calculation (`kotoba/oac/v1` + `kotoba.sonzai/v1`)."
+  (:require [ipld.core :as ipld]
+            [kotoba.lang.text :as str]
+            [multiformats.core :as mf]))
+
+(def scalar-types
+  "Canonical scalar S-form type descriptors."
+  {:bool         {:id 1  :category :scalar :bits 1   :payload-v2-admitted? true}
+   :i64          {:id 2  :category :scalar :bits 64  :payload-v2-admitted? true}
+   :f64          {:id 3  :category :scalar :bits 64  :payload-v2-admitted? true}
+   :f32          {:id 4  :category :scalar :bits 32  :payload-v2-admitted? false}
+   :decimal128   {:id 5  :category :scalar :bits 128 :payload-v2-admitted? false}
+   :string       {:id 6  :category :scalar :bits 0   :payload-v2-admitted? true}
+   :bytes        {:id 7  :category :scalar :bits 0   :payload-v2-admitted? true}
+   :keyword      {:id 8  :category :scalar :bits 0   :payload-v2-admitted? true}
+   :symbol       {:id 9  :category :scalar :bits 0   :payload-v2-admitted? true}
+   :iri          {:id 10 :category :scalar :bits 0   :payload-v2-admitted? true}
+   :iso8601-date {:id 11 :category :scalar :bits 0   :payload-v2-admitted? true}})
+
+(def compound-forms
+  "Canonical compound & effect S-form descriptors."
+  {:call           {:id 21 :category :compound :payload-v2-admitted? true  :capability-gated? false}
+   :vector         {:id 22 :category :compound :payload-v2-admitted? false :capability-gated? false}
+   :form-set       {:id 23 :category :compound :payload-v2-admitted? true  :capability-gated? false}
+   :form-map       {:id 24 :category :compound :payload-v2-admitted? true  :capability-gated? false}
+   :record         {:id 25 :category :compound :payload-v2-admitted? true  :capability-gated? false}
+   :union          {:id 26 :category :compound :payload-v2-admitted? true  :capability-gated? false}
+   :option         {:id 27 :category :compound :payload-v2-admitted? true  :capability-gated? false}
+   :result         {:id 28 :category :compound :payload-v2-admitted? true  :capability-gated? false}
+   :effect-row     {:id 29 :category :effect   :payload-v2-admitted? true  :capability-gated? true}
+   :capability-set {:id 30 :category :effect   :payload-v2-admitted? true  :capability-gated? true}})
+
+(def cid-kinds
+  "Ten disjoint typed CID kinds preserving provenance and admission boundaries."
+  {:cid/source-form   1
+   :cid/ontology      2
+   :cid/definition-v2 3
+   :cid/admission     4
+   :cid/value         5
+   :cid/evidence      6
+   :cid/rule-set      7
+   :cid/data-root     8
+   :cid/derivation    9
+   :cid/receipt       10})
+
+(def closed-l1-heads
+  "Closed 15-head L1 Ontology-as-Code (`kotoba/oac/v1`) declaration heads."
+  #{"ontology" "datatype" "interface" "class" "property" "relation"
+    "qualification-state" "forbidden-claim" "claim" "evidence-locator"
+    "instance" "invariant" "action" "ruleset" "projection"})
+
+(defn- kw-or-str-key [k]
+  (cond
+    (keyword? k) k
+    (string? k) (keyword (if (str/starts-with? k ":") (subs k 1) k))
+    :else nil))
+
+(defn describe-type
+  "Return the S-form descriptor map for a scalar or compound type keyword, or nil."
+  [type-id]
+  (let [k (kw-or-str-key type-id)]
+    (or (get scalar-types k)
+        (get compound-forms k))))
+
+;; ---------------------------------------------------------------------------
+;; L0 Pure Kotoba S-Form Lexical Purity Scanner
+;; ---------------------------------------------------------------------------
+
+(def ^:private refused-reader-chars #{\' \` \~ \@ \^ \\})
+
+(defn l0-scan-purity
+  "Scan raw S-form source string for L0 lexical purity.
+  Refuses reader macros `'`, `` ` ``, `~`, `@`, `^`, `\\`, and `#` when not
+  followed by `{` (`#{` set literals), as well as unclosed strings."
+  [source]
+  (if-not (string? source)
+    {:ok? false :reason :oac/non-pure-form-syntax :message "source must be string"}
+    (let [n (count source)]
+      (loop [i 0 state :normal]
+        (if (>= i n)
+          (if (= state :in-string)
+            {:ok? false :reason :oac/non-pure-form-syntax :offset i :message "unclosed string literal"}
+            {:ok? true :reason :ok :bytes n})
+          (let [ch (nth source i)
+                nxt (when (< (inc i) n) (nth source (inc i)))]
+            (case state
+              :in-comment
+              (recur (inc i) (if (= ch \newline) :normal :in-comment))
+
+              :in-string-esc
+              (recur (inc i) :in-string)
+
+              :in-string
+              (cond
+                (= ch \\) (recur (inc i) :in-string-esc)
+                (= ch \") (recur (inc i) :normal)
+                :else (recur (inc i) :in-string))
+
+              :normal
+              (cond
+                (= ch \;) (recur (inc i) :in-comment)
+                (= ch \") (recur (inc i) :in-string)
+                (contains? refused-reader-chars ch)
+                {:ok? false :reason :oac/non-pure-form-syntax :offset i :char (str ch)
+                 :message (str "forbidden non-pure-form reader char " (pr-str ch) " at offset " i)}
+                (= ch \#)
+                (if (= nxt \{)
+                  (recur (+ i 2) :normal)
+                  {:ok? false :reason :oac/non-pure-form-syntax :offset i :char "#"
+                   :message (str "forbidden reader dispatch '#' at offset " i)})
+                :else (recur (inc i) :normal)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Typed CID-Kind Separation & Scalar/Compound Value Validators
+;; ---------------------------------------------------------------------------
+
+(defn- valid-cidv1-dag-cbor? [cid-str]
+  (and (string? cid-str)
+       (str/starts-with? cid-str "bafyrei")
+       (>= (count cid-str) 59)
+       (try
+         (let [parts (mf/cid->parts cid-str)]
+           (and (= 1 (:version parts))
+                (= mf/codec-dag-cbor (:codec parts))))
+         (catch #?(:clj Throwable :default :default) _
+           false))))
+
+(defn validate-cid-slot
+  "Verify `cid-record` (`{:cid/kind ... :cid ...}`) matches `expected-kind`
+  and carries a valid CIDv1 DAG-CBOR SHA2-256 string. Refuses conflation."
+  [expected-kind cid-record]
+  (let [exp-k (kw-or-str-key expected-kind)
+        act-k (when (map? cid-record) (kw-or-str-key (:cid/kind cid-record)))
+        cid-str (when (map? cid-record) (:cid cid-record))]
+    (cond
+      (not (contains? cid-kinds exp-k))
+      {:ok? false :reason :oac/unknown-cid-kind :expected-kind expected-kind}
+
+      (not (map? cid-record))
+      {:ok? false :reason :oac/invalid-cid-slot :expected-kind exp-k}
+
+      (not (contains? cid-kinds act-k))
+      {:ok? false :reason :oac/unknown-cid-kind :actual-kind act-k}
+
+      (not= exp-k act-k)
+      {:ok? false :reason :oac/cid-kind-conflation
+       :expected-kind exp-k :actual-kind act-k
+       :message (str "CID kind conflation: expected " exp-k " got " act-k)}
+
+      (not (valid-cidv1-dag-cbor? cid-str))
+      {:ok? false :reason :oac/invalid-cid-format :cid cid-str}
+
+      :else
+      {:ok? true :kind exp-k :cid cid-str})))
+
+(defn- valid-iso8601-date? [s]
+  (and (string? s)
+       (boolean (re-matches #"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2}))?" s))))
+
+(defn- valid-iri? [s]
+  (and (string? s)
+       (boolean (re-matches #"[a-zA-Z][a-zA-Z0-9+.-]*://\S+|urn:\S+" s))))
+
+(defn validate-value
+  "Fail-closed validator for a value against an S-form `type-spec`.
+  Supports scalar keywords, `:cid/*` slots, and compound descriptors such as
+  `[:vector :string]`, `[:option :i64]`, `[:result :i64 :keyword]`."
+  ([type-spec value] (validate-value type-spec value nil))
+  ([type-spec value {:keys [payload-v2? pure-context?]}]
+   (let [t (if (keyword? type-spec) type-spec (when (vector? type-spec) (first type-spec)))]
+     (cond
+       (contains? cid-kinds t)
+       (validate-cid-slot t value)
+
+       (and payload-v2? (#{:f32 :decimal128 :vector} t))
+       {:ok? false :reason :oac/datatype-refused-in-payload-v2 :type t}
+
+       (= t :bool)
+       (if (boolean? value) {:ok? true} {:ok? false :reason :oac/type-mismatch :expected :bool})
+
+       (= t :i64)
+       (if (integer? value) {:ok? true} {:ok? false :reason :oac/type-mismatch :expected :i64})
+
+       (or (= t :f64) (= t :f32))
+       (if (and (number? value)
+                #?(:clj (not (Double/isNaN (double value))) :default true))
+         {:ok? true}
+         {:ok? false :reason :oac/type-mismatch :expected t})
+
+       (= t :decimal128)
+       (if (or (number? value) (and (string? value) (boolean (re-matches #"[+-]?\d+(\.\d+)?" value))))
+         {:ok? true}
+         {:ok? false :reason :oac/type-mismatch :expected :decimal128})
+
+       (= t :string)
+       (if (string? value) {:ok? true} {:ok? false :reason :oac/type-mismatch :expected :string})
+
+       (= t :bytes)
+       (if (or (bytes? value) (and (vector? value) (every? #(and (integer? %) (<= 0 % 255)) value)))
+         {:ok? true}
+         {:ok? false :reason :oac/type-mismatch :expected :bytes})
+
+       (= t :keyword)
+       (if (keyword? value) {:ok? true} {:ok? false :reason :oac/type-mismatch :expected :keyword})
+
+       (= t :symbol)
+       (if (symbol? value) {:ok? true} {:ok? false :reason :oac/type-mismatch :expected :symbol})
+
+       (= t :iri)
+       (if (valid-iri? value) {:ok? true} {:ok? false :reason :oac/type-mismatch :expected :iri})
+
+       (= t :iso8601-date)
+       (if (valid-iso8601-date? value) {:ok? true} {:ok? false :reason :oac/type-mismatch :expected :iso8601-date})
+
+       (= t :vector)
+       (if-not (vector? value)
+         {:ok? false :reason :oac/type-mismatch :expected :vector}
+         (let [elem-t (when (vector? type-spec) (second type-spec))]
+           (if elem-t
+             (let [bad (first (remove #(:ok? (validate-value elem-t % {:payload-v2? payload-v2?})) value))]
+               (if (some? bad)
+                 {:ok? false :reason :oac/element-type-mismatch :element bad}
+                 {:ok? true}))
+             {:ok? true})))
+
+       (= t :form-set)
+       (if (set? value) {:ok? true} {:ok? false :reason :oac/type-mismatch :expected :form-set})
+
+       (= t :form-map)
+       (if (map? value) {:ok? true} {:ok? false :reason :oac/type-mismatch :expected :form-map})
+
+       (= t :record)
+       (if (map? value) {:ok? true} {:ok? false :reason :oac/type-mismatch :expected :record})
+
+       (= t :union)
+       (let [alts (when (vector? type-spec) (rest type-spec))]
+         (if (some #(:ok? (validate-value % value {:payload-v2? payload-v2?})) alts)
+           {:ok? true}
+           {:ok? false :reason :oac/union-mismatch :expected alts}))
+
+       (= t :option)
+       (let [inner (when (vector? type-spec) (second type-spec))]
+         (if (nil? value)
+           {:ok? true}
+           (if inner (validate-value inner value {:payload-v2? payload-v2?}) {:ok? true})))
+
+       (= t :result)
+       (if (and (map? value) (contains? value :ok?))
+         {:ok? true}
+         {:ok? false :reason :oac/type-mismatch :expected :result})
+
+       (= t :effect-row)
+       (if (and pure-context? (seq value))
+         {:ok? false :reason :oac/effect-in-pure-context}
+         (if (or (set? value) (vector? value)) {:ok? true} {:ok? false :reason :oac/type-mismatch :expected :effect-row}))
+
+       (= t :capability-set)
+       (if (or (set? value) (vector? value)) {:ok? true} {:ok? false :reason :oac/type-mismatch :expected :capability-set})
+
+       (= t :call)
+       (if (or (seq? value) (list? value)) {:ok? true} {:ok? false :reason :oac/type-mismatch :expected :call})
+
+       :else
+       {:ok? false :reason :oac/unknown-type :type type-spec}))))
+
+;; ---------------------------------------------------------------------------
+;; L1 Closed-Head Ontology Validator
+;; ---------------------------------------------------------------------------
+
+(def ^:private forbidden-claim-phrases
+  ["unhackable" "unlimited physical storage"])
+
+(defn- kv-pairs->map [clauses]
+  (reduce (fn [acc form]
+            (if (and (sequential? form) (>= (count form) 2) (keyword? (first form)))
+              (assoc acc (first form) (if (= 2 (count form)) (second form) (vec (rest form))))
+              acc))
+          {}
+          clauses))
+
+(defn- check-action-form [form]
+  (let [id (second form)
+        attrs (kv-pairs->map (drop 2 form))
+        eff (:effect-row attrs)
+        caps (:capabilities attrs)
+        modes (set (or (:modes attrs) #{}))
+        auth (:authority-source attrs)
+        rcpt (:receipt-required attrs)
+        effectful? (boolean (seq eff))]
+    (cond
+      (= auth :cid-possession)
+      {:ok? false :reason :oac/authority-mint-from-cid :action id
+       :message "authority-source cannot be :cid-possession (Data != Authority)"}
+
+      (and effectful? (not= auth :host-grant-intersection))
+      {:ok? false :reason :oac/authority-mint-from-cid :action id
+       :message "effectful action requires :authority-source :host-grant-intersection"}
+
+      (and effectful? (not (true? rcpt)))
+      {:ok? false :reason :oac/authority-mint-from-cid :action id
+       :message "effectful action requires :receipt-required true"}
+
+      (and effectful? (empty? caps))
+      {:ok? false :reason :oac/action-missing-capability :action id
+       :message "effectful action missing required :capabilities"}
+
+      (and (contains? modes :validate-and-execute) (not (contains? modes :validate-only)))
+      {:ok? false :reason :oac/action-missing-capability :action id
+       :message "action with :validate-and-execute must support :validate-only"}
+
+      :else {:ok? true})))
+
+(defn- check-claim-form [form]
+  (let [attrs (kv-pairs->map (drop 2 form))
+        text (str/lower (str (or (:meaning attrs) "") " " (or (:summary attrs) "")))
+        bad (first (filter #(str/includes? text %) forbidden-claim-phrases))]
+    (if bad
+      {:ok? false :reason :oac/forbidden-absolute-claim :phrase bad}
+      {:ok? true})))
+
+(defn validate-l1-ontology
+  "Validate a pure Kotoba S-form `(ontology <name> ...)` declaration against
+  L1 closed heads, schema-version, Data != Authority, relation targets, and
+  claim boundaries."
+  [ont-form]
+  (if-not (and (sequential? ont-form) (= "ontology" (str (first ont-form))))
+    {:ok? false :reason :oac/invalid-module-header :message "root form must be (ontology <name> ...)"}
+    (let [ont-name (second ont-form)
+          body (drop 2 ont-form)
+          header (kv-pairs->map (filter #(and (sequential? %) (keyword? (first %))) body))
+          decls (filter #(and (sequential? %) (symbol? (first %))) body)
+          sv (:schema-version header)
+          declared-classes (set (keep #(when (= "class" (str (first %))) (second %)) decls))]
+      (cond
+        (not (symbol? ont-name))
+        {:ok? false :reason :oac/invalid-module-header :message "ontology requires symbol name"}
+
+        (not (#{"kotoba/oac/v1" "kotoba.sonzai/v1"} sv))
+        {:ok? false :reason :oac/invalid-schema-version :schema-version sv}
+
+        :else
+        (loop [rem decls]
+          (if-not (seq rem)
+            {:ok? true :ontology ont-name :schema-version sv
+             :class-count (count declared-classes) :decl-count (count decls)}
+            (let [d (first rem)
+                  head (str (first d))]
+              (cond
+                (not (contains? closed-l1-heads head))
+                {:ok? false :reason :oac/unknown-declaration-head :head head}
+
+                (= head "action")
+                (let [res (check-action-form d)]
+                  (if (:ok? res) (recur (rest rem)) res))
+
+                (= head "claim")
+                (let [res (check-claim-form d)]
+                  (if (:ok? res) (recur (rest rem)) res))
+
+                (= head "relation")
+                (let [attrs (kv-pairs->map (drop 2 d))
+                      dom (:domain attrs)
+                      rng (:range attrs)]
+                  (if (and dom rng
+                           (or (not (contains? declared-classes dom))
+                               (not (contains? declared-classes rng))))
+                    {:ok? false :reason :oac/dangling-reference :relation (second d)
+                     :domain dom :range rng}
+                    (recur (rest rem))))
+
+                :else (recur (rest rem))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Canonical DAG-CBOR Ontology CID Computation
+;; ---------------------------------------------------------------------------
+
+(defn- canonicalize-for-ipld [x]
+  (cond
+    (nil? x) nil
+    (or (boolean? x) (integer? x) (number? x) (string? x)) x
+    (keyword? x) (if (namespace x) (str ":" (namespace x) "/" (name x)) (str ":" (name x)))
+    (symbol? x) (str x)
+    (map? x) (into (sorted-map)
+                   (map (fn [[k v]]
+                          [(if (string? k) k (str (canonicalize-for-ipld k)))
+                           (canonicalize-for-ipld v)]))
+                   x)
+    (set? x) {"__set__" (vec (sort-by pr-str (map canonicalize-for-ipld x)))}
+    (sequential? x) (mapv canonicalize-for-ipld x)
+    :else (str x)))
+
+(defn compute-ontology-cid
+  "Encode canonical S-form/data into deterministic DAG-CBOR bytes and return
+  a `:cid/ontology` typed CID map `{:cid/kind :cid/ontology :cid ... :bytes N}`."
+  [ont-form]
+  (let [bytes (ipld/encode {"format" "kotoba/oac/v1"
+                            "form" (canonicalize-for-ipld ont-form)})
+        cid (mf/cidv1-dag-cbor bytes)]
+    {:cid/kind :cid/ontology
+     :cid cid
+     :bytes #?(:clj (alength ^bytes bytes) :default (count bytes))}))
