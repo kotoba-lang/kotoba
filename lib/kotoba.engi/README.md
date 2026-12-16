@@ -584,7 +584,7 @@ spender `:finalizations 1`, persisted receiver `:counter-commits 1`).
 2. **Numbers round-trip as strings, not JS numbers.** kotobase.net does not
    preserve "number-ness" through a bare tx_edn numeric literal — it
    returns `:engi/credit-limit -1000` back as `"v_edn":"\"-1000\""` (always
-   quoted), the same real quirk `yoro-ui.studio.genko-store` already worked
+   quoted), the same real quirk `aozora-ui.studio.genko-store` already worked
    around for `:gh.genko/rev`. `engi.store/fold-entities` explicitly
    coerces the known-numeric attrs (`:engi/seq :engi/amount
    :engi/credit-limit :engi/ts :engi/created-at`) back to numbers after
