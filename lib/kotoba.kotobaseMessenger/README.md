@@ -22,7 +22,7 @@ library, per ADR-2607092345.
   definitions for every NSID the code above implements. Kept alongside the
   implementation deliberately: a consumer needs both the wire format and the
   handler code, and the spec should never drift from what actually ships.
-- `ui/src/yoro_ui/{pages/{convo,convo_detail},state/{convos,convo_search,
+- `ui/src/aozora_ui/{pages/{convo,convo_detail},state/{convos,convo_search,
   blocks},interop/{signal,signal_group}}.cljc` — the Reagent/re-frame
   frontend: the conversation list + detail pages, their re-frame state
   (including E2E-safe search that never scans raw ciphertext), and the
