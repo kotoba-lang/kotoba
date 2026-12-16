@@ -13,9 +13,9 @@ Status: Canonical pure IPLD + Ayatori specification for `kotoba-lang/kotoba` (`l
 
 2. **Mutable Head Pointer Plane (`head-cas`)**:
    - Stores **only** small mutable head CIDs with atomic compare-and-set.
-   - Must declare `:capability :conditional-cas` and an approved conditional CAS provider (`:inga-quorum`, `:r2-conditional`, or `:memory-cas`).
-   - Backends declaring `:capability :immutable-range-only` (such as Backblaze B2 S3, which returns HTTP `501` on `If-None-Match` conditional writes) are **refused fail-closed** on every CAS operation with `:type :ayatori.foundry/head-cas-unsupported`.
-   - Object storage (B2/S3/CARv2 immutable packs) and conditional head coordination (Inga quorum / R2 conditional CAS) never collapse into one assumed service.
+   - Must declare `:capability :conditional-cas` and an approved conditional CAS provider (`:b2-conditional`, `:inga-quorum`, or `:memory-cas`; Cloudflare R2 is retired per `app-itonami-yataverse#407` and the 2026-12-15 Backblaze B2-only policy).
+   - Backends declaring `:capability :immutable-range-only` (such as immutable CARv2 range-read archives or S3 gateways returning HTTP `501` on `If-None-Match` / `If-Match` conditional writes) are **refused fail-closed** on every CAS operation with `:type :ayatori.foundry/head-cas-unsupported`.
+   - Immutable block storage (CARv2 range-read packs / IPLD blocks) and conditional head coordination (Backblaze B2 S3-compatible conditional ETag CAS with `If-None-Match` / `If-Match`, Inga quorum CAS, or local/in-memory CAS) stay explicitly separated by declared capability, with zero Cloudflare R2 bindings.
 
 3. **Ayatori Query & Visibility Plane (`materialize-foundry-state`)**:
    - Walks verified IPLD commit chains starting from explicit `:roots` or current HeadCAS heads, verifying every block in the DAG fail-closed and projecting into a 4-covering datom index (`:eavt`, `:aevt`, `:avet`, `:vaet`).
@@ -132,4 +132,4 @@ Entities are named `(foundry-entity-id schema cid)` (e.g. `:foundry.dataset.tx/<
 
 ## Honest Scope Boundary
 
-`ayatori.foundry` is a pure portable CLJ/CLJS/SCI IPLD revision core and datom projection. Network transport (R2 conditional PUT, Inga quorum RPC, Backblaze B2 HTTP Range, CARv2 archive writing, WebSocket observer fan-out) lives in host adapters (`app-itonami-yataverse` Worker / `ayatori.pack` / `ayatori.remote`).
+`ayatori.foundry` is a pure portable CLJ/CLJS/SCI IPLD revision core and datom projection. Network transport (Backblaze B2 conditional S3 PUT with `If-None-Match` / `If-Match`, Inga quorum RPC, Backblaze B2 HTTP Range, CARv2 archive writing, WebSocket observer fan-out) lives in host adapters (`app-itonami-yataverse` Worker / `ayatori.pack` / `ayatori.remote`).
