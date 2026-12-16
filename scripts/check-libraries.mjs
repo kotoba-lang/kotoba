@@ -369,3 +369,26 @@ for (const review of reviews.reviews.filter(review => review["retired-by"])) {
   }
 }
 console.log(`retained worktrees: ${worktrees.reviews.length}; agent profiles as OaC records: ${profileRecords.profiles.length}`);
+// KOTOBA-262 stage 4: the Hermes plugin, the kuro Hermes host and the Hermes
+// receipt gate and A/B harness are retired into Kotoba OaC records. Each
+// retired file stays bound by its digest and may not return.
+const adapterRecords = readJSON(path.join(repo, "ontology/runtime-adapter-records.json"));
+assert.equal(adapterRecords.schema, "kotoba.runtime-adapter-records.v1");
+assert.equal(adapterRecords.ontology, "ontology/agent-tools.kotoba");
+assert.match(adapterRecords["retired-from-commit"], /^[0-9a-f]{40}$/);
+assert.match(fs.readFileSync(path.join(repo, adapterRecords.ontology), "utf8"),
+  /\(ontology kotoba\.agent-tools\.oac[\s\S]*\(:schema-version "kotoba\/oac\/v1"\)/, "agent tools ontology missing");
+const retiredAdapterFiles = new Set();
+for (const adapter of adapterRecords.adapters) {
+  assert.ok(["library", "host-adapter", "receipt-gate", "benchmark-harness"].includes(adapter.kind));
+  assert.ok(adapter.purpose?.trim() && adapter["retired-files"].length > 0, "incomplete runtime adapter record");
+  assert.ok(!fs.existsSync(path.join(repo, adapter.path)), `retired runtime adapter was restored: ${adapter.path}`);
+  for (const row of adapter["retired-files"]) {
+    assert.match(row.sha256, shaPattern);
+    assert.ok(!retiredAdapterFiles.has(row.path), "duplicate retired adapter file");
+    retiredAdapterFiles.add(row.path);
+    assert.ok(!fs.existsSync(path.join(repo, row.path)), `retired runtime adapter file was restored: ${row.path}`);
+  }
+}
+assert.ok(!catalogIDs.some(id => /hermes/i.test(id)), "a Hermes package is back in the catalog");
+console.log(`retired runtime adapters as OaC records: ${adapterRecords.adapters.length}`);

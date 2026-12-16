@@ -98,6 +98,18 @@ try {
     const data = JSON.parse(bytes); data.profiles[0].jobs[0].model = "pinned/model";
     return JSON.stringify(data);
   }, /job record pins an inference rail/);
+  // KOTOBA-262 stage 4: a retired runtime adapter may not return.
+  const restored = path.join(temporary, "lib/kotoba.kuro/src/kuro/host/hermes");
+  fs.mkdirSync(restored, { recursive: true });
+  try {
+    const result = check();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /retired runtime adapter was restored/);
+  } finally { fs.rmSync(restored, { recursive: true, force: true }); }
+  mutate("ontology/runtime-adapter-records.json", bytes => {
+    const data = JSON.parse(bytes); data.adapters[0]["retired-files"] = [];
+    return JSON.stringify(data);
+  }, /incomplete runtime adapter record/);
   mutate("lib/kotoba.lsp/derivations.json", bytes => {
     const data = JSON.parse(bytes);
     data.derivations[0]["licensed-origin"].repository = "kotoba-lang/lsp-position";
