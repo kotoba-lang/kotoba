@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import {
   DiagnosticCache,
   JsonRpcFramingParser,
+  SEMANTIC_TOKEN_TYPES,
   analyzeKotobaSource,
   buildTextDocument,
   encodeJsonRpcMessage,
@@ -655,7 +656,7 @@ test("LSP v2 stdio end-to-end: workspace index, cross-file def/refs, completion,
       serverInfo: { name: string; version: string };
     };
     assert.equal(initResult.serverInfo.name, "kotoba-lsp-server");
-    assert.equal(initResult.serverInfo.version, "0.2.0");
+    assert.equal(initResult.serverInfo.version, "0.2.1");
     assert.equal(initResult.capabilities.workspaceSymbolProvider, true);
     assert.equal(initResult.capabilities.referencesProvider, true);
     assert.deepEqual(initResult.capabilities.completionProvider.triggerCharacters, ["/", ":", "("]);
@@ -868,5 +869,185 @@ test("LSP v2 stdio end-to-end: workspace index, cross-file def/refs, completion,
   } finally {
     client.kill();
     rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test("LSP v2.1 stdio end-to-end: pull diagnostics (textDocument/diagnostic), semanticTokens/full, and KTB-H001..H004 hygiene hints", async () => {
+  const client = new StdioLspTestClient();
+  try {
+    const initResp = await client.request("initialize", {
+      processId: process.pid,
+      rootUri: null,
+      capabilities: {},
+    });
+    const initResult = initResp.result as {
+      capabilities: {
+        diagnosticProvider: { identifier: string; interFileDependencies: boolean; workspaceDiagnostics: boolean };
+        semanticTokensProvider: {
+          legend: { tokenTypes: string[]; tokenModifiers: string[] };
+          full: boolean;
+        };
+      };
+      serverInfo: { name: string; version: string };
+    };
+    assert.equal(initResult.serverInfo.version, "0.2.1");
+    assert.equal(initResult.capabilities.diagnosticProvider.identifier, "kotoba-lsp");
+    assert.equal(initResult.capabilities.semanticTokensProvider.full, true);
+    for (const expectedType of ["keyword", "function", "type", "capability", "string", "number", "comment"]) {
+      assert.ok(
+        initResult.capabilities.semanticTokensProvider.legend.tokenTypes.includes(expectedType),
+        `Missing semantic token type '${expectedType}'`,
+      );
+    }
+    client.notify("initialized", {});
+
+    // 1. Pull diagnostics (full -> unchanged -> didChange -> full with updated resultId)
+    const cleanUri = "file:///workspace/v21_clean.kotoba";
+    const cleanSrc = [
+      ";; Clean Kotoba module",
+      "(ns kotoba.v21.clean",
+      "  (:capabilities [:io/write]))",
+      '(defn greet [x :i64] :i64',
+      '  (io/write "hi")',
+      "  (+ x 42))",
+      "",
+    ].join("\n");
+    const cleanPush = client.waitForDiagnostics(cleanUri, 1);
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: cleanUri, languageId: "kotoba", version: 1, text: cleanSrc },
+    });
+    await cleanPush;
+
+    const pull1 = (
+      await client.request("textDocument/diagnostic", { textDocument: { uri: cleanUri } })
+    ).result as { kind: string; resultId: string; items: unknown[] };
+    assert.equal(pull1.kind, "full");
+    assert.deepEqual(pull1.items, []);
+    assert.ok(pull1.resultId.length > 0);
+
+    const pullUnchanged = (
+      await client.request("textDocument/diagnostic", {
+        textDocument: { uri: cleanUri },
+        previousResultId: pull1.resultId,
+      })
+    ).result as { kind: string; resultId: string };
+    assert.equal(pullUnchanged.kind, "unchanged");
+    assert.equal(pullUnchanged.resultId, pull1.resultId);
+
+    // Edit to introduce an arity error and pull again
+    const editPush = client.waitForDiagnostics(cleanUri, 2);
+    client.notify("textDocument/didChange", {
+      textDocument: { uri: cleanUri, version: 2 },
+      contentChanges: [
+        {
+          range: { start: { line: 5, character: 0 }, end: { line: 5, character: 11 } },
+          text: "  (greet 1 2))",
+        },
+      ],
+    });
+    await editPush;
+    const pull2 = (
+      await client.request("textDocument/diagnostic", {
+        textDocument: { uri: cleanUri },
+        previousResultId: pull1.resultId,
+      })
+    ).result as { kind: string; resultId: string; items: Array<{ code: string }> };
+    assert.equal(pull2.kind, "full");
+    assert.notEqual(pull2.resultId, pull1.resultId);
+    assert.ok(pull2.items.some((d) => d.code === "KOTOBA-ARITY-008"));
+
+    // 2. Semantic tokens full (decode delta-encoded 5-tuples and assert keyword/function/type/capability/string/number/comment)
+    const tokUri = "file:///workspace/v21_tokens.kotoba";
+    const tokSrc = [
+      ";; header comment",
+      "(ns kotoba.v21.tokens",
+      "  (:capabilities [:io/write]))",
+      '(defn add-log [n :i64] :i64',
+      '  (io/write "ok")',
+      "  (+ n 7))",
+      "",
+    ].join("\n");
+    const tokPush = client.waitForDiagnostics(tokUri, 1);
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: tokUri, languageId: "kotoba", version: 1, text: tokSrc },
+    });
+    await tokPush;
+
+    const semResp = (
+      await client.request("textDocument/semanticTokens/full", { textDocument: { uri: tokUri } })
+    ).result as { data: number[] };
+    assert.ok(semResp.data.length > 0 && semResp.data.length % 5 === 0);
+    const decoded: Array<{ line: number; char: number; len: number; type: string; text: string }> = [];
+    const lines = tokSrc.split("\n");
+    let curLine = 0;
+    let curChar = 0;
+    for (let i = 0; i < semResp.data.length; i += 5) {
+      const dLine = semResp.data[i];
+      const dChar = semResp.data[i + 1];
+      const len = semResp.data[i + 2];
+      const typeIdx = semResp.data[i + 3];
+      curLine += dLine;
+      curChar = dLine === 0 ? curChar + dChar : dChar;
+      const tokenType = SEMANTIC_TOKEN_TYPES[typeIdx];
+      decoded.push({
+        line: curLine,
+        char: curChar,
+        len,
+        type: tokenType,
+        text: lines[curLine].slice(curChar, curChar + len),
+      });
+    }
+    assert.ok(decoded.some((t) => t.type === "comment" && t.text === ";; header comment"));
+    assert.ok(decoded.some((t) => t.type === "keyword" && t.text === "defn"));
+    assert.ok(decoded.some((t) => t.type === "function" && t.text === "add-log"));
+    assert.ok(decoded.some((t) => t.type === "type" && t.text === ":i64"));
+    assert.ok(decoded.some((t) => t.type === "capability" && t.text === ":io/write"));
+    assert.ok(decoded.some((t) => t.type === "capability" && t.text === "io/write"));
+    assert.ok(decoded.some((t) => t.type === "string" && t.text === '"ok"'));
+    assert.ok(decoded.some((t) => t.type === "number" && t.text === "7"));
+
+    // 3. Static capability, effect-row, and async-I/O hygiene hints (KTB-H001..H004) + quickfixes
+    const hygUri = "file:///workspace/v21_hygiene.kotoba";
+    const hygSrc = [
+      "(ns kotoba.v21.hygiene",
+      "  (:capabilities [:fs/* :io/write :net/egress]))",
+      "(defn pure-calc {:pure true} [x :i64] :i64",
+      '  (io/write "leak")',
+      "  (async/block-on (async/await x))",
+      "  (loop [i 0]",
+      '    (fs/read "/tmp/f")',
+      "    i))",
+      "",
+    ].join("\n");
+    const hygPush = client.waitForDiagnostics(hygUri, 1);
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: hygUri, languageId: "kotoba", version: 1, text: hygSrc },
+    });
+    await hygPush;
+
+    const hygPull = (
+      await client.request("textDocument/diagnostic", { textDocument: { uri: hygUri } })
+    ).result as { kind: string; items: Array<{ code: string; severity: number }> };
+    const hygCodes = new Set(hygPull.items.map((d) => d.code));
+    assert.ok(hygCodes.has("KTB-H001"), "Expected KTB-H001 for wildcard capability :fs/*");
+    assert.ok(hygCodes.has("KTB-H002"), "Expected KTB-H002 for async/block-on and sync fs/read in loop");
+    assert.ok(hygCodes.has("KTB-H003"), "Expected KTB-H003 for unbounded async/await without timeout");
+    assert.ok(hygCodes.has("KTB-H004"), "Expected KTB-H004 for pure function performing io/write");
+
+    const hygActionsResp = await client.request("textDocument/codeAction", {
+      textDocument: { uri: hygUri },
+      range: { start: { line: 0, character: 0 }, end: { line: 8, character: 0 } },
+      context: { diagnostics: hygPull.items },
+    });
+    const hygActions = hygActionsResp.result as Array<{ title: string; kind: string }>;
+    assert.ok(hygActions.some((a) => a.title.includes(":fs/read")));
+    assert.ok(hygActions.some((a) => a.title.includes("async/await")));
+    assert.ok(hygActions.some((a) => a.title.includes("async/with-timeout")));
+    assert.ok(hygActions.some((a) => a.title.includes("effect row")));
+
+    const exitCode = await client.closeGracefully();
+    assert.equal(exitCode, 0);
+  } finally {
+    client.kill();
   }
 });
