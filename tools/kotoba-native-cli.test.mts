@@ -12,6 +12,7 @@ import {
   encodeJsonRpcMessage,
 } from "./kotoba-lsp-server.mts";
 import {
+  CLI_DIAGNOSTICS_SCHEMA,
   CliRefusalError,
   executeNativeCli,
   parseNativeCliArgs,
@@ -187,11 +188,19 @@ test("kotoba-native-cli refuses non-native/legacy --amu-bin and symlinks fail-cl
     const staticBad = executeNativeCli(["check", badFile, "--static-only", "--json"], { cwd: dir });
     assert.equal(staticBad.exitCode, 1);
     const badReport = JSON.parse(staticBad.stdout) as {
+      schema: string;
       ok: boolean;
-      diagnostics: Array<{ code: string }>;
+      summary: { total: number; errors: number };
+      diagnostics: Array<{ file: string; line: number; character: number; severityName: string; code: string }>;
     };
+    assert.equal(badReport.schema, CLI_DIAGNOSTICS_SCHEMA);
     assert.equal(badReport.ok, false);
+    assert.equal(badReport.summary.total, 1);
+    assert.equal(badReport.summary.errors, 1);
     assert.equal(badReport.diagnostics[0].code, "KOTOBA-CAP-001");
+    assert.equal(badReport.diagnostics[0].severityName, "error");
+    assert.equal(badReport.diagnostics[0].line, 2);
+    assert.equal(badReport.diagnostics[0].file, badFile);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -300,10 +309,19 @@ test("kotoba-native-cli v2 fmt, lint, test, and pkg-verify subcommands operate f
   );
 
   try {
-    // 1. fmt --check catches unformatted file (exit 1), --write fixes it (exit 0), re-check passes
+    // 1. fmt --check catches unformatted file (exit 1) with structured diagnostics, --write fixes it (exit 0)
     const fmtCheck1 = executeNativeCli(["fmt", messyFile, "--check", "--json"], { cwd: dir });
     assert.equal(fmtCheck1.exitCode, 1);
-    assert.equal(JSON.parse(fmtCheck1.stdout).filesChanged, 1);
+    const fmtCheckJson = JSON.parse(fmtCheck1.stdout) as {
+      schema: string;
+      filesChanged: number;
+      summary: { total: number; warnings: number };
+      diagnostics: Array<{ code: string; file: string }>;
+    };
+    assert.equal(fmtCheckJson.schema, CLI_DIAGNOSTICS_SCHEMA);
+    assert.equal(fmtCheckJson.filesChanged, 1);
+    assert.equal(fmtCheckJson.summary.warnings, 1);
+    assert.equal(fmtCheckJson.diagnostics[0].code, "KTB-FMT-001");
 
     const fmtWrite = executeNativeCli(["fmt", messyFile, "--write", "--json"], { cwd: dir });
     assert.equal(fmtWrite.exitCode, 0);
@@ -312,21 +330,36 @@ test("kotoba-native-cli v2 fmt, lint, test, and pkg-verify subcommands operate f
     const fmtCheck2 = executeNativeCli(["fmt", messyFile, "--check", "--json"], { cwd: dir });
     assert.equal(fmtCheck2.exitCode, 0);
 
-    // fmt refuses syntax-broken file fail-closed (exit 2)
+    // fmt refuses syntax-broken file fail-closed (exit 2) and emits structured syntax diagnostic
     const fmtBroken = executeNativeCli(["fmt", brokenSyntax, "--check", "--json"], { cwd: dir });
     assert.equal(fmtBroken.exitCode, 2);
+    const fmtBrokenJson = JSON.parse(fmtBroken.stdout) as {
+      schema: string;
+      syntaxErrors: number;
+      summary: { errors: number };
+      diagnostics: Array<{ code: string }>;
+    };
+    assert.equal(fmtBrokenJson.schema, CLI_DIAGNOSTICS_SCHEMA);
+    assert.equal(fmtBrokenJson.syntaxErrors, 1);
+    assert.ok(fmtBrokenJson.summary.errors >= 1);
+    assert.ok(fmtBrokenJson.diagnostics.some((d) => d.code === "KOTOBA-SYN-004"));
 
-    // 2. lint catches KTB-L001..L008 with quick-fix titles and passes on clean file
+    // 2. lint catches KTB-L001..L008 with structured diagnostics and passes on clean file
     const lintRes = executeNativeCli(["lint", lintBad, "--strict", "--json"], { cwd: dir });
     assert.equal(lintRes.exitCode, 1);
     const lintBody = JSON.parse(lintRes.stdout) as {
+      schema: string;
       ok: boolean;
       errorCount: number;
       warningCount: number;
       hintCount: number;
+      summary: { total: number; errors: number; warnings: number; hints: number };
+      diagnostics: Array<{ code: string; severityName: string; quickFixes: string[] }>;
       files: Array<{ diagnostics: Array<{ code: string; quickFixes: string[] }> }>;
     };
+    assert.equal(lintBody.schema, CLI_DIAGNOSTICS_SCHEMA);
     assert.equal(lintBody.ok, false);
+    assert.equal(lintBody.summary.total, lintBody.diagnostics.length);
     const lintCodes = new Set(lintBody.files[0].diagnostics.map((d) => d.code));
     for (const code of [
       "KTB-L001",
@@ -347,10 +380,19 @@ test("kotoba-native-cli v2 fmt, lint, test, and pkg-verify subcommands operate f
     const lintClean = executeNativeCli(["lint", cleanTestFile, "--strict", "--json"], { cwd: dir });
     assert.equal(lintClean.exitCode, 0);
 
-    // 3. test --static-only discovers *_test.kotoba in dir; native test refuses missing Amu fail-closed
+    // 3. test --static-only discovers *_test.kotoba in dir; emits structured diagnostics schema
     const testStatic = executeNativeCli(["test", dir, "--static-only", "--json"], { cwd: dir });
     assert.equal(testStatic.exitCode, 0);
-    assert.equal(JSON.parse(testStatic.stdout).passed, 1);
+    const testStaticJson = JSON.parse(testStatic.stdout) as {
+      schema: string;
+      passed: number;
+      summary: { total: number; errors: number };
+      diagnostics: unknown[];
+    };
+    assert.equal(testStaticJson.schema, CLI_DIAGNOSTICS_SCHEMA);
+    assert.equal(testStaticJson.passed, 1);
+    assert.equal(testStaticJson.summary.total, 0);
+    assert.deepEqual(testStaticJson.diagnostics, []);
 
     const testNoAmu = executeNativeCli(["test", cleanTestFile, "--json"], { cwd: dir, env: {} });
     assert.equal(testNoAmu.exitCode, 2);
@@ -438,12 +480,18 @@ test("kotoba-native-cli v2 native Amu end-to-end check/test when amu-cli.macho i
 
     const chkRes = executeNativeCli(["check", prog, "--amu-bin", amuCli, "--json"], { cwd: dir });
     assert.equal(chkRes.exitCode, 0);
-    assert.equal(JSON.parse(chkRes.stdout).ok, true);
+    const chkJson = JSON.parse(chkRes.stdout) as { schema: string; ok: boolean; summary: { errors: number } };
+    assert.equal(chkJson.schema, CLI_DIAGNOSTICS_SCHEMA);
+    assert.equal(chkJson.ok, true);
+    assert.equal(chkJson.summary.errors, 0);
 
     const testRes = executeNativeCli(["test", prog, "--amu-bin", amuCli, "--json"], { cwd: dir });
     assert.equal(testRes.exitCode, 0);
-    assert.equal(JSON.parse(testRes.stdout).mode, "amu-native");
-    assert.equal(JSON.parse(testRes.stdout).passed, 1);
+    const testJson = JSON.parse(testRes.stdout) as { schema: string; mode: string; passed: number; summary: { total: number } };
+    assert.equal(testJson.schema, CLI_DIAGNOSTICS_SCHEMA);
+    assert.equal(testJson.mode, "amu-native");
+    assert.equal(testJson.passed, 1);
+    assert.equal(testJson.summary.total, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -157,6 +157,46 @@ export interface LspInlayHint {
   paddingRight?: boolean;
 }
 
+export interface LspFullDocumentDiagnosticReport {
+  kind: "full";
+  resultId: string;
+  items: LspDiagnostic[];
+}
+
+export interface LspUnchangedDocumentDiagnosticReport {
+  kind: "unchanged";
+  resultId: string;
+}
+
+export type LspDocumentDiagnosticReport =
+  | LspFullDocumentDiagnosticReport
+  | LspUnchangedDocumentDiagnosticReport;
+
+export const SEMANTIC_TOKEN_TYPES = [
+  "keyword",
+  "function",
+  "type",
+  "capability",
+  "string",
+  "number",
+  "comment",
+  "variable",
+  "namespace",
+] as const;
+
+export const SEMANTIC_TOKEN_MODIFIERS = [
+  "declaration",
+  "definition",
+  "readonly",
+  "defaultLibrary",
+  "deprecated",
+] as const;
+
+export interface LspSemanticTokens {
+  resultId?: string;
+  data: number[];
+}
+
 export interface TextDocumentIndex {
   source: string;
   lineCount: number;
@@ -1061,6 +1101,10 @@ export interface DocumentAnalysis {
   occurrences: SymbolOccurrence[];
   documentSymbols: LspDocumentSymbol[];
   declaredCapabilities: Set<string>;
+  fnDeclStarts: Set<number>;
+  callHeadStarts: Set<number>;
+  nsNameStarts: Set<number>;
+  declaredPureFns: Set<string>;
 }
 
 const SYMBOL_KIND_NAMESPACE = 3;
@@ -1341,7 +1385,102 @@ const KNOWN_CAPABILITY_KEYWORDS = [
   ":proc/spawn",
   ":clock/read",
   ":env/read",
+  ":cred/use-handle",
+  ":async/spawn",
 ];
+
+export const KNOWN_TYPE_KEYWORDS = new Set([
+  ":i64",
+  ":u64",
+  ":i32",
+  ":u32",
+  ":i16",
+  ":u16",
+  ":i8",
+  ":u8",
+  ":f64",
+  ":f32",
+  ":bool",
+  ":str",
+  ":string",
+  ":bytes",
+  ":unit",
+  ":void",
+  ":any",
+  ":document",
+  ":option",
+  ":result",
+  ":vec",
+  ":map",
+  ":set",
+  ":handle",
+  ":ptr",
+  ":fn",
+]);
+
+const COARSE_CAP_SUGGESTIONS: Record<string, string> = {
+  fs: ":fs/read",
+  net: ":net/egress",
+  io: ":io/write",
+  proc: ":proc/spawn",
+  clock: ":clock/read",
+  env: ":env/read",
+  sys: ":proc/spawn",
+  http: ":net/egress",
+  shell: ":proc/spawn",
+  ambient: ":io/write",
+};
+
+const BLOCKING_ASYNC_HEADS: Record<string, string> = {
+  "async/block-on": "async/await",
+  "thread/sleep": "async/sleep-bounded",
+  "clock/sleep-blocking": "async/sleep-bounded",
+  "io/read-blocking": "async/await",
+  "net/blocking-get": "net/reviewed-get",
+};
+
+const SYNC_IO_IN_ASYNC_HEADS: Record<string, string> = {
+  "fs/read": "async/fs-read",
+  "fs/write": "async/fs-write",
+  "io/read": "async/await",
+  "io/read-line": "async/await",
+  "http/get": "net/reviewed-get",
+  "http/post": "net/reviewed-get",
+  "clock/sleep": "async/sleep-bounded",
+};
+
+const UNBOUNDED_ASYNC_IO_HEADS = new Set([
+  "async/spawn",
+  "async/await",
+  "async/fetch",
+  "net/reviewed-get",
+  "net/reviewed-connect",
+]);
+
+function isCapabilityKeyword(kw: string): boolean {
+  if (!kw.startsWith(":") || KNOWN_TYPE_KEYWORDS.has(kw)) return false;
+  const bare = kw.slice(1);
+  if (CAPABILITY_PREFIXES.has(bare)) return true;
+  const slashIdx = bare.indexOf("/");
+  if (slashIdx > 0) {
+    const prefix = bare.slice(0, slashIdx);
+    return CAPABILITY_PREFIXES.has(prefix) || prefix === "cred" || prefix === "async";
+  }
+  return false;
+}
+
+function isCapabilityCallHead(head: string): boolean {
+  const slashIdx = head.indexOf("/");
+  if (slashIdx <= 0) return false;
+  const prefix = head.slice(0, slashIdx);
+  return (
+    CAPABILITY_PREFIXES.has(prefix) ||
+    prefix === "cred" ||
+    head === "async/spawn" ||
+    head === "async/fetch" ||
+    head === "async/block-on"
+  );
+}
 
 const RESERVED_SPECIAL_FORMS = new Set([
   "ns",
@@ -1650,6 +1789,61 @@ function collectBodyEffects(nodes: SExprNode[], effects: Set<string>): void {
   }
 }
 
+interface WalkHygieneContext {
+  inAsyncOrLoop: boolean;
+  inTimeout: boolean;
+  fnEffect?: {
+    fnName: string;
+    pureMode: boolean;
+    declaredEffects: Set<string> | null;
+  };
+}
+
+function parseDefnAttrEffects(mapNode: SExprNode): {
+  isPure: boolean;
+  isAsync: boolean;
+  declaredEffects: Set<string> | null;
+} {
+  let isPure = false;
+  let isAsync = false;
+  let declaredEffects: Set<string> | null = null;
+  if (mapNode.kind !== "map") return { isPure, isAsync, declaredEffects };
+  for (let i = 0; i + 1 < mapNode.items.length; i += 2) {
+    const k = atomKeyword(mapNode.items[i]);
+    const v = mapNode.items[i + 1];
+    if (k === ":pure" && atomSymbol(v) === "true") {
+      isPure = true;
+    } else if (k === ":async" && atomSymbol(v) === "true") {
+      isAsync = true;
+    } else if (k === ":effects" && (v.kind === "vector" || v.kind === "set")) {
+      declaredEffects = new Set<string>();
+      for (const item of v.items) {
+        const kw = atomKeyword(item);
+        if (kw) declaredEffects.add(kw.slice(1));
+        else {
+          const sym = atomSymbol(item);
+          if (sym) declaredEffects.add(sym);
+        }
+      }
+    }
+  }
+  return { isPure, isAsync, declaredEffects };
+}
+
+function hasTimeoutOrFuelArg(args: SExprNode[]): boolean {
+  for (const arg of args) {
+    const kw = atomKeyword(arg);
+    if (kw === ":timeout-ms" || kw === ":timeout" || kw === ":fuel") return true;
+    if (arg.kind === "map") {
+      for (let i = 0; i + 1 < arg.items.length; i += 2) {
+        const mk = atomKeyword(arg.items[i]);
+        if (mk === ":timeout-ms" || mk === ":timeout" || mk === ":fuel") return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function analyzeKotobaSource(source: string): DocumentAnalysis {
   const sha256 = createHash("sha256").update(source).digest("hex");
   const doc = buildTextDocument(source);
@@ -1665,11 +1859,33 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
   const exportsSet = new Set<string>(explicitExports);
   const seenTopLevelDefs = new Map<string, SymbolDefinition>();
   const defTokenStarts = new Set<number>();
+  const fnDeclStarts = new Set<number>();
+  const callHeadStarts = new Set<number>();
+  const nsNameStarts = new Set<number>();
   const requireNsStarts = new Set<number>();
+  const declaredPureFns = new Set<string>();
 
   for (const req of requires) {
     requireNsStarts.add(req.nsStart);
   }
+
+  const checkCapabilityNodeHygiene = (node: SExprNode): void => {
+    const kw = atomKeyword(node);
+    const sym = atomSymbol(node);
+    const raw = kw ? kw.slice(1) : sym;
+    if (!raw) return;
+    if (raw.endsWith("/*") || raw in COARSE_CAP_SUGGESTIONS) {
+      const base = raw.endsWith("/*") ? raw.slice(0, -2) : raw;
+      const suggestion = COARSE_CAP_SUGGESTIONS[base] ?? `:${base}/read`;
+      diagnostics.push({
+        range: makeRange(doc, node.start, node.end),
+        severity: SEVERITY_RANK.hint,
+        code: "KTB-H001",
+        source: "kotoba-lsp",
+        message: `Coarse or wildcard capability ':${raw}' violates least-privilege hygiene; prefer scoped capability '${suggestion}'`,
+      });
+    }
+  };
 
   // Pass 1: collect top-level definitions (ns, defn, defn-, def, def-)
   const topLevelFunctions = new Map<string, SymbolDefinition>();
@@ -1693,6 +1909,33 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
       const nsNode = form.items[1];
       const nsName = atomSymbol(nsNode)!;
       defTokenStarts.add(nsNode.start);
+      nsNameStarts.add(nsNode.start);
+      for (let i = 2; i < form.items.length; i++) {
+        const clause = form.items[i];
+        if (clause.kind === "list" && clause.items.length >= 2) {
+          const ck = atomKeyword(clause.items[0]);
+          if (ck === ":capabilities" || ck === ":require-cap" || ck === ":caps") {
+            for (let j = 1; j < clause.items.length; j++) {
+              const entry = clause.items[j];
+              if (entry.kind === "vector" || entry.kind === "set") {
+                for (const c of entry.items) checkCapabilityNodeHygiene(c);
+              } else {
+                checkCapabilityNodeHygiene(entry);
+              }
+            }
+          }
+        } else if (clause.kind === "map") {
+          for (let j = 0; j + 1 < clause.items.length; j += 2) {
+            const mk = atomKeyword(clause.items[j]);
+            if (mk === ":kotoba/capabilities" || mk === ":capabilities") {
+              const mv = clause.items[j + 1];
+              if (mv.kind === "vector" || mv.kind === "set") {
+                for (const c of mv.items) checkCapabilityNodeHygiene(c);
+              }
+            }
+          }
+        }
+      }
       const docStr = form.items.length >= 3 ? atomString(form.items[2]) ?? undefined : undefined;
       const fullRange = makeRange(doc, form.start, form.end);
       const selRange = makeRange(doc, nsNode.start, nsNode.end);
@@ -1720,6 +1963,15 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
         range: fullRange,
         selectionRange: selRange,
       });
+    } else if (head === "capability" || head === "require-capability") {
+      for (let i = 1; i < form.items.length; i++) {
+        const arg = form.items[i];
+        if (arg.kind === "vector" || arg.kind === "set") {
+          for (const c of arg.items) checkCapabilityNodeHygiene(c);
+        } else {
+          checkCapabilityNodeHygiene(arg);
+        }
+      }
     } else if (head === "defn" || head === "defn-") {
       const isPrivate = head === "defn-";
       if (form.items.length < 2 || !atomSymbol(form.items[1])) {
@@ -1735,6 +1987,7 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
       const nameNode = form.items[1];
       const fnName = atomSymbol(nameNode)!;
       defTokenStarts.add(nameNode.start);
+      fnDeclStarts.add(nameNode.start);
       let idx = 2;
       let docStr: string | undefined;
       if (idx < form.items.length && atomString(form.items[idx]) !== null) {
@@ -1742,8 +1995,11 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
         idx++;
       }
       if (idx < form.items.length && form.items[idx].kind === "map") {
+        const attrs = parseDefnAttrEffects(form.items[idx]);
+        if (attrs.isPure) declaredPureFns.add(fnName);
         idx++; // optional attr map
       }
+      if (fnName.startsWith("pure-")) declaredPureFns.add(fnName);
       if (idx >= form.items.length || form.items[idx].kind !== "vector") {
         diagnostics.push({
           range: makeRange(doc, form.start, form.end),
@@ -1907,18 +2163,23 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
   }
 
   // Pass 2: walk all expressions for special-form arity, local function call arity,
-  // local bindings, and ambient capability enforcement
-  const walk = (node: SExprNode, lexicalLocals: Set<string>, isQuoted: boolean): void => {
+  // local bindings, ambient capability enforcement, and v2.1 hygiene hints
+  const walk = (
+    node: SExprNode,
+    lexicalLocals: Set<string>,
+    isQuoted: boolean,
+    hygiene: WalkHygieneContext = { inAsyncOrLoop: false, inTimeout: false },
+  ): void => {
     if (node.kind === "reader") {
       const nextQuoted = isQuoted || node.prefix.text === "'" || node.prefix.text === "`";
       if (node.prefix.text === "#_") return; // discard reader macro
-      if (node.target) walk(node.target, lexicalLocals, nextQuoted);
+      if (node.target) walk(node.target, lexicalLocals, nextQuoted, hygiene);
       return;
     }
 
     if (node.kind === "vector" || node.kind === "map" || node.kind === "set" || node.kind === "cond") {
       for (const item of node.items) {
-        walk(item, lexicalLocals, isQuoted);
+        walk(item, lexicalLocals, isQuoted, hygiene);
       }
       return;
     }
@@ -1934,6 +2195,9 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     const headNode = node.items[0];
     const head = atomSymbol(headNode);
     const args = node.items.slice(1);
+    if (head) {
+      callHeadStarts.add(headNode.start);
+    }
 
     if (head === "ns") {
       // Do not treat ns clauses as runtime calls
@@ -1941,9 +2205,19 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     }
 
     if (head === "defn" || head === "defn-") {
+      const fnName = atomSymbol(node.items[1]) ?? "<anon>";
       let idx = 2;
       if (idx < node.items.length && atomString(node.items[idx]) !== null) idx++;
-      if (idx < node.items.length && node.items[idx].kind === "map") idx++;
+      let pureMode = fnName.startsWith("pure-");
+      let isAsyncFn = fnName.endsWith("-async");
+      let declaredEffects: Set<string> | null = null;
+      if (idx < node.items.length && node.items[idx].kind === "map") {
+        const attrs = parseDefnAttrEffects(node.items[idx]);
+        if (attrs.isPure) pureMode = true;
+        if (attrs.isAsync) isAsyncFn = true;
+        if (attrs.declaredEffects) declaredEffects = attrs.declaredEffects;
+        idx++;
+      }
       const nextLocals = new Set(lexicalLocals);
       if (idx < node.items.length && node.items[idx].kind === "vector") {
         const parsed = parseParamVector(node.items[idx]);
@@ -1953,8 +2227,13 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
       if (idx < node.items.length && atomKeyword(node.items[idx]) !== null && idx + 1 < node.items.length) {
         idx++;
       }
+      const fnHygiene: WalkHygieneContext = {
+        inAsyncOrLoop: isAsyncFn,
+        inTimeout: false,
+        fnEffect: pureMode || declaredEffects ? { fnName, pureMode, declaredEffects } : undefined,
+      };
       for (let i = idx; i < node.items.length; i++) {
-        walk(node.items[i], nextLocals, false);
+        walk(node.items[i], nextLocals, false, fnHygiene);
       }
       return;
     }
@@ -1962,7 +2241,7 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     if (head === "def" || head === "def-") {
       const valIdx = node.items.length === 4 ? 3 : 2;
       if (valIdx < node.items.length) {
-        walk(node.items[valIdx], lexicalLocals, false);
+        walk(node.items[valIdx], lexicalLocals, false, hygiene);
       }
       return;
     }
@@ -1977,12 +2256,14 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
           message: `Wrong number of arguments (${args.length}) to 'if'; expected 2..3`,
         });
       }
-      for (const a of args) walk(a, lexicalLocals, false);
+      for (const a of args) walk(a, lexicalLocals, false, hygiene);
       return;
     }
 
     if (head === "let" || head === "loop") {
       const nextLocals = new Set(lexicalLocals);
+      const nextHygiene: WalkHygieneContext =
+        head === "loop" ? { ...hygiene, inAsyncOrLoop: true } : hygiene;
       if (args.length < 2 || args[0].kind !== "vector") {
         diagnostics.push({
           range: makeRange(doc, node.start, node.end),
@@ -2003,7 +2284,7 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
           });
         }
         for (let b = 0; b + 1 < bindings.length; b += 2) {
-          walk(bindings[b + 1], nextLocals, false);
+          walk(bindings[b + 1], nextLocals, false, nextHygiene);
           const bindName = atomSymbol(bindings[b]);
           if (bindName) {
             defTokenStarts.add(bindings[b].start);
@@ -2024,7 +2305,7 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
         }
       }
       for (let i = 1; i < args.length; i++) {
-        walk(args[i], nextLocals, false);
+        walk(args[i], nextLocals, false, nextHygiene);
       }
       return;
     }
@@ -2039,7 +2320,7 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
           message: `Wrong number of arguments (${args.length}) to 'when'; expected at least 2`,
         });
       }
-      for (const a of args) walk(a, lexicalLocals, false);
+      for (const a of args) walk(a, lexicalLocals, false, hygiene);
       return;
     }
 
@@ -2079,7 +2360,7 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
         }
         idx++;
         for (let i = idx; i < node.items.length; i++) {
-          walk(node.items[i], nextLocals, false);
+          walk(node.items[i], nextLocals, false, hygiene);
         }
       }
       return;
@@ -2127,6 +2408,56 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
         }
       }
 
+      // 2b. Check KTB-H002..KTB-H004 static capability/effect/async-I/O hygiene hints
+      if (head in BLOCKING_ASYNC_HEADS) {
+        diagnostics.push({
+          range: makeRange(doc, headNode.start, headNode.end),
+          severity: SEVERITY_RANK.hint,
+          code: "KTB-H002",
+          source: "kotoba-lsp",
+          message: `Blocking call '${head}' stalls cooperative scheduler; prefer non-blocking '${BLOCKING_ASYNC_HEADS[head]}'`,
+        });
+      } else if (hygiene.inAsyncOrLoop && head in SYNC_IO_IN_ASYNC_HEADS) {
+        diagnostics.push({
+          range: makeRange(doc, headNode.start, headNode.end),
+          severity: SEVERITY_RANK.hint,
+          code: "KTB-H002",
+          source: "kotoba-lsp",
+          message: `Synchronous I/O '${head}' inside loop/async context; prefer non-blocking '${SYNC_IO_IN_ASYNC_HEADS[head]}'`,
+        });
+      }
+
+      if (UNBOUNDED_ASYNC_IO_HEADS.has(head) && !hygiene.inTimeout && !hasTimeoutOrFuelArg(args)) {
+        diagnostics.push({
+          range: makeRange(doc, headNode.start, headNode.end),
+          severity: SEVERITY_RANK.hint,
+          code: "KTB-H003",
+          source: "kotoba-lsp",
+          message: `Unbounded async/I/O call '${head}'; wrap in (async/with-timeout <ms> ...) or pass explicit :timeout-ms / :fuel bound`,
+        });
+      }
+
+      if (hygiene.fnEffect && isCapabilityCallHead(head)) {
+        const { fnName, pureMode, declaredEffects } = hygiene.fnEffect;
+        if (pureMode && (!declaredEffects || !isCapabilityGranted(declaredEffects, head))) {
+          diagnostics.push({
+            range: makeRange(doc, headNode.start, headNode.end),
+            severity: SEVERITY_RANK.hint,
+            code: "KTB-H004",
+            source: "kotoba-lsp",
+            message: `Effectful capability call '${head}' inside pure function '${fnName}'; remove side effect or declare ':effects [:${head}]'`,
+          });
+        } else if (!pureMode && declaredEffects && !isCapabilityGranted(declaredEffects, head)) {
+          diagnostics.push({
+            range: makeRange(doc, headNode.start, headNode.end),
+            severity: SEVERITY_RANK.hint,
+            code: "KTB-H004",
+            source: "kotoba-lsp",
+            message: `Undeclared effect '${head}' in '${fnName}' (:effects row missing ':${head}')`,
+          });
+        }
+      }
+
       // 3. Check arity of local top-level functions (when not shadowed)
       if (!lexicalLocals.has(head)) {
         const localFn = topLevelFunctions.get(head);
@@ -2158,13 +2489,27 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
       }
     }
 
+    const childHygiene: WalkHygieneContext = {
+      inAsyncOrLoop:
+        hygiene.inAsyncOrLoop ||
+        head === "async/spawn" ||
+        head === "async/task" ||
+        head === "async/fn",
+      inTimeout:
+        hygiene.inTimeout ||
+        head === "async/with-timeout" ||
+        head === "with-timeout" ||
+        head === "with-budget",
+      fnEffect: hygiene.fnEffect,
+    };
+
     for (const item of node.items) {
-      walk(item, lexicalLocals, false);
+      walk(item, lexicalLocals, false, childHygiene);
     }
   };
 
   for (const form of forms) {
-    walk(form, new Set(), false);
+    walk(form, new Set(), false, { inAsyncOrLoop: false, inTimeout: false });
   }
 
   // Build symbol occurrences index for references, rename, and cross-file navigation
@@ -2212,6 +2557,10 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     occurrences,
     documentSymbols,
     declaredCapabilities,
+    fnDeclStarts,
+    callHeadStarts,
+    nsNameStarts,
+    declaredPureFns,
   };
 }
 
@@ -3359,9 +3708,239 @@ export function computeCodeActions(
       }
       continue;
     }
+
+    // 7. KTB-H001 coarse/wildcard capability -> least-privilege scoped capability
+    if (diag.code === "KTB-H001") {
+      const m = diag.message.match(/prefer scoped capability '(:[^']+)'/);
+      if (m) {
+        const scopedCap = m[1];
+        actions.push({
+          title: `Narrow capability to least-privilege '${scopedCap}'`,
+          kind: "quickfix",
+          diagnostics: [diag],
+          isPreferred: true,
+          edit: {
+            changes: {
+              [uri]: [{ range: diag.range, newText: scopedCap }],
+            },
+          },
+        });
+      }
+      continue;
+    }
+
+    // 8. KTB-H002 blocking call -> non-blocking async/bounded alternative
+    if (diag.code === "KTB-H002") {
+      const startOff = positionToOffset(analysis.doc, diag.range.start);
+      const endOff = positionToOffset(analysis.doc, diag.range.end);
+      const headText = analysis.doc.source.slice(startOff, endOff);
+      const replacement = BLOCKING_ASYNC_HEADS[headText] ?? SYNC_IO_IN_ASYNC_HEADS[headText];
+      if (replacement) {
+        actions.push({
+          title: `Replace blocking '${headText}' with non-blocking '${replacement}'`,
+          kind: "quickfix",
+          diagnostics: [diag],
+          isPreferred: true,
+          edit: {
+            changes: {
+              [uri]: [{ range: diag.range, newText: replacement }],
+            },
+          },
+        });
+      }
+      continue;
+    }
+
+    // 9. KTB-H003 unbounded async/I/O -> wrap with (async/with-timeout 5000 ...)
+    if (diag.code === "KTB-H003") {
+      const callRange = findEnclosingCallRange(analysis, diag.range);
+      if (callRange) {
+        const callStart = positionToOffset(analysis.doc, callRange.start);
+        const callEnd = positionToOffset(analysis.doc, callRange.end);
+        const callSrc = analysis.doc.source.slice(callStart, callEnd);
+        actions.push({
+          title: "Wrap call with bounded (async/with-timeout 5000 ...)",
+          kind: "quickfix",
+          diagnostics: [diag],
+          isPreferred: true,
+          edit: {
+            changes: {
+              [uri]: [{ range: callRange, newText: `(async/with-timeout 5000 ${callSrc})` }],
+            },
+          },
+        });
+      }
+      continue;
+    }
+
+    // 10. KTB-H004 pure/effect-row mismatch -> remove effectful call
+    if (diag.code === "KTB-H004") {
+      const callRange = findEnclosingCallRange(analysis, diag.range);
+      if (callRange) {
+        actions.push({
+          title: "Remove undeclared effectful call to satisfy effect row",
+          kind: "quickfix",
+          diagnostics: [diag],
+          isPreferred: true,
+          edit: {
+            changes: {
+              [uri]: [{ range: callRange, newText: "nil" }],
+            },
+          },
+        });
+      }
+      continue;
+    }
   }
 
   return actions;
+}
+
+export function computePullDiagnostics(
+  analysis: DocumentAnalysis,
+  version: number,
+  previousResultId?: string,
+): LspDocumentDiagnosticReport {
+  const resultId = `${analysis.sha256.slice(0, 16)}:v${version}:${analysis.diagnostics.length}`;
+  if (previousResultId && previousResultId === resultId) {
+    return { kind: "unchanged", resultId };
+  }
+  return {
+    kind: "full",
+    resultId,
+    items: analysis.diagnostics,
+  };
+}
+
+const SEMANTIC_TYPE_INDEX: Record<(typeof SEMANTIC_TOKEN_TYPES)[number], number> = {
+  keyword: 0,
+  function: 1,
+  type: 2,
+  capability: 3,
+  string: 4,
+  number: 5,
+  comment: 6,
+  variable: 7,
+  namespace: 8,
+};
+
+const SEMANTIC_MOD_BIT = {
+  declaration: 1 << 0,
+  definition: 1 << 1,
+  readonly: 1 << 2,
+  defaultLibrary: 1 << 3,
+  deprecated: 1 << 4,
+} as const;
+
+function classifySemanticToken(
+  tok: Token,
+  analysis: DocumentAnalysis,
+  requireNsStarts: Set<number>,
+  defStarts: Set<number>,
+): { tokenType: number; modifiers: number } | null {
+  if (tok.kind === "comment") {
+    return { tokenType: SEMANTIC_TYPE_INDEX.comment, modifiers: 0 };
+  }
+  if (tok.kind === "string") {
+    return { tokenType: SEMANTIC_TYPE_INDEX.string, modifiers: 0 };
+  }
+  if (tok.kind === "number") {
+    return { tokenType: SEMANTIC_TYPE_INDEX.number, modifiers: 0 };
+  }
+  if (tok.kind === "keyword") {
+    if (KNOWN_TYPE_KEYWORDS.has(tok.text)) {
+      return { tokenType: SEMANTIC_TYPE_INDEX.type, modifiers: SEMANTIC_MOD_BIT.defaultLibrary };
+    }
+    if (isCapabilityKeyword(tok.text)) {
+      return { tokenType: SEMANTIC_TYPE_INDEX.capability, modifiers: 0 };
+    }
+    return { tokenType: SEMANTIC_TYPE_INDEX.keyword, modifiers: 0 };
+  }
+  if (tok.kind === "symbol") {
+    if (isCapabilityCallHead(tok.text)) {
+      const mods = tok.text in FORBIDDEN_AMBIENT_LINT_HEADS ? SEMANTIC_MOD_BIT.deprecated : SEMANTIC_MOD_BIT.defaultLibrary;
+      return { tokenType: SEMANTIC_TYPE_INDEX.capability, modifiers: mods };
+    }
+    if (tok.text in FORBIDDEN_AMBIENT_LINT_HEADS) {
+      return { tokenType: SEMANTIC_TYPE_INDEX.capability, modifiers: SEMANTIC_MOD_BIT.deprecated };
+    }
+    if (analysis.nsNameStarts.has(tok.start)) {
+      return {
+        tokenType: SEMANTIC_TYPE_INDEX.namespace,
+        modifiers: SEMANTIC_MOD_BIT.declaration | SEMANTIC_MOD_BIT.definition,
+      };
+    }
+    if (requireNsStarts.has(tok.start)) {
+      return { tokenType: SEMANTIC_TYPE_INDEX.namespace, modifiers: 0 };
+    }
+    if (RESERVED_SPECIAL_FORMS.has(tok.text)) {
+      return { tokenType: SEMANTIC_TYPE_INDEX.keyword, modifiers: SEMANTIC_MOD_BIT.defaultLibrary };
+    }
+    if (analysis.fnDeclStarts.has(tok.start)) {
+      return {
+        tokenType: SEMANTIC_TYPE_INDEX.function,
+        modifiers: SEMANTIC_MOD_BIT.declaration | SEMANTIC_MOD_BIT.definition,
+      };
+    }
+    if (analysis.callHeadStarts.has(tok.start)) {
+      const isBuiltin = tok.text in BUILTIN_DOCS || tok.text in CORE_FIXED_ARITY;
+      return {
+        tokenType: SEMANTIC_TYPE_INDEX.function,
+        modifiers: isBuiltin ? SEMANTIC_MOD_BIT.defaultLibrary : 0,
+      };
+    }
+    const isDecl = defStarts.has(tok.start);
+    return {
+      tokenType: SEMANTIC_TYPE_INDEX.variable,
+      modifiers: isDecl ? SEMANTIC_MOD_BIT.declaration | SEMANTIC_MOD_BIT.definition : 0,
+    };
+  }
+  return null;
+}
+
+export function computeSemanticTokens(analysis: DocumentAnalysis): LspSemanticTokens {
+  const data: number[] = [];
+  let prevLine = 0;
+  let prevChar = 0;
+  const requireNsStarts = new Set<number>(analysis.requires.map((r) => r.nsStart));
+  const defStarts = new Set<number>();
+  for (const occ of analysis.occurrences) {
+    if (occ.isDefinition) defStarts.add(occ.start);
+  }
+
+  for (const tok of analysis.tokens) {
+    const cls = classifySemanticToken(tok, analysis, requireNsStarts, defStarts);
+    if (!cls) continue;
+    const rawText = analysis.doc.source.slice(tok.start, tok.end);
+    const startPos = offsetToPosition(analysis.doc, tok.start);
+    if (!rawText.includes("\n")) {
+      const len = tok.end - tok.start;
+      if (len <= 0) continue;
+      const deltaLine = startPos.line - prevLine;
+      const deltaChar = deltaLine === 0 ? startPos.character - prevChar : startPos.character;
+      data.push(deltaLine, deltaChar, len, cls.tokenType, cls.modifiers);
+      prevLine = startPos.line;
+      prevChar = startPos.character;
+    } else {
+      const parts = rawText.split("\n");
+      for (let i = 0; i < parts.length; i++) {
+        const segLen = parts[i].length;
+        if (segLen <= 0) continue;
+        const line = startPos.line + i;
+        const char = i === 0 ? startPos.character : 0;
+        const deltaLine = line - prevLine;
+        const deltaChar = deltaLine === 0 ? char - prevChar : char;
+        data.push(deltaLine, deltaChar, segLen, cls.tokenType, cls.modifiers);
+        prevLine = line;
+        prevChar = char;
+      }
+    }
+  }
+
+  return {
+    resultId: analysis.sha256.slice(0, 16),
+    data,
+  };
 }
 
 export function computeInlayHints(
@@ -3938,10 +4517,23 @@ export class KotobaLspServer {
               },
               documentFormattingProvider: true,
               inlayHintProvider: true,
+              diagnosticProvider: {
+                identifier: "kotoba-lsp",
+                interFileDependencies: false,
+                workspaceDiagnostics: false,
+              },
+              semanticTokensProvider: {
+                legend: {
+                  tokenTypes: [...SEMANTIC_TOKEN_TYPES],
+                  tokenModifiers: [...SEMANTIC_TOKEN_MODIFIERS],
+                },
+                full: true,
+                range: false,
+              },
             },
             serverInfo: {
               name: "kotoba-lsp-server",
-              version: "0.2.0",
+              version: "0.2.1",
             },
           },
         });
@@ -4162,6 +4754,36 @@ export class KotobaLspServer {
         docState && td?.uri && range
           ? computeInlayHints(td.uri, docState.analysis, range, this.workspace)
           : [];
+      if (id !== undefined) {
+        this.send({ jsonrpc: "2.0", id, result });
+      }
+      return;
+    }
+
+    if (method === "textDocument/diagnostic") {
+      const td = params.textDocument as { uri?: string } | undefined;
+      const previousResultId = typeof params.previousResultId === "string" ? params.previousResultId : undefined;
+      const docState = td?.uri ? this.documents.get(td.uri) : undefined;
+      const wsEntry = !docState && td?.uri ? this.workspace.getEntry(td.uri) : undefined;
+      const analysis = docState?.analysis ?? wsEntry?.analysis;
+      const version = docState?.version ?? 0;
+      const result: LspDocumentDiagnosticReport = analysis
+        ? computePullDiagnostics(analysis, version, previousResultId)
+        : { kind: "full", resultId: "missing", items: [] };
+      if (id !== undefined) {
+        this.send({ jsonrpc: "2.0", id, result });
+      }
+      return;
+    }
+
+    if (method === "textDocument/semanticTokens/full") {
+      const td = params.textDocument as { uri?: string } | undefined;
+      const docState = td?.uri ? this.documents.get(td.uri) : undefined;
+      const wsEntry = !docState && td?.uri ? this.workspace.getEntry(td.uri) : undefined;
+      const analysis = docState?.analysis ?? wsEntry?.analysis;
+      const result: LspSemanticTokens = analysis
+        ? computeSemanticTokens(analysis)
+        : { resultId: "missing", data: [] };
       if (id !== undefined) {
         this.send({ jsonrpc: "2.0", id, result });
       }

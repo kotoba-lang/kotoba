@@ -27,13 +27,115 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   analyzeKotobaSource,
+  buildTextDocument,
   computeCodeActions,
   detectNativeAmuBinary,
   formatKotobaSource,
+  parseAmuCheckOutput,
   startStdioServer,
   verifyNativeAmuBinary,
+  type LspDiagnostic,
+  type LspRange,
   type NativeAmuBinaryInfo,
 } from "./kotoba-lsp-server.mts";
+
+export const CLI_DIAGNOSTICS_SCHEMA = "kotoba.native-cli.diagnostics.v1";
+
+export interface StructuredCliDiagnostic {
+  file: string;
+  code: string;
+  severity: number;
+  severityName: "error" | "warning" | "information" | "hint";
+  source: string;
+  line: number;
+  character: number;
+  endLine: number;
+  endCharacter: number;
+  range: LspRange;
+  message: string;
+  quickFixes: string[];
+}
+
+export interface StructuredDiagnosticSummary {
+  total: number;
+  errors: number;
+  warnings: number;
+  info: number;
+  hints: number;
+}
+
+function severityNameForRank(severity: number): "error" | "warning" | "information" | "hint" {
+  if (severity === 1) return "error";
+  if (severity === 2) return "warning";
+  if (severity === 3) return "information";
+  return "hint";
+}
+
+function toStructuredDiagnostic(
+  file: string,
+  diag: LspDiagnostic,
+  quickFixes: string[] = [],
+): StructuredCliDiagnostic {
+  return {
+    file,
+    code: diag.code,
+    severity: diag.severity,
+    severityName: severityNameForRank(diag.severity),
+    source: diag.source,
+    line: diag.range.start.line + 1,
+    character: diag.range.start.character + 1,
+    endLine: diag.range.end.line + 1,
+    endCharacter: diag.range.end.character + 1,
+    range: diag.range,
+    message: diag.message,
+    quickFixes,
+  };
+}
+
+function summarizeStructuredDiagnostics(diags: StructuredCliDiagnostic[]): StructuredDiagnosticSummary {
+  let errors = 0;
+  let warnings = 0;
+  let info = 0;
+  let hints = 0;
+  for (const d of diags) {
+    if (d.severity === 1) errors++;
+    else if (d.severity === 2) warnings++;
+    else if (d.severity === 3) info++;
+    else hints++;
+  }
+  return { total: diags.length, errors, warnings, info, hints };
+}
+
+function parseAmuOutputToStructuredDiagnostics(
+  filePath: string,
+  source: string,
+  combinedOutput: string,
+  exitCode: number,
+  fallbackCode: string,
+): StructuredCliDiagnostic[] {
+  const doc = buildTextDocument(source);
+  const parsed = parseAmuCheckOutput(combinedOutput, doc);
+  const out = parsed.map((d) => toStructuredDiagnostic(filePath, d, []));
+  if (exitCode !== 0 && out.length === 0) {
+    const trimmed = combinedOutput.trim();
+    const firstLine = trimmed.split(/\r?\n/)[0] || `Amu exited with status ${exitCode}`;
+    out.push({
+      file: filePath,
+      code: fallbackCode,
+      severity: 1,
+      severityName: "error",
+      source: "amu-native",
+      line: 1,
+      character: 1,
+      endLine: 1,
+      endCharacter: 1,
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+      message: firstLine,
+      quickFixes: [],
+    });
+  }
+  return out;
+}
 
 export type NativeCliCommand =
   | "check"
@@ -474,7 +576,7 @@ export function parseNativeCliArgs(argv: string[]): ParsedNativeCliRequest {
 
 export function formatHelpText(): string {
   return [
-    "kotoba-native-cli v2 — Native Amu-First Kotoba CLI & Resident LSP v2 Bridge",
+    "kotoba-native-cli v2.1 — Native Amu-First Kotoba CLI & Resident LSP v2.1 Bridge",
     "",
     "Usage:",
     "  node tools/kotoba-native-cli.mts check <file.kotoba> [--source-lock <file.ksl> | --source-path <dir>...] [--amu-bin <path>] [--static-only] [--json]",
@@ -597,7 +699,9 @@ function executeFmtCommand(req: ParsedNativeCliRequest, cwd: string): CliExecuti
     changed: boolean;
     written: boolean;
     syntaxError: boolean;
+    diagnostics: StructuredCliDiagnostic[];
   }> = [];
+  const allDiagnostics: StructuredCliDiagnostic[] = [];
   let hasChanged = false;
   let hasSyntaxError = false;
   let singleFormatted = "";
@@ -605,9 +709,14 @@ function executeFmtCommand(req: ParsedNativeCliRequest, cwd: string): CliExecuti
   for (const filePath of files) {
     const source = readFileSync(filePath, "utf8");
     const analysis = analyzeKotobaSource(source);
+    const uri = pathToFileURL(filePath).href;
     if (analysis.hasDelimiterErrors) {
       hasSyntaxError = true;
-      results.push({ path: filePath, changed: false, written: false, syntaxError: true });
+      const synDiags = analysis.diagnostics
+        .filter((d) => d.severity === 1)
+        .map((d) => toStructuredDiagnostic(filePath, d, computeCodeActions(uri, analysis, d.range, [d]).map((a) => a.title)));
+      allDiagnostics.push(...synDiags);
+      results.push({ path: filePath, changed: false, written: false, syntaxError: true, diagnostics: synDiags });
       continue;
     }
     const formatted = formatKotobaSource(source, analysis);
@@ -621,7 +730,23 @@ function executeFmtCommand(req: ParsedNativeCliRequest, cwd: string): CliExecuti
     if (files.length === 1) {
       singleFormatted = formatted;
     }
-    results.push({ path: filePath, changed, written, syntaxError: false });
+    const fileDiags: StructuredCliDiagnostic[] = [];
+    if (req.checkMode && changed) {
+      const fmtDiag = toStructuredDiagnostic(
+        filePath,
+        {
+          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+          severity: 2,
+          code: "KTB-FMT-001",
+          source: "kotoba-fmt",
+          message: `File '${filePath}' is not canonically formatted`,
+        },
+        ["Run 'kotoba-native-cli fmt --write'"],
+      );
+      fileDiags.push(fmtDiag);
+      allDiagnostics.push(fmtDiag);
+    }
+    results.push({ path: filePath, changed, written, syntaxError: false, diagnostics: fileDiags });
   }
 
   const ok = !hasSyntaxError && (!req.checkMode || !hasChanged);
@@ -632,12 +757,15 @@ function executeFmtCommand(req: ParsedNativeCliRequest, cwd: string): CliExecuti
       exitCode,
       stdout: `${JSON.stringify(
         {
+          schema: CLI_DIAGNOSTICS_SCHEMA,
           ok,
           command: "fmt",
           mode: req.checkMode ? "check" : req.writeMode ? "write" : "stdout",
           filesChecked: results.length,
           filesChanged: results.filter((r) => r.changed).length,
           syntaxErrors: results.filter((r) => r.syntaxError).length,
+          summary: summarizeStructuredDiagnostics(allDiagnostics),
+          diagnostics: allDiagnostics,
           results,
         },
         null,
@@ -688,18 +816,13 @@ function executeLintCommand(req: ParsedNativeCliRequest, cwd: string): CliExecut
 
   let errorCount = 0;
   let warningCount = 0;
+  let infoCount = 0;
   let hintCount = 0;
+  const allDiagnostics: StructuredCliDiagnostic[] = [];
   const fileReports: Array<{
     path: string;
     sha256: string;
-    diagnostics: Array<{
-      code: string;
-      severity: number;
-      line: number;
-      character: number;
-      message: string;
-      quickFixes: string[];
-    }>;
+    diagnostics: StructuredCliDiagnostic[];
   }> = [];
 
   for (const filePath of files) {
@@ -709,21 +832,17 @@ function executeLintCommand(req: ParsedNativeCliRequest, cwd: string): CliExecut
     const diags = analysis.diagnostics.map((d) => {
       if (d.severity === 1) errorCount++;
       else if (d.severity === 2) warningCount++;
+      else if (d.severity === 3) infoCount++;
       else hintCount++;
       const fixes = computeCodeActions(uri, analysis, d.range, [d]).map((a) => a.title);
-      return {
-        code: d.code,
-        severity: d.severity,
-        line: d.range.start.line + 1,
-        character: d.range.start.character + 1,
-        message: d.message,
-        quickFixes: fixes,
-      };
+      const sd = toStructuredDiagnostic(filePath, d, fixes);
+      allDiagnostics.push(sd);
+      return sd;
     });
     fileReports.push({ path: filePath, sha256: analysis.sha256, diagnostics: diags });
   }
 
-  const ok = errorCount === 0 && (!req.strict || (warningCount === 0 && hintCount === 0));
+  const ok = errorCount === 0 && (!req.strict || (warningCount === 0 && infoCount === 0 && hintCount === 0));
   const exitCode = ok ? 0 : 1;
 
   if (req.json) {
@@ -731,13 +850,17 @@ function executeLintCommand(req: ParsedNativeCliRequest, cwd: string): CliExecut
       exitCode,
       stdout: `${JSON.stringify(
         {
+          schema: CLI_DIAGNOSTICS_SCHEMA,
           ok,
           command: "lint",
           strict: req.strict,
           filesChecked: fileReports.length,
           errorCount,
           warningCount,
+          infoCount,
           hintCount,
+          summary: summarizeStructuredDiagnostics(allDiagnostics),
+          diagnostics: allDiagnostics,
           files: fileReports,
         },
         null,
@@ -776,15 +899,23 @@ function executeTestCommand(
   }
 
   if (req.staticOnly) {
+    const allDiagnostics: StructuredCliDiagnostic[] = [];
     const results = files.map((filePath) => {
       const source = readFileSync(filePath, "utf8");
       const analysis = analyzeKotobaSource(source);
-      const passed = analysis.diagnostics.filter((d) => d.severity === 1).length === 0;
+      const uri = pathToFileURL(filePath).href;
+      const diags = analysis.diagnostics.map((d) =>
+        toStructuredDiagnostic(filePath, d, computeCodeActions(uri, analysis, d.range, [d]).map((a) => a.title)),
+      );
+      allDiagnostics.push(...diags);
+      const errorCount = diags.filter((d) => d.severity === 1).length;
+      const passed = errorCount === 0;
       return {
         path: filePath,
         passed,
         sha256: analysis.sha256,
-        errorCount: analysis.diagnostics.filter((d) => d.severity === 1).length,
+        errorCount,
+        diagnostics: diags,
       };
     });
     const ok = results.every((r) => r.passed);
@@ -793,12 +924,15 @@ function executeTestCommand(
         exitCode: ok ? 0 : 1,
         stdout: `${JSON.stringify(
           {
+            schema: CLI_DIAGNOSTICS_SCHEMA,
             ok,
             command: "test",
             mode: "static-only",
             total: results.length,
             passed: results.filter((r) => r.passed).length,
             failed: results.filter((r) => !r.passed).length,
+            summary: summarizeStructuredDiagnostics(allDiagnostics),
+            diagnostics: allDiagnostics,
             results,
           },
           null,
@@ -816,6 +950,7 @@ function executeTestCommand(
 
   // Native Amu execution (fail-closed if Amu missing; zero KBB/JVM fallback)
   const amu = resolveRequiredAmuBinary(req.amuBin ?? env.KOTOBA_AMU_BIN, cwd);
+  const allDiagnostics: StructuredCliDiagnostic[] = [];
   const results: Array<{
     path: string;
     passed: boolean;
@@ -823,9 +958,11 @@ function executeTestCommand(
     exitCode: number;
     stdout: string;
     stderr: string;
+    diagnostics: StructuredCliDiagnostic[];
   }> = [];
 
   for (const filePath of files) {
+    const source = readFileSync(filePath, "utf8");
     const checkArgs = ["check", filePath];
     for (const sp of req.sourcePaths) {
       checkArgs.push("--source-path", resolve(cwd, sp));
@@ -837,13 +974,25 @@ function executeTestCommand(
       shell: false,
     });
     if (checkProc.error || (checkProc.status ?? 1) !== 0) {
+      const exitCode = checkProc.status ?? 1;
+      const out = (checkProc.stdout ?? "").trimEnd();
+      const err = (checkProc.stderr ?? checkProc.error?.message ?? "").trimEnd();
+      const diags = parseAmuOutputToStructuredDiagnostics(
+        filePath,
+        source,
+        `${err}\n${out}`,
+        exitCode,
+        "E_AMU_CHECK_FAILED",
+      );
+      allDiagnostics.push(...diags);
       results.push({
         path: filePath,
         passed: false,
         phase: "check",
-        exitCode: checkProc.status ?? 1,
-        stdout: (checkProc.stdout ?? "").trimEnd(),
-        stderr: (checkProc.stderr ?? checkProc.error?.message ?? "").trimEnd(),
+        exitCode,
+        stdout: out,
+        stderr: err,
+        diagnostics: diags,
       });
       continue;
     }
@@ -859,13 +1008,21 @@ function executeTestCommand(
       shell: false,
     });
     const runExit = runProc.status ?? 1;
+    const out = (runProc.stdout ?? "").trimEnd();
+    const err = (runProc.stderr ?? runProc.error?.message ?? "").trimEnd();
+    const passed = !runProc.error && runExit === 0;
+    const diags = passed
+      ? []
+      : parseAmuOutputToStructuredDiagnostics(filePath, source, `${err}\n${out}`, runExit, "E_AMU_TEST_FAILED");
+    allDiagnostics.push(...diags);
     results.push({
       path: filePath,
-      passed: !runProc.error && runExit === 0,
+      passed,
       phase: "run",
       exitCode: runExit,
-      stdout: (runProc.stdout ?? "").trimEnd(),
-      stderr: (runProc.stderr ?? runProc.error?.message ?? "").trimEnd(),
+      stdout: out,
+      stderr: err,
+      diagnostics: diags,
     });
   }
 
@@ -876,6 +1033,7 @@ function executeTestCommand(
       exitCode: ok ? 0 : 1,
       stdout: `${JSON.stringify(
         {
+          schema: CLI_DIAGNOSTICS_SCHEMA,
           ok,
           command: "test",
           mode: "amu-native",
@@ -884,6 +1042,8 @@ function executeTestCommand(
           total: results.length,
           passed: passedCount,
           failed: results.length - passedCount,
+          summary: summarizeStructuredDiagnostics(allDiagnostics),
+          diagnostics: allDiagnostics,
           results,
         },
         null,
@@ -1206,12 +1366,19 @@ export function executeNativeCli(
     const report = {
       ok,
       cli: "kotoba-native-cli",
+      version: "2.1.0",
       fallbackPolicy: "fail-closed-no-kbb-no-jvm",
       legacyLaunchersIgnored: ["bin/kotoba", "bin/kbb", "bin/kotoba-clj"],
       lspServer: {
         path: lspPath,
         available: lspAvailable,
         transport: "stdio-jsonrpc-2.0",
+        version: "0.2.1",
+        features: [
+          "textDocument/diagnostic",
+          "textDocument/semanticTokens/full",
+          "KTB-H001..H004",
+        ],
       },
       amu: {
         status: amuStatus,
@@ -1283,17 +1450,29 @@ export function executeNativeCli(
       const targetPath = assertBoundedRegularFile(req.target!, "Target file");
       const source = readFileSync(targetPath, "utf8");
       const analysis = analyzeKotobaSource(source);
-      const ok = analysis.diagnostics.length === 0;
+      const uri = pathToFileURL(targetPath).href;
+      const structuredDiags = analysis.diagnostics.map((d) =>
+        toStructuredDiagnostic(
+          targetPath,
+          d,
+          computeCodeActions(uri, analysis, d.range, [d]).map((a) => a.title),
+        ),
+      );
+      const summary = summarizeStructuredDiagnostics(structuredDiags);
+      const ok = summary.errors === 0 && structuredDiags.length === 0;
       if (req.json) {
         return {
           exitCode: ok ? 0 : 1,
           stdout: `${JSON.stringify(
             {
+              schema: CLI_DIAGNOSTICS_SCHEMA,
               ok,
+              command: "check",
               mode: "static-only",
               target: targetPath,
               sha256: analysis.sha256,
-              diagnostics: analysis.diagnostics,
+              summary,
+              diagnostics: structuredDiags,
             },
             null,
             2,
@@ -1304,9 +1483,9 @@ export function executeNativeCli(
       if (ok) {
         return { exitCode: 0, stdout: `ok (static-only, sha256=${analysis.sha256.slice(0, 12)})\n`, stderr: "" };
       }
-      const diagLines = analysis.diagnostics.map(
+      const diagLines = structuredDiags.map(
         (d) =>
-          `${targetPath}:${d.range.start.line + 1}:${d.range.start.character + 1}: [${d.code}] ${d.message}`,
+          `${targetPath}:${d.line}:${d.character}: [${d.code}] ${d.message}`,
       );
       return { exitCode: 1, stdout: "", stderr: `${diagLines.join("\n")}\n` };
     } catch (err) {
@@ -1369,10 +1548,22 @@ export function executeNativeCli(
     const stderr = proc.stderr ?? "";
 
     if (req.json) {
+      const targetSource = readFileSync(targetPath, "utf8");
+      const structuredDiags =
+        req.command === "check"
+          ? parseAmuOutputToStructuredDiagnostics(
+              targetPath,
+              targetSource,
+              `${stderr}\n${stdout}`,
+              exitCode,
+              "E_AMU_CHECK_FAILED",
+            )
+          : [];
       return {
         exitCode,
         stdout: `${JSON.stringify(
           {
+            ...(req.command === "check" ? { schema: CLI_DIAGNOSTICS_SCHEMA } : {}),
             ok: exitCode === 0,
             command: req.command,
             target: targetPath,
@@ -1380,6 +1571,12 @@ export function executeNativeCli(
             amuFormat: amu.format,
             amuSha256: amu.sha256,
             exitCode,
+            ...(req.command === "check"
+              ? {
+                  summary: summarizeStructuredDiagnostics(structuredDiags),
+                  diagnostics: structuredDiags,
+                }
+              : {}),
             stdout: stdout.trimEnd(),
             stderr: stderr.trimEnd(),
           },

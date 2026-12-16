@@ -1,11 +1,11 @@
-# Kotoba Resident Incremental LSP Server v2 & Native CLI v2 Bridge
+# Kotoba Resident Incremental LSP Server v2.1 & Native CLI v2.1 Bridge
 
 Tracking: `KOTOBA-1045`, `KOTOBA-988`, `KOTOBA-989`
 
 This directory documents the two native-first, zero-fallback tooling entrypoints in `tools/`:
 
-- **`tools/kotoba-lsp-server.mts`** — Resident incremental Language Server Protocol v2 (`v0.2.0`, LSP 3.17, `Content-Length`-framed JSON-RPC 2.0 over stdio) aligned with the `lib/kotoba.lsp` 0-based `{ line, character }` document model.
-- **`tools/kotoba-native-cli.mts`** — Native Amu-first CLI v2 dispatcher (`check`, `compile`, `run`, `fmt`, `lint`, `test`, `pkg-verify`, `lsp`, `doctor`) that enforces strict flag validation and refuses legacy KBB/JVM/NBB/SCI fallbacks fail-closed.
+- **`tools/kotoba-lsp-server.mts`** — Resident incremental Language Server Protocol v2.1 (`v0.2.1`, LSP 3.17, `Content-Length`-framed JSON-RPC 2.0 over stdio) aligned with the `lib/kotoba.lsp` 0-based `{ line, character }` document model.
+- **`tools/kotoba-native-cli.mts`** — Native Amu-first CLI v2.1 dispatcher (`v2.1.0`, `check`, `compile`, `run`, `fmt`, `lint`, `test`, `pkg-verify`, `lsp`, `doctor`) that enforces strict flag validation, structured JSON diagnostics (`kotoba.native-cli.diagnostics.v1`), and refuses legacy KBB/JVM/NBB/SCI fallbacks fail-closed.
 
 > Legacy `bin/kotoba`, `bin/kbb`, and `bin/kotoba-clj` remain untouched for existing CI boundaries and are never invoked by either tool.
 
@@ -13,14 +13,15 @@ This directory documents the two native-first, zero-fallback tooling entrypoints
 
 ## 1. Capabilities & Security Posture
 
-### Resident LSP Server v2 (`tools/kotoba-lsp-server.mts`)
+### Resident LSP Server v2.1 (`tools/kotoba-lsp-server.mts`)
 
 - **Transport**: Strict `Content-Length`-framed JSON-RPC 2.0 over stdio. Malformed framing, missing/invalid `Content-Length`, or invalid JSON-RPC envelopes fail closed with `-32700` / `-32600` errors.
 - **Lifecycle**: `initialize` (indexes `rootUri`, `workspaceFolders`, and `--source-path` roots), `initialized`, `shutdown`, `exit` (exits `0` after `shutdown`, `1` otherwise).
 - **Document Sync**: `textDocument/didOpen`, `textDocument/didChange` (both full and incremental range edits), `textDocument/didSave`, `textDocument/didClose`.
 - **Multi-File Workspace Indexer**: Maintains live in-memory symbol, `:require` (`:as` / `:refer`), `:export`, and occurrence indices across open buffers and bounded `.kotoba` workspace roots.
-- **Language Features (LSP v2)**:
-  - `textDocument/publishDiagnostics`: balanced delimiters (`KOTOBA-SYN-001`..`004`), special-form and local function arity (`KOTOBA-ARITY-001`..`008`), deny-by-default ambient capability checks (`KOTOBA-CAP-001`), disallowed JVM/JS/KBB host-interop refusal (`KOTOBA-CAP-002`), and Kotoba lint rules (`KTB-L001`..`KTB-L008` covering forbidden ambient process/secret/network/clock/fs/reflection heads, duplicate top-level defs, and missing explicit return type annotations on typed functions).
+- **Language Features (LSP v2.1)**:
+  - `textDocument/publishDiagnostics` & `textDocument/diagnostic` (LSP 3.17 pull diagnostics with `full` / `unchanged` `resultId`): balanced delimiters (`KOTOBA-SYN-001`..`004`), special-form and local function arity (`KOTOBA-ARITY-001`..`008`), deny-by-default ambient capability checks (`KOTOBA-CAP-001`), disallowed JVM/JS/KBB host-interop refusal (`KOTOBA-CAP-002`), Kotoba lint rules (`KTB-L001`..`KTB-L008`), and static capability/effect/async-I/O hygiene hints (`KTB-H001` least-privilege capability narrowing away from `:ns/*` wildcards, `KTB-H002` blocking/sync I/O inside `loop`/async contexts, `KTB-H003` unbounded async/I/O without `:timeout-ms`/`:fuel` or `async/with-timeout`, `KTB-H004` pure/`{:effects [...]}` effect-row mismatch).
+  - `textDocument/semanticTokens/full`: delta-encoded LSP 3.17 semantic tokens with legend `["keyword", "function", "type", "capability", "string", "number", "comment", "variable", "namespace"]` and modifiers `["declaration", "definition", "readonly", "defaultLibrary", "deprecated"]`.
   - `workspace/symbol`: fast ranked cross-file workspace symbol search (`SymbolInformation[]` with `containerName`).
   - `textDocument/definition`: jump-to-definition for lexical locals, same-file defs, alias-qualified calls (`alias/fn`), full namespace calls (`ns/fn`), `:refer`-imported symbols, and `:require` namespace targets.
   - `textDocument/references`: scope-aware local and cross-file workspace reference lookup respecting `includeDeclaration`.
@@ -28,13 +29,15 @@ This directory documents the two native-first, zero-fallback tooling entrypoints
   - `textDocument/signatureHelp`: live enclosing-call signature lookup with parameter labels, active parameter tracking, and cross-file resolution.
   - `textDocument/hover`: rich markdown hover across local and cross-file symbols showing signature, docstring, namespace, visibility, arity, return type, and effect row (`pure` vs `[:io/write ...]`).
   - `textDocument/prepareRename` & `textDocument/rename`: deterministic cross-file `WorkspaceEdit` preserving `alias/` prefixes and updating `(:export [...])` entries; refuses builtins and invalid symbol names fail-closed (`-32602`).
-  - `textDocument/codeAction`: deterministic `quickfix` edits for `KTB-L001`..`KTB-L008`, `KOTOBA-CAP-001` (inserting missing `:capabilities`), `KOTOBA-CAP-002`, `KOTOBA-SYN-003`, and `KOTOBA-SYN-004`.
+  - `textDocument/codeAction`: deterministic `quickfix` edits for `KTB-L001`..`KTB-L008`, `KTB-H001`..`KTB-H004`, `KOTOBA-CAP-001` (inserting missing `:capabilities`), `KOTOBA-CAP-002`, `KOTOBA-SYN-003`, and `KOTOBA-SYN-004`.
   - `textDocument/formatting`: canonical 2-space S-expression formatting (safely refuses syntactically broken files).
   - `textDocument/inlayHint`: parameter-name hints on multi-argument calls and return-type hints on `let`/`loop` bindings initialized from typed functions.
 - **Caching**: Bounded SHA-256 content-addressed LRU diagnostic cache for instant warm re-validation.
 - **Optional Pinned Native Amu Check Hook**: Pass `--amu-bin <path>` (or set `KOTOBA_AMU_BIN`) to run native `amu check` on save (or on every edit with `--amu-on-change`). Binaries are verified by Mach-O/ELF magic header and executable permissions before invocation; shell/mjs/KBB/JVM wrappers are refused fail-closed.
 
-### Native CLI v2 Bridge (`tools/kotoba-native-cli.mts`)
+### Native CLI v2.1 Bridge (`tools/kotoba-native-cli.mts`)
+
+All `--json` diagnostic commands (`check`, `test`, `fmt`, `lint`) emit the unified `kotoba.native-cli.diagnostics.v1` schema (`summary: { total, errors, warnings, info, hints }` + structured `diagnostics[]` with `file`, `line`, `character`, `endLine`, `endCharacter`, `range`, `severity`, `severityName`, `code`, `source`, `message`, `quickFixes`), keeping zero JVM/Clojure fallback fail-closed:
 
 ```bash
 # Inspect environment, native Amu binary verification, and LSP v2 readiness
@@ -137,23 +140,22 @@ vim.api.nvim_create_autocmd("FileType", {
 
 ---
 
-## 3. Incremental Edit-to-Diagnostic Latency Benchmark Receipt (LSP v2)
+## 3. Incremental Edit-to-Diagnostic Latency Benchmark Receipt (LSP v2.1)
 
-Measured locally on `2026-12-15` via real stdio JSON-RPC 2.0 IPC (`textDocument/didChange` incremental range edits -> `textDocument/publishDiagnostics` receipt):
+Measured locally on `2026-12-16` via real stdio JSON-RPC 2.0 IPC (`textDocument/didChange` incremental range edits -> `textDocument/publishDiagnostics` receipt):
 
 | Metric | Value |
 | --- | --- |
 | Host | `darwin/arm64` |
 | Runtime | Node.js `v26.0.0` |
-| Server command | `node tools/kotoba-lsp-server.mts --no-amu-auto` |
+| Server command | `node tools/kotoba-lsp-server.mts --no-amu-auto` (`v0.2.1`) |
 | Sample size (`n`) | `20` incremental edits (alternating valid / arity error) |
-| Min latency | `0.127 ms` |
-| **Median latency** | **`0.214 ms`** (target: `< 5 ms`) |
-| p95 latency | `0.711 ms` |
-| Max latency | `0.711 ms` |
+| Min latency | `0.215 ms` |
+| **Median latency** | **`1.005 ms`** (target: `< 5 ms`) |
+| p95 / Max latency | `15.024 ms` |
 
 Raw samples (ms):
-`[0.57, 0.402, 0.321, 0.258, 0.315, 0.288, 0.292, 0.249, 0.214, 0.182, 0.165, 0.17, 0.147, 0.151, 0.131, 0.152, 0.168, 0.136, 0.127, 0.711]`
+`[2.596, 15.024, 1.567, 7.663, 1.485, 0.758, 1.091, 0.538, 1.396, 0.243, 0.45, 0.253, 0.24, 0.215, 0.438, 0.578, 0.773, 12.287, 1.005, 7.484]`
 
 ### Re-running Verification Locally
 
