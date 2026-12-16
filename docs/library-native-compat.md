@@ -4,9 +4,11 @@ The sixteen retained source repositories were reviewed at immutable branch
 tips. All sixteen can retire after merged-main verification. The final text
 WIP inputs and parents are retained separately from their corrected outputs;
 JUN-232's explicit-fn change is ported onto the qualified I/O implementation.
-Text's three profile sources have checked outputs at `hermes/profiles/` and
-a corresponding source-home registry migration. No host profile is materialized,
-no cron is started, and execution infrastructure stays separate.
+Text's three profile sources were retired with every other Hermes profile tree
+(KOTOBA-262, owner decision 2026-12-16: no Hermes dependency). Their definitions
+are Kotoba OaC records in `ontology/agent-profile-records.json`, described by
+`ontology/agent-profiles.kotoba`. No host profile is materialized, no cron is
+started, and execution infrastructure stays separate.
 
 The accepted [native API contract](ADR-261021-native-library-compat.kotoba)
 records the host/native distinctions. Existing host names and exact import
@@ -57,11 +59,9 @@ host `Math/pow` and `Math/round` remain the oracle. Absolute value uses the loca
 sign predicate, and fractional padding accepts a string. Native floating-format
 support is outside the declared bounded native text API.
 
-The Hermes branch's surviving files already match the imported default, with
-its obsolete Python predecessors absent. `profile-homes.json` binds complete
-source/destination inventories for all three preserved profile trees. Their
-legacy configs are retained as inactive input; maintained configs use the
-currently configured Hermes OpenRouter rail, with native inference providers
-and fallbacks removed. Non-routing values are preserved. The root agent
-registry changes only their source/home repository; identities, schedules,
-permissions and profile bodies remain unchanged.
+The Hermes branch's reviewed snapshots stay under the text library's
+provenance, and its review keeps the output digests. The outputs themselves are
+retired: `retired-by` names the agent-profile ontology, and the library check
+binds each retired digest to a profile record. The records keep identities,
+descriptions, SOUL text, schedules and prompts; model, provider and endpoint
+pins are dropped, and no `hermes/` profile tree may return.
