@@ -170,3 +170,182 @@
     (is (= :inga.chain/unresolved-proposal (:type thrown)))
     (is (= (chain/entry-cid e1) (:proposal thrown))
         "naming the id is what makes `missing` actionable")))
+
+;; ── the credit floor, checked against the order (AWAI-4493) ────────────────
+
+(def bob "did:key:zBob")
+(def carol "did:key:zCarol")
+
+(defn- chain-of
+  "Successive entries of one author's chain. Each spec is
+  `[kind counterparty amount transfer-id]`."
+  [specs]
+  (:entries
+   (reduce (fn [{:keys [seq prev entries]} [kind cp amount tid]]
+             (let [e (engi/next-entry {:seq seq} prev
+                                      {:id (str "tx-" tid) :kind kind :counterparty cp
+                                       :amount amount :transfer-id tid :ts (inc seq)
+                                       :self-sig "self" :counter-sig "counter"})]
+               {:seq (:engi/seq e) :prev (chain/entry-cid e) :entries (conj entries e)}))
+           {:seq -1 :prev nil :entries []}
+           specs)))
+
+;; Every author signs its own entries; the countersignature is checked by
+;; reading it, which stands in for `engi.crypto` the same way
+;; `signed-by-alice` does.
+(defn- op []
+  (pool/pool {:verify-fn (fn [author _] (contains? #{alice bob carol} author))
+              :counter-verify-fn (fn [_ entry] (= "counter" (:engi/counter-sig entry)))}))
+
+(defn- held [p author entries] (reduce #(pool/admit! %1 author %2) p entries))
+
+(def ids (partial mapv chain/entry-cid))
+
+(def limits {alice -10 bob -10 carol 0})
+
+(deftest a-debit-within-the-floor-is-admitted
+  (let [[d0] (chain-of [["debit" bob 7 "t0"]])
+        pl (held (op) alice [d0])
+        {:keys [ledger admitted refused]} (pool/admit-order pl (pool/ledger limits) (ids [d0]))]
+    (is (= (ids [d0]) admitted))
+    (is (= [] refused))
+    (is (= {:credit-limit -10 :balance -7 :seq 0 :head (chain/entry-cid d0)}
+           (pool/account ledger alice)))))
+
+(deftest a-single-overspend-is-refused-before-it-is-ordered
+  (let [[d0] (chain-of [["debit" bob 11 "t0"]])
+        pl (held (op) alice [d0])
+        r (pool/admit-order pl (pool/ledger limits) (ids [d0]))]
+    (is (= [{:id (chain/entry-cid d0) :reason :credit-floor}] (:refused r)))
+    (is (= (pool/ledger limits) (:ledger r)) "a refused entry changes nothing")
+    (is (not (pool/valid-order? pl (pool/ledger limits) (ids [d0])))
+        "and a replica does not vote for the block")))
+
+(deftest an-overspend-built-from-several-debits-in-one-block-is-refused
+  (testing "each debit alone is inside the floor against the committed
+            balance; the third is refused because the order has already
+            admitted the first two"
+    (let [ds (chain-of [["debit" bob 4 "t0"] ["debit" carol 4 "t1"] ["debit" bob 4 "t2"]])
+          pl (held (op) alice ds)
+          r (pool/admit-order pl (pool/ledger limits) (ids ds))]
+      (is (= (ids (take 2 ds)) (:admitted r)))
+      (is (= [{:id (chain/entry-cid (nth ds 2)) :reason :credit-floor}] (:refused r)))
+      (is (= -8 (:balance (pool/account (:ledger r) alice)))))))
+
+(deftest an-overspend-across-blocks-is-refused-against-the-committed-ledger
+  (let [ds (chain-of [["debit" bob 6 "t0"] ["debit" bob 6 "t1"]])
+        pl (held (op) alice ds)
+        block-1 (pool/admit-order pl (pool/ledger limits) (ids [(first ds)]))
+        block-2 (pool/admit-order pl (:ledger block-1) (ids [(second ds)]))]
+    (is (= [] (:refused block-1)))
+    (is (= [:credit-floor] (mapv :reason (:refused block-2))))))
+
+(deftest a-balance-exactly-at-the-floor-is-admitted
+  (let [ds (chain-of [["debit" bob 6 "t0"] ["debit" bob 4 "t1"]])
+        pl (held (op) alice ds)
+        r (pool/admit-order pl (pool/ledger limits) (ids ds))]
+    (is (= [] (:refused r)))
+    (is (= -10 (:balance (pool/account (:ledger r) alice))))
+    (testing "and one unit more is not"
+      (let [[d] (chain-of [["debit" bob 1 "t0"]])
+            r2 (pool/admit-order (held (op) carol [d]) (pool/ledger limits) (ids [d]))]
+        (is (= [:credit-floor] (mapv :reason (:refused r2)))
+            "carol's credit limit is 0: she can receive and not spend first")))))
+
+(deftest replay-and-duplicate-are-refused
+  (let [[d0 d1] (chain-of [["debit" bob 2 "t0"] ["debit" bob 2 "t1"]])
+        pl (held (op) alice [d0 d1])
+        committed (:ledger (pool/admit-order pl (pool/ledger limits) (ids [d0])))]
+    (testing "the same id twice in one order"
+      (is (= [{:id (chain/entry-cid d1) :reason :duplicate}]
+             (:refused (pool/admit-order pl committed (ids [d1 d1]))))))
+    (testing "an entry the committed ledger already holds"
+      (is (= [{:id (chain/entry-cid d0) :reason :replay}]
+             (:refused (pool/admit-order pl committed (ids [d0]))))))
+    (testing "a second debit under a transfer-id already spent, at the next seq"
+      (let [replayed (engi/next-entry {:seq 0} (chain/entry-cid d0)
+                                      {:id "replay" :kind "debit" :counterparty bob :amount 2
+                                       :transfer-id "t0" :ts 9 :self-sig "self"
+                                       :counter-sig "counter"})
+            pl (pool/admit! pl alice replayed)]
+        (is (= [:replay] (mapv :reason (:refused (pool/admit-order pl committed (ids [replayed]))))))))
+    (testing "a second advance from one head: the fork is refused, not only recorded"
+      (let [fork (engi/next-entry {:seq 0} (chain/entry-cid d0)
+                                  {:id "fork" :kind "debit" :counterparty carol :amount 1
+                                   :transfer-id "t9" :ts 9 :self-sig "self" :counter-sig "counter"})
+            pl (pool/admit! pl alice fork)
+            r (pool/admit-order pl committed (ids [d1 fork]))]
+        (is (= (ids [d1]) (:admitted r)))
+        (is (= [:not-next] (mapv :reason (:refused r))))))))
+
+(deftest a-credit-counts-only-once-its-debit-is-in-the-order
+  (let [[d0] (chain-of [["debit" bob 5 "t0"]])
+        [c0 b1] (chain-of [["credit" alice 5 "t0"] ["debit" carol 14 "t1"]])
+        pl (-> (op) (held alice [d0]) (held bob [c0 b1]))
+        led (pool/ledger limits)]
+    (testing "bob's credit before alice's debit is unconfirmed"
+      (is (= [:unconfirmed-credit :not-next]
+             (mapv :reason (:refused (pool/admit-order pl led (ids [c0 b1 d0])))))))
+    (testing "after it, the credit raises bob's headroom in the same order"
+      (let [r (pool/admit-order pl led (ids [d0 c0 b1]))]
+        (is (= [] (:refused r)))
+        (is (= -9 (:balance (pool/account (:ledger r) bob))))))
+    (testing "a credit with the wrong amount, or a second credit on one debit, is not backed"
+      (let [[c-wrong] (chain-of [["credit" alice 6 "t0"]])]
+        (is (= [:unconfirmed-credit]
+               (mapv :reason (:refused (pool/admit-order (held pl bob [c-wrong]) led
+                                                         (ids [d0 c-wrong]))))))))))
+
+(deftest a-debit-needs-the-countersignature
+  (let [[d0] (chain-of [["debit" bob 1 "t0"]])
+        unsigned (assoc d0 :engi/counter-sig nil)]
+    (is (= [:bad-counter-signature]
+           (mapv :reason (:refused (pool/admit-order (held (op) alice [unsigned])
+                                                     (pool/ledger limits) (ids [unsigned]))))))
+    (testing "and a pool built without a countersignature check refuses every debit"
+      (let [pl (pool/admit! (pool/pool {:verify-fn signed-by-alice}) alice d0)]
+        (is (= [:bad-counter-signature]
+               (mapv :reason (:refused (pool/admit-order pl (pool/ledger limits) (ids [d0]))))))))))
+
+(deftest what-ordered-admission-refuses-is-closed
+  (let [[d0] (chain-of [["debit" bob 1 "t0"]])
+        [z0] (chain-of [["debit" bob 0 "t0"]])
+        stranger "did:key:zStranger"
+        pl (-> (op) (held alice [d0]) (pool/admit! bob z0))
+        r (pool/admit-order pl (pool/ledger (dissoc limits bob))
+                            [(chain/entry-cid d0) "bafyabsent" (chain/entry-cid z0)])]
+    (is (= [:unknown-proposal :no-credit-line] (mapv :reason (:refused r))))
+    (is (= [:invalid-amount]
+           (mapv :reason (:refused (pool/admit-order pl (pool/ledger limits) (ids [z0]))))))
+    (is (every? pool/order-refusal-reasons (map :reason (:refused r))))
+    (is (nil? (pool/account (pool/ledger limits) stranger)))))
+
+(deftest the-same-candidates-in-any-arrival-order-build-the-same-block
+  (testing "two proposers, or two replicas, holding the same pool reach the
+            same order, the same ledger and the same refusals"
+    (let [as (chain-of [["debit" bob 4 "a0"] ["debit" carol 4 "a1"] ["debit" bob 4 "a2"]])
+          bs (chain-of [["credit" alice 4 "a0"] ["debit" carol 12 "b1"]])
+          cs (chain-of [["credit" bob 12 "b1"]])
+          pl (-> (op) (held alice as) (held bob bs) (held carol cs))
+          all (ids (concat as bs cs))
+          led (pool/ledger limits)
+          runs (map #(pool/propose pl led %)
+                    [all (reverse all) (shuffle all) (shuffle all) (into [] (concat all all))])]
+      (is (apply = runs))
+      (let [{:keys [order ledger refused]} (first runs)]
+        (is (= [(chain/entry-cid (nth as 2))] (mapv :id refused)))
+        (is (= [:credit-floor] (mapv :reason refused)))
+        (is (= 5 (count order)) "six candidates, one refused")
+        (is (= {alice -8 bob -8 carol 12}
+               (into {} (map (fn [a] [a (:balance (pool/account ledger a))])) [alice bob carol])))
+        (is (pool/valid-order? pl led order)
+            "and the order it built is one every replica votes for")))))
+
+(deftest an-admitted-order-commits-to-the-heads-the-ledger-names
+  (testing "the ledger and inga.state read one order and agree on every head"
+    (let [ds (chain-of [["debit" bob 4 "t0"] ["debit" carol 4 "t1"] ["debit" bob 4 "t2"]])
+          pl (held (op) alice ds)
+          {:keys [admitted ledger]} (pool/admit-order pl (pool/ledger limits) (ids ds))
+          st (committed (pool/resolver (constantly pl)) [admitted])]
+      (is (= {:entry (:head (pool/account ledger alice)) :seq (:seq (pool/account ledger alice))}
+             (inga-chain/head (state/actors st) alice))))))
