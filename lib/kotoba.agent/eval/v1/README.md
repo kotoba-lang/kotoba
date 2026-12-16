@@ -22,10 +22,7 @@ it, then launches the agent there. This keeps later runs reproducible after the
 task implementation has reached `main`.
 
 The `.agents/skills/kotoba-coding/SKILL.md` project skill is available to
-Codex in this repository. Hermes discovers the same `.agents/skills` directory
-for a project after that repository is trusted with `hermes skills trust`;
-then verify it appears in `hermes skills list`. Do not edit or replace an
-existing user-level Hermes skill as part of this benchmark.
+Codex in this repository.
 
 ## Metrics and reward
 
@@ -57,25 +54,12 @@ benchmark result file contains no transcript or raw session ID. Run the
 acceptance verifier yourself afterward and combine its results with that
 metrics record; never infer correctness from the agent's final message.
 
-The Hermes runner uses the same fresh worktree through `KOTOBA_EVAL_WORKDIR`:
+The Hermes runner (`scripts/run-hermes-kotoba-eval.mjs`) was removed on
+2026-12-16 (KOTOBA-262): Kotoba does not depend on, fork or track Hermes. The
+dated Hermes aggregate result below is kept as historical evidence only; it is
+not rerun and is not a comparison route.
 
-```sh
-KOTOBA_EVAL_WORKDIR=/path/to/fresh-eval-worktree \
-  node scripts/run-hermes-kotoba-eval.mjs eval/v1/hermes-metrics.json
-```
-
-Before each fresh worktree, trust its project path with `hermes skills trust`
-and verify `kotoba-coding` appears in `hermes skills list`. It pins the current default route to OpenRouter
-and `xiaomi/mimo-v2.6-pro` (override with `KOTOBA_EVAL_HERMES_PROVIDER` and
-`KOTOBA_EVAL_HERMES_MODEL`), explicitly preloads `kotoba-coding`, and limits
-tools to `terminal,skills`. It skips unrelated user memory/rules, streams
-progress as JSONL, resumes stage 2 from the first session, and reads the
-aggregate `--usage-file` report. Session IDs and response text are held only in
-memory for resume and are not written to the metrics record; the temporary
-usage files are removed after parsing. Hermes keeps its normal local session
-history for the resume operation.
-
-Both runners record retries, infrastructure failures, preflight failures,
+The runners record retries, infrastructure failures, preflight failures,
 tool counts and provider-reported usage separately from the score. Incomplete
 or infrastructure-failed runs are retained as unscored outcomes; they are not
 treated as incorrect code or zero-token runs.
