@@ -1,0 +1,223 @@
+(ns aiueos.native.o1-pmm-vmm-pt-wx
+  ;; KOTOBA-1048 / KOTOBA-1045 (AIUEOS O1 C-Free Kernel Boundary — Track 1/2).
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback) consolidating dynamic PMM / VMM / W^X page-table checks.
+  ;;
+  ;; Dual-ISA ABI invariants:
+  ;;   - <= 8 exported symbols, <= 5 scalar :i64 parameters per function
+  ;;   - zero internal calls to exported shims (E7106)
+  ;;   - zero bit-shift-left (E2101; uses power-of-2 multiplication)
+  ;;   - compiles verbatim to BOTH:
+  ;;       --target x86_64-aiueos-kernel-v1 --artifact object (EM_X86_64)
+  ;;       --target aarch64-aiueos-kernel-v1 --artifact object (EM_AARCH64)
+  (:export [o1-pte-pack
+            o1-pte-verify-wx
+            o1-pt-walk-admit
+            o1-pmm-vmm-map-step
+            o1-pmm-vmm-mprotect-wx
+            o1-pmm-cow-fault-step
+            o1-vmm-guard-unmap-check
+            o1-mm-boundary-selftest]))
+
+;; ---------------------------------------------------------------------------
+;; Error Codes (negative :i64; >= 0 = valid/admitted):
+;;   -601 : ERR_O1_BAD_ISA          (isa not in {1=aarch64, 2=x86_64})
+;;   -602 : ERR_O1_BAD_PTE_OR_PFN   (bad level, pfn=0/OOB, or non-present PTE)
+;;   -603 : ERR_O1_WX_VIOLATION     (writable AND executable page/PTE refused)
+;;   -604 : ERR_O1_HW_CTL_DISABLED  (CR0.WP=0 / EFER.NXE=0 / SCTLR.WXN=0)
+;;   -605 : ERR_O1_DEVICE_EXEC      (device MMIO page marked executable)
+;;   -606 : ERR_O1_USER_PXN_MISSING (AArch64 user page missing PXN=1 SMEP)
+;;   -610 : ERR_O1_RESERVED_FRAME   (PMM null/low-1MiB/reserved frame refused)
+;;   -611 : ERR_O1_ALREADY_ALLOC    (PMM non-FREE frame in map-step)
+;;   -612 : ERR_O1_UNALIGNED        (va/pa/len not 4 KiB page-aligned)
+;;   -613 : ERR_O1_KERNEL_OR_OOB_VA (null page or kernel/non-canonical VA)
+;;   -614 : ERR_O1_W_TO_X_UPGRADE   (sticky W->X mprotect upgrade refused)
+;;   -615 : ERR_O1_PFN_OOB          (pfn >= max-pfn)
+;;   -616 : ERR_O1_PINNED_FRAME     (CoW fault on pinned/reserved frame)
+;;   -617 : ERR_O1_SEALED_VMA       (mprotect/unmap on sealed immutable VMA)
+;;   -618 : ERR_O1_NOT_COW_SHARED   (CoW fault on non-COW_SHARED frame)
+;;   -619 : ERR_O1_GUARD_PAGE_HIT   (unmap overlaps adjacent guard page)
+;; ---------------------------------------------------------------------------
+
+(defn o1-va-limit-core [isa :i64] :i64
+  (cond
+    (= isa 1) 549755809792    ;; AArch64 T0SZ=25 39-bit user ceiling - 4KiB
+    (= isa 2) 140737488351232 ;; x86_64 48-bit low canonical ceiling - 4KiB
+    :else -601))
+
+(defn o1-hw-ctl-ok? [isa :i64 hw-ctl :i64] :bool
+  (cond
+    ;; hw-ctl: bit 0=CR0.WP, bit 1=EFER.NXE, bit 2=SCTLR.WXN
+    (< hw-ctl 0) false
+    (= isa 2) (= (bit-and hw-ctl 3) 3)
+    (= isa 1) (= (bit-and hw-ctl 4) 4)
+    :else false))
+
+;; 1. Pack validated page-table descriptor word (x86_64/aarch64 uniform 4KiB)
+(defn o1-pte-pack-core [pfn :i64 flags :i64 isa :i64 level :i64] :i64
+  (cond
+    (and (not (= isa 1)) (not (= isa 2))) -601
+    (or (< level 1) (> level 4) (<= pfn 0) (> pfn 16777215)
+        (< flags 0) (> flags 255)) -602
+    :else (bit-or pfn
+            (bit-or (* flags 16777216)
+              (bit-or (* isa 4294967296)
+                      (* level 17179869184))))))
+
+(defn o1-pte-pack [pfn :i64 flags :i64 isa :i64 level :i64] :i64
+  (o1-pte-pack-core pfn flags isa level))
+
+;; 2. Verify hardware W^X on x86_64 (pte-lo/hi: P=bit0, W=bit1, U=bit2, NX=hi-bit31)
+;;    and AArch64 (pte-lo: valid=bit0..1==3, ap_ro=bit7, u=bit6; pte-hi: pxn=bit21, uxn=bit22).
+(defn o1-pte-verify-wx-core [pte-lo :i64 pte-hi :i64 isa :i64 hw-ctl :i64 is-device :i64] :i64
+  (cond
+    (and (not (= isa 1)) (not (= isa 2))) -601
+    (not (o1-hw-ctl-ok? isa hw-ctl)) -604
+    (or (< pte-lo 0) (< pte-hi 0)) -602
+    (= isa 2)
+      (let [p-bit (bit-and pte-lo 1)
+            w-bit (bit-and (u64-shift-right pte-lo 1) 1)
+            nx-bit (bit-and (u64-shift-right pte-hi 31) 1)
+            pfn-lo (bit-and (u64-shift-right pte-lo 12) 1048575)]
+        (cond
+          (or (not (= p-bit 1)) (= pfn-lo 0)) -602
+          (and (= w-bit 1) (= nx-bit 0)) -603
+          (and (not (= is-device 0)) (= nx-bit 0)) -605
+          :else 0))
+    :else
+      (let [desc-bits (bit-and pte-lo 3)
+            ap-ro (bit-and (u64-shift-right pte-lo 7) 1)
+            user-bit (bit-and (u64-shift-right pte-lo 6) 1)
+            pxn-bit (bit-and (u64-shift-right pte-hi 21) 1)
+            uxn-bit (bit-and (u64-shift-right pte-hi 22) 1)
+            pfn-a64 (bit-and (u64-shift-right pte-lo 12) 1048575)]
+        (cond
+          (or (not (= desc-bits 3)) (= pfn-a64 0)) -602
+          (and (= ap-ro 0) (or (= pxn-bit 0) (= uxn-bit 0))) -603
+          (and (= user-bit 1) (= pxn-bit 0)) -606
+          (and (not (= is-device 0)) (or (= pxn-bit 0) (= uxn-bit 0))) -605
+          :else 0))))
+
+(defn o1-pte-verify-wx [pte-lo :i64 pte-hi :i64 isa :i64 hw-ctl :i64 is-device :i64] :i64
+  (o1-pte-verify-wx-core pte-lo pte-hi isa hw-ctl is-device))
+
+;; 3. Dynamic page-table walk admission (prot: R=1, W=2, X=4, DEVICE=8)
+(defn o1-pt-walk-admit-core [isa :i64 va :i64 pa :i64 prot :i64 hw-ctl :i64] :i64
+  (let [limit (o1-va-limit-core isa)]
+    (cond
+      (< limit 0) limit
+      (not (o1-hw-ctl-ok? isa hw-ctl)) -604
+      (or (< prot 0) (> prot 15)) -602
+      (or (not (= (bit-and va 4095) 0)) (not (= (bit-and pa 4095) 0))) -612
+      (or (< va 4096) (>= va limit) (< pa 1048576) (>= pa 281474976710656)) -613
+      (= (bit-and prot 6) 6) -603
+      (and (not (= (bit-and prot 8) 0)) (not (= (bit-and prot 4) 0))) -605
+      :else (bit-or (u64-shift-right pa 12) (* (bit-and prot 7) 16777216)))))
+
+(defn o1-pt-walk-admit [isa :i64 va :i64 pa :i64 prot :i64 hw-ctl :i64] :i64
+  (o1-pt-walk-admit-core isa va pa prot hw-ctl))
+
+;; 4. Coupled PMM FREE->ALLOC transition + VMM W^X mapping check
+;;    frame-word: bits 0..23 pfn, 24..26 state (0=FREE,1=ALLOC,2=COW,3=RSV,4=PIN)
+(defn o1-pmm-vmm-map-step-core [frame-word :i64 isa :i64 va :i64 prot :i64 max-pfn :i64] :i64
+  (let [limit (o1-va-limit-core isa)]
+    (cond
+      (< limit 0) limit
+      (or (< frame-word 0) (<= max-pfn 256) (> max-pfn 16777216)) -602
+      (or (< prot 0) (> prot 7)) -602
+      (= (bit-and prot 6) 6) -603
+      (not (= (bit-and va 4095) 0)) -612
+      (or (< va 4096) (>= va limit)) -613
+      :else
+        (let [pfn (bit-and frame-word 16777215)
+              st (bit-and (u64-shift-right frame-word 24) 7)]
+          (cond
+            (or (< pfn 256) (= st 3)) -610
+            (>= pfn max-pfn) -615
+            (not (= st 0)) -611
+            :else (bit-or pfn (bit-or 16777216 134217728)))))))
+
+(defn o1-pmm-vmm-map-step [frame-word :i64 isa :i64 va :i64 prot :i64 max-pfn :i64] :i64
+  (o1-pmm-vmm-map-step-core frame-word isa va prot max-pfn))
+
+;; 5. Dynamic mprotect W^X & sticky W->X upgrade denial
+;;    old-vma-word: bits 0..2 old_prot, bit 3 (8) sticky_written, bit 8 (256) sealed
+(defn o1-pmm-vmm-mprotect-wx-core [isa :i64 va :i64 len :i64 old-vma :i64 new-prot :i64] :i64
+  (let [limit (o1-va-limit-core isa)
+        was-writable (or (not (= (bit-and old-vma 2) 0))
+                         (not (= (bit-and old-vma 8) 0)))
+        sealed (not (= (bit-and old-vma 256) 0))
+        want-exec (not (= (bit-and new-prot 4) 0))]
+    (cond
+      (< limit 0) limit
+      (or (<= len 0) (< old-vma 0) (< new-prot 0) (> new-prot 7)) -602
+      (or (not (= (bit-and va 4095) 0)) (not (= (bit-and len 4095) 0))) -612
+      (or (< va 4096) (>= va limit) (> len (- limit va))) -613
+      sealed -617
+      (= (bit-and new-prot 6) 6) -603
+      (and was-writable want-exec) -614
+      :else (bit-or new-prot (if (or was-writable (not (= (bit-and new-prot 2) 0))) 8 0)))))
+
+(defn o1-pmm-vmm-mprotect-wx [isa :i64 va :i64 len :i64 old-prot :i64 new-prot :i64] :i64
+  (o1-pmm-vmm-mprotect-wx-core isa va len old-prot new-prot))
+
+;; 6. Dynamic CoW fault split step (COW_SHARED -> exclusive ALLOC + decrement)
+(defn o1-pmm-cow-fault-step-core [old-frame :i64 new-frame :i64 vma-flags :i64 max-pfn :i64 is-write :i64] :i64
+  (if (or (< old-frame 0) (< new-frame 0) (<= max-pfn 256) (not (= is-write 1)))
+    -602
+    (let [old-pfn (bit-and old-frame 16777215)
+          old-st (bit-and (u64-shift-right old-frame 24) 7)
+          old-rc (bit-and (u64-shift-right old-frame 27) 65535)
+          new-pfn (bit-and new-frame 16777215)
+          new-st (bit-and (u64-shift-right new-frame 24) 7)]
+      (cond
+        (not (= (bit-and vma-flags 256) 0)) -617
+        (or (= old-st 3) (< old-pfn 256) (< new-pfn 256)) -610
+        (= old-st 4) -616
+        (or (not (= old-st 2)) (< old-rc 2)) -618
+        (or (>= old-pfn max-pfn) (>= new-pfn max-pfn)) -615
+        (not (= new-st 0)) -611
+        :else (bit-or new-pfn (bit-or 16777216 134217728))))))
+
+(defn o1-pmm-cow-fault-step [old-frame :i64 new-frame :i64 vma-flags :i64 max-pfn :i64 is-write :i64] :i64
+  (o1-pmm-cow-fault-step-core old-frame new-frame vma-flags max-pfn is-write))
+
+;; 7. Guard-page & sealed VMA munmap admission
+(defn o1-vmm-guard-unmap-check-core [va :i64 len :i64 guard-va :i64 sealed :i64] :i64
+  (cond
+    (or (<= len 0) (< va 4096) (< guard-va 0)) -613
+    (or (not (= (bit-and va 4095) 0)) (not (= (bit-and len 4095) 0))) -612
+    (not (= sealed 0)) -617
+    (and (>= guard-va va) (< guard-va (+ va len))) -619
+    :else (u64-shift-right len 12)))
+
+(defn o1-vmm-guard-unmap-check [va :i64 len :i64 guard-va :i64 sealed :i64] :i64
+  (o1-vmm-guard-unmap-check-core va len guard-va sealed))
+
+;; 8. Pure-Kotoba internal self-orchestrator across PMM/VMM/PTE W^X invariants
+(defn o1-mm-boundary-selftest [isa :i64 hw-ctl :i64 fault-inject-mask :i64] :i64
+  (if (not (= fault-inject-mask 0))
+    -603
+    (let [pk (o1-pte-pack-core 512 1 isa 3)
+          pte-ok (o1-pte-verify-wx-core
+                   (if (= isa 2) 2097153 2097347)
+                   (if (= isa 2) 2147483648 6291456)
+                   isa hw-ctl 0)
+          pte-wx-bad (o1-pte-verify-wx-core
+                       (if (= isa 2) 2097155 2097155)
+                       0 isa hw-ctl 0)
+          walk-ok (o1-pt-walk-admit-core isa 65536 2097152 3 hw-ctl)
+          map-ok (o1-pmm-vmm-map-step-core 512 isa 65536 3 65536)
+          w2x-bad (o1-pmm-vmm-mprotect-wx-core isa 65536 4096 3 5)
+          cow-ok (o1-pmm-cow-fault-step-core (+ 512 (+ 33554432 268435456)) 513 0 65536 1)
+          grd-bad (o1-vmm-guard-unmap-check-core 65536 8192 69632 0)]
+      (cond
+        (< pk 0) -602
+        (not (= pte-ok 0)) -604
+        (not (= pte-wx-bad -603)) -603
+        (< walk-ok 0) -613
+        (< map-ok 0) -611
+        (not (= w2x-bad -614)) -614
+        (< cow-ok 0) -618
+        (not (= grd-bad -619)) -619
+        :else 0))))

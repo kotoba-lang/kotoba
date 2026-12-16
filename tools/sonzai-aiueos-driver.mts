@@ -1000,6 +1000,7 @@ export function generateContractKotoba(model: AiueosContractModel): string {
   const modCases = model.modules
     .map((m, idx) => `    (= mod-idx ${idx}) (if (= expected-exports ${m.exportCount}) ${m.exportCount} -402)`)
     .join("\n");
+  const fullMarkerMask = (1 << model.serialMarkers.length) - 1;
 
   return `(ns aiueos.sonzai-oac.generated-contract
   ;; GENERATED FILE: DO NOT EDIT BY HAND.
@@ -1087,7 +1088,7 @@ ${modCases}
 (defn verify-boot-impl [exit-code :i64 marker-mask :i64 fail-flag :i64 harness-loc :i64] :i64
   (cond
     (not (= exit-code ${model.qemuExitCode})) -410
-    (not (= marker-mask 1023)) -411
+    (not (= marker-mask ${fullMarkerMask})) -411
     (not (= fail-flag 0)) -412
     (or (<= harness-loc 0) (> harness-loc ${model.maxHarnessCLines})) -413
     :else 1))
@@ -1165,7 +1166,7 @@ test("Generated AIUEOS M3 contract passes L0 purity, L1 OaC, Ontology CID, and l
   assert.equal(model.claimCeiling.strictHardwareVerified, false);
   assert.equal(model.claimCeiling.requiresOwnerPhysicalGate, true);
   assert.equal(model.claimCeiling.devicePassCounted, false);
-  assert.equal(model.serialMarkers.length, 10);
+  assert.equal(model.serialMarkers.length, ${model.serialMarkers.length});
 
   const manifest = JSON.parse(
     readFileSync(join(root, "lib/kotoba.aiueos/os/aiueos/sonzai-oac/generated_m3_manifest.json"), "utf8"),

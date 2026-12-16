@@ -1,7 +1,7 @@
 /**
  * GENERATED FILE: DO NOT EDIT BY HAND.
  * Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
- * Ontology CID: bafyreidx4g26fgbsaxp2x2tbjuix7ast4rwvlvarkbol2tdpauondne2ce
+ * Ontology CID: bafyreid6hkit6o7zx3ql65zbrwqgyq2u56kn4qe32j5trwyajfaw323lai
  * Driver: tools/sonzai-aiueos-driver.mts
  */
 
@@ -19,10 +19,10 @@ import {
   validateL1Ontology,
 } from "../../../../../tools/sonzai-aiueos-driver.mts";
 
-const EXPECTED_ONTOLOGY_CID = "bafyreidx4g26fgbsaxp2x2tbjuix7ast4rwvlvarkbol2tdpauondne2ce";
-const EXPECTED_MODULE_COUNT = 14;
-const EXPECTED_EXPORT_COUNT = 109;
-const EXPECTED_MUTANT_COUNT = 8;
+const EXPECTED_ONTOLOGY_CID = "bafyreid6hkit6o7zx3ql65zbrwqgyq2u56kn4qe32j5trwyajfaw323lai";
+const EXPECTED_MODULE_COUNT = 17;
+const EXPECTED_EXPORT_COUNT = 133;
+const EXPECTED_MUTANT_COUNT = 11;
 const EXPECTED_QEMU_EXIT = 85;
 
 test("Generated AIUEOS M3 contract passes L0 purity, L1 OaC, Ontology CID, and live cross-check", () => {
@@ -37,7 +37,7 @@ test("Generated AIUEOS M3 contract passes L0 purity, L1 OaC, Ontology CID, and l
   assert.equal(model.claimCeiling.strictHardwareVerified, false);
   assert.equal(model.claimCeiling.requiresOwnerPhysicalGate, true);
   assert.equal(model.claimCeiling.devicePassCounted, false);
-  assert.equal(model.serialMarkers.length, 10);
+  assert.equal(model.serialMarkers.length, 11);
 
   const manifest = JSON.parse(
     readFileSync(join(root, "lib/kotoba.aiueos/os/aiueos/sonzai-oac/generated_m3_manifest.json"), "utf8"),

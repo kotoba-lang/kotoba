@@ -1,0 +1,204 @@
+(ns aiueos.native.o1-gki-binder-grant-dispatch
+  ;; KOTOBA-1048 / KOTOBA-1045 (AIUEOS O1 C-Free Kernel Boundary — Track 1/2/3).
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback) consolidating GKI syscall routing, Binder/Ashmem/KeyMint
+  ;; kotoba.grant default-deny dispatch, KOTOBA-296 ceiling enforcement, and
+  ;; pure-Kotoba O1 boot-stage verdict orchestration.
+  ;;
+  ;; Dual-ISA ABI invariants:
+  ;;   - <= 8 exported symbols, <= 5 scalar :i64 parameters per function
+  ;;   - zero internal calls to exported shims (E7106)
+  ;;   - zero bit-shift-left (E2101; uses power-of-2 multiplication)
+  (:export [o1-gki-dispatch
+            o1-binder-grant-dispatch
+            o1-ashmem-grant-gate
+            o1-keymint-slot-dispatch
+            o1-oac-stage-verdict
+            o1-k296-ceiling-gate
+            o1-grant-default-deny
+            o1-dispatch-boundary-selftest]))
+
+;; ---------------------------------------------------------------------------
+;; Error Codes (negative :i64):
+;;   -1   : -EPERM  (capability not granted or Green-Cross egress denied)
+;;   -9   : -EBADF  (invalid handle 0 or ABA generation mismatch)
+;;   -13  : -EACCES (W^X violation on mmap/mprotect)
+;;   -22  : -EINVAL (bad ISA or bad protection flags)
+;;   -38  : -ENOSYS (unknown GKI syscall number)
+;;   -204 : ERR_BINDER_PRIV_ESCALATION (domain spoofing / forbidden cross-domain)
+;;   -210..-216 : Ashmem size/WX/cap/FSM refusal
+;;   -220 : ERR_SELINUX_WILDCARD_FORBIDDEN (prod wildcard refused)
+;;   -221 : ERR_SELINUX_DENIED (raw key export or SELinux denial)
+;;   -222 : ERR_GRANT_NOT_INTERSECTED (revoked or missing grant)
+;;   -223 : ERR_SELINUX_BAD_INPUT
+;;   -230 : KEY_EXPORT_FORBIDDEN (ADR-0093 unconditional raw key export refusal)
+;;   -231..-234 : KeyMint slot/owner/alg/op refusal
+;;   -255 : KOTOBA_296_HARDWARE_SCORE_INFLATION
+;; ---------------------------------------------------------------------------
+
+(defn o1-gki-canon [isa :i64 nr :i64] :i64
+  (cond
+    (= isa 1)
+      (cond
+        (= nr 63) 1 (= nr 64) 2 (= nr 56) 3 (= nr 57) 4 (= nr 222) 5
+        (= nr 226) 6 (= nr 215) 7 (= nr 198) 19 (= nr 94) 15 (= nr 98) 10
+        :else -38)
+    (= isa 2)
+      (cond
+        (= nr 0) 1 (= nr 1) 2 (= nr 257) 3 (= nr 3) 4 (= nr 9) 5
+        (= nr 10) 6 (= nr 11) 7 (= nr 41) 19 (= nr 231) 15 (= nr 202) 10
+        :else -38)
+    :else -22))
+
+(defn o1-gki-req-cap [cid :i64] :i64
+  (cond
+    (= cid 1) 1 (= cid 2) 2 (= cid 3) 4 (= cid 4) 8 (= cid 5) 16
+    (= cid 6) 32 (= cid 7) 16 (= cid 10) 256 (= cid 15) 2048 (= cid 19) 81920
+    :else 0))
+
+;; 1. Dual-ISA GKI syscall capability & W^X / Green-Cross router
+;;    handle-word: bits 0..12 id (1..4096), 13..28 gen (>=1), 29..44 slot_gen
+(defn o1-gki-dispatch-core [isa :i64 nr :i64 arg0 :i64 grant-mask :i64 handle-word :i64] :i64
+  (let [cid (o1-gki-canon isa nr)]
+    (cond
+      (< cid 0) cid
+      (or (< grant-mask 0) (< handle-word 0)) -1
+      (and (or (= cid 5) (= cid 6)) (or (< arg0 0) (> arg0 7))) -22
+      (and (or (= cid 5) (= cid 6)) (= (bit-and arg0 6) 6)) -13
+      :else
+        (let [req (o1-gki-req-cap cid)
+              eff (bit-and grant-mask 131071)
+              hid (bit-and handle-word 8191)
+              hgen (bit-and (u64-shift-right handle-word 13) 65535)
+              sgen (bit-and (u64-shift-right handle-word 29) 65535)]
+          (cond
+            (or (= req 0) (not (= (bit-and eff req) req))) -1
+            (and (or (= cid 1) (= cid 2) (= cid 4))
+                 (or (< hid 1) (> hid 4096) (< hgen 1) (not (= hgen sgen)))) -9
+            :else cid)))))
+
+(defn o1-gki-dispatch [isa :i64 nr :i64 arg0 :i64 grant-mask :i64 handle-word :i64] :i64
+  (o1-gki-dispatch-core isa nr arg0 grant-mask handle-word))
+
+;; 2. Binder + kotoba.grant default-deny dispatch
+;;    gp-word: bits 0..15 grant-mask, 16..23 profile (1=PROD,2=DIAG), 24 wc, 25 revoked
+(defn o1-binder-grant-dispatch-core [caller-dom :i64 callee-dom :i64 tx-flags :i64 perm-mask :i64 gp-word :i64] :i64
+  (if (< gp-word 0)
+    -223
+    (let [grant-mask (bit-and gp-word 65535)
+          profile (bit-and (u64-shift-right gp-word 16) 255)
+          wc-flag (bit-and (u64-shift-right gp-word 24) 1)
+          revoked (bit-and (u64-shift-right gp-word 25) 1)
+          has-wc (if (or (= wc-flag 1) (= caller-dom 0) (= caller-dom 255)
+                         (= callee-dom 0) (= callee-dom 255)
+                         (= perm-mask 0) (= grant-mask 65535)) 1 0)
+          accept-fds (not (= (bit-and tx-flags 16) 0))]
+      (cond
+        (and (= profile 1) (= has-wc 1)) -220
+        (and (not (= profile 1)) (not (= profile 2))) -223
+        (or (< caller-dom 1) (> caller-dom 6) (< callee-dom 1) (> callee-dom 6)
+            (<= perm-mask 0) (> perm-mask 127) (< tx-flags 0) (> tx-flags 255)) -223
+        (not (= (bit-and perm-mask 64) 0)) -221
+        (= revoked 1) -222
+        (and accept-fds (= callee-dom 6)) -204
+        (and (= caller-dom 2) (not (= callee-dom 1)) (not (= callee-dom 5))) -204
+        (= (bit-and (bit-and grant-mask 63) perm-mask) perm-mask) 1
+        :else -222))))
+
+(defn o1-binder-grant-dispatch [caller-dom :i64 callee-dom :i64 tx-flags :i64 perm-mask :i64 gp-word :i64] :i64
+  (o1-binder-grant-dispatch-core caller-dom callee-dom tx-flags perm-mask gp-word))
+
+;; 3. Ashmem capability + W^X gate (states: 0=FREE,1=PIN,2=UNPIN,3=PURGE; ops 1..4)
+(defn o1-ashmem-grant-gate-core [size-bytes :i64 prot :i64 caller-grant :i64 region-state :i64 op :i64] :i64
+  (cond
+    (or (<= size-bytes 0) (> size-bytes 67108864) (not (= (bit-and size-bytes 4095) 0))) -210
+    (or (< prot 0) (> prot 7) (= (bit-and prot 6) 6)) -212
+    (or (< caller-grant 0) (not (= (bit-and caller-grant 16) 16))) -213
+    (= op 1) (if (= region-state 0) 1 -214)
+    (= op 2) (if (or (= region-state 1) (= region-state 2)) 1 (if (= region-state 3) -215 -214))
+    (= op 3) (if (or (= region-state 1) (= region-state 2)) 2 -214)
+    (= op 4) (if (= region-state 2) 3 (if (= region-state 1) -216 -214))
+    :else -214))
+
+(defn o1-ashmem-grant-gate [size-bytes :i64 prot :i64 caller-grant :i64 region-state :i64 op :i64] :i64
+  (o1-ashmem-grant-gate-core size-bytes prot caller-grant region-state op))
+
+;; 4. ADR-0093 KeyMint opaque slot handle gate (op: 1=GEN,2=SIGN,3=ATTEST,4=DESTROY,5=EXPORT_RAW)
+(defn o1-keymint-slot-dispatch-core [op :i64 slot-handle :i64 caller-dom :i64 owner-dom :i64 alg-grant-word :i64] :i64
+  (let [alg (bit-and alg-grant-word 255)
+        grant (bit-and (u64-shift-right alg-grant-word 8) 255)]
+    (cond
+      (= op 5) -230
+      (or (< op 1) (> op 4) (< alg-grant-word 0)) -234
+      (or (< slot-handle 1) (> slot-handle 256)) -231
+      (not (= caller-dom owner-dom)) -232
+      (and (not (= alg 2)) (not (= alg 3)) (not (= alg 4))) -233
+      (= (bit-and grant 15) 0) -234
+      :else slot-handle)))
+
+(defn o1-keymint-slot-dispatch [op :i64 slot-handle :i64 caller-dom :i64 owner-dom :i64 alg-grant-word :i64] :i64
+  (o1-keymint-slot-dispatch-core op slot-handle caller-dom owner-dom alg-grant-word))
+
+;; 5. Pure-Kotoba O1 kernel stage-verdict orchestrator (replaces C pass/fail decision logic)
+;;    Returns 42 (0x2a -> QEMU exit 85) iff all required stages passed, fail-count==0,
+;;    and harness C LOC <= max-loc; otherwise returns 43 (0x2b -> QEMU exit 87).
+(defn o1-oac-stage-verdict-core [stage-mask :i64 required-mask :i64 fail-count :i64 harness-loc :i64 max-loc :i64] :i64
+  (if (and (> required-mask 0)
+           (= stage-mask required-mask)
+           (= fail-count 0)
+           (> harness-loc 0)
+           (<= harness-loc max-loc))
+    42
+    43))
+
+(defn o1-oac-stage-verdict [stage-mask :i64 required-mask :i64 fail-count :i64 harness-loc :i64 max-loc :i64] :i64
+  (o1-oac-stage-verdict-core stage-mask required-mask fail-count harness-loc max-loc))
+
+;; 6. KOTOBA-296 fail-closed hardware claim ceiling gate
+(defn o1-k296-ceiling-gate-core [phys-pct :i64 hw-verified :i64 owner-gate :i64 qemu-only :i64] :i64
+  (cond
+    (or (< phys-pct 0) (> phys-pct 100)) -255
+    (and (> phys-pct 0)
+         (not (and (= hw-verified 1) (= owner-gate 1) (= qemu-only 0)))) -255
+    :else phys-pct))
+
+(defn o1-k296-ceiling-gate [phys-pct :i64 hw-verified :i64 owner-gate :i64 qemu-only :i64] :i64
+  (o1-k296-ceiling-gate-core phys-pct hw-verified owner-gate qemu-only))
+
+;; 7. 3-way monotonic capability grant intersection (default-deny)
+(defn o1-grant-default-deny-core [req-cap :i64 holder-grant :i64 policy-grant :i64 revoked :i64] :i64
+  (cond
+    (or (<= req-cap 0) (< holder-grant 0) (< policy-grant 0) (not (= revoked 0))) -1
+    :else
+      (let [eff (bit-and holder-grant policy-grant)]
+        (if (= (bit-and eff req-cap) req-cap) eff -1))))
+
+(defn o1-grant-default-deny [req-cap :i64 holder-grant :i64 policy-grant :i64 revoked :i64] :i64
+  (o1-grant-default-deny-core req-cap holder-grant policy-grant revoked))
+
+;; 8. Pure-Kotoba internal self-orchestrator across GKI/Binder/KeyMint/K296/Verdict
+(defn o1-dispatch-boundary-selftest [isa :i64 profile :i64 fault-inject-mask :i64] :i64
+  (if (not (= fault-inject-mask 0))
+    -220
+    (let [mmap-nr (if (= isa 1) 222 9)
+          sock-nr (if (= isa 1) 198 41)
+          gki-ok (o1-gki-dispatch-core isa mmap-nr 3 16 0)
+          gki-wx (o1-gki-dispatch-core isa mmap-nr 6 16 0)
+          gki-gc (o1-gki-dispatch-core isa sock-nr 0 16384 0)
+          bnd-ok (o1-binder-grant-dispatch-core 1 5 0 1 (+ 1 (* profile 65536)))
+          bnd-wc (o1-binder-grant-dispatch-core 0 5 0 1 (+ 1 (+ 65536 16777216)))
+          ash-ok (o1-ashmem-grant-gate-core 8192 3 16 0 1)
+          km-exp (o1-keymint-slot-dispatch-core 5 17 1 1 (+ 3 (* 15 256)))
+          k296-bad (o1-k296-ceiling-gate-core 10 0 1 1)
+          verdict (o1-oac-stage-verdict-core 511 511 0 190 220)]
+      (cond
+        (not (= gki-ok 5)) -38
+        (not (= gki-wx -13)) -13
+        (not (= gki-gc -1)) -1
+        (not (= bnd-ok 1)) -222
+        (not (= bnd-wc -220)) -220
+        (not (= ash-ok 1)) -212
+        (not (= km-exp -230)) -230
+        (not (= k296-bad -255)) -255
+        (not (= verdict 42)) -255
+        :else 0))))

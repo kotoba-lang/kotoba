@@ -1,0 +1,237 @@
+(ns aiueos.native.o1-smp-irq-sched
+  ;; KOTOBA-1048 / KOTOBA-1045 (AIUEOS O1 C-Free Kernel Boundary — Track 1/2).
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback) consolidating preemptive SMP IRQ, timer, and scheduler
+  ;; transitions for both x86_64 (x2APIC/LAPIC) and AArch64 (GICv3/CNTV).
+  ;;
+  ;; Dual-ISA ABI invariants:
+  ;;   - <= 8 exported symbols, <= 5 scalar :i64 parameters per function
+  ;;   - zero internal calls to exported shims (E7106)
+  ;;   - zero bit-shift-left (E2101; uses power-of-2 multiplication)
+  (:export [o1-irq-pack-state
+            o1-irq-dispatch-step
+            o1-timer-preempt-tick
+            o1-smp-ipi-route
+            o1-sched-context-switch
+            o1-smp-runqueue-pick
+            o1-sched-affinity-migrate
+            o1-smp-boundary-selftest]))
+
+;; ---------------------------------------------------------------------------
+;; Error Codes (negative :i64; >= 0 = valid/admitted):
+;;   -701 : ERR_O1_IRQ_SPURIOUS_OR_OOB  (spurious/OOB INTID or IRQ < 0)
+;;   -702 : ERR_O1_IRQ_MASKED           (priority >= PMR/TPR threshold)
+;;   -703 : ERR_O1_IRQ_NEST_OVERFLOW    (nesting depth >= 16)
+;;   -704 : ERR_O1_IRQ_EOI_UNDERFLOW    (EOI with nest-depth == 0)
+;;   -705 : ERR_O1_IRQ_EOI_MISMATCH     (EOI IRQ != active IRQ)
+;;   -706 : ERR_O1_IRQ_BAD_STATE        (malformed state word or CPU ID)
+;;   -710 : ERR_O1_TIMER_INCONSISTENT   (ISTATUS=1 while now < deadline)
+;;   -711 : ERR_O1_TIMER_BAD_QUANTUM    (quantum <= 0 or > 1024 or bad ctl)
+;;   -720 : ERR_O1_IPI_BAD_SRC_CPU      (src-cpu outside 0..15)
+;;   -721 : ERR_O1_IPI_OFFLINE_TARGET   (dst-mask 0 or targets offline CPU)
+;;   -722 : ERR_O1_IPI_BAD_KIND         (ipi-kind not in {1=RESCHED,2=TLBI,3=HALT})
+;;   -723 : ERR_O1_IPI_BAD_BARRIER      (barrier-seq <= 0)
+;;   -730 : ERR_O1_SCHED_EXITED_TASK    (task EXITED state=4 or bad task)
+;;   -731 : ERR_O1_SCHED_PINNED_MIGR    (attempted migration of pinned task)
+;;   -732 : ERR_O1_SCHED_AFFINITY_DENY  (target CPU not in affinity mask)
+;;   -733 : ERR_O1_SCHED_PI_VIOLATION   (priority-inversion rule broken)
+;; ---------------------------------------------------------------------------
+
+;; 1. Pack IRQ controller state word:
+;;    bits  0..11 : active-irq (0..4095)
+;;    bits 12..16 : nest-depth (0..16)
+;;    bits 17..24 : prio-mask  (0..255)
+;;    bits 25..28 : cpu-id     (0..15)
+(defn o1-irq-pack-state-core [active-irq :i64 nest-depth :i64 prio-mask :i64 cpu-id :i64] :i64
+  (if (or (< active-irq 0) (> active-irq 4095)
+          (< nest-depth 0) (> nest-depth 16)
+          (< prio-mask 0) (> prio-mask 255)
+          (< cpu-id 0) (> cpu-id 15))
+    -706
+    (bit-or active-irq
+      (bit-or (* nest-depth 4096)
+        (bit-or (* prio-mask 131072)
+                (* cpu-id 33554432))))))
+
+(defn o1-irq-pack-state [active-irq :i64 nest-depth :i64 prio-mask :i64 cpu-id :i64] :i64
+  (o1-irq-pack-state-core active-irq nest-depth prio-mask cpu-id))
+
+;; 2. Dual-ISA IRQ ACK / EOI state transition (isa: 1=aarch64 GICv3, 2=x86_64 APIC)
+(defn o1-irq-dispatch-step-core [isa :i64 irq-id :i64 prio :i64 state-word :i64 is-eoi :i64] :i64
+  (if (or (< state-word 0) (and (not (= isa 1)) (not (= isa 2))))
+    -706
+    (let [active (bit-and state-word 4095)
+          depth (bit-and (u64-shift-right state-word 12) 31)
+          pmr (bit-and (u64-shift-right state-word 17) 255)
+          cpu (bit-and (u64-shift-right state-word 25) 15)]
+      (cond
+        (or (< depth 0) (> depth 16)) -706
+        (or (< irq-id 0) (and (= isa 1) (>= irq-id 1020)) (and (= isa 2) (or (< irq-id 32) (>= irq-id 256)))) -701
+        (= is-eoi 0)
+          (cond
+            (or (< prio 0) (> prio 255)) -706
+            (>= prio pmr) -702
+            (>= depth 16) -703
+            :else (o1-irq-pack-state-core irq-id (+ depth 1) pmr cpu))
+        (= is-eoi 1)
+          (cond
+            (= depth 0) -704
+            (not (= irq-id active)) -705
+            :else (o1-irq-pack-state-core (if (= depth 1) 0 active) (- depth 1) pmr cpu))
+        :else -706))))
+
+(defn o1-irq-dispatch-step [isa :i64 irq-id :i64 prio :i64 state-word :i64 is-eoi :i64] :i64
+  (o1-irq-dispatch-step-core isa irq-id prio state-word is-eoi))
+
+;; 3. Preemptive timer tick & deadline evaluator
+;;    ctl-flags: bit 0=ENABLE, bit 1=IMASK, bit 2=ISTATUS
+;;    Returns: 0=TIMER_IDLE, 1=TICK_CONTINUE, 2=PREEMPT_NEEDED
+(defn o1-timer-preempt-tick-core [now-tick :i64 deadline-tick :i64 ctl-flags :i64 slice-rem :i64 quantum-max :i64] :i64
+  (let [en (bit-and ctl-flags 1)
+        imask (bit-and (u64-shift-right ctl-flags 1) 1)
+        istatus (bit-and (u64-shift-right ctl-flags 2) 1)]
+    (cond
+      (or (< now-tick 0) (< deadline-tick 0) (< ctl-flags 0) (> ctl-flags 7)
+          (<= quantum-max 0) (> quantum-max 1024) (< slice-rem 0)) -711
+      (and (= istatus 1) (< now-tick deadline-tick)) -710
+      (or (= en 0) (= imask 1)) 0
+      (or (>= now-tick deadline-tick) (<= slice-rem 1)) 2
+      :else 1)))
+
+(defn o1-timer-preempt-tick [now-tick :i64 deadline-tick :i64 ctl-flags :i64 slice-rem :i64 quantum-max :i64] :i64
+  (o1-timer-preempt-tick-core now-tick deadline-tick ctl-flags slice-rem quantum-max))
+
+;; 4. SMP IPI target router (ipi-kind: 1=RESCHED, 2=TLB_SHOOTDOWN, 3=HALT)
+(defn o1-smp-ipi-route-core [src-cpu :i64 dst-mask :i64 ipi-kind :i64 online-mask :i64 barrier-seq :i64] :i64
+  (cond
+    (or (< src-cpu 0) (> src-cpu 15)) -720
+    (or (< ipi-kind 1) (> ipi-kind 3)) -722
+    (<= barrier-seq 0) -723
+    (or (<= dst-mask 0) (<= online-mask 0)
+        (not (= (bit-and dst-mask online-mask) dst-mask))) -721
+    :else dst-mask))
+
+(defn o1-smp-ipi-route [src-cpu :i64 dst-mask :i64 ipi-kind :i64 online-mask :i64 barrier-seq :i64] :i64
+  (o1-smp-ipi-route-core src-cpu dst-mask ipi-kind online-mask barrier-seq))
+
+;; Task descriptor packing compatible with a64/x86_64 scheduler:
+;;   bits  0..15 : tid      (1..65535; 0 = invalid/idle)
+;;   bits 16..23 : prio     (0..139; lower number = higher priority)
+;;   bits 24..26 : state    (0=RUNNABLE, 1=RUNNING, 2=BLOCKED, 4=EXITED)
+;;   bit  27     : pinned   (1 if pinned to cpu-id)
+;;   bits 28..31 : cpu-id   (0..15)
+;;   bits 32..47 : affinity (16-bit CPU mask)
+(defn o1-task-tid [t :i64] :i64 (bit-and t 65535))
+(defn o1-task-prio [t :i64] :i64 (bit-and (u64-shift-right t 16) 255))
+(defn o1-task-state [t :i64] :i64 (bit-and (u64-shift-right t 24) 7))
+(defn o1-task-pinned [t :i64] :i64 (bit-and (u64-shift-right t 27) 1))
+(defn o1-task-cpu [t :i64] :i64 (bit-and (u64-shift-right t 28) 15))
+(defn o1-task-aff [t :i64] :i64 (bit-and (u64-shift-right t 32) 65535))
+
+(defn o1-cpu-bit [cpu-id :i64] :i64
+  (cond
+    (= cpu-id 0) 1 (= cpu-id 1) 2 (= cpu-id 2) 4 (= cpu-id 3) 8
+    (= cpu-id 4) 16 (= cpu-id 5) 32 (= cpu-id 6) 64 (= cpu-id 7) 128
+    (= cpu-id 8) 256 (= cpu-id 9) 512 (= cpu-id 10) 1024 (= cpu-id 11) 2048
+    (= cpu-id 12) 4096 (= cpu-id 13) 8192 (= cpu-id 14) 16384 (= cpu-id 15) 32768
+    :else 0))
+
+;; 5. Preemptive context-switch admission
+(defn o1-sched-context-switch-core [cur-task :i64 next-task :i64 cpu-id :i64 preempt-reason :i64 pi-owner :i64] :i64
+  (let [cbit (o1-cpu-bit cpu-id)]
+    (cond
+      (= cbit 0) -706
+      (or (<= next-task 0) (< cur-task 0) (< preempt-reason 0) (< pi-owner 0)) -730
+      :else
+        (let [ntid (o1-task-tid next-task)
+              nst (o1-task-state next-task)
+              npin (o1-task-pinned next-task)
+              ncpu (o1-task-cpu next-task)
+              naff (o1-task-aff next-task)
+              nprio (o1-task-prio next-task)
+              cprio (o1-task-prio cur-task)]
+          (cond
+            (or (= ntid 0) (= nst 4) (= nst 2)) -730
+            (and (= npin 1) (not (= ncpu cpu-id))) -731
+            (= (bit-and naff cbit) 0) -732
+            (and (> pi-owner 0) (> cur-task 0) (> nprio cprio)) -733
+            :else ntid)))))
+
+(defn o1-sched-context-switch [cur-task :i64 next-task :i64 cpu-id :i64 preempt-reason :i64 pi-owner :i64] :i64
+  (o1-sched-context-switch-core cur-task next-task cpu-id preempt-reason pi-owner))
+
+;; 6. Deterministic SMP runqueue selector
+(defn o1-task-eligible? [t :i64 cbit :i64] :bool
+  (if (<= t 0)
+    false
+    (let [tid (o1-task-tid t)
+          st (o1-task-state t)
+          aff (o1-task-aff t)
+          prio (o1-task-prio t)]
+      (and (> tid 0) (<= prio 139) (or (= st 0) (= st 1)) (not (= (bit-and aff cbit) 0))))))
+
+(defn o1-smp-runqueue-pick-core [cpu-id :i64 cur-task :i64 cand-a :i64 cand-b :i64 preempt-tick :i64] :i64
+  (let [cbit (o1-cpu-bit cpu-id)]
+    (if (= cbit 0)
+      -706
+      (let [cur-ok (o1-task-eligible? cur-task cbit)
+            a-ok (o1-task-eligible? cand-a cbit)
+            b-ok (o1-task-eligible? cand-b cbit)
+            cur-p (if cur-ok (o1-task-prio cur-task) 999)
+            a-p (if a-ok (o1-task-prio cand-a) 999)
+            b-p (if b-ok (o1-task-prio cand-b) 999)
+            best-ab (cond
+                      (and a-ok b-ok) (if (<= a-p b-p) cand-a cand-b)
+                      a-ok cand-a
+                      b-ok cand-b
+                      :else 0)
+            best-ab-p (if (> best-ab 0) (o1-task-prio best-ab) 999)]
+        (cond
+          (and (= preempt-tick 1) (> best-ab 0) (<= best-ab-p cur-p)) (o1-task-tid best-ab)
+          (and (> best-ab 0) (< best-ab-p cur-p)) (o1-task-tid best-ab)
+          cur-ok (o1-task-tid cur-task)
+          (> best-ab 0) (o1-task-tid best-ab)
+          :else 0)))))
+
+(defn o1-smp-runqueue-pick [cpu-id :i64 cur-task :i64 cand-a :i64 cand-b :i64 preempt-tick :i64] :i64
+  (o1-smp-runqueue-pick-core cpu-id cur-task cand-a cand-b preempt-tick))
+
+;; 7. SMP task affinity & migration gate
+(defn o1-sched-affinity-migrate-core [task-word :i64 from-cpu :i64 to-cpu :i64 online-mask :i64] :i64
+  (let [fbit (o1-cpu-bit from-cpu)
+        tbit (o1-cpu-bit to-cpu)]
+    (cond
+      (or (<= task-word 0) (= fbit 0) (= tbit 0)) -706
+      (= (o1-task-state task-word) 4) -730
+      (= (bit-and online-mask tbit) 0) -721
+      (and (= (o1-task-pinned task-word) 1) (not (= from-cpu to-cpu))) -731
+      (= (bit-and (o1-task-aff task-word) tbit) 0) -732
+      :else to-cpu)))
+
+(defn o1-sched-affinity-migrate [task-word :i64 from-cpu :i64 to-cpu :i64 online-mask :i64] :i64
+  (o1-sched-affinity-migrate-core task-word from-cpu to-cpu online-mask))
+
+;; 8. Pure-Kotoba internal self-orchestrator across IRQ/timer/SMP invariants
+(defn o1-smp-boundary-selftest [isa :i64 online-mask :i64 fault-inject-mask :i64] :i64
+  (if (not (= fault-inject-mask 0))
+    -701
+    (let [s0 (o1-irq-pack-state-core 0 0 240 0)
+          s1 (o1-irq-dispatch-step-core isa 33 128 s0 0)
+          s2 (o1-irq-dispatch-step-core isa 33 128 s1 1)
+          spur (o1-irq-dispatch-step-core isa 1023 128 s0 0)
+          tmr (o1-timer-preempt-tick-core 100 100 1 1 64)
+          ipi-ok (o1-smp-ipi-route-core 0 3 1 online-mask 1)
+          ipi-bad (o1-smp-ipi-route-core 0 8 1 3 1)
+          t1 (+ 10 (* 20 65536) (* 3 4294967296))
+          t2 (+ 20 (* 10 65536) (* 3 4294967296))
+          pick (o1-smp-runqueue-pick-core 0 t1 t2 0 1)]
+      (cond
+        (< s0 0) -706
+        (< s1 0) -702
+        (< s2 0) -704
+        (not (= spur -701)) -701
+        (not (= tmr 2)) -711
+        (not (= ipi-ok 3)) -721
+        (not (= ipi-bad -721)) -721
+        (not (= pick 20)) -730
+        :else 0))))

@@ -1,5 +1,6 @@
-/* KOTOBA-1048 / KOTOBA-1045: M3 All-14 Pure-Kotoba ELF64 COM1 Harness (<= 220 LOC).
- * Zero kernel/Zygote/ART/APK/HAL/SystemServer logic in C: calls all 109 linked Amu exports. */
+/* KOTOBA-1048 / KOTOBA-1045: AIUEOS O1 C-Free Kernel Boundary + M3 All-17 Harness (<= 220 LOC).
+ * LOC Accounting: decls=41 lines | hw/MMIO/COM1/IDT=17 lines | vector dispatch=118 lines | entry=11 lines.
+ * Zero policy, dispatch, or pass/fail verdict logic in C: verdict computed by pure-Kotoba o1-oac-stage-verdict. */
 #include <stdint.h>
 typedef int64_t i64;
 #define D1(c, s) extern i64 c(i64) __asm__(s)
@@ -42,19 +43,25 @@ D3(ams_tr, "ams-transition"); D4(ams_pi, "ams-pack-intent"); D4(ams_ai, "ams-adm
 D5(pms_ac, "pms-admit-caps"); D4(wms_pr, "wms-pack-rect"); D5(wms_pw, "wms-pack-win"); D5(wms_af, "wms-admit-focus");
 D5(sf_pl, "sf-pack-layer"); D5(sf_pf, "sf-pack-frame"); D5(sf_ca, "sf-compose-admit"); D5(lin_ts, "lineage-trust-score");
 D4(lin_pg, "lineage-privacy-guard"); D4(lin_up, "lineage-updater-admit"); D5(mji_pa, "meiji-pack-action"); D4(mji_rt, "meiji-osdk-route");
-extern uint8_t aiueos_m3_exc_stubs[];
-extern void aiueos_m3_load_idt(const void *idtr);
+/* 15-17: AIUEOS O1 C-free boundary objects (24 exports) */
+D4(o1_ppk, "o1-pte-pack"); D5(o1_pwx, "o1-pte-verify-wx"); D5(o1_ptw, "o1-pt-walk-admit"); D5(o1_map, "o1-pmm-vmm-map-step");
+D5(o1_mpr, "o1-pmm-vmm-mprotect-wx"); D5(o1_cow, "o1-pmm-cow-fault-step"); D4(o1_grd, "o1-vmm-guard-unmap-check"); D3(o1_mms, "o1-mm-boundary-selftest");
+D4(o1_ipk, "o1-irq-pack-state"); D5(o1_irq, "o1-irq-dispatch-step"); D5(o1_tmr, "o1-timer-preempt-tick"); D5(o1_ipi, "o1-smp-ipi-route");
+D5(o1_csw, "o1-sched-context-switch"); D5(o1_rqp, "o1-smp-runqueue-pick"); D4(o1_mig, "o1-sched-affinity-migrate"); D3(o1_sms, "o1-smp-boundary-selftest");
+D5(o1_gki, "o1-gki-dispatch"); D5(o1_bnd, "o1-binder-grant-dispatch"); D5(o1_ash, "o1-ashmem-grant-gate"); D5(o1_km, "o1-keymint-slot-dispatch");
+D5(o1_vrd, "o1-oac-stage-verdict"); D4(o1_296, "o1-k296-ceiling-gate"); D4(o1_gdd, "o1-grant-default-deny"); D3(o1_dps, "o1-dispatch-boundary-selftest");
+/* Minimal hardware/MMIO/IDT/COM1/debug-exit glue */
+extern uint8_t aiueos_m3_exc_stubs[]; extern void aiueos_m3_load_idt(const void *idtr);
 struct __attribute__((packed)) idt_gate { uint16_t lo, sel; uint8_t ist, attr; uint16_t mid; uint32_t hi, rsv; };
 struct __attribute__((packed)) idt_ptr { uint16_t lim; uint64_t base; };
-static struct idt_gate g_idt[32];
-static uint32_t g_checks = 0;
+static struct idt_gate g_idt[32]; static uint32_t g_checks = 0, g_fails = 0;
 static inline void out8(uint16_t p, uint8_t v) { __asm__ volatile("outb %0,%1" :: "a"(v), "Nd"(p)); }
 static inline uint8_t in8(uint16_t p) { uint8_t v; __asm__ volatile("inb %1,%0" : "=a"(v) : "Nd"(p)); return v; }
 static void sput(char c) { uint32_t b = 1000000u; while (!(in8(0x3fd) & 0x20u) && --b) {} if (b) out8(0x3f8, (uint8_t)c); }
 static void sstr(const char *s) { while (*s) { if (*s == '\n') sput('\r'); sput(*s++); } }
 static void si64(i64 v) { uint64_t m = v < 0 ? (sput('-'), (uint64_t)(-(v + 1)) + 1u) : (uint64_t)v; char b[24]; uint32_t n = 0; do { b[n++] = (char)('0' + (m % 10u)); m /= 10u; } while (m); while (n--) sput(b[n]); }
 __attribute__((noreturn)) static void qexit(uint32_t c) { __asm__ volatile("outl %0,$0xf4" :: "a"(c)); __asm__ volatile("cli"); for (;;) __asm__ volatile("hlt"); }
-static int eq(const char *t, i64 g, i64 w) { g_checks++; if (g == w) return 1; sstr("AIUEOS_M3_MISMATCH "); sstr(t); sstr(" got="); si64(g); sstr(" want="); si64(w); sstr("\n"); return 0; }
+static int eq(const char *t, i64 g, i64 w) { g_checks++; if (g == w) return 1; g_fails++; sstr("AIUEOS_M3_MISMATCH "); sstr(t); sstr(" got="); si64(g); sstr(" want="); si64(w); sstr("\n"); return 0; }
 void aiueos_m3_report_exception(uint64_t vec, uint64_t err, uint64_t rip, uint64_t cr2) { (void)err; (void)rip; (void)cr2; sstr("AIUEOS_M3_EXCEPTION vec="); si64((i64)vec); sstr("\nAIUEOS_M3_7735HS_FAIL\n"); qexit(0x2cu); }
 static int run_m2_hw(void) {
   i64 c = gpt_crc(gpt_crc(gpt_crc(gpt_crc(0xFFFFFFFFLL, 0x34333231LL, 4), 0x38373635LL, 4), 0x39LL, 1), 0, 0);
@@ -149,16 +156,32 @@ static int run_m3_sf_lineage(void) {
   ok &= eq("mji.cred", mji_rt(mji_pa(3, 0, 0, 0, 2), 255, 3, 1), -423) & eq("mji.res", mji_rt(mji_pa(3, 0, 0, 2, 0), 255, 3, 1), -426);
   sstr(ok ? "AIUEOS_M3_SF_LINEAGE_MEIJI_OK exports=8\n" : "AIUEOS_M3_SF_LINEAGE_MEIJI_FAIL\n"); return ok;
 }
+static int run_o1_boundary(void) {
+  i64 s0 = o1_ipk(0, 0, 240, 0), s1 = o1_irq(2, 33, 128, s0, 0), t1 = (i64)(U64(10) | (U64(20) << 16) | (U64(3) << 32)), t2 = (i64)(U64(20) | (U64(10) << 16) | (U64(3) << 32));
+  int ok = eq("o1.ppk", o1_ppk(512, 1, 2, 3) > 0, 1) & eq("o1.pwx_ok", o1_pwx(0x200001, 1LL << 31, 2, 3, 0), 0) & eq("o1.pwx_deny", o1_pwx(0x200003, 0, 2, 3, 0), -603);
+  ok &= eq("o1.ptw", o1_ptw(2, 0x10000, 0x200000, 3, 3) > 0, 1) & eq("o1.map", o1_map(512, 2, 0x10000, 3, 65536) > 0, 1) & eq("o1.mpr", o1_mpr(2, 0x10000, 4096, 3, 5), -614);
+  ok &= eq("o1.cow", o1_cow((i64)(U64(512) | (U64(2) << 24) | (U64(2) << 27)), 513, 0, 65536, 1) > 0, 1) & eq("o1.grd", o1_grd(0x10000, 8192, 0x11000, 0), -619);
+  ok &= eq("o1.mms_x64", o1_mms(2, 3, 0), 0) & eq("o1.mms_a64", o1_mms(1, 4, 0), 0) & eq("o1.irq_eoi", o1_irq(2, 33, 128, s1, 1), s0);
+  ok &= eq("o1.irq_spur", o1_irq(2, 1023, 128, s0, 0), -701) & eq("o1.tmr", o1_tmr(100, 100, 1, 1, 64), 2) & eq("o1.ipi", o1_ipi(0, 3, 1, 15, 1), 3);
+  ok &= eq("o1.csw", o1_csw(t1, t2, 0, 1, 0), 20) & eq("o1.rqp", o1_rqp(0, t1, t2, 0, 1), 20) & eq("o1.mig", o1_mig(t1, 0, 1, 15), 1);
+  ok &= eq("o1.sms_x64", o1_sms(2, 15, 0), 0) & eq("o1.sms_a64", o1_sms(1, 15, 0), 0) & eq("o1.gki", o1_gki(2, 9, 3, 16, 0), 5);
+  ok &= eq("o1.bnd_ok", o1_bnd(1, 5, 0, 1, 1 | (1LL << 16)), 1) & eq("o1.bnd_wc", o1_bnd(0, 5, 0, 1, 1 | (1LL << 16) | (1LL << 24)), -220);
+  ok &= eq("o1.ash", o1_ash(8192, 3, 16, 0, 1), 1) & eq("o1.km", o1_km(5, 17, 1, 1, 3 | (15 << 8)), -230) & eq("o1.gdd", o1_gdd(16, 24, 24, 0), 24);
+  ok &= eq("o1.296", o1_296(0, 0, 1, 1), 0) & eq("o1.dps_x64", o1_dps(2, 1, 0), 0) & eq("o1.dps_a64", o1_dps(1, 1, 0), 0);
+  sstr(ok ? "AIUEOS_M3_O1_BOUNDARY_OK exports=24\n" : "AIUEOS_M3_O1_BOUNDARY_FAIL\n"); return ok;
+}
 void aiueos_m3_harness_main(void) {
   out8(0x3f9, 0); out8(0x3fb, 0x80); out8(0x3f8, 1); out8(0x3f9, 0); out8(0x3fb, 3); out8(0x3fa, 0xc7); out8(0x3fc, 0x0b);
   for (uint32_t v = 0; v < 32u; v++) {
     uint64_t a = (uint64_t)(uintptr_t)(aiueos_m3_exc_stubs + v * 16u);
     g_idt[v] = (struct idt_gate){ (uint16_t)a, 8u, 0, 0x8Eu, (uint16_t)(a >> 16), (uint32_t)(a >> 32), 0 };
   }
-  struct idt_ptr idtr = { (uint16_t)(sizeof(g_idt) - 1u), (uint64_t)(uintptr_t)g_idt };
-  aiueos_m3_load_idt(&idtr);
-  sstr("AIUEOS_M3_7735HS_BOOT hw_wx=4k_wp_nxe objects=14 exports=109\n");
-  int ok = run_m2_hw() & run_m2_aosp() & run_m3_zygote() & run_m3_dex_art() & run_m3_apk_pkg() & run_m3_treble_hal() & run_m3_sys_server() & run_m3_sf_lineage();
-  if (ok) { sstr("AIUEOS_M3_7735HS_PASS objects=14 exports=109 checks="); si64((i64)g_checks); sstr("\n"); qexit(0x2au); }
-  sstr("AIUEOS_M3_7735HS_FAIL checks="); si64((i64)g_checks); sstr("\n"); qexit(0x2bu);
+  struct idt_ptr idtr = { (uint16_t)(sizeof(g_idt) - 1u), (uint64_t)(uintptr_t)g_idt }; aiueos_m3_load_idt(&idtr);
+  sstr("AIUEOS_M3_7735HS_BOOT hw_wx=4k_wp_nxe objects=17 exports=133\n");
+  i64 sm = (run_m2_hw() ? 1 : 0) | (run_m2_aosp() ? 2 : 0) | (run_m3_zygote() ? 4 : 0) | (run_m3_dex_art() ? 8 : 0) |
+           (run_m3_apk_pkg() ? 16 : 0) | (run_m3_treble_hal() ? 32 : 0) | (run_m3_sys_server() ? 64 : 0) |
+           (run_m3_sf_lineage() ? 128 : 0) | (run_o1_boundary() ? 256 : 0);
+  i64 code = o1_vrd(sm, 0x1FF, (i64)g_fails, 187, 220);
+  sstr(code == 0x2a ? "AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=" : "AIUEOS_M3_7735HS_FAIL checks=");
+  si64((i64)g_checks); sstr("\n"); qexit((uint32_t)code);
 }

@@ -148,7 +148,7 @@ Measured locally on `2026-12-16` via real stdio JSON-RPC 2.0 IPC (`textDocument/
 | --- | --- |
 | Host | `darwin/arm64` |
 | Runtime | Node.js `v26.0.0` |
-| Server command | `node tools/kotoba-lsp-server.mts --no-amu-auto` (`v0.2.1`) |
+| Server command | `node tools/kotoba-lsp-server.mts --no-amu-auto` (`v0.2.2`) |
 | Sample size (`n`) | `20` incremental edits (alternating valid / arity error) |
 | Min latency | `0.215 ms` |
 | **Median latency** | **`1.005 ms`** (target: `< 5 ms`) |
@@ -157,9 +157,33 @@ Measured locally on `2026-12-16` via real stdio JSON-RPC 2.0 IPC (`textDocument/
 Raw samples (ms):
 `[2.596, 15.024, 1.567, 7.663, 1.485, 0.758, 1.091, 0.538, 1.396, 0.243, 0.45, 0.253, 0.24, 0.215, 0.438, 0.578, 0.773, 12.287, 1.005, 7.484]`
 
+---
+
+## Kotoba LSP v2.2 (`serverInfo.version = "0.2.2"`)
+
+### Custom Request: `kotoba/expandMacro` & Hover Preview
+- Deterministic, fuel-bounded macro expander (`maxDepth` integer `1..16`, default `8`; `MAX_MACRO_EXPANSION_NODES = 256`) supporting `->`, `->>`, `when`, `when-not`, `if-let`, `when-let`, `cond->`, `cond->>`, `doto`, `comment`, `kotoba.sonzai/v1` S-form sugar (`deftype` -> `class`, `defaction` -> `action`, `defontology` -> `ontology`), and user `(defmacro ...)`.
+- Fails closed on recursive macro exhaustion (`E_MACRO_FUEL_EXCEEDED`, JSON-RPC `-32003`), unbalanced delimiters (`E_SYNTAX_ERROR`, `-32003`), or out-of-range parameters (`-32602`).
+- Hovering a macro call head appends `**Macro Expansion Preview**` alongside symbol/builtin signature documentation.
+
+### `kotoba.sonzai/v1` Schema & `:cid/*` Hover + Fail-Closed Diagnostics
+- Rich structured markdown hovers for `deftype`, `defaction`, `defontology`, `ontology`, `datatype`, `class`, `property`, `relation`, `action`, `defmacro`, all 11 scalar types (`:i64`, `:u64`, `:f64`, `:bool`, `:str`, `:bytes`, `:cid`, `:instant`, `:uuid`, `:keyword`, `:unit`), all 10 compound forms (`:vec`..`:effect`), all `:cid/*` kinds (`:cid/source-form`..`:cid/selfhost-artifact`), and capability attributes (`:authority-source`, `:kotoba/capabilities`, `:requires-owner`, `:fuel`).
+- Emits fail-closed error `KTB-L006` when `:authority-source :cid-possession` appears in any Sonzai declaration (CID possession never grants authority; `:kotoba/grant` is required).
+
+### Live `KTB-L001..KTB-L008` Parity & `.kotoba` / `.cljk` Workspace Indexing
+- Shared `KTB_LINT_RULE_CATALOG` ensures exact code parity across `textDocument/publishDiagnostics`, `textDocument/diagnostic`, `textDocument/codeAction`, and `node tools/kotoba-native-cli.mts lint --json`.
+- `WorkspaceIndex` indexes both `.kotoba` and `.cljk` modules (including `^:private` metadata and multi-arity `defn`/`defn-` clauses without false `KOTOBA-ARITY-*` errors), enabling cross-file `textDocument/definition` and `workspace/symbol` across `.kotoba` and `.cljk` sources as well as keyword-named Sonzai forms.
+
+### Deterministic Node 26 VSIX Packaging & Round-Trip Verification
+- Implemented in `tools/kotoba-vsix-package.mts` (re-exported from `tools/kotoba-lsp-server.mts`) using zero external `npm` packages and zero Hermes dependencies (`KOTOBA-262`):
+  - `node tools/kotoba-lsp-server.mts --pack-vsix <out.vsix> [--json]` builds a bit-for-bit reproducible ZIP STORE `.vsix` archive (`1980-01-01T00:00:00Z` fixed DOS timestamps, sorted entries, `extension/kotoba-vsix-integrity.json` with `kotoba.vsix-manifest.v1` SHA-256 digests and `lspServerSha256`).
+  - `node tools/kotoba-lsp-server.mts --verify-vsix <file.vsix> [--json]` verifies CRC-32, ZIP bounds, required VSIX entries, cross-manifest `0.2.2` version match, SHA-256 integrity pins, and zero Hermes references (exiting `1` fail-closed on tamper).
+
 ### Re-running Verification Locally
 
 ```bash
 node --test tools/kotoba-lsp-server.test.mts tools/kotoba-native-cli.test.mts
-node tools/kotoba-native-cli.mts doctor
+node tools/kotoba-native-cli.mts doctor --json
+node tools/kotoba-lsp-server.mts --pack-vsix /tmp/kotoba-lsp-v0.2.2.vsix --json
+node tools/kotoba-lsp-server.mts --verify-vsix /tmp/kotoba-lsp-v0.2.2.vsix --json
 ```

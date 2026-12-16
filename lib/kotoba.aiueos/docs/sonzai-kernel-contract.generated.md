@@ -1,15 +1,15 @@
 <!-- GENERATED FILE: DO NOT EDIT BY HAND.
      Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
-     Ontology CID: bafyreidx4g26fgbsaxp2x2tbjuix7ast4rwvlvarkbol2tdpauondne2ce
+     Ontology CID: bafyreid6hkit6o7zx3ql65zbrwqgyq2u56kn4qe32j5trwyajfaw323lai
      Driver: tools/sonzai-aiueos-driver.mts -->
 # AIUEOS M3 Kernel Contract (OaC-Driven Design Projection)
 
 - **Ontology Module**: `aiueos.kernel.m3.contract`
 - **Schema Version**: `kotoba/oac/v1`
-- **Ontology CID (`:cid/ontology`)**: `bafyreidx4g26fgbsaxp2x2tbjuix7ast4rwvlvarkbol2tdpauondne2ce` (`17427` DAG-CBOR bytes)
-- **Canonical Source SHA-256**: `7ba11191859d6ede1ec4fb8ca235ba16ad7b1d55c9a0ac9c403938d229a1b953`
-- **M3 Scope**: `14` pure-Kotoba `ELF64 ET_REL` modules, `109` C-ABI exports, `8` fail-closed negative mutation controls
-- **Harness Ceiling**: `m3_harness.c` = `164/220` LOC, QEMU exit code = `85`, expected serial markers = `10`
+- **Ontology CID (`:cid/ontology`)**: `bafyreid6hkit6o7zx3ql65zbrwqgyq2u56kn4qe32j5trwyajfaw323lai` (`21404` DAG-CBOR bytes)
+- **Canonical Source SHA-256**: `c9a9aae9116b57b5eb0c7750b0f029a120a95a58fbcdd365ec7263358c34b1bc`
+- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `11` fail-closed negative mutation controls
+- **Harness Ceiling**: `m3_harness.c` = `187/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
 ## KOTOBA-296 Physical Claim Ceiling
 
@@ -20,7 +20,7 @@
 | `requiresOwnerPhysicalGate` | `true` |
 | `devicePassCounted` | `false` |
 
-## 1. All 14 Pure-Kotoba Kernel Modules (109 Exports)
+## 1. All 17 Pure-Kotoba Kernel Modules (133 Exports)
 
 | # | Module | Layer | Exports | Source SHA-256 | Source Path |
 | ---: | --- | --- | ---: | --- | --- |
@@ -38,6 +38,9 @@
 | 12 | `aosp_treble_hal_vintf` | M3-AOSP-L5-L9 | 8 | `41979174504d1afa...` | `lib/kotoba.aiueos/os/aiueos/native/aosp_treble_hal_vintf.kotoba` |
 | 13 | `aosp_system_server_core` | M3-AOSP-L5-L9 | 8 | `e816e6b3167cf7ab...` | `lib/kotoba.aiueos/os/aiueos/native/aosp_system_server_core.kotoba` |
 | 14 | `aosp_surfaceflinger_lineage` | M3-AOSP-L5-L9 | 8 | `f4b2ce11815e3469...` | `lib/kotoba.aiueos/os/aiueos/native/aosp_surfaceflinger_lineage.kotoba` |
+| 15 | `o1_pmm_vmm_pt_wx` | O1-C-FREE-BOUNDARY | 8 | `246ee94a17539bf1...` | `lib/kotoba.aiueos/os/aiueos/native/o1_pmm_vmm_pt_wx.kotoba` |
+| 16 | `o1_smp_irq_sched` | O1-C-FREE-BOUNDARY | 8 | `a7a07cfb1f1b2bee...` | `lib/kotoba.aiueos/os/aiueos/native/o1_smp_irq_sched.kotoba` |
+| 17 | `o1_gki_binder_grant_dispatch` | O1-C-FREE-BOUNDARY | 8 | `cab59fc414a4f04c...` | `lib/kotoba.aiueos/os/aiueos/native/o1_gki_binder_grant_dispatch.kotoba` |
 
 ## 2. Strict 4096-Byte Page-Aligned W^X Segments
 
@@ -55,8 +58,11 @@
 | `:aiueos/selinux-grant-decide` | 5 | `:grant/selinux-intersect` | `:host-grant-intersection` | 5-way SELinux <-> kotoba.grant capability intersection refusing prod wildcards (-220) and raw key export (-221/-230). |
 | `:aiueos/keymint-gate` | 5 | `:grant/keymint-slot` | `:host-grant-intersection` | ADR-0093 opaque slot handle gate unconditionally refusing raw key export (-230). |
 | `:aiueos/syscall-route` | 5 | `:grant/syscall-route` | `:host-grant-intersection` | Dual-ISA GKI syscall capability router enforcing W^X and Green-Cross egress-off. |
+| `:aiueos/o1-pte-verify-wx` | 5 | `:grant/mmu-wx` | `:host-grant-intersection` | Dual-ISA O1 dynamic PMM/VMM/PTE hardware W^X verifier. |
+| `:aiueos/o1-smp-context-switch` | 5 | `:grant/smp-sched` | `:host-grant-intersection` | Preemptive SMP context-switch and affinity admission boundary. |
+| `:aiueos/o1-oac-stage-verdict` | 5 | `:grant/kernel-verdict` | `:host-grant-intersection` | Pure-Kotoba O1 kernel stage-verdict orchestrator replacing C verdict logic. |
 
-## 4. All 8 Mandatory Negative Mutation Controls
+## 4. All 11 Mandatory Negative Mutation Controls
 
 | # | Mutant ID | Target | Expected Fail Marker | Description |
 | ---: | --- | --- | --- | --- |
@@ -68,3 +74,6 @@
 | 6 | `elf-wx-rwx` | `m3_kernel_elf` | `W^X VIOLATION` | Inject PF_R|PF_W|PF_X on PT_LOAD[0] to confirm pre-boot ELF W^X auditor refuses RWX segments. |
 | 7 | `gpt-crc32` | `nvme_gpt14` | `AIUEOS_M3_M2_HW_FAIL` | Weaken GPT header CRC32 mismatch refusal (-324) to admit corrupted GPT. |
 | 8 | `amdgpu-bar-wx` | `gpu_gop_amdgpu_hid` | `AIUEOS_M3_M2_HW_FAIL` | Weaken AMDGPU MMIO/VRAM BAR W^X PROT_EXEC refusal (-520) to admit RWX BAR. |
+| 9 | `o1-pte-wx` | `o1_pmm_vmm_pt_wx` | `AIUEOS_M3_O1_BOUNDARY_FAIL` | Weaken O1 PTE W^X RWX refusal (-603) to admit writable+executable PTE. |
+| 10 | `o1-irq-spurious` | `o1_smp_irq_sched` | `AIUEOS_M3_O1_BOUNDARY_FAIL` | Weaken O1 spurious/OOB IRQ INTID refusal (-701) to admit spurious INTID 1023. |
+| 11 | `o1-binder-wildcard` | `o1_gki_binder_grant_dispatch` | `AIUEOS_M3_O1_BOUNDARY_FAIL` | Weaken O1 Binder/kotoba.grant production wildcard refusal (-220) to admit wildcard. |
