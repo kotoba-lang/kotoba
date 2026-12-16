@@ -74,6 +74,36 @@
     signatures), checked by the pool's `:counter-verify-fn`; a pool without
     one refuses every debit (`:bad-counter-signature`) instead of trusting it
 
+  ## Escrow is an entry kind the same order checks (AWAI-4492)
+
+  ADR 0031 D2/D13 (network-awai-apex) hold escrow inside the requester's EN
+  credit line and move it to the provider at settlement. Here that is three
+  entry kinds on the requester's own chain (`engi.core` schema), ordered by
+  inga with every other head advance and checked by the same step:
+
+  - `escrow-hold` debits the requester's balance by the held amount, so the
+    credit-floor check counts it: a hold that would cross the floor is
+    `:credit-floor`, and a debit after a hold sees the balance the hold left.
+    Its `:engi/transfer-id` is the escrow id, its op hash; a second hold under
+    one id is `:replay`.
+  - `escrow-release` settles: it pays `:engi/amount` (at most the hold) to the
+    provider named by the hold and returns the rest. It carries the
+    provider's countersignature (ADR 0021), checked by `:counter-verify-fn`.
+    The provider's chain records the payment as an ordinary `credit` under the
+    escrow id, which admits only after the release is ordered, by the same
+    rule that ties a credit to its debit.
+  - `escrow-refund` cancels: the whole hold returns. Also countersigned by
+    the provider, because a cancel releases the provider's claim on the hold.
+
+  A hold is closed by exactly one release or refund. Settling without a hold
+  is `:no-hold`, a second settlement is `:escrow-closed`, paying someone other
+  than the hold's provider is `:wrong-provider`, and releasing more than is
+  held is `:exceeds-hold`. Nothing here composes atomically with a Cell or the
+  L1 (ADR 0036 D2): the op hash (entry CID) is the idempotency key, and after
+  a timeout a caller asks `entry-status` or `escrow-status` instead of
+  sending again. `:pending` means the pool holds the entry and no committed
+  order has admitted it; `:finalized` means the ledger has it.
+
   It is a pure function of `(ledger, pool, ids)`: no clock, no I/O, no
   iteration over an unordered collection. Every replica that holds the same
   committed ledger and the same bodies reaches the same verdicts.
@@ -102,7 +132,8 @@
   `refusal-reasons`."
   #{:unknown-proposal :duplicate :replay :not-next :no-credit-line
     :unknown-kind :invalid-amount :credit-floor :unconfirmed-credit
-    :bad-counter-signature})
+    :bad-counter-signature :no-hold :escrow-closed :wrong-provider
+    :exceeds-hold})
 
 (defn pool
   "An empty pool.
@@ -218,7 +249,12 @@
     {:accounts {author {:credit-limit c :balance b :seq s :head cid-or-nil}}
      :entries  #{cid}                       ; every admitted entry
      :debits   {[spender transfer-id] {:receiver did :amount n}}
-     :consumed #{[spender transfer-id]}}    ; debits a credit has used"
+     :consumed #{[spender transfer-id]}     ; debits a credit has used
+     :holds    {[requester escrow-id] {:provider did :amount n
+                                       :status :held|:settled|:refunded}}}
+
+  A release is also recorded under `:debits`, as the payment to the provider
+  its credit is matched against."
   [credit-limits]
   {:accounts (into {}
                    (map (fn [[author limit]]
@@ -226,7 +262,8 @@
                    credit-limits)
    :entries #{}
    :debits {}
-   :consumed #{}})
+   :consumed #{}
+   :holds {}})
 
 (defn account
   "`{:credit-limit :balance :seq :head}` for `author` in `led`, or nil."
@@ -254,9 +291,24 @@
       (not (amount-ok? amount)) :invalid-amount
       (= "debit" kind)
       (cond
-        (contains? (:debits led) [author tid]) :replay
+        (or (contains? (:debits led) [author tid])
+            (contains? (:holds led) [author tid])) :replay
         (not (and counter-verify-fn (counter-verify-fn cp entry))) :bad-counter-signature
         (< (- (:balance acct) amount) (:credit-limit acct)) :credit-floor)
+      (= "escrow-hold" kind)
+      (cond
+        (or (contains? (:holds led) [author tid])
+            (contains? (:debits led) [author tid])) :replay
+        (< (- (:balance acct) amount) (:credit-limit acct)) :credit-floor)
+      (contains? #{"escrow-release" "escrow-refund"} kind)
+      (let [hold (get (:holds led) [author tid])]
+        (cond
+          (nil? hold) :no-hold
+          (not= :held (:status hold)) :escrow-closed
+          (not= cp (:provider hold)) :wrong-provider
+          (and (= "escrow-release" kind) (> amount (:amount hold))) :exceeds-hold
+          (and (= "escrow-refund" kind) (not= amount (:amount hold))) :invalid-amount
+          (not (and counter-verify-fn (counter-verify-fn cp entry))) :bad-counter-signature))
       (= "credit" kind)
       (let [debit (get (:debits led) [cp tid])]
         (when-not (and debit
@@ -279,7 +331,18 @@
                   (assoc-in [:debits [author tid]] {:receiver cp :amount amount}))
       "credit" (-> led
                    (update-in [:accounts author :balance] + amount)
-                   (update :consumed conj [cp tid])))))
+                   (update :consumed conj [cp tid]))
+      "escrow-hold" (-> led
+                        (update-in [:accounts author :balance] - amount)
+                        (assoc-in [:holds [author tid]] {:provider cp :amount amount :status :held}))
+      "escrow-release" (let [held (get-in led [:holds [author tid] :amount])]
+                         (-> led
+                             (update-in [:accounts author :balance] + (- held amount))
+                             (assoc-in [:holds [author tid] :status] :settled)
+                             (assoc-in [:debits [author tid]] {:receiver cp :amount amount})))
+      "escrow-refund" (-> led
+                          (update-in [:accounts author :balance] + amount)
+                          (assoc-in [:holds [author tid] :status] :refunded)))))
 
 (defn admit-order
   "Admit `ids`, in the order given, against the committed ledger `led`.
@@ -341,3 +404,34 @@
         {:order (into order admitted) :ledger ledger :refused refused}
         (let [left (set (map :id refused))]
           (recur ledger (into order admitted) (filterv left pending)))))))
+
+;; ── re-query after a timeout (ADR 0036 D2) ────────────────────────────────
+
+(defn entry-status
+  "Where the entry with op hash `id` stands: `:finalized` (the committed
+  ledger has admitted it), `:pending` (this pool holds it and no committed
+  order has admitted it yet) or `:unknown`. The answer to a timeout: ask
+  this, do not send again. Sending again is harmless (`admit` is idempotent
+  and `admit-order` refuses a replay) but tells the caller nothing."
+  [p led id]
+  (cond
+    (contains? (:entries led) id) :finalized
+    (known? p id) :pending
+    :else :unknown))
+
+(defn escrow-status
+  "The hold `escrow-id` on `requester`'s chain, as the committed ledger has
+  it: `{:status :none|:held|:settled|:refunded :amount n :provider did
+  :pending [id …]}`. `:pending` lists the pool's escrow entries under this id
+  that no committed order has admitted yet, in seq order, so a caller that
+  timed out sees its settlement is still waiting rather than lost."
+  [p led requester escrow-id]
+  (let [hold (get (:holds led) [requester escrow-id])]
+    (assoc (if hold (select-keys hold [:status :amount :provider]) {:status :none})
+           :pending (->> (authored p requester)
+                         (filter #(and (contains? #{"escrow-hold" "escrow-release" "escrow-refund"}
+                                                  (:engi/kind %))
+                                       (= escrow-id (:engi/transfer-id %))))
+                         (map chain/entry-cid)
+                         (remove #(contains? (:entries led) %))
+                         vec))))

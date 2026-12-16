@@ -349,3 +349,154 @@
           st (committed (pool/resolver (constantly pl)) [admitted])]
       (is (= {:entry (:head (pool/account ledger alice)) :seq (:seq (pool/account ledger alice))}
              (inga-chain/head (state/actors st) alice))))))
+
+;; ── escrow hold as an ordered entry kind (AWAI-4492) ───────────────────────
+
+(def provider bob)
+
+(defn- requester-chain [specs] (chain-of specs))
+
+(defn- settle-run [p led & blocks]
+  (reduce (fn [{:keys [ledger] :as acc} block]
+            (let [r (pool/admit-order p ledger block)]
+              (-> acc (assoc :ledger (:ledger r)) (update :refused into (:refused r)))))
+          {:ledger led :refused []}
+          blocks))
+
+(deftest hold-then-settle-moves-the-held-amount-to-the-provider
+  (let [[h r] (requester-chain [["escrow-hold" provider 8 "esc-1"]
+                                ["escrow-release" provider 5 "esc-1"]])
+        [c] (chain-of [["credit" alice 5 "esc-1"]])
+        pl (-> (op) (held alice [h r]) (held provider [c]))
+        led (pool/ledger limits)
+        after-hold (:ledger (pool/admit-order pl led (ids [h])))]
+    (testing "the hold debits the requester's credit line"
+      (is (= -8 (:balance (pool/account after-hold alice))))
+      (is (= {:status :held :amount 8 :provider provider :pending [(chain/entry-cid r)]}
+             (pool/escrow-status pl after-hold alice "esc-1"))))
+    (testing "the provider cannot credit itself before the release is ordered"
+      (is (= [:unconfirmed-credit]
+             (mapv :reason (:refused (pool/admit-order pl after-hold (ids [c])))))))
+    (let [{:keys [ledger refused]} (pool/admit-order pl after-hold (ids [r c]))]
+      (is (= [] refused))
+      (is (= -5 (:balance (pool/account ledger alice)))
+          "5 paid out, the unused 3 of the hold returned")
+      (is (= 5 (:balance (pool/account ledger provider))))
+      (is (= :settled (:status (pool/escrow-status pl ledger alice "esc-1"))))
+      (testing "and fold-balance replays the requester's chain to the same balance"
+        (let [folded (engi/fold-balance (cons (engi/genesis {:credit-limit -10 :created-at 0}) [h r])
+                                        {:hash-fn chain/entry-cid})]
+          (is (= -5 (:balance folded)))
+          (is (= [] (:violations folded))))))))
+
+(deftest hold-then-refund-returns-the-whole-hold
+  (let [[h f] (requester-chain [["escrow-hold" provider 8 "esc-1"]
+                                ["escrow-refund" provider 8 "esc-1"]])
+        pl (held (op) alice [h f])
+        {:keys [ledger refused]} (pool/admit-order pl (pool/ledger limits) (ids [h f]))]
+    (is (= [] refused))
+    (is (= 0 (:balance (pool/account ledger alice))))
+    (is (= :refunded (:status (pool/escrow-status pl ledger alice "esc-1"))))
+    (is (= 0 (:balance (engi/fold-balance (cons (engi/genesis {:credit-limit -10 :created-at 0}) [h f])))))
+    (testing "a refund for less than the hold is not a refund"
+      (let [[h2 f2] (requester-chain [["escrow-hold" provider 8 "esc-2"]
+                                      ["escrow-refund" provider 3 "esc-2"]])]
+        (is (= [:invalid-amount]
+               (mapv :reason (:refused (pool/admit-order (held (op) alice [h2 f2])
+                                                         (pool/ledger limits) (ids [h2 f2]))))))))))
+
+(deftest a-hold-is-settled-once
+  (let [[h r1 r2] (requester-chain [["escrow-hold" provider 8 "esc-1"]
+                                    ["escrow-release" provider 5 "esc-1"]
+                                    ["escrow-release" provider 3 "esc-1"]])
+        [h' r' f'] (requester-chain [["escrow-hold" provider 8 "esc-1"]
+                                     ["escrow-release" provider 8 "esc-1"]
+                                     ["escrow-refund" provider 8 "esc-1"]])
+        led (pool/ledger limits)]
+    (is (= [{:id (chain/entry-cid r2) :reason :escrow-closed}]
+           (:refused (pool/admit-order (held (op) alice [h r1 r2]) led (ids [h r1 r2]))))
+        "a second release")
+    (is (= [{:id (chain/entry-cid f') :reason :escrow-closed}]
+           (:refused (pool/admit-order (held (op) alice [h' r' f']) led (ids [h' r' f']))))
+        "a refund after a release")
+    (testing "and a release replayed in a later order is a replay"
+      (let [pl (held (op) alice [h r1])
+            done (settle-run pl led (ids [h r1]))]
+        (is (= [] (:refused done)))
+        (is (= [:replay] (mapv :reason (:refused (pool/admit-order pl (:ledger done) (ids [r1]))))))))))
+
+(deftest a-settlement-without-a-hold-is-refused
+  (let [[r] (requester-chain [["escrow-release" provider 5 "esc-none"]])
+        [f] (requester-chain [["escrow-refund" provider 5 "esc-none"]])
+        led (pool/ledger limits)]
+    (is (= [:no-hold] (mapv :reason (:refused (pool/admit-order (held (op) alice [r]) led (ids [r]))))))
+    (is (= [:no-hold] (mapv :reason (:refused (pool/admit-order (held (op) alice [f]) led (ids [f]))))))))
+
+(deftest a-settlement-must-match-its-hold
+  (let [[h r-carol] (requester-chain [["escrow-hold" provider 8 "esc-1"]
+                                      ["escrow-release" carol 5 "esc-1"]])
+        [_ r-more] (requester-chain [["escrow-hold" provider 8 "esc-1"]
+                                     ["escrow-release" provider 9 "esc-1"]])
+        [_ r-unsigned] (requester-chain [["escrow-hold" provider 8 "esc-1"]
+                                         ["escrow-release" provider 5 "esc-1"]])
+        r-unsigned (assoc r-unsigned :engi/counter-sig nil)
+        led (pool/ledger limits)
+        reason (fn [r] (mapv :reason (:refused (pool/admit-order (held (op) alice [h r]) led (ids [h r])))))]
+    (is (= [:wrong-provider] (reason r-carol)))
+    (is (= [:exceeds-hold] (reason r-more)))
+    (is (= [:bad-counter-signature] (reason r-unsigned))
+        "settlement keeps the provider's countersignature (ADR 0021)")))
+
+(deftest a-hold-is-checked-against-the-credit-floor-in-order
+  (let [led (pool/ledger limits)]
+    (testing "a hold beyond the credit line is refused"
+      (let [[h] (requester-chain [["escrow-hold" provider 11 "esc-1"]])]
+        (is (= [:credit-floor] (mapv :reason (:refused (pool/admit-order (held (op) alice [h]) led (ids [h]))))))))
+    (testing "a hold exactly at the floor is admitted"
+      (let [[h] (requester-chain [["escrow-hold" provider 10 "esc-1"]])]
+        (is (= [] (:refused (pool/admit-order (held (op) alice [h]) led (ids [h])))))))
+    (testing "the hold counts: a debit after it sees what the hold left"
+      (let [[h d] (requester-chain [["escrow-hold" provider 7 "esc-1"] ["debit" carol 4 "t1"]])]
+        (is (= [{:id (chain/entry-cid d) :reason :credit-floor}]
+               (:refused (pool/admit-order (held (op) alice [h d]) led (ids [h d])))))))
+    (testing "and two holds that each fit, but not together, are refused at the second"
+      (let [[h1 h2] (requester-chain [["escrow-hold" provider 6 "esc-1"] ["escrow-hold" carol 6 "esc-2"]])]
+        (is (= [{:id (chain/entry-cid h2) :reason :credit-floor}]
+               (:refused (pool/admit-order (held (op) alice [h1 h2]) led (ids [h1 h2])))))))
+    (testing "a second hold under one escrow id is a replay"
+      (let [[h1 h2] (requester-chain [["escrow-hold" provider 1 "esc-1"] ["escrow-hold" provider 1 "esc-1"]])]
+        (is (= [:replay] (mapv :reason (:refused (pool/admit-order (held (op) alice [h1 h2]) led (ids [h1 h2]))))))))))
+
+(deftest after-a-timeout-the-settlement-is-re-queried-not-resent
+  (let [[h r] (requester-chain [["escrow-hold" provider 8 "esc-1"]
+                                ["escrow-release" provider 8 "esc-1"]])
+        pl (held (op) alice [h r])
+        led (:ledger (pool/admit-order pl (pool/ledger limits) (ids [h])))
+        rid (chain/entry-cid r)]
+    (testing "sent, not yet ordered: pending, and the hold still held"
+      (is (= :pending (pool/entry-status pl led rid)))
+      (is (= {:status :held :amount 8 :provider provider :pending [rid]}
+             (pool/escrow-status pl led alice "esc-1"))))
+    (testing "sending again changes nothing: the op hash is the key"
+      (is (= pl (pool/admit! pl alice r))))
+    (let [led' (:ledger (pool/admit-order pl led [rid rid]))]
+      (testing "ordered once, even when the order names it twice"
+        (is (= :finalized (pool/entry-status pl led' rid)))
+        (is (= {:status :settled :amount 8 :provider provider :pending []}
+               (pool/escrow-status pl led' alice "esc-1")))
+        (is (= -8 (:balance (pool/account led' alice))) "the whole hold paid out, nothing returned")))
+    (is (= :unknown (pool/entry-status pl led "bafyabsent")))
+    (is (= {:status :none :pending []} (pool/escrow-status pl led alice "esc-absent")))))
+
+(deftest escrow-orders-build-the-same-block-in-any-arrival-order
+  (let [as (requester-chain [["escrow-hold" provider 8 "esc-1"]
+                             ["escrow-release" provider 6 "esc-1"]
+                             ["escrow-hold" carol 9 "esc-2"]])
+        bs (chain-of [["credit" alice 6 "esc-1"]])
+        pl (-> (op) (held alice as) (held provider bs))
+        all (ids (concat as bs))
+        led (pool/ledger limits)
+        runs (map #(pool/propose pl led %) [all (reverse all) (shuffle all)])]
+    (is (apply = runs))
+    (is (= [{:id (chain/entry-cid (nth as 2)) :reason :credit-floor}] (:refused (first runs)))
+        "-6 after settlement, so a hold of 9 crosses -10")))
