@@ -35,9 +35,52 @@
     by `engi.chain/advance` + shape, so a proposal that would halt the apply
     path is one this replica never votes for
 
-  What admission does NOT check is whether the entry is economically valid —
-  `fold-balance`'s job, answered against the author's whole chain, and the
-  application's question rather than the pool's.
+  What `admit` does NOT check is whether the entry is economically valid:
+  that depends on the ORDER, which `admit` has not seen yet. The next section
+  is where the order is checked.
+
+  ## The credit floor is checked against the order (AWAI-4493)
+
+  `fold-balance` replays an author's whole chain and reports a
+  `:credit-limit-breach`, which is detection after the breach was written.
+  Under B'' (network-awai-apex ADR 0056 Q1, ADR 0036 D6 note) every head
+  advance is ordered by inga, so the pool can refuse the breach before it is
+  ordered instead.
+
+  `admit-order` takes the committed `ledger` (what every replica holds after
+  the last committed block) and the ids in the order a block proposes them,
+  and admits them one by one against the balance that SAME order has reached:
+  committed balance, plus every entry admitted earlier in the order. A debit
+  that would take its author below the genesis credit limit is refused with
+  `:credit-floor`, so an overspend built from several debits, each one fine
+  against the committed balance alone, is refused at the debit that crosses
+  the floor. A balance exactly at the floor is admitted, because
+  `fold-balance` and the genesis rule both allow `balance = credit-limit`.
+
+  The rest of what the order makes checkable is checked in the same step:
+
+  - the entry must be the next link of its author's chain as the order sees
+    it (`:not-next`), so a second advance from one head is refused here and
+    not only recorded by `inga.state`
+  - an entry already in the ledger is `:replay`, the same id twice in one
+    order is `:duplicate`, and a second debit by one author under one
+    `:engi/transfer-id` is `:replay` too
+  - a credit counts only when the counterparty's matching debit (same
+    transfer-id, this receiver, this amount) is already in the ledger or
+    earlier in the order, and each debit backs one credit
+    (`:unconfirmed-credit`, ADR-2607101100 #2 step 5); so a receiver cannot
+    raise its own headroom with a credit nobody paid
+  - a debit carries the receiver's countersignature (ADR 0021 two-party
+    signatures), checked by the pool's `:counter-verify-fn`; a pool without
+    one refuses every debit (`:bad-counter-signature`) instead of trusting it
+
+  It is a pure function of `(ledger, pool, ids)`: no clock, no I/O, no
+  iteration over an unordered collection. Every replica that holds the same
+  committed ledger and the same bodies reaches the same verdicts.
+  `valid-order?` is the vote-path form (vote only for an order with no
+  refusal). `propose` is the proposer form: it sorts the candidates
+  canonically and admits to a fixed point, so the block it builds does not
+  depend on the order the candidates arrived in.
 
   ## A fork is admitted, deliberately
 
@@ -54,6 +97,13 @@
   the network."
   #{:not-an-entry :author-missing :id-mismatch :bad-signature :invalid-advance})
 
+(def order-refusal-reasons
+  "The closed set `admit-order` may name. Closed for the same reason as
+  `refusal-reasons`."
+  #{:unknown-proposal :duplicate :replay :not-next :no-credit-line
+    :unknown-kind :invalid-amount :credit-floor :unconfirmed-credit
+    :bad-counter-signature})
+
 (defn pool
   "An empty pool.
 
@@ -61,12 +111,20 @@
   cannot check a signature would admit anyone's entry under anyone's name,
   and every replica downstream would agree about it — which is the failure
   that looks most like success. Missing it is a deployment error and throws,
-  the same judgement `inga.state` makes about a missing `:invoke-fn`."
-  [{:keys [verify-fn]}]
+  the same judgement `inga.state` makes about a missing `:invoke-fn`.
+
+  `counter-verify-fn` is `(fn [counterparty entry] -> truthy)`, the check of
+  the countersignature on a debit. It is optional here because `admit` does
+  not need it; `admit-order` refuses every debit when it is missing."
+  [{:keys [verify-fn counter-verify-fn]}]
   (when-not (ifn? verify-fn)
     (throw (ex-info "engi.pool/pool: verify-fn is not callable"
                     {:type :engi.pool/invalid-seam :seam :verify-fn})))
-  {:verify-fn verify-fn :entries {}})
+  (when (and (some? counter-verify-fn) (not (ifn? counter-verify-fn)))
+    (throw (ex-info "engi.pool/pool: counter-verify-fn is not callable"
+                    {:type :engi.pool/invalid-seam :seam :counter-verify-fn})))
+  (cond-> {:verify-fn verify-fn :entries {}}
+    counter-verify-fn (assoc :counter-verify-fn counter-verify-fn)))
 
 (defn- refuse [reason] {:refused reason})
 
@@ -143,3 +201,143 @@
   is a decision this namespace does not make for them: what is safe to drop
   depends on what consensus has already ordered."
   [p] (count (:entries p)))
+
+;; ── ordered admission: the credit floor (AWAI-4493) ───────────────────────
+
+(defn ledger
+  "The committed view an order is checked against, before any entry.
+
+  `credit-limits` is `{author credit-limit}`, each value the author's genesis
+  `:engi/credit-limit` (an int <= 0). An author with no entry here has no
+  credit line, and every entry it authors is refused (`:no-credit-line`), the
+  rule `engi.core/current-head` states for an ungenesis'd chain.
+
+  The ledger is plain data, so a replica keeps it as state and folds each
+  committed block into it with `admit-order`:
+
+    {:accounts {author {:credit-limit c :balance b :seq s :head cid-or-nil}}
+     :entries  #{cid}                       ; every admitted entry
+     :debits   {[spender transfer-id] {:receiver did :amount n}}
+     :consumed #{[spender transfer-id]}}    ; debits a credit has used"
+  [credit-limits]
+  {:accounts (into {}
+                   (map (fn [[author limit]]
+                          [author {:credit-limit limit :balance 0 :seq -1 :head nil}]))
+                   credit-limits)
+   :entries #{}
+   :debits {}
+   :consumed #{}})
+
+(defn account
+  "`{:credit-limit :balance :seq :head}` for `author` in `led`, or nil."
+  [led author] (get-in led [:accounts author]))
+
+(defn- amount-ok? [n] (and (int? n) (pos? n)))
+
+(defn- next-link? [acct entry]
+  (and (= (:engi/seq entry) (inc (:seq acct)))
+       (= (:engi/prev-hash entry) (or (:head acct) chain/genesis-prev))))
+
+(defn- check
+  "Why `entry`, authored by `author` under `id`, cannot be appended to `led`,
+  or nil when it can."
+  [{:keys [counter-verify-fn]} led id author entry]
+  (let [acct (account led author)
+        kind (:engi/kind entry)
+        amount (:engi/amount entry)
+        tid (:engi/transfer-id entry)
+        cp (:engi/counterparty entry)]
+    (cond
+      (contains? (:entries led) id) :replay
+      (nil? acct) :no-credit-line
+      (not (next-link? acct entry)) :not-next
+      (not (amount-ok? amount)) :invalid-amount
+      (= "debit" kind)
+      (cond
+        (contains? (:debits led) [author tid]) :replay
+        (not (and counter-verify-fn (counter-verify-fn cp entry))) :bad-counter-signature
+        (< (- (:balance acct) amount) (:credit-limit acct)) :credit-floor)
+      (= "credit" kind)
+      (let [debit (get (:debits led) [cp tid])]
+        (when-not (and debit
+                       (= author (:receiver debit))
+                       (= amount (:amount debit))
+                       (not (contains? (:consumed led) [cp tid])))
+          :unconfirmed-credit))
+      :else :unknown-kind)))
+
+(defn- append [led id author entry]
+  (let [amount (:engi/amount entry)
+        tid (:engi/transfer-id entry)
+        cp (:engi/counterparty entry)
+        led (-> led
+                (update :entries conj id)
+                (update-in [:accounts author] assoc :seq (:engi/seq entry) :head id))]
+    (case (:engi/kind entry)
+      "debit" (-> led
+                  (update-in [:accounts author :balance] - amount)
+                  (assoc-in [:debits [author tid]] {:receiver cp :amount amount}))
+      "credit" (-> led
+                   (update-in [:accounts author :balance] + amount)
+                   (update :consumed conj [cp tid])))))
+
+(defn admit-order
+  "Admit `ids`, in the order given, against the committed ledger `led`.
+
+  `{:ledger led' :admitted [id …] :refused [{:id id :reason r} …]}`.
+  `led'` is `led` with every admitted entry applied, so it is the ledger the
+  next order starts from once this one is committed. A refused id changes
+  nothing, and the ids after it are checked against the ledger without it.
+
+  The ns docstring's credit-floor section lists the checks. `ids` should be a
+  block's `:inga.block/proposals`; an id the pool cannot resolve is
+  `:unknown-proposal`, because a replica that cannot see an entry cannot say
+  what it does to a balance."
+  [p led ids]
+  (loop [led led, seen #{}, [id & more :as ids] (seq ids), admitted [], refused []]
+    (if-not ids
+      {:ledger led :admitted admitted :refused refused}
+      (let [{:keys [author entry]} (lookup p id)
+            reason (cond
+                     (contains? seen id) :duplicate
+                     (nil? entry) :unknown-proposal
+                     :else (check p led id author entry))]
+        (if reason
+          (recur led (conj seen id) more admitted (conj refused {:id id :reason reason}))
+          (recur (append led id author entry) (conj seen id) more
+                 (conj admitted id) refused))))))
+
+(defn valid-order?
+  "The vote-path question: does every id in `ids` admit, in this order,
+  against `led`? A replica votes only for a block for which this is true, so
+  a committed block never crosses a credit floor."
+  [p led ids]
+  (empty? (:refused (admit-order p led ids))))
+
+(defn- canonical [p ids]
+  (->> (distinct ids)
+       (sort-by (fn [id]
+                  (let [{:keys [author entry]} (lookup p id)]
+                    [(or author "") (or (:engi/seq entry) -1) (str id)])))
+       vec))
+
+(defn propose
+  "The proposer form: build an order from `candidates`, an unordered
+  collection of ids, against `led`.
+
+  The candidates are sorted by `[author seq id]` and admitted in passes until
+  a pass admits nothing, so a credit whose debit sorts later still lands in
+  the same block once the debit has. The result depends on the SET of
+  candidates, not on the order they arrived in, which is what lets two
+  proposers holding the same pool build the same block.
+
+  `{:order [id …] :ledger led' :refused [{:id :reason} …]}`: `:order` is what
+  goes into `:inga.block/proposals`, and `:refused` is what stayed out, with
+  the reason from the last pass."
+  [p led candidates]
+  (loop [led led, order [], pending (canonical p candidates)]
+    (let [{:keys [ledger admitted refused]} (admit-order p led pending)]
+      (if (or (empty? admitted) (empty? refused))
+        {:order (into order admitted) :ledger ledger :refused refused}
+        (let [left (set (map :id refused))]
+          (recur ledger (into order admitted) (filterv left pending)))))))
