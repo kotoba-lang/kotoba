@@ -1,0 +1,164 @@
+(ns kotoba.sonzai.compute
+  "Computational Ontology SDK for `kotoba.sonzai`: composes Datalog-backed
+  `ObjectSet` queries, aggregations, and read-only Ontology SQL/Datalog/Kotoba
+  functions from `kotoba.ontology-runtime` with TOC gap analysis, ADR-0012
+  owner-isolated Dijkstra shortest paths, `KOTOBA-296` hardware ceilings, and
+  5-way `kotoba.grant` intersection."
+  (:require [kotoba.ontology-runtime :as ont]))
+
+;; Delegated ObjectSet query surface
+(defn object-set [snapshot obj-type] (ont/object-set snapshot obj-type))
+(defn interface-object-set [snapshot iface] (ont/interface-object-set snapshot iface))
+(defn where [os filter-spec] (ont/where os filter-spec))
+(defn search-around [os link-name] (ont/search-around os link-name))
+(defn order-by
+  ([os field] (ont/order-by os field))
+  ([os field dir] (ont/order-by os field dir)))
+(defn limit [os n] (ont/limit os n))
+(defn page-size [os n] (ont/page-size os n))
+(defn resolve-entity-ids
+  ([os] (ont/resolve-entity-ids os))
+  ([os visible?] (ont/resolve-entity-ids os visible?)))
+(defn fetch
+  ([os] (ont/fetch os))
+  ([os opts] (ont/fetch os opts)))
+(defn fetch-page
+  ([os] (ont/fetch-page os))
+  ([os opts] (ont/fetch-page os opts)))
+(defn aggregate
+  ([os agg-spec] (ont/aggregate os agg-spec))
+  ([os agg-spec opts] (ont/aggregate os agg-spec opts)))
+
+;; Delegated Function registry & SQL surface
+(defn function-registry [] (ont/function-registry))
+(defn register-function [registry fn-spec] (ont/register-function registry fn-spec))
+(defn query-types [snapshot registry] (ont/query-types snapshot registry))
+(defn call-function
+  ([snapshot registry fn-name params capability]
+   (ont/call-function snapshot registry fn-name params capability))
+  ([snapshot registry fn-name params capability opts]
+   (ont/call-function snapshot registry fn-name params capability opts)))
+(defn sql-query
+  ([snapshot sql-text visible?] (ont/sql-query snapshot sql-text visible?))
+  ([snapshot sql-text visible? opts] (ont/sql-query snapshot sql-text visible? opts)))
+
+;; ---------------------------------------------------------------------------
+;; Pure Sonzai Computational Primitives (TOC, Dijkstra, KOTOBA-296, Grant)
+;; ---------------------------------------------------------------------------
+
+(defn weighted-bp
+  "Deterministic integer basis-point weighted aggregation over `items`
+  `[{:value-bp 0..10000 :weight-bp 0..10000}]`. Fails closed on out-of-range
+  values."
+  [items]
+  (reduce
+   (fn [acc {:keys [value-bp weight-bp]}]
+     (when-not (and (integer? value-bp) (<= 0 value-bp 10000)
+                    (integer? weight-bp) (<= 0 weight-bp 10000))
+       (throw (ex-info "weighted-bp inputs must be integers in 0..10000"
+                       {:type :sonzai/invalid-bp-input
+                        :value-bp value-bp :weight-bp weight-bp})))
+     (+ acc (quot (* value-bp weight-bp) 10000)))
+   0
+   items))
+
+(defn toc-weighted-gap
+  "Compute TOC bottleneck gap, weighted impact, and risk-adjusted score in bp
+  (0..10000). Mirrors `sonzai-compute` op=1."
+  [{:keys [current-bp target-bp weight-bp risk-bp] :or {risk-bp 0}}]
+  (doseq [[k v] [[:current-bp current-bp] [:target-bp target-bp]
+                 [:weight-bp weight-bp] [:risk-bp risk-bp]]]
+    (when-not (and (integer? v) (<= 0 v 10000))
+      (throw (ex-info (str "toc-weighted-gap field " k " must be in 0..10000")
+                      {:type :sonzai/toc-bounds :field k :value v}))))
+  (let [gap (max 0 (- target-bp current-bp))
+        impact (quot (* gap weight-bp) 10000)
+        penalty (quot (* impact risk-bp) 10000)]
+    {:gap-bp gap
+     :impact-bp impact
+     :net-impact-bp (- impact penalty)}))
+
+(defn dijkstra-shortest-path
+  "Deterministic ADR-0012 shortest path over `graph` (`{node [{:to v :cost w
+  :requires-owner? bool :blocked? bool}]}`), strictly isolating
+  `:requires-owner?` / `:blocked?` edges and failing closed on negative costs."
+  ([graph start goal] (dijkstra-shortest-path graph start goal nil))
+  ([graph start goal {:keys [include-owner-gates?] :or {include-owner-gates? false}}]
+   (doseq [[_ edges] graph
+           edge edges]
+     (when (or (not (integer? (:cost edge))) (neg? (:cost edge)))
+       (throw (ex-info "dijkstra refuses negative edge cost"
+                       {:type :sonzai/negative-edge-cost :edge edge}))))
+   (loop [dist {start 0}
+          prev {}
+          visited #{}
+          owner-blocked []]
+     (let [unvisited (remove visited (keys dist))]
+       (if (empty? unvisited)
+         {:reachable? false :start start :goal goal :owner-gates owner-blocked}
+         (let [u (apply min-key #(get dist %) unvisited)
+               du (get dist u)]
+           (if (= u goal)
+             (let [path (loop [cur goal acc (list goal)]
+                          (if (= cur start)
+                            (vec acc)
+                            (let [p (get prev cur)]
+                              (recur p (conj acc p)))))]
+               {:reachable? true :cost du :path path :owner-gates owner-blocked})
+             (let [edges (get graph u [])
+                   [dist' prev' ob']
+                   (reduce
+                    (fn [[d p ob] {:keys [to cost requires-owner? blocked?]}]
+                      (cond
+                        blocked? [d p ob]
+                        (and requires-owner? (not include-owner-gates?))
+                        [d p (conj ob {:from u :to to :reason :requires-owner})]
+                        :else
+                        (let [alt (+ du cost)]
+                          (if (or (not (contains? d to)) (< alt (get d to)))
+                            [(assoc d to alt) (assoc p to u) ob]
+                            [d p ob]))))
+                    [dist prev owner-blocked]
+                    edges)]
+               (recur dist' prev' (conj visited u) ob')))))))))
+
+(defn check-kotoba-296-ceiling
+  "Enforce KOTOBA-296 physical ceiling (`unverified = unachieved`): QEMU-only
+  or unverified runs MUST keep `physical-score-pct = 0`."
+  [{:keys [claimed-phys-pct hw-verified? owner-gate? qemu-only?]}]
+  (cond
+    (or (not (integer? claimed-phys-pct)) (< claimed-phys-pct 0) (> claimed-phys-pct 100))
+    {:ok? false :reason :kotoba-296/invalid-score :claimed-phys-pct claimed-phys-pct}
+
+    (and (pos? claimed-phys-pct)
+         (not (and (true? hw-verified?) (true? owner-gate?) (not (true? qemu-only?)))))
+    {:ok? false :reason :kotoba-296/hardware-score-inflation
+     :claimed-phys-pct claimed-phys-pct
+     :message "physicalScorePct > 0 requires hardware verification + owner gate + non-QEMU run"}
+
+    :else
+    {:ok? true :physical-score-pct claimed-phys-pct}))
+
+(defn grant-intersect-5way
+  "Deterministic 5-way `kotoba.grant` intersection across `:subject`, `:object`,
+  `:action`, `:environment`, and `:policy` capability sets. Fails closed on
+  revocation, production wildcards, or empty intersection."
+  [{:keys [subject object action environment policy prod-profile? revoked? wildcard?]
+    :or {prod-profile? true revoked? false wildcard? false}}]
+  (let [masks [subject object action environment policy]
+        has-wc? (or (true? wildcard?) (some #(= :* %) masks) (some #(contains? (set %) :*) masks))]
+    (cond
+      (true? revoked?)
+      {:ok? false :reason :grant/revoked}
+
+      (and (true? prod-profile?) has-wc?)
+      {:ok? false :reason :grant/wildcard-forbidden-in-prod}
+
+      (not (every? #(and (coll? %) (not= :* %)) masks))
+      {:ok? false :reason :grant/invalid-capability-set}
+
+      :else
+      (let [eff (reduce #(into #{} (filter (set %1) %2)) (set subject) [object action environment policy])]
+        (if (empty? eff)
+          {:ok? false :reason :grant/empty-intersection}
+          {:ok? true :effective eff})))))
