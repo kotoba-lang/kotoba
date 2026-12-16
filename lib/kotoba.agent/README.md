@@ -30,11 +30,11 @@ kbb --backend sci scripts/verify-turn-loop-parity.cljk      # 0 parity holds, 1 
 
 The gate compiles the module to **both** `js-browser` and `wasm32-browser`,
 replays ten vectors through the js artifact, and asserts `main() = 42` on both.
-The vectors come from `migration/hermes_turn_loop_oracle.py`, which *imports*
-the upstream `IterationBudget` instead of reimplementing it, so half the
-contract is the upstream's own code and the other half is what the gate checks.
-When the upstream checkout is present the gate regenerates the vectors and
-fails on drift.
+The vectors in `migration/hermes-turn-loop-golden.edn` were generated in
+2026-10 by a Python oracle that imported the upstream `IterationBudget`. That
+oracle is retired (KOTOBA-262, owner decision 2026-12-16: no Hermes
+dependency or compatibility tracking). The committed vectors stay as the
+content-addressed contract, and the gate no longer reads an upstream checkout.
 
 Two facts the transcription surfaced that the Python prose did not:
 
