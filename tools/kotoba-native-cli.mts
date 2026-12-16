@@ -576,7 +576,7 @@ export function parseNativeCliArgs(argv: string[]): ParsedNativeCliRequest {
 
 export function formatHelpText(): string {
   return [
-    "kotoba-native-cli v2.1 — Native Amu-First Kotoba CLI & Resident LSP v2.1 Bridge",
+    "kotoba-native-cli v2.2 — Native Amu-First Kotoba CLI & Resident LSP v2.2 Bridge",
     "",
     "Usage:",
     "  node tools/kotoba-native-cli.mts check <file.kotoba> [--source-lock <file.ksl> | --source-path <dir>...] [--amu-bin <path>] [--static-only] [--json]",
@@ -1366,18 +1366,23 @@ export function executeNativeCli(
     const report = {
       ok,
       cli: "kotoba-native-cli",
-      version: "2.1.0",
+      version: "2.2.0",
       fallbackPolicy: "fail-closed-no-kbb-no-jvm",
       legacyLaunchersIgnored: ["bin/kotoba", "bin/kbb", "bin/kotoba-clj"],
       lspServer: {
         path: lspPath,
         available: lspAvailable,
         transport: "stdio-jsonrpc-2.0",
-        version: "0.2.1",
+        version: "0.2.2",
         features: [
           "textDocument/diagnostic",
           "textDocument/semanticTokens/full",
+          "kotoba/expandMacro",
+          "kotoba.sonzai/v1",
+          "KTB-L001..L008",
           "KTB-H001..H004",
+          "workspace/symbol(.kotoba,.cljk)",
+          "vsix-pack-verify",
         ],
       },
       amu: {

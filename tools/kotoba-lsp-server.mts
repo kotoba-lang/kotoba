@@ -33,6 +33,23 @@ import {
 import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  buildVsixManifestBundle,
+  packDeterministicVsix,
+  verifyDeterministicVsix,
+  VsixVerificationError,
+  VSIX_LSP_VERSION,
+  VSIX_INTEGRITY_SCHEMA,
+} from "./kotoba-vsix-package.mts";
+
+export {
+  buildVsixManifestBundle,
+  packDeterministicVsix,
+  verifyDeterministicVsix,
+  VsixVerificationError,
+  VSIX_LSP_VERSION,
+  VSIX_INTEGRITY_SCHEMA,
+};
 
 // ---------------------------------------------------------------------------
 // Data contracts aligned with lib/kotoba.lsp
@@ -1054,10 +1071,42 @@ export interface NamespaceRequire {
   aliasRange?: LspRange;
 }
 
+export interface SonzaiFieldSpec {
+  name: string;
+  type: string;
+}
+
+export interface SonzaiSymbolMeta {
+  formKind:
+    | "deftype"
+    | "defaction"
+    | "defontology"
+    | "ontology"
+    | "datatype"
+    | "class"
+    | "property"
+    | "relation"
+    | "action";
+  fields?: SonzaiFieldSpec[];
+  cidKind?: string;
+  capabilities?: string[];
+  authoritySource?: string;
+  requiresOwner?: boolean;
+}
+
+export interface MacroDefAst {
+  name: string;
+  params: string[];
+  restParam?: string;
+  body: SExprNode[];
+  range: LspRange;
+  selectionRange: LspRange;
+}
+
 export interface SymbolDefinition {
   name: string;
   namespaceName?: string;
-  kind: "namespace" | "function" | "value" | "local";
+  kind: "namespace" | "function" | "value" | "local" | "type" | "action" | "ontology" | "macro";
   lspKind: number;
   signature: string;
   docString?: string;
@@ -1067,6 +1116,7 @@ export interface SymbolDefinition {
   returnType?: string;
   effectRow?: string[];
   isPrivate: boolean;
+  sonzaiMeta?: SonzaiSymbolMeta;
   range: LspRange;
   selectionRange: LspRange;
   scopeStart: number;
@@ -1105,12 +1155,368 @@ export interface DocumentAnalysis {
   callHeadStarts: Set<number>;
   nsNameStarts: Set<number>;
   declaredPureFns: Set<string>;
+  macros: Map<string, MacroDefAst>;
 }
 
 const SYMBOL_KIND_NAMESPACE = 3;
+const SYMBOL_KIND_CLASS = 5;
+const SYMBOL_KIND_METHOD = 6;
+const SYMBOL_KIND_INTERFACE = 11;
 const SYMBOL_KIND_FUNCTION = 12;
 const SYMBOL_KIND_VARIABLE = 13;
 const SYMBOL_KIND_CONSTANT = 14;
+const SYMBOL_KIND_STRUCT = 23;
+
+export type KtbLintCode =
+  | "KTB-L001"
+  | "KTB-L002"
+  | "KTB-L003"
+  | "KTB-L004"
+  | "KTB-L005"
+  | "KTB-L006"
+  | "KTB-L007"
+  | "KTB-L008";
+
+export const KTB_LINT_RULE_CATALOG: Record<
+  KtbLintCode,
+  { code: KtbLintCode; severity: LspDiagnosticSeverity; title: string; summary: string }
+> = {
+  "KTB-L001": {
+    code: "KTB-L001",
+    severity: SEVERITY_RANK.error,
+    title: "Forbidden ambient process/shell execution",
+    summary:
+      "Ambient shell/process heads (process/exec, os/system, cmd/run, exec/sh, shell/exec) are forbidden; migrate to capability-gated proc/spawn.",
+  },
+  "KTB-L002": {
+    code: "KTB-L002",
+    severity: SEVERITY_RANK.error,
+    title: "Forbidden ambient secret/keychain read",
+    summary:
+      "Direct secret/env/keychain reads violate ADR-0093 credential card custody; migrate to cred/use-handle.",
+  },
+  "KTB-L003": {
+    code: "KTB-L003",
+    severity: SEVERITY_RANK.error,
+    title: "Forbidden unreviewed network egress",
+    summary:
+      "Unreviewed network heads (http/unsafe-get, net/raw-socket, curl/fetch) violate Green-Cross egress-off policy.",
+  },
+  "KTB-L004": {
+    code: "KTB-L004",
+    severity: SEVERITY_RANK.error,
+    title: "Forbidden ambient wall clock or unseeded RNG",
+    summary:
+      "Ambient wall-clock or unseeded RNG calls break deterministic execution; pass explicit clock or RNG seed capability.",
+  },
+  "KTB-L005": {
+    code: "KTB-L005",
+    severity: SEVERITY_RANK.error,
+    title: "Forbidden unchecked/destructive filesystem mutation",
+    summary:
+      "Unchecked or recursive filesystem mutation heads must migrate to bounded capability-gated fs/delete-bounded or fs/write.",
+  },
+  "KTB-L006": {
+    code: "KTB-L006",
+    severity: SEVERITY_RANK.error,
+    title: "Forbidden dynamic bypass or CID-possession authority",
+    summary:
+      "Dynamic reflection/coercion/dlopen and ':authority-source :cid-possession' fail closed; require static dispatch and explicit ':kotoba/grant'.",
+  },
+  "KTB-L007": {
+    code: "KTB-L007",
+    severity: SEVERITY_RANK.warning,
+    title: "Duplicate top-level definition in namespace",
+    summary: "Top-level definitions within a Kotoba/Sonzai namespace must have unique names.",
+  },
+  "KTB-L008": {
+    code: "KTB-L008",
+    severity: SEVERITY_RANK.hint,
+    title: "Missing explicit return type hint on typed function",
+    summary:
+      "Typed functions with annotated parameters should declare an explicit return type keyword (e.g. :i64, :bool).",
+  },
+};
+
+export const SONZAI_SCALAR_TYPE_DOCS: Record<string, { signature: string; description: string }> = {
+  ":i64": {
+    signature: ":i64 (kotoba.sonzai/v1 scalar integer)",
+    description: "Signed 64-bit canonical Kotoba/Sonzai integer (`Long` / ELF64 register word).",
+  },
+  ":u64": {
+    signature: ":u64 (kotoba.sonzai/v1 scalar unsigned integer)",
+    description: "Unsigned 64-bit integer used for physical addresses, masks, fuel budgets, and sizes.",
+  },
+  ":i32": {
+    signature: ":i32 (kotoba.sonzai/v1 scalar integer)",
+    description: "Signed 32-bit fixed-width integer.",
+  },
+  ":u32": {
+    signature: ":u32 (kotoba.sonzai/v1 scalar unsigned integer)",
+    description: "Unsigned 32-bit fixed-width integer.",
+  },
+  ":f64": {
+    signature: ":f64 (kotoba.sonzai/v1 scalar float)",
+    description: "IEEE-754 double-precision 64-bit floating-point number (canonical deterministic encoding).",
+  },
+  ":f32": {
+    signature: ":f32 (kotoba.sonzai/v1 scalar float)",
+    description: "IEEE-754 single-precision 32-bit floating-point number.",
+  },
+  ":bool": {
+    signature: ":bool (kotoba.sonzai/v1 boolean)",
+    description: "Boolean proposition value (`true` | `false`).",
+  },
+  ":str": {
+    signature: ":str (kotoba.sonzai/v1 UTF-8 text)",
+    description: "Canonical immutable UTF-8 string validated without ambient truncation.",
+  },
+  ":string": {
+    signature: ":string (kotoba.sonzai/v1 UTF-8 text alias)",
+    description: "Alias for `:str` canonical immutable UTF-8 text.",
+  },
+  ":bytes": {
+    signature: ":bytes (kotoba.sonzai/v1 binary octet sequence)",
+    description: "Immutable byte buffer used for ELF artifacts, digests, and PQ signatures.",
+  },
+  ":cid": {
+    signature: ":cid (kotoba.sonzai/v1 content identifier)",
+    description: "DAG-CBOR / SHA-256 content-addressed identifier (`bafyrei...`); identity only, never ambient authority.",
+  },
+  ":instant": {
+    signature: ":instant (kotoba.sonzai/v1 timestamp)",
+    description: "RFC-3339 / UTC monotonic instant supplied via explicit `:clock/read` capability.",
+  },
+  ":uuid": {
+    signature: ":uuid (kotoba.sonzai/v1 RFC-4122 identifier)",
+    description: "128-bit universally unique identifier for entity primary keys.",
+  },
+  ":keyword": {
+    signature: ":keyword (kotoba.sonzai/v1 canonical interned keyword)",
+    description: "Namespaced canonical S-form keyword (`:ns/name`).",
+  },
+  ":unit": {
+    signature: ":unit (kotoba.sonzai/v1 void/unit)",
+    description: "Canonical empty/unit return value.",
+  },
+};
+
+export const SONZAI_COMPOUND_FORM_DOCS: Record<string, { signature: string; description: string }> = {
+  ":vec": {
+    signature: "[:vec <elem-type>] (kotoba.sonzai/v1 vector)",
+    description: "Ordered homogeneous sequence type in `kotoba.sonzai/v1` S-form schemas.",
+  },
+  ":map": {
+    signature: "[:map <key-type> <val-type>] (kotoba.sonzai/v1 map)",
+    description: "Canonical key-ordered associative map in `kotoba.sonzai/v1`.",
+  },
+  ":set": {
+    signature: "[:set <elem-type>] (kotoba.sonzai/v1 set)",
+    description: "Deterministic canonical-order unique element set.",
+  },
+  ":opt": {
+    signature: "[:opt <inner-type>] (kotoba.sonzai/v1 optional)",
+    description: "Nullable/optional value (`nil` or `<inner-type>`), fail-closed when missing where required.",
+  },
+  ":tuple": {
+    signature: "[:tuple <t0> <t1> ...] (kotoba.sonzai/v1 positional product)",
+    description: "Fixed-arity heterogenous positional product type.",
+  },
+  ":record": {
+    signature: "[:record {:field <type> ...}] (kotoba.sonzai/v1 closed product)",
+    description: "Closed named-field record schema for `deftype` / `defaction` payloads.",
+  },
+  ":enum": {
+    signature: "[:enum :v1 :v2 ...] (kotoba.sonzai/v1 closed enumeration)",
+    description: "Finite closed set of allowed keyword enumerants.",
+  },
+  ":union": {
+    signature: "[:union <t1> <t2> ...] (kotoba.sonzai/v1 tagged sum)",
+    description: "Disjoint tagged union validated exhaustively at boundary.",
+  },
+  ":fn": {
+    signature: "[:fn [<arg-types>...] <ret-type> {:effects [...]}] (kotoba.sonzai/v1 typed callable)",
+    description: "Typed first-class function signature with explicit effect row.",
+  },
+  ":effect": {
+    signature: "[:effect <cap-keyword> ...] (kotoba.sonzai/v1 effect row)",
+    description: "Bounded capability effect row required for fail-closed sandboxed execution.",
+  },
+};
+
+export const SONZAI_CID_KIND_DOCS: Record<string, { signature: string; description: string }> = {
+  ":cid/source-form": {
+    signature: ":cid/source-form (kotoba.sonzai/v1 CID kind)",
+    description: "Canonical DAG-CBOR digest of an immutable Kotoba / Sonzai source S-form.",
+  },
+  ":cid/module": {
+    signature: ":cid/module (kotoba.sonzai/v1 CID kind)",
+    description: "Content identifier for a pinned Kotoba / Amu module and its exports.",
+  },
+  ":cid/type": {
+    signature: ":cid/type (kotoba.sonzai/v1 CID kind)",
+    description: "Content identifier committing to a closed `deftype` / `class` schema definition.",
+  },
+  ":cid/ontology": {
+    signature: ":cid/ontology (kotoba.sonzai/v1 CID kind)",
+    description: "Content identifier of a frozen `kotoba.sonzai/v1` / `kotoba/oac/v1` ontology graph (must use `:kotoba/grant`, never `:cid-possession`).",
+  },
+  ":cid/action": {
+    signature: ":cid/action (kotoba.sonzai/v1 CID kind)",
+    description: "Content identifier of a declarative `defaction` / `action` contract.",
+  },
+  ":cid/grant": {
+    signature: ":cid/grant (kotoba.sonzai/v1 CID kind)",
+    description: "Content identifier of an explicit capability grant object (`:authority-source :kotoba/grant`).",
+  },
+  ":cid/proof": {
+    signature: ":cid/proof (kotoba.sonzai/v1 CID kind)",
+    description: "Cryptographic verification / PQ ML-DSA-65 proof object CID.",
+  },
+  ":cid/evidence": {
+    signature: ":cid/evidence (kotoba.sonzai/v1 CID kind)",
+    description: "Immutable verification evidence CID (test logs, QEMU traces, ELF hashes).",
+  },
+  ":cid/artifact": {
+    signature: ":cid/artifact (kotoba.sonzai/v1 CID kind)",
+    description: "Content-addressed build output artifact CID (ELF64 / KEXE / VSIX).",
+  },
+  ":cid/receipt": {
+    signature: ":cid/receipt (kotoba.sonzai/v1 CID kind)",
+    description: "Fail-closed execution / qualification proposal receipt CID.",
+  },
+  ":cid/selfhost-artifact": {
+    signature: ":cid/selfhost-artifact (kotoba.sonzai/v1 CID kind)",
+    description: "Pinned Amu selfhost compiler / ET_REL kernel object artifact CID.",
+  },
+};
+
+export const SONZAI_FORM_DOCS: Record<string, { signature: string; description: string }> = {
+  deftype: {
+    signature: "(deftype Name doc? attrs? [field :type ...])",
+    description:
+      "`kotoba.sonzai/v1` closed product type declaration. Sugar expanding to `(class Name ...)` with immutable field types and optional `:cid-kind`.",
+  },
+  defaction: {
+    signature: "(defaction Name doc? {:params [...] :returns <type> :capabilities [...] :authority-source :kotoba/grant})",
+    description:
+      "`kotoba.sonzai/v1` capability-gated action declaration. Expands to `(action Name ...)` and forbids `:authority-source :cid-possession` (`KTB-L006`).",
+  },
+  defontology: {
+    signature: "(defontology Name doc? attrs? & body)",
+    description:
+      "`kotoba.sonzai/v1` top-level Ontology-as-Code (`kotoba/oac/v1`) declaration. Expands to `(ontology Name ...)` containing `datatype`, `class`, `property`, `relation`, and `action` declarations.",
+  },
+  ontology: {
+    signature: "(ontology :ns/name {:version ... :authority-source :kotoba/grant} & decls)",
+    description: "Canonical `kotoba/oac/v1` ontology block grouping typed classes, properties, relations, and actions.",
+  },
+  datatype: {
+    signature: "(datatype :ns/name {:base :i64 | :str | :cid ...})",
+    description: "Declares a constrained scalar datatype inside a `kotoba/oac/v1` ontology.",
+  },
+  class: {
+    signature: "(class :ns/name {:fields [...] :cid-kind :cid/type ...})",
+    description: "Declares an entity class / object type inside a `kotoba/oac/v1` ontology.",
+  },
+  property: {
+    signature: "(property :ns/name {:domain :class :range :type})",
+    description: "Declares a functional typed property attached to an ontology class.",
+  },
+  relation: {
+    signature: "(relation :ns/name {:from :class :to :class :cardinality ...})",
+    description: "Declares a directional link/relation between ontology classes.",
+  },
+  action: {
+    signature: "(action :ns/name {:params ... :returns ... :capabilities [...] :authority-source :kotoba/grant})",
+    description: "Declares a governed ontology action executed inside capability & TOC bounds.",
+  },
+  defmacro: {
+    signature: "(defmacro name doc? [params...] template)",
+    description:
+      "Declares a bounded compile-time Kotoba AST macro previewable deterministically via `kotoba/expandMacro`.",
+  },
+};
+
+export const SONZAI_CAPABILITY_ATTR_DOCS: Record<string, { signature: string; description: string }> = {
+  ":capabilities": {
+    signature: ":capabilities [:<cap> ...]",
+    description: "Explicit capability grant list admitted by the deny-by-default Kotoba capability host.",
+  },
+  ":kotoba/capabilities": {
+    signature: ":kotoba/capabilities [:<cap> ...]",
+    description: "Canonical qualified capability grant vector in `(ns ...)` or Sonzai declarations.",
+  },
+  ":authority-source": {
+    signature: ":authority-source :kotoba/grant",
+    description:
+      "Specifies authority provenance. Must be `:kotoba/grant` or `:owner-gate`; `:cid-possession` is rejected fail-closed (`KTB-L006`).",
+  },
+  ":grant": {
+    signature: ":grant :cid/grant",
+    description: "Explicit immutable capability grant binding.",
+  },
+  ":effects": {
+    signature: ":effects [:<cap> ...]",
+    description: "Declared effect row validated against calls inside the function body (`KTB-H004`).",
+  },
+  ":pure": {
+    signature: ":pure true|false",
+    description: "Declares zero-effect pure function verified statically (`KTB-H004`).",
+  },
+  ":async": {
+    signature: ":async true|false",
+    description: "Marks function as non-blocking async; synchronous I/O inside triggers `KTB-H002`.",
+  },
+  ":fuel": {
+    signature: ":fuel <u64>",
+    description: "Deterministic execution fuel ceiling required for bounded KEXE/Wasm/LSP evaluation.",
+  },
+  ":timeout-ms": {
+    signature: ":timeout-ms <u64>",
+    description: "Upper-bound latency budget in milliseconds for async/I/O operations (`KTB-H003`).",
+  },
+  ":idempotent": {
+    signature: ":idempotent true|false",
+    description: "Declares whether an ontology action is safely repeatable without duplicate side effects.",
+  },
+  ":rollback": {
+    signature: ":rollback <action-ref|boolean>",
+    description: "Identifies verified rollback path for `handan-deploy-policy` / OSDK mutations.",
+  },
+  ":requires-owner": {
+    signature: ":requires-owner true|false",
+    description: "Isolates owner-gated steps (`KOTOBA-296` physical hardware / irreversible operations) fail-closed.",
+  },
+  ":cid-kind": {
+    signature: ":cid-kind :cid/*",
+    description: "Constrains the expected `:cid/*` content-identifier kind for a type or action.",
+  },
+  ":schema": {
+    signature: ":schema <version-or-form>",
+    description: "Declares schema identifier (`kotoba.sonzai/v1`, `kotoba/oac/v1`).",
+  },
+  ":fields": {
+    signature: ":fields [{:name ... :type ...}]",
+    description: "Structured field specification for `deftype` / `class` forms.",
+  },
+  ":params": {
+    signature: ":params [name :type ...]",
+    description: "Typed parameter schema vector on `defaction` / `action`.",
+  },
+  ":returns": {
+    signature: ":returns <sonzai-type>",
+    description: "Explicit return type contract for a `defaction` / `action`.",
+  },
+  ":extends": {
+    signature: ":extends :<base-type>",
+    description: "Ontology subtyping relation inheriting properties from a base class.",
+  },
+  ":implements": {
+    signature: ":implements [:<interface> ...]",
+    description: "Declares implemented ontology interfaces (`kotoba.sonzai/v1`).",
+  },
+};
 
 const BUILTIN_DOCS: Record<string, { signature: string; description: string }> = {
   ns: {
@@ -1404,15 +1810,25 @@ export const KNOWN_TYPE_KEYWORDS = new Set([
   ":str",
   ":string",
   ":bytes",
+  ":cid",
+  ":instant",
+  ":uuid",
+  ":keyword",
   ":unit",
   ":void",
   ":any",
   ":document",
   ":option",
+  ":opt",
   ":result",
   ":vec",
   ":map",
   ":set",
+  ":tuple",
+  ":record",
+  ":enum",
+  ":union",
+  ":effect",
   ":handle",
   ":ptr",
   ":fn",
@@ -1486,6 +1902,17 @@ const RESERVED_SPECIAL_FORMS = new Set([
   "ns",
   "defn",
   "defn-",
+  "defmacro",
+  "deftype",
+  "defaction",
+  "defontology",
+  "ontology",
+  "datatype",
+  "class",
+  "property",
+  "relation",
+  "action",
+  "declare",
   "def",
   "def-",
   "let",
@@ -1523,6 +1950,58 @@ function atomString(node: SExprNode | undefined): string | null {
   return raw;
 }
 
+function atomName(node: SExprNode | undefined): { name: string; isKeyword: boolean } | null {
+  const sym = atomSymbol(node);
+  if (sym) return { name: sym, isKeyword: false };
+  const kw = atomKeyword(node);
+  if (kw) return { name: kw, isKeyword: true };
+  return null;
+}
+
+function unwrapReaderMeta(node: SExprNode | undefined): {
+  inner: SExprNode | undefined;
+  isPrivateMeta: boolean;
+} {
+  let cur = node;
+  let isPrivateMeta = false;
+  while (cur && cur.kind === "reader") {
+    if (cur.prefix.text === "^" && cur.target) {
+      if (atomKeyword(cur.target) === ":private") {
+        isPrivateMeta = true;
+      } else if (cur.target.kind === "map") {
+        for (let i = 0; i + 1 < cur.target.items.length; i += 2) {
+          if (atomKeyword(cur.target.items[i]) === ":private" && atomSymbol(cur.target.items[i + 1]) === "true") {
+            isPrivateMeta = true;
+          }
+        }
+      }
+      cur = cur.target;
+    } else {
+      break;
+    }
+  }
+  return { inner: cur, isPrivateMeta };
+}
+
+function consumeLeadingMeta(
+  items: SExprNode[],
+  startIndex: number,
+): { index: number; isPrivateMeta: boolean } {
+  let idx = startIndex;
+  let isPrivateMeta = false;
+  while (idx < items.length) {
+    const item = items[idx];
+    if (item.kind === "reader" && item.prefix.text === "^") {
+      const check = unwrapReaderMeta(item);
+      if (check.isPrivateMeta) isPrivateMeta = true;
+      idx++;
+      continue;
+    }
+    break;
+  }
+  return { index: idx, isPrivateMeta };
+}
+
 interface ParsedParams {
   params: Array<{ name: string; type?: string; node: SExprNode }>;
   minArity: number;
@@ -1540,6 +2019,10 @@ function parseParamVector(vecNode: SExprNode): ParsedParams {
   let i = 0;
   while (i < items.length) {
     const item = items[i];
+    if (item.kind === "reader" && item.prefix.text === "^") {
+      i++;
+      continue;
+    }
     const sym = atomSymbol(item);
     if (sym === "&") {
       variadic = true;
@@ -1725,11 +2208,12 @@ function extractNamespaceMetadata(
   for (const form of forms) {
     if (form.kind !== "list" || form.items.length < 2) continue;
     if (atomSymbol(form.items[0]) !== "ns") continue;
-    const nsSym = atomSymbol(form.items[1]);
+    const nsMeta = consumeLeadingMeta(form.items, 1);
+    const nsSym = atomSymbol(form.items[nsMeta.index]);
     if (nsSym && !namespaceName) {
       namespaceName = nsSym;
     }
-    for (let i = 2; i < form.items.length; i++) {
+    for (let i = nsMeta.index + 1; i < form.items.length; i++) {
       const clause = form.items[i];
       if (clause.kind === "list" && clause.items.length >= 2) {
         const key = atomKeyword(clause.items[0]);
@@ -1864,6 +2348,7 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
   const nsNameStarts = new Set<number>();
   const requireNsStarts = new Set<number>();
   const declaredPureFns = new Set<string>();
+  const macros = new Map<string, MacroDefAst>();
 
   for (const req of requires) {
     requireNsStarts.add(req.nsStart);
@@ -1887,7 +2372,123 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     }
   };
 
-  // Pass 1: collect top-level definitions (ns, defn, defn-, def, def-)
+  const inspectSonzaiAttrsAndAuthority = (nodes: SExprNode[]): SonzaiSymbolMeta => {
+    const caps: string[] = [];
+    const fields: SonzaiFieldSpec[] = [];
+    let cidKind: string | undefined;
+    let authoritySource: string | undefined;
+    let requiresOwner: boolean | undefined;
+
+    const visitNode = (n: SExprNode): void => {
+      if (n.kind === "reader") {
+        if (n.target) visitNode(n.target);
+        return;
+      }
+      if (n.kind === "vector") {
+        // Check typed field vectors like [name :i64 owner :bool]
+        let vi = 0;
+        while (vi + 1 < n.items.length) {
+          const fnNode = n.items[vi];
+          const ftNode = n.items[vi + 1];
+          const fSym = atomSymbol(fnNode);
+          const fType = atomKeyword(ftNode);
+          if (fSym && fSym !== "&" && fType) {
+            fields.push({ name: fSym, type: fType });
+            vi += 2;
+            continue;
+          }
+          break;
+        }
+        for (const item of n.items) visitNode(item);
+        return;
+      }
+      if (n.kind === "map") {
+        for (let i = 0; i + 1 < n.items.length; i += 2) {
+          const kNode = n.items[i];
+          const vNode = n.items[i + 1];
+          const k = atomKeyword(kNode);
+          if (k === ":authority-source") {
+            const v = atomKeyword(vNode) ?? atomSymbol(vNode) ?? atomString(vNode) ?? undefined;
+            if (v) authoritySource = v;
+            if (v === ":cid-possession") {
+              diagnostics.push({
+                range: makeRange(doc, vNode.start, vNode.end),
+                severity: SEVERITY_RANK.error,
+                code: "KTB-L006",
+                source: "kotoba-lsp",
+                message:
+                  "Forbidden ':authority-source :cid-possession': CID possession never grants authority; require explicit ':kotoba/grant'",
+              });
+            }
+          } else if (k === ":cid-kind") {
+            cidKind = atomKeyword(vNode) ?? cidKind;
+          } else if (k === ":requires-owner") {
+            const b = atomSymbol(vNode);
+            if (b === "true") requiresOwner = true;
+            else if (b === "false") requiresOwner = false;
+          } else if (k === ":capabilities" || k === ":kotoba/capabilities") {
+            if (vNode.kind === "vector" || vNode.kind === "set") {
+              for (const c of vNode.items) {
+                const ck = atomKeyword(c);
+                if (ck) caps.push(ck);
+              }
+            }
+          } else if (k === ":fields" && (vNode.kind === "vector" || vNode.kind === "map")) {
+            if (vNode.kind === "map") {
+              for (let fi = 0; fi + 1 < vNode.items.length; fi += 2) {
+                const fn = atomKeyword(vNode.items[fi]) ?? atomSymbol(vNode.items[fi]);
+                const ft = atomKeyword(vNode.items[fi + 1]) ?? atomSymbol(vNode.items[fi + 1]);
+                if (fn && ft) fields.push({ name: fn, type: ft });
+              }
+            } else {
+              for (const item of vNode.items) {
+                if (item.kind === "map") {
+                  let fn: string | undefined;
+                  let ft: string | undefined;
+                  for (let mi = 0; mi + 1 < item.items.length; mi += 2) {
+                    const mk = atomKeyword(item.items[mi]);
+                    if (mk === ":name") fn = atomKeyword(item.items[mi + 1]) ?? atomSymbol(item.items[mi + 1]) ?? undefined;
+                    if (mk === ":type" || mk === ":range")
+                      ft = atomKeyword(item.items[mi + 1]) ?? atomSymbol(item.items[mi + 1]) ?? undefined;
+                  }
+                  if (fn && ft) fields.push({ name: fn, type: ft });
+                }
+              }
+            }
+          } else if (k === ":params" && vNode.kind === "vector") {
+            let pi = 0;
+            while (pi + 1 < vNode.items.length) {
+              const pn = atomSymbol(vNode.items[pi]) ?? atomKeyword(vNode.items[pi]);
+              const pt = atomKeyword(vNode.items[pi + 1]) ?? atomSymbol(vNode.items[pi + 1]);
+              if (pn && pt) {
+                fields.push({ name: pn, type: pt });
+                pi += 2;
+              } else {
+                break;
+              }
+            }
+          }
+          visitNode(vNode);
+        }
+        return;
+      }
+      if (n.kind === "list" || n.kind === "set" || n.kind === "cond") {
+        for (const item of n.items) visitNode(item);
+      }
+    };
+
+    for (const node of nodes) visitNode(node);
+    return {
+      formKind: "ontology",
+      ...(fields.length > 0 ? { fields } : {}),
+      ...(cidKind ? { cidKind } : {}),
+      ...(caps.length > 0 ? { capabilities: caps } : {}),
+      ...(authoritySource ? { authoritySource } : {}),
+      ...(requiresOwner !== undefined ? { requiresOwner } : {}),
+    };
+  };
+
+  // Pass 1: collect top-level definitions (ns, defn, defn-, def, def-, defmacro, deftype, defaction, defontology)
   const topLevelFunctions = new Map<string, SymbolDefinition>();
 
   for (const form of forms) {
@@ -1896,7 +2497,8 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     if (!head) continue;
 
     if (head === "ns") {
-      if (form.items.length < 2 || !atomSymbol(form.items[1])) {
+      const nsMeta = consumeLeadingMeta(form.items, 1);
+      if (nsMeta.index >= form.items.length || !atomSymbol(form.items[nsMeta.index])) {
         diagnostics.push({
           range: makeRange(doc, form.start, form.end),
           severity: SEVERITY_RANK.error,
@@ -1906,11 +2508,11 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
         });
         continue;
       }
-      const nsNode = form.items[1];
+      const nsNode = form.items[nsMeta.index];
       const nsName = atomSymbol(nsNode)!;
       defTokenStarts.add(nsNode.start);
       nsNameStarts.add(nsNode.start);
-      for (let i = 2; i < form.items.length; i++) {
+      for (let i = nsMeta.index + 1; i < form.items.length; i++) {
         const clause = form.items[i];
         if (clause.kind === "list" && clause.items.length >= 2) {
           const ck = atomKeyword(clause.items[0]);
@@ -1936,7 +2538,7 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
           }
         }
       }
-      const docStr = form.items.length >= 3 ? atomString(form.items[2]) ?? undefined : undefined;
+      const docStr = nsMeta.index + 1 < form.items.length ? atomString(form.items[nsMeta.index + 1]) ?? undefined : undefined;
       const fullRange = makeRange(doc, form.start, form.end);
       const selRange = makeRange(doc, nsNode.start, nsNode.end);
       const sym: SymbolDefinition = {
@@ -1972,9 +2574,30 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
           checkCapabilityNodeHygiene(arg);
         }
       }
+    } else if (head === "declare") {
+      for (let i = 1; i < form.items.length; i++) {
+        const dName = atomSymbol(form.items[i]);
+        if (!dName) continue;
+        defTokenStarts.add(form.items[i].start);
+        const sym: SymbolDefinition = {
+          name: dName,
+          namespaceName,
+          kind: "value",
+          lspKind: SYMBOL_KIND_CONSTANT,
+          signature: `(declare ${dName})`,
+          effectRow: [],
+          isPrivate: false,
+          range: makeRange(doc, form.items[i].start, form.items[i].end),
+          selectionRange: makeRange(doc, form.items[i].start, form.items[i].end),
+          scopeStart: 0,
+          scopeEnd: source.length,
+        };
+        symbols.push(sym);
+      }
     } else if (head === "defn" || head === "defn-") {
-      const isPrivate = head === "defn-";
-      if (form.items.length < 2 || !atomSymbol(form.items[1])) {
+      const meta = consumeLeadingMeta(form.items, 1);
+      const isPrivate = head === "defn-" || meta.isPrivateMeta;
+      if (meta.index >= form.items.length || !atomSymbol(form.items[meta.index])) {
         diagnostics.push({
           range: makeRange(doc, form.start, form.end),
           severity: SEVERITY_RANK.error,
@@ -1984,11 +2607,11 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
         });
         continue;
       }
-      const nameNode = form.items[1];
+      const nameNode = form.items[meta.index];
       const fnName = atomSymbol(nameNode)!;
       defTokenStarts.add(nameNode.start);
       fnDeclStarts.add(nameNode.start);
-      let idx = 2;
+      let idx = meta.index + 1;
       let docStr: string | undefined;
       if (idx < form.items.length && atomString(form.items[idx]) !== null) {
         docStr = atomString(form.items[idx])!;
@@ -2000,6 +2623,131 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
         idx++; // optional attr map
       }
       if (fnName.startsWith("pure-")) declaredPureFns.add(fnName);
+
+      // Support both single-arity `[params] ...` and multi-arity `([params] ...) ...`
+      if (idx < form.items.length && form.items[idx].kind === "list") {
+        const arityClauses: Array<{
+          parsed: ParsedParams;
+          returnType?: string;
+          bodyNodes: SExprNode[];
+          clauseNode: SExprNode;
+        }> = [];
+        let malformedClause = false;
+        for (let ci = idx; ci < form.items.length; ci++) {
+          const clause = form.items[ci];
+          if (clause.kind === "map" && ci === form.items.length - 1) continue; // trailing attr map
+          if (clause.kind !== "list" || clause.items.length < 2 || clause.items[0].kind !== "vector") {
+            malformedClause = true;
+            break;
+          }
+          const parsed = parseParamVector(clause.items[0]);
+          let cIdx = 1;
+          let retType: string | undefined;
+          if (cIdx < clause.items.length && atomKeyword(clause.items[cIdx]) !== null && cIdx + 1 < clause.items.length) {
+            retType = atomKeyword(clause.items[cIdx])!;
+            cIdx++;
+          }
+          const hasTypedParams = parsed.params.some((p) => p.type !== undefined);
+          if (hasTypedParams && !retType && cIdx < clause.items.length) {
+            diagnostics.push({
+              range: makeRange(doc, clause.items[0].start, clause.items[0].end),
+              severity: SEVERITY_RANK.hint,
+              code: "KTB-L008",
+              source: "kotoba-lsp",
+              message: `Typed function '${fnName}' is missing an explicit return type keyword (e.g. :i64)`,
+            });
+          }
+          arityClauses.push({
+            parsed,
+            returnType: retType,
+            bodyNodes: clause.items.slice(cIdx),
+            clauseNode: clause,
+          });
+        }
+        if (malformedClause || arityClauses.length === 0) {
+          diagnostics.push({
+            range: makeRange(doc, form.start, form.end),
+            severity: SEVERITY_RANK.error,
+            code: "KOTOBA-ARITY-002",
+            source: "kotoba-lsp",
+            message: `'${head} ${fnName}' is missing a valid parameter vector [...] or arity clauses ([...] ...)`,
+          });
+          continue;
+        }
+        let minArity = Number.POSITIVE_INFINITY;
+        let maxArity = 0;
+        const bodyEffects = new Set<string>();
+        for (const ac of arityClauses) {
+          if (ac.parsed.minArity < minArity) minArity = ac.parsed.minArity;
+          if (ac.parsed.maxArity > maxArity) maxArity = ac.parsed.maxArity;
+          collectBodyEffects(ac.bodyNodes, bodyEffects);
+        }
+        const sigClauseText = arityClauses.map((ac) => ac.parsed.signaturePart).join(" ");
+        const firstRet = arityClauses.find((ac) => ac.returnType)?.returnType;
+        const fullRange = makeRange(doc, form.start, form.end);
+        const selRange = makeRange(doc, nameNode.start, nameNode.end);
+        const fnSym: SymbolDefinition = {
+          name: fnName,
+          namespaceName,
+          kind: "function",
+          lspKind: SYMBOL_KIND_FUNCTION,
+          signature: `(${head} ${fnName} ${sigClauseText})`,
+          docString: docStr,
+          params: arityClauses[0].parsed.params.map((p) => ({ name: p.name, type: p.type })),
+          minArity,
+          maxArity,
+          returnType: firstRet,
+          effectRow: Array.from(bodyEffects).sort(),
+          isPrivate,
+          range: fullRange,
+          selectionRange: selRange,
+          scopeStart: 0,
+          scopeEnd: source.length,
+        };
+        if (seenTopLevelDefs.has(fnName)) {
+          diagnostics.push({
+            range: selRange,
+            severity: SEVERITY_RANK.warning,
+            code: "KTB-L007",
+            source: "kotoba-lsp",
+            message: `Duplicate top-level definition '${fnName}' in namespace`,
+          });
+        } else {
+          seenTopLevelDefs.set(fnName, fnSym);
+        }
+        if (!isPrivate && explicitExports.size === 0) {
+          exportsSet.add(fnName);
+        }
+        symbols.push(fnSym);
+        topLevelFunctions.set(fnName, fnSym);
+        documentSymbols.push({
+          name: fnName,
+          detail: sigClauseText,
+          kind: SYMBOL_KIND_FUNCTION,
+          range: fullRange,
+          selectionRange: selRange,
+        });
+        for (const ac of arityClauses) {
+          for (const p of ac.parsed.params) {
+            defTokenStarts.add(p.node.start);
+            symbols.push({
+              name: p.name,
+              namespaceName,
+              kind: "local",
+              lspKind: SYMBOL_KIND_VARIABLE,
+              signature: p.type ? `param ${p.name} ${p.type}` : `param ${p.name}`,
+              returnType: p.type,
+              isPrivate: true,
+              range: makeRange(doc, p.node.start, p.node.end),
+              selectionRange: makeRange(doc, p.node.start, p.node.end),
+              scopeStart: ac.clauseNode.start,
+              scopeEnd: ac.clauseNode.end,
+            });
+          }
+        }
+        continue;
+      }
+
       if (idx >= form.items.length || form.items[idx].kind !== "vector") {
         diagnostics.push({
           range: makeRange(doc, form.start, form.end),
@@ -2106,8 +2854,10 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
         });
       }
     } else if (head === "def" || head === "def-") {
-      const isPrivate = head === "def-";
-      if (form.items.length < 3 || form.items.length > 4 || !atomSymbol(form.items[1])) {
+      const meta = consumeLeadingMeta(form.items, 1);
+      const isPrivate = head === "def-" || meta.isPrivateMeta;
+      const remainingCount = form.items.length - meta.index;
+      if (remainingCount < 2 || remainingCount > 3 || !atomSymbol(form.items[meta.index])) {
         diagnostics.push({
           range: makeRange(doc, form.start, form.end),
           severity: SEVERITY_RANK.error,
@@ -2117,10 +2867,11 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
         });
         continue;
       }
-      const nameNode = form.items[1];
+      const nameNode = form.items[meta.index];
       const defName = atomSymbol(nameNode)!;
       defTokenStarts.add(nameNode.start);
-      const docStr = form.items.length === 4 ? atomString(form.items[2]) ?? undefined : undefined;
+      const docStr =
+        remainingCount === 3 ? atomString(form.items[meta.index + 1]) ?? undefined : undefined;
       const fullRange = makeRange(doc, form.start, form.end);
       const selRange = makeRange(doc, nameNode.start, nameNode.end);
       const sym: SymbolDefinition = {
@@ -2158,6 +2909,236 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
         kind: SYMBOL_KIND_CONSTANT,
         range: fullRange,
         selectionRange: selRange,
+      });
+    } else if (head === "defmacro") {
+      const meta = consumeLeadingMeta(form.items, 1);
+      const isPrivate = meta.isPrivateMeta;
+      if (meta.index >= form.items.length || !atomSymbol(form.items[meta.index])) {
+        diagnostics.push({
+          range: makeRange(doc, form.start, form.end),
+          severity: SEVERITY_RANK.error,
+          code: "KOTOBA-ARITY-002",
+          source: "kotoba-lsp",
+          message: "'defmacro' requires a macro name symbol, parameter vector, and template body",
+        });
+        continue;
+      }
+      const nameNode = form.items[meta.index];
+      const macroName = atomSymbol(nameNode)!;
+      defTokenStarts.add(nameNode.start);
+      fnDeclStarts.add(nameNode.start);
+      let idx = meta.index + 1;
+      let docStr: string | undefined;
+      if (idx < form.items.length && atomString(form.items[idx]) !== null) {
+        docStr = atomString(form.items[idx])!;
+        idx++;
+      }
+      if (idx >= form.items.length || form.items[idx].kind !== "vector" || idx + 1 >= form.items.length) {
+        diagnostics.push({
+          range: makeRange(doc, form.start, form.end),
+          severity: SEVERITY_RANK.error,
+          code: "KOTOBA-ARITY-002",
+          source: "kotoba-lsp",
+          message: `'defmacro ${macroName}' requires a parameter vector [...] and template body`,
+        });
+        continue;
+      }
+      const parsed = parseParamVector(form.items[idx]);
+      const rawItems = form.items[idx].items;
+      const ampIdx = rawItems.findIndex((n) => atomSymbol(n) === "&");
+      const paramNames: string[] = [];
+      let restParam: string | undefined;
+      for (let pi = 0; pi < parsed.params.length; pi++) {
+        if (ampIdx >= 0 && pi === parsed.params.length - 1) {
+          restParam = parsed.params[pi].name;
+        } else {
+          paramNames.push(parsed.params[pi].name);
+        }
+      }
+      const bodyNodes = form.items.slice(idx + 1);
+      const fullRange = makeRange(doc, form.start, form.end);
+      const selRange = makeRange(doc, nameNode.start, nameNode.end);
+      macros.set(macroName, {
+        name: macroName,
+        params: paramNames,
+        restParam,
+        body: bodyNodes,
+        range: fullRange,
+        selectionRange: selRange,
+      });
+      const macroSym: SymbolDefinition = {
+        name: macroName,
+        namespaceName,
+        kind: "macro",
+        lspKind: SYMBOL_KIND_METHOD,
+        signature: `(defmacro ${macroName} ${parsed.signaturePart})`,
+        docString: docStr,
+        params: parsed.params.map((p) => ({ name: p.name, type: p.type })),
+        minArity: parsed.minArity,
+        maxArity: parsed.maxArity,
+        effectRow: [],
+        isPrivate,
+        range: fullRange,
+        selectionRange: selRange,
+        scopeStart: 0,
+        scopeEnd: source.length,
+      };
+      if (seenTopLevelDefs.has(macroName)) {
+        diagnostics.push({
+          range: selRange,
+          severity: SEVERITY_RANK.warning,
+          code: "KTB-L007",
+          source: "kotoba-lsp",
+          message: `Duplicate top-level definition '${macroName}' in namespace`,
+        });
+      } else {
+        seenTopLevelDefs.set(macroName, macroSym);
+      }
+      if (!isPrivate && explicitExports.size === 0) {
+        exportsSet.add(macroName);
+      }
+      symbols.push(macroSym);
+      documentSymbols.push({
+        name: macroName,
+        detail: `macro ${parsed.signaturePart}`,
+        kind: SYMBOL_KIND_METHOD,
+        range: fullRange,
+        selectionRange: selRange,
+      });
+    } else if (head === "deftype" || head === "defaction" || head === "defontology" || head === "ontology") {
+      const meta = consumeLeadingMeta(form.items, 1);
+      const nameNode = form.items[meta.index];
+      const named = atomName(nameNode);
+      if (!named) {
+        diagnostics.push({
+          range: makeRange(doc, form.start, form.end),
+          severity: SEVERITY_RANK.error,
+          code: "KOTOBA-ARITY-003",
+          source: "kotoba-lsp",
+          message: `'${head}' requires a symbol or keyword identifier as its first argument`,
+        });
+        continue;
+      }
+      const defName = named.name;
+      defTokenStarts.add(nameNode.start);
+      let idx = meta.index + 1;
+      let docStr: string | undefined;
+      if (idx < form.items.length && atomString(form.items[idx]) !== null) {
+        docStr = atomString(form.items[idx])!;
+        idx++;
+      }
+      const bodyNodes = form.items.slice(idx);
+      const sonzaiMeta = inspectSonzaiAttrsAndAuthority(bodyNodes);
+      sonzaiMeta.formKind = head;
+      const symKind: SymbolDefinition["kind"] =
+        head === "deftype" ? "type" : head === "defaction" ? "action" : "ontology";
+      const lspKind =
+        head === "deftype"
+          ? SYMBOL_KIND_STRUCT
+          : head === "defaction"
+            ? SYMBOL_KIND_METHOD
+            : SYMBOL_KIND_INTERFACE;
+      const fullRange = makeRange(doc, form.start, form.end);
+      const selRange = makeRange(doc, nameNode.start, nameNode.end);
+      const sym: SymbolDefinition = {
+        name: defName,
+        namespaceName,
+        kind: symKind,
+        lspKind,
+        signature: `(${head} ${defName})`,
+        docString: docStr,
+        effectRow: sonzaiMeta.capabilities ?? [],
+        isPrivate: meta.isPrivateMeta,
+        sonzaiMeta,
+        range: fullRange,
+        selectionRange: selRange,
+        scopeStart: 0,
+        scopeEnd: source.length,
+      };
+      if (seenTopLevelDefs.has(defName)) {
+        diagnostics.push({
+          range: selRange,
+          severity: SEVERITY_RANK.warning,
+          code: "KTB-L007",
+          source: "kotoba-lsp",
+          message: `Duplicate top-level definition '${defName}' in namespace`,
+        });
+      } else {
+        seenTopLevelDefs.set(defName, sym);
+      }
+      if (!meta.isPrivateMeta && explicitExports.size === 0) {
+        exportsSet.add(defName);
+      }
+      symbols.push(sym);
+
+      const children: LspDocumentSymbol[] = [];
+      if (head === "defontology" || head === "ontology") {
+        for (const child of bodyNodes) {
+          if (child.kind !== "list" || child.items.length < 2) continue;
+          const chHead = atomSymbol(child.items[0]);
+          if (
+            chHead !== "datatype" &&
+            chHead !== "class" &&
+            chHead !== "property" &&
+            chHead !== "relation" &&
+            chHead !== "action" &&
+            chHead !== "deftype" &&
+            chHead !== "defaction"
+          ) {
+            continue;
+          }
+          const chNameNode = child.items[1];
+          const chNamed = atomName(chNameNode);
+          if (!chNamed) continue;
+          defTokenStarts.add(chNameNode.start);
+          const chRest = child.items.slice(2);
+          const chDoc = chRest.length > 0 ? atomString(chRest[0]) ?? undefined : undefined;
+          const chMeta = inspectSonzaiAttrsAndAuthority(chRest);
+          chMeta.formKind = chHead;
+          const chSymKind: SymbolDefinition["kind"] =
+            chHead === "action" || chHead === "defaction" ? "action" : chHead === "datatype" || chHead === "class" || chHead === "deftype" ? "type" : "ontology";
+          const chLspKind =
+            chSymKind === "action"
+              ? SYMBOL_KIND_METHOD
+              : chHead === "class" || chHead === "deftype"
+                ? SYMBOL_KIND_CLASS
+                : SYMBOL_KIND_STRUCT;
+          const chFullRange = makeRange(doc, child.start, child.end);
+          const chSelRange = makeRange(doc, chNameNode.start, chNameNode.end);
+          symbols.push({
+            name: chNamed.name,
+            namespaceName,
+            kind: chSymKind,
+            lspKind: chLspKind,
+            signature: `(${chHead} ${chNamed.name})`,
+            docString: chDoc,
+            effectRow: chMeta.capabilities ?? [],
+            isPrivate: false,
+            sonzaiMeta: chMeta,
+            range: chFullRange,
+            selectionRange: chSelRange,
+            scopeStart: 0,
+            scopeEnd: source.length,
+          });
+          if (explicitExports.size === 0) {
+            exportsSet.add(chNamed.name);
+          }
+          children.push({
+            name: chNamed.name,
+            detail: chHead,
+            kind: chLspKind,
+            range: chFullRange,
+            selectionRange: chSelRange,
+          });
+        }
+      }
+      documentSymbols.push({
+        name: defName,
+        detail: `kotoba.sonzai/v1 ${head}`,
+        kind: lspKind,
+        range: fullRange,
+        selectionRange: selRange,
+        ...(children.length > 0 ? { children } : {}),
       });
     }
   }
@@ -2205,8 +3186,9 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     }
 
     if (head === "defn" || head === "defn-") {
-      const fnName = atomSymbol(node.items[1]) ?? "<anon>";
-      let idx = 2;
+      const meta = consumeLeadingMeta(node.items, 1);
+      const fnName = atomSymbol(node.items[meta.index]) ?? "<anon>";
+      let idx = meta.index + 1;
       if (idx < node.items.length && atomString(node.items[idx]) !== null) idx++;
       let pureMode = fnName.startsWith("pure-");
       let isAsyncFn = fnName.endsWith("-async");
@@ -2218,6 +3200,28 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
         if (attrs.declaredEffects) declaredEffects = attrs.declaredEffects;
         idx++;
       }
+      const fnHygiene: WalkHygieneContext = {
+        inAsyncOrLoop: isAsyncFn,
+        inTimeout: false,
+        fnEffect: pureMode || declaredEffects ? { fnName, pureMode, declaredEffects } : undefined,
+      };
+      if (idx < node.items.length && node.items[idx].kind === "list") {
+        for (let ci = idx; ci < node.items.length; ci++) {
+          const clause = node.items[ci];
+          if (clause.kind !== "list" || clause.items.length < 2 || clause.items[0].kind !== "vector") continue;
+          const clauseLocals = new Set(lexicalLocals);
+          const parsed = parseParamVector(clause.items[0]);
+          for (const p of parsed.params) clauseLocals.add(p.name);
+          let cIdx = 1;
+          if (cIdx < clause.items.length && atomKeyword(clause.items[cIdx]) !== null && cIdx + 1 < clause.items.length) {
+            cIdx++;
+          }
+          for (let i = cIdx; i < clause.items.length; i++) {
+            walk(clause.items[i], clauseLocals, false, fnHygiene);
+          }
+        }
+        return;
+      }
       const nextLocals = new Set(lexicalLocals);
       if (idx < node.items.length && node.items[idx].kind === "vector") {
         const parsed = parseParamVector(node.items[idx]);
@@ -2227,11 +3231,6 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
       if (idx < node.items.length && atomKeyword(node.items[idx]) !== null && idx + 1 < node.items.length) {
         idx++;
       }
-      const fnHygiene: WalkHygieneContext = {
-        inAsyncOrLoop: isAsyncFn,
-        inTimeout: false,
-        fnEffect: pureMode || declaredEffects ? { fnName, pureMode, declaredEffects } : undefined,
-      };
       for (let i = idx; i < node.items.length; i++) {
         walk(node.items[i], nextLocals, false, fnHygiene);
       }
@@ -2239,10 +3238,28 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     }
 
     if (head === "def" || head === "def-") {
-      const valIdx = node.items.length === 4 ? 3 : 2;
+      const meta = consumeLeadingMeta(node.items, 1);
+      const remainingCount = node.items.length - meta.index;
+      const valIdx = remainingCount === 3 ? meta.index + 2 : meta.index + 1;
       if (valIdx < node.items.length) {
         walk(node.items[valIdx], lexicalLocals, false, hygiene);
       }
+      return;
+    }
+
+    if (
+      head === "defmacro" ||
+      head === "deftype" ||
+      head === "defaction" ||
+      head === "defontology" ||
+      head === "ontology" ||
+      head === "datatype" ||
+      head === "class" ||
+      head === "property" ||
+      head === "relation" ||
+      head === "action" ||
+      head === "declare"
+    ) {
       return;
     }
 
@@ -2561,6 +3578,7 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     callHeadStarts,
     nsNameStarts,
     declaredPureFns,
+    macros,
   };
 }
 
@@ -2664,7 +3682,7 @@ export class WorkspaceIndex {
           if (!SKIP_INDEX_DIRS.has(entry.name) && !entry.name.startsWith(".")) {
             queue.push(full);
           }
-        } else if (entry.isFile() && entry.name.endsWith(".kotoba")) {
+        } else if (entry.isFile() && (entry.name.endsWith(".kotoba") || entry.name.endsWith(".cljk"))) {
           const uri = pathToFileURL(full).href;
           if (this.entries.get(uri)?.isOpen) continue;
           try {
@@ -2717,7 +3735,40 @@ export class WorkspaceIndex {
     pos: LspPosition,
   ): ResolvedWorkspaceSymbol | null {
     const tok = tokenAtPosition(analysis, pos);
-    if (!tok || tok.kind !== "symbol") return null;
+    if (!tok || (tok.kind !== "symbol" && tok.kind !== "keyword")) return null;
+    if (tok.kind === "keyword") {
+      const localKw = resolveSymbolAtPosition(analysis, pos);
+      if (localKw?.definition) {
+        return {
+          uri,
+          definition: localKw.definition,
+          analysis,
+          token: tok,
+          isCrossFile: false,
+        };
+      }
+      let kwMatch: { uri: string; definition: SymbolDefinition; analysis: DocumentAnalysis } | null = null;
+      for (const entry of this.allEntries()) {
+        if (entry.uri === uri) continue;
+        for (const sym of entry.analysis.symbols) {
+          if (sym.kind === "local" || sym.isPrivate) continue;
+          if (sym.name === tok.text) {
+            if (kwMatch) return null;
+            kwMatch = { uri: entry.uri, definition: sym, analysis: entry.analysis };
+          }
+        }
+      }
+      if (kwMatch) {
+        return {
+          uri: kwMatch.uri,
+          definition: kwMatch.definition,
+          analysis: kwMatch.analysis,
+          token: tok,
+          isCrossFile: true,
+        };
+      }
+      return null;
+    }
     const offset = positionToOffset(analysis.doc, pos);
 
     // 1. Check if token is a namespace symbol inside (:require [target.ns ...])
@@ -2879,7 +3930,7 @@ export function resolveSymbolAtPosition(
   pos: LspPosition,
 ): { token: Token; definition: SymbolDefinition | null } | null {
   const tok = tokenAtPosition(analysis, pos);
-  if (!tok || tok.kind !== "symbol") return null;
+  if (!tok || (tok.kind !== "symbol" && tok.kind !== "keyword")) return null;
   const offset = positionToOffset(analysis.doc, pos);
 
   // Prefer narrowest enclosing lexical scope match, then top-level match
@@ -2907,10 +3958,17 @@ function formatHoverMarkdown(def: SymbolDefinition, defAnalysis: DocumentAnalysi
   if (def.namespaceName && def.kind !== "namespace") {
     metaParts.push(`Namespace: \`${def.namespaceName}\``);
   }
-  if (def.kind === "function" || def.kind === "value") {
+  if (
+    def.kind === "function" ||
+    def.kind === "value" ||
+    def.kind === "type" ||
+    def.kind === "action" ||
+    def.kind === "ontology" ||
+    def.kind === "macro"
+  ) {
     metaParts.push(`Visibility: \`${def.isPrivate ? "private" : "public"}\``);
   }
-  if (def.kind === "function" && def.minArity !== undefined && def.maxArity !== undefined) {
+  if ((def.kind === "function" || def.kind === "macro") && def.minArity !== undefined && def.maxArity !== undefined) {
     metaParts.push(`Arity: \`${formatArity(def.minArity, def.maxArity)}\``);
   }
   if (def.returnType) {
@@ -2927,9 +3985,609 @@ function formatHoverMarkdown(def: SymbolDefinition, defAnalysis: DocumentAnalysi
           : [];
     metaParts.push(effects.length > 0 ? `Effect row: \`[${effects.join(" ")}]\`` : "Effect row: `pure`");
   }
+  if (def.sonzaiMeta) {
+    metaParts.push(`Schema: \`kotoba.sonzai/v1 (${def.sonzaiMeta.formKind})\``);
+    if (def.sonzaiMeta.cidKind) {
+      metaParts.push(`CID kind: \`${def.sonzaiMeta.cidKind}\``);
+    }
+    if (def.sonzaiMeta.authoritySource) {
+      metaParts.push(`Authority: \`${def.sonzaiMeta.authoritySource}\``);
+    }
+    if (def.sonzaiMeta.requiresOwner !== undefined) {
+      metaParts.push(`requiresOwner: \`${def.sonzaiMeta.requiresOwner}\``);
+    }
+    if (def.sonzaiMeta.capabilities && def.sonzaiMeta.capabilities.length > 0) {
+      metaParts.push(`Capabilities: \`[${def.sonzaiMeta.capabilities.join(" ")}]\``);
+    }
+    if (def.sonzaiMeta.fields && def.sonzaiMeta.fields.length > 0) {
+      const fieldsPreview = def.sonzaiMeta.fields.map((f) => `${f.name} ${f.type}`).join(", ");
+      parts.push(`Fields: \`${fieldsPreview}\``);
+    }
+  }
   metaParts.push(`Defined at line ${def.selectionRange.start.line + 1}`);
   parts.push(metaParts.join(" | "));
   return parts.join("\n\n");
+}
+
+// ---------------------------------------------------------------------------
+// LSP v2.2 Deterministic Macro Expansion Engine (bounded fuel & AST nodes)
+// ---------------------------------------------------------------------------
+
+export const MAX_MACRO_EXPANSION_DEPTH = 16;
+export const DEFAULT_MACRO_EXPANSION_DEPTH = 8;
+export const MAX_MACRO_EXPANSION_NODES = 256;
+
+export class MacroExpansionError extends Error {
+  public readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export interface MacroExpansionStep {
+  depth: number;
+  macro: string;
+  before: string;
+  after: string;
+}
+
+export interface ExpandMacroResult {
+  ok: true;
+  macroName: string;
+  range: LspRange;
+  original: string;
+  expanded: string;
+  depthReached: number;
+  steps: MacroExpansionStep[];
+}
+
+type MacroSExpr =
+  | { kind: "atom"; tokenKind: Token["kind"]; text: string }
+  | { kind: "list" | "vector" | "map" | "set" | "cond"; items: MacroSExpr[] }
+  | { kind: "reader"; prefix: string; target?: MacroSExpr };
+
+const BUILTIN_MACRO_DOCS: Record<string, { signature: string; description: string }> = {
+  "->": {
+    signature: "(-> expr & forms)",
+    description: "Thread-first macro inserting `expr` as the first argument of each subsequent form.",
+  },
+  "->>": {
+    signature: "(->> expr & forms)",
+    description: "Thread-last macro inserting `expr` as the last argument of each subsequent form.",
+  },
+  "when-not": {
+    signature: "(when-not test & body)",
+    description: "Negated conditional macro expanding to `(if (not test) (do ...) nil)`.",
+  },
+  "if-let": {
+    signature: "(if-let [sym expr] then else?)",
+    description: "Anaphoric binding conditional expanding to `(let [sym expr] (if sym then else))`.",
+  },
+  "when-let": {
+    signature: "(when-let [sym expr] & body)",
+    description: "Binds `sym` and evaluates `body` when truthy; expands via `let` + `when`.",
+  },
+  "cond->": {
+    signature: "(cond-> expr & clauses)",
+    description: "Conditional thread-first pipeline applying each form only when its paired test holds.",
+  },
+  "cond->>": {
+    signature: "(cond->> expr & clauses)",
+    description: "Conditional thread-last pipeline applying each form only when its paired test holds.",
+  },
+  doto: {
+    signature: "(doto expr & forms)",
+    description: "Evaluates `expr`, threads it into side-effecting forms, and returns `expr`.",
+  },
+  comment: {
+    signature: "(comment & body)",
+    description: "Rich-comment block macro expanding deterministically to `nil`.",
+  },
+};
+
+const BUILTIN_MACRO_HEADS = new Set([
+  "->",
+  "->>",
+  "when",
+  "when-not",
+  "if-let",
+  "when-let",
+  "cond->",
+  "cond->>",
+  "doto",
+  "comment",
+  "deftype",
+  "defaction",
+  "defontology",
+]);
+
+function toMacroSExpr(node: SExprNode): MacroSExpr {
+  if (node.kind === "atom") {
+    return { kind: "atom", tokenKind: node.token.kind, text: node.token.text };
+  }
+  if (node.kind === "reader") {
+    return {
+      kind: "reader",
+      prefix: node.prefix.text,
+      target: node.target ? toMacroSExpr(node.target) : undefined,
+    };
+  }
+  return {
+    kind: node.kind,
+    items: node.items.map(toMacroSExpr),
+  };
+}
+
+function serializeMacroSExpr(expr: MacroSExpr): string {
+  if (expr.kind === "atom") return expr.text;
+  if (expr.kind === "reader") {
+    return `${expr.prefix}${expr.target ? serializeMacroSExpr(expr.target) : ""}`;
+  }
+  const inner = expr.items.map(serializeMacroSExpr).join(" ");
+  switch (expr.kind) {
+    case "list":
+      return `(${inner})`;
+    case "vector":
+      return `[${inner}]`;
+    case "map":
+      return `{${inner}}`;
+    case "set":
+      return `#{${inner}}`;
+    case "cond":
+      return `#?(${inner})`;
+  }
+}
+
+export function formatSExprNode(node: SExprNode, _source?: string): string {
+  return serializeMacroSExpr(toMacroSExpr(node));
+}
+
+function countMacroNodes(expr: MacroSExpr): number {
+  if (expr.kind === "atom") return 1;
+  if (expr.kind === "reader") return 1 + (expr.target ? countMacroNodes(expr.target) : 0);
+  let total = 1;
+  for (const item of expr.items) {
+    total += countMacroNodes(item);
+    if (total > MAX_MACRO_EXPANSION_NODES * 2) return total;
+  }
+  return total;
+}
+
+function symAtom(text: string): MacroSExpr {
+  return { kind: "atom", tokenKind: "symbol", text };
+}
+
+function kwAtom(text: string): MacroSExpr {
+  return { kind: "atom", tokenKind: "keyword", text };
+}
+
+function listExpr(...items: MacroSExpr[]): MacroSExpr {
+  return { kind: "list", items };
+}
+
+function threadInto(arg: MacroSExpr, form: MacroSExpr, threadLast: boolean): MacroSExpr {
+  if (form.kind === "list") {
+    if (form.items.length === 0) return listExpr(arg);
+    if (threadLast) {
+      return listExpr(...form.items, arg);
+    }
+    return listExpr(form.items[0], arg, ...form.items.slice(1));
+  }
+  return listExpr(form, arg);
+}
+
+function wrapBodyDo(body: MacroSExpr[]): MacroSExpr {
+  if (body.length === 0) return symAtom("nil");
+  if (body.length === 1) return body[0];
+  return listExpr(symAtom("do"), ...body);
+}
+
+function substituteMacroTemplate(
+  tmpl: MacroSExpr,
+  env: Map<string, MacroSExpr | MacroSExpr[]>,
+  hasSyntaxQuote: boolean,
+): MacroSExpr {
+  const substItems = (items: MacroSExpr[]): MacroSExpr[] => {
+    const out: MacroSExpr[] = [];
+    for (const item of items) {
+      if (item.kind === "reader" && item.prefix === "~@" && item.target?.kind === "atom") {
+        const bound = env.get(item.target.text);
+        if (Array.isArray(bound)) {
+          out.push(...bound);
+          continue;
+        }
+        if (bound && (bound.kind === "list" || bound.kind === "vector")) {
+          out.push(...bound.items);
+          continue;
+        }
+      }
+      out.push(substituteMacroTemplate(item, env, hasSyntaxQuote));
+    }
+    return out;
+  };
+
+  if (tmpl.kind === "reader") {
+    if (tmpl.prefix === "`" && tmpl.target) {
+      return substituteMacroTemplate(tmpl.target, env, true);
+    }
+    if (tmpl.prefix === "~" && tmpl.target?.kind === "atom") {
+      const bound = env.get(tmpl.target.text);
+      if (bound && !Array.isArray(bound)) return bound;
+      if (Array.isArray(bound)) return listExpr(...bound);
+    }
+    return {
+      kind: "reader",
+      prefix: tmpl.prefix,
+      target: tmpl.target ? substituteMacroTemplate(tmpl.target, env, hasSyntaxQuote) : undefined,
+    };
+  }
+  if (tmpl.kind === "atom") {
+    if (!hasSyntaxQuote && tmpl.tokenKind === "symbol") {
+      const bound = env.get(tmpl.text);
+      if (bound && !Array.isArray(bound)) return bound;
+    }
+    return tmpl;
+  }
+  return { kind: tmpl.kind, items: substItems(tmpl.items) };
+}
+
+function containsSyntaxQuote(node: MacroSExpr): boolean {
+  if (node.kind === "reader") {
+    if (node.prefix === "`" || node.prefix === "~" || node.prefix === "~@") return true;
+    return node.target ? containsSyntaxQuote(node.target) : false;
+  }
+  if (node.kind === "atom") return false;
+  return node.items.some(containsSyntaxQuote);
+}
+
+function resolveMacroForAnalysis(
+  name: string,
+  analysis: DocumentAnalysis,
+  workspace?: WorkspaceIndex,
+): MacroDefAst | undefined {
+  const local = analysis.macros.get(name);
+  if (local) return local;
+  if (!workspace) return undefined;
+
+  const slashIdx = name.indexOf("/");
+  if (slashIdx > 0 && slashIdx < name.length - 1) {
+    const qual = name.slice(0, slashIdx);
+    const localName = name.slice(slashIdx + 1);
+    const req = analysis.requires.find((r) => r.alias === qual || r.targetNs === qual);
+    const targetEntry = workspace.getByNamespace(req ? req.targetNs : qual);
+    return targetEntry?.analysis.macros.get(localName);
+  }
+  for (const req of analysis.requires) {
+    if (req.refers.includes(name)) {
+      const targetEntry = workspace.getByNamespace(req.targetNs);
+      const found = targetEntry?.analysis.macros.get(name);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+function expandMacroHeadOnce(
+  expr: MacroSExpr,
+  analysis: DocumentAnalysis,
+  workspace?: WorkspaceIndex,
+): { macro: string; expanded: MacroSExpr } | null {
+  if (expr.kind !== "list" || expr.items.length === 0) return null;
+  const headNode = expr.items[0];
+  if (headNode.kind !== "atom" || headNode.tokenKind !== "symbol") return null;
+  const head = headNode.text;
+  const args = expr.items.slice(1);
+
+  if (head === "->" || head === "->>") {
+    if (args.length === 0) return null;
+    if (args.length === 1) return { macro: head, expanded: args[0] };
+    const stepped = threadInto(args[0], args[1], head === "->>");
+    const next = args.length === 2 ? stepped : listExpr(symAtom(head), stepped, ...args.slice(2));
+    return { macro: head, expanded: next };
+  }
+
+  if (head === "when") {
+    if (args.length < 2) return null;
+    return {
+      macro: "when",
+      expanded: listExpr(symAtom("if"), args[0], wrapBodyDo(args.slice(1)), symAtom("nil")),
+    };
+  }
+
+  if (head === "when-not") {
+    if (args.length < 2) return null;
+    return {
+      macro: "when-not",
+      expanded: listExpr(
+        symAtom("if"),
+        listExpr(symAtom("not"), args[0]),
+        wrapBodyDo(args.slice(1)),
+        symAtom("nil"),
+      ),
+    };
+  }
+
+  if (head === "if-let") {
+    if (args.length < 2 || args.length > 3 || args[0].kind !== "vector" || args[0].items.length !== 2) {
+      return null;
+    }
+    const [bindSym, bindExpr] = args[0].items;
+    const thenBranch = args[1];
+    const elseBranch = args.length === 3 ? args[2] : symAtom("nil");
+    return {
+      macro: "if-let",
+      expanded: listExpr(
+        symAtom("let"),
+        { kind: "vector", items: [bindSym, bindExpr] },
+        listExpr(symAtom("if"), bindSym, thenBranch, elseBranch),
+      ),
+    };
+  }
+
+  if (head === "when-let") {
+    if (args.length < 2 || args[0].kind !== "vector" || args[0].items.length !== 2) {
+      return null;
+    }
+    const [bindSym, bindExpr] = args[0].items;
+    return {
+      macro: "when-let",
+      expanded: listExpr(
+        symAtom("let"),
+        { kind: "vector", items: [bindSym, bindExpr] },
+        listExpr(symAtom("when"), bindSym, ...args.slice(1)),
+      ),
+    };
+  }
+
+  if (head === "cond->" || head === "cond->>") {
+    if (args.length === 0) return null;
+    if (args.length === 1) return { macro: head, expanded: args[0] };
+    if (args.length < 3 || (args.length - 1) % 2 !== 0) return null;
+    const threadLast = head === "cond->>";
+    const stepVar = symAtom("g__cond");
+    const stepCond = listExpr(
+      symAtom("if"),
+      args[1],
+      threadInto(stepVar, args[2], threadLast),
+      stepVar,
+    );
+    const remaining = args.slice(3);
+    const body =
+      remaining.length === 0
+        ? stepCond
+        : listExpr(symAtom(head), stepCond, ...remaining);
+    return {
+      macro: head,
+      expanded: listExpr(symAtom("let"), { kind: "vector", items: [stepVar, args[0]] }, body),
+    };
+  }
+
+  if (head === "doto") {
+    if (args.length === 0) return null;
+    if (args.length === 1) return { macro: "doto", expanded: args[0] };
+    const sym = symAtom("g__doto");
+    const threadedForms = args.slice(1).map((f) => threadInto(sym, f, false));
+    return {
+      macro: "doto",
+      expanded: listExpr(
+        symAtom("let"),
+        { kind: "vector", items: [sym, args[0]] },
+        ...threadedForms,
+        sym,
+      ),
+    };
+  }
+
+  if (head === "comment") {
+    return { macro: "comment", expanded: symAtom("nil") };
+  }
+
+  if (head === "deftype" || head === "defaction" || head === "defontology") {
+    if (args.length === 0) return null;
+    const canonicalHead = head === "deftype" ? "class" : head === "defaction" ? "action" : "ontology";
+    return {
+      macro: head,
+      expanded: listExpr(symAtom(canonicalHead), args[0], kwAtom(":sonzai/sugar"), kwAtom(`:${head}`), ...args.slice(1)),
+    };
+  }
+
+  const userMacro = resolveMacroForAnalysis(head, analysis, workspace);
+  if (userMacro && userMacro.body.length > 0) {
+    const env = new Map<string, MacroSExpr | MacroSExpr[]>();
+    for (let i = 0; i < userMacro.params.length; i++) {
+      env.set(userMacro.params[i], args[i] ?? symAtom("nil"));
+    }
+    if (userMacro.restParam) {
+      env.set(userMacro.restParam, args.slice(userMacro.params.length));
+    }
+    const templates = userMacro.body.map(toMacroSExpr);
+    const tpl = templates.length === 1 ? templates[0] : listExpr(symAtom("do"), ...templates);
+    const expanded = substituteMacroTemplate(tpl, env, containsSyntaxQuote(tpl));
+    return { macro: head, expanded };
+  }
+
+  return null;
+}
+
+function expandAnyNestedMacroStep(
+  expr: MacroSExpr,
+  analysis: DocumentAnalysis,
+  workspace?: WorkspaceIndex,
+): { macro: string; expanded: MacroSExpr } | null {
+  const outer = expandMacroHeadOnce(expr, analysis, workspace);
+  if (outer) return outer;
+
+  if (expr.kind === "atom") return null;
+  if (expr.kind === "reader") {
+    if (expr.prefix === "'" || expr.prefix === "`" || expr.prefix === "#_" || !expr.target) return null;
+    const sub = expandAnyNestedMacroStep(expr.target, analysis, workspace);
+    if (!sub) return null;
+    return { macro: sub.macro, expanded: { kind: "reader", prefix: expr.prefix, target: sub.expanded } };
+  }
+
+  // Do not expand inside quoted template bodies of defmacro
+  if (
+    expr.kind === "list" &&
+    expr.items.length > 0 &&
+    expr.items[0].kind === "atom" &&
+    expr.items[0].tokenKind === "symbol" &&
+    expr.items[0].text === "defmacro"
+  ) {
+    return null;
+  }
+
+  for (let i = 0; i < expr.items.length; i++) {
+    const sub = expandAnyNestedMacroStep(expr.items[i], analysis, workspace);
+    if (sub) {
+      const nextItems = expr.items.slice();
+      nextItems[i] = sub.expanded;
+      return { macro: sub.macro, expanded: { kind: expr.kind, items: nextItems } };
+    }
+  }
+  return null;
+}
+
+function findInnermostMacroForm(
+  forms: SExprNode[],
+  offset: number,
+  analysis: DocumentAnalysis,
+  workspace?: WorkspaceIndex,
+): { node: Extract<SExprNode, { kind: "list" }>; headNode: Extract<SExprNode, { kind: "atom" }>; macroName: string } | null {
+  let best: {
+    node: Extract<SExprNode, { kind: "list" }>;
+    headNode: Extract<SExprNode, { kind: "atom" }>;
+    macroName: string;
+    span: number;
+  } | null = null;
+
+  const visit = (node: SExprNode): void => {
+    if (offset < node.start || offset > node.end) return;
+    if (node.kind === "reader") {
+      if (node.prefix.text !== "#_" && node.target) visit(node.target);
+      return;
+    }
+    if (node.kind === "list" && node.items.length > 0) {
+      const h = node.items[0];
+      if (h.kind === "atom" && h.token.kind === "symbol") {
+        const name = h.token.text;
+        if (BUILTIN_MACRO_HEADS.has(name) || resolveMacroForAnalysis(name, analysis, workspace) !== undefined) {
+          const span = node.end - node.start;
+          if (!best || span <= best.span) {
+            best = { node, headNode: h, macroName: name, span };
+          }
+        }
+      }
+    }
+    if ("items" in node) {
+      for (const child of node.items) visit(child);
+    }
+  };
+
+  for (const form of forms) visit(form);
+  return best ? { node: best.node, headNode: best.headNode, macroName: best.macroName } : null;
+}
+
+export function computeExpandMacro(
+  analysis: DocumentAnalysis,
+  pos: LspPosition,
+  opts?: { maxDepth?: number; workspace?: WorkspaceIndex },
+): ExpandMacroResult | null {
+  const maxDepth = opts?.maxDepth ?? DEFAULT_MACRO_EXPANSION_DEPTH;
+  if (typeof maxDepth !== "number" || !Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > MAX_MACRO_EXPANSION_DEPTH) {
+    throw new MacroExpansionError(
+      "E_INVALID_MAX_DEPTH",
+      `maxDepth must be an integer between 1 and ${MAX_MACRO_EXPANSION_DEPTH}`,
+    );
+  }
+  if (analysis.hasDelimiterErrors) {
+    throw new MacroExpansionError(
+      "E_SYNTAX_ERROR",
+      "Cannot expand macro while document has delimiter or syntax errors",
+    );
+  }
+
+  const offset = positionToOffset(analysis.doc, pos);
+  const found = findInnermostMacroForm(analysis.forms, offset, analysis, opts?.workspace);
+  if (!found) return null;
+
+  const targetNode = found.node;
+  let current = toMacroSExpr(targetNode);
+  const original = serializeMacroSExpr(current);
+  const steps: MacroExpansionStep[] = [];
+
+  for (let d = 0; d < maxDepth; d++) {
+    const step = expandAnyNestedMacroStep(current, analysis, opts?.workspace);
+    if (!step) {
+      return {
+        ok: true,
+        macroName: found.macroName,
+        range: makeRange(analysis.doc, targetNode.start, targetNode.end),
+        original,
+        expanded: serializeMacroSExpr(current),
+        depthReached: steps.length,
+        steps,
+      };
+    }
+    if (countMacroNodes(step.expanded) > MAX_MACRO_EXPANSION_NODES) {
+      throw new MacroExpansionError(
+        "E_MACRO_FUEL_EXCEEDED",
+        `Macro '${step.macro}' exceeded AST node budget (${MAX_MACRO_EXPANSION_NODES})`,
+      );
+    }
+    const beforeStr = serializeMacroSExpr(current);
+    const afterStr = serializeMacroSExpr(step.expanded);
+    steps.push({
+      depth: d + 1,
+      macro: step.macro,
+      before: beforeStr,
+      after: afterStr,
+    });
+    current = step.expanded;
+  }
+
+  // Check if another macro reduction remains after exhausting maxDepth fuel -> fail closed
+  const remaining = expandAnyNestedMacroStep(current, analysis, opts?.workspace);
+  if (remaining) {
+    throw new MacroExpansionError(
+      "E_MACRO_FUEL_EXCEEDED",
+      `Macro expansion exceeded fuel budget (maxDepth=${maxDepth})`,
+    );
+  }
+
+  return {
+    ok: true,
+    macroName: found.macroName,
+    range: makeRange(analysis.doc, targetNode.start, targetNode.end),
+    original,
+    expanded: serializeMacroSExpr(current),
+    depthReached: steps.length,
+    steps,
+  };
+}
+
+function tryBuildMacroHoverPreview(
+  analysis: DocumentAnalysis,
+  pos: LspPosition,
+  tok: Token,
+  workspace?: WorkspaceIndex,
+): string | null {
+  if (tok.kind !== "symbol" || analysis.hasDelimiterErrors) return null;
+  const offset = positionToOffset(analysis.doc, pos);
+  const found = findInnermostMacroForm(analysis.forms, offset, analysis, workspace);
+  if (!found || found.headNode.start !== tok.start || found.headNode.end !== tok.end) {
+    return null;
+  }
+  try {
+    const res = computeExpandMacro(analysis, pos, { maxDepth: 4, workspace });
+    if (!res || res.steps.length === 0) return null;
+    return `**Macro Expansion Preview** (\`depth=${res.depthReached}\`)\n\n\`\`\`kotoba\n${res.expanded}\n\`\`\``;
+  } catch (err) {
+    if (err instanceof MacroExpansionError) {
+      return `**Macro Expansion Preview** (\`${err.code}\`: ${err.message})`;
+    }
+    return null;
+  }
 }
 
 export function computeHover(
@@ -2946,6 +4604,43 @@ export function computeHover(
   if (tok.kind === "keyword") {
     const capName = tok.text.slice(1);
     const granted = analysis.declaredCapabilities.has(capName);
+    const sonzaiKwDoc =
+      SONZAI_CID_KIND_DOCS[tok.text] ??
+      SONZAI_SCALAR_TYPE_DOCS[tok.text] ??
+      SONZAI_COMPOUND_FORM_DOCS[tok.text] ??
+      SONZAI_CAPABILITY_ATTR_DOCS[tok.text];
+
+    if (workspace && uri) {
+      const wsResolved = workspace.resolveSymbolInContext(uri, analysis, pos);
+      if (wsResolved) {
+        let md = formatHoverMarkdown(wsResolved.definition, wsResolved.analysis);
+        if (granted) {
+          md += `\n\nDeclared Kotoba capability grant \`${tok.text}\`.`;
+        }
+        return { contents: { kind: "markdown", value: md }, range };
+      }
+    } else {
+      const resolved = resolveSymbolAtPosition(analysis, pos);
+      if (resolved?.definition) {
+        let md = formatHoverMarkdown(resolved.definition, analysis);
+        if (granted) {
+          md += `\n\nDeclared Kotoba capability grant \`${tok.text}\`.`;
+        }
+        return { contents: { kind: "markdown", value: md }, range };
+      }
+    }
+
+    if (sonzaiKwDoc) {
+      const lines = [`\`\`\`kotoba\n${sonzaiKwDoc.signature}\n\`\`\``, sonzaiKwDoc.description];
+      if (granted) {
+        lines.push(`Declared Kotoba capability grant \`${tok.text}\`.`);
+      }
+      return {
+        contents: { kind: "markdown", value: lines.join("\n\n") },
+        range,
+      };
+    }
+
     const lines = [`\`\`\`kotoba\n${tok.text}\n\`\`\``];
     if (granted) {
       lines.push(`Declared Kotoba capability grant \`${tok.text}\`.`);
@@ -2958,31 +4653,47 @@ export function computeHover(
     };
   }
 
+  const previewMd = tryBuildMacroHoverPreview(analysis, pos, tok, workspace);
+
   if (workspace && uri) {
     const wsResolved = workspace.resolveSymbolInContext(uri, analysis, pos);
     if (wsResolved) {
+      let md = formatHoverMarkdown(wsResolved.definition, wsResolved.analysis);
+      if (previewMd) md += `\n\n${previewMd}`;
       return {
-        contents: { kind: "markdown", value: formatHoverMarkdown(wsResolved.definition, wsResolved.analysis) },
+        contents: { kind: "markdown", value: md },
         range,
       };
     }
   } else {
     const resolved = resolveSymbolAtPosition(analysis, pos);
     if (resolved?.definition) {
+      let md = formatHoverMarkdown(resolved.definition, analysis);
+      if (previewMd) md += `\n\n${previewMd}`;
       return {
-        contents: { kind: "markdown", value: formatHoverMarkdown(resolved.definition, analysis) },
+        contents: { kind: "markdown", value: md },
         range,
       };
     }
   }
 
-  if (tok.text in BUILTIN_DOCS) {
-    const info = BUILTIN_DOCS[tok.text];
+  const docInfo =
+    SONZAI_FORM_DOCS[tok.text] ?? BUILTIN_DOCS[tok.text] ?? BUILTIN_MACRO_DOCS[tok.text];
+  if (docInfo) {
+    let md = `\`\`\`kotoba\n${docInfo.signature}\n\`\`\`\n\n${docInfo.description}`;
+    if (previewMd) md += `\n\n${previewMd}`;
     return {
       contents: {
         kind: "markdown",
-        value: `\`\`\`kotoba\n${info.signature}\n\`\`\`\n\n${info.description}`,
+        value: md,
       },
+      range,
+    };
+  }
+
+  if (previewMd) {
+    return {
+      contents: { kind: "markdown", value: previewMd },
       range,
     };
   }
@@ -4530,10 +6241,20 @@ export class KotobaLspServer {
                 full: true,
                 range: false,
               },
+              experimental: {
+                kotoba: {
+                  version: "2.2",
+                  macroExpansionProvider: true,
+                  sonzaiHoverProvider: true,
+                  lintRules: Object.keys(KTB_LINT_RULE_CATALOG),
+                  workspaceExtensions: [".kotoba", ".cljk"],
+                  vsixPackaging: true,
+                },
+              },
             },
             serverInfo: {
               name: "kotoba-lsp-server",
-              version: "0.2.1",
+              version: "0.2.2",
             },
           },
         });
@@ -4814,6 +6535,85 @@ export class KotobaLspServer {
       return;
     }
 
+    if (method === "kotoba/expandMacro") {
+      const td = params.textDocument as { uri?: string } | undefined;
+      const pos = params.position as LspPosition | undefined;
+      const rawMaxDepth = params.maxDepth;
+      if (
+        !td?.uri ||
+        !pos ||
+        typeof pos.line !== "number" ||
+        typeof pos.character !== "number"
+      ) {
+        if (id !== undefined) {
+          this.send({
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: 'textDocument.uri' and numeric 'position' are required",
+            },
+          });
+        }
+        return;
+      }
+      const docState = this.documents.get(td.uri);
+      if (!docState) {
+        if (id !== undefined) {
+          this.send({ jsonrpc: "2.0", id, result: null });
+        }
+        return;
+      }
+      if (
+        rawMaxDepth !== undefined &&
+        (typeof rawMaxDepth !== "number" ||
+          !Number.isInteger(rawMaxDepth) ||
+          rawMaxDepth < 1 ||
+          rawMaxDepth > MAX_MACRO_EXPANSION_DEPTH)
+      ) {
+        if (id !== undefined) {
+          this.send({
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: `Invalid params: 'maxDepth' must be an integer between 1 and ${MAX_MACRO_EXPANSION_DEPTH}`,
+            },
+          });
+        }
+        return;
+      }
+      try {
+        const result = computeExpandMacro(docState.analysis, pos, {
+          maxDepth: rawMaxDepth as number | undefined,
+          workspace: this.workspace,
+        });
+        if (id !== undefined) {
+          this.send({ jsonrpc: "2.0", id, result });
+        }
+      } catch (err) {
+        if (id !== undefined) {
+          if (err instanceof MacroExpansionError) {
+            this.send({
+              jsonrpc: "2.0",
+              id,
+              error: {
+                code: err.code === "E_INVALID_MAX_DEPTH" ? -32602 : -32003,
+                message: `${err.code}: ${err.message}`,
+              },
+            });
+          } else {
+            this.send({
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32603, message: (err as Error).message },
+            });
+          }
+        }
+      }
+      return;
+    }
+
     // Ignore unknown $/... notifications per LSP spec
     if (method.startsWith("$/") && id === undefined) {
       return;
@@ -4838,6 +6638,9 @@ export interface LspCliArgs {
   noAmuAuto: boolean;
   amuOnChange: boolean;
   sourcePaths: string[];
+  packVsix?: string;
+  verifyVsix?: string;
+  json: boolean;
   help: boolean;
 }
 
@@ -4846,6 +6649,7 @@ export function parseLspCliArgs(argv: string[]): LspCliArgs {
     noAmuAuto: false,
     amuOnChange: false,
     sourcePaths: [],
+    json: false,
     help: false,
   };
 
@@ -4853,6 +6657,24 @@ export function parseLspCliArgs(argv: string[]): LspCliArgs {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") {
       result.help = true;
+    } else if (arg === "--json") {
+      result.json = true;
+    } else if (arg === "--pack-vsix") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("--pack-vsix requires an output .vsix path");
+      }
+      result.packVsix = val;
+    } else if (arg.startsWith("--pack-vsix=")) {
+      result.packVsix = arg.slice("--pack-vsix=".length);
+    } else if (arg === "--verify-vsix") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("--verify-vsix requires a .vsix file path");
+      }
+      result.verifyVsix = val;
+    } else if (arg.startsWith("--verify-vsix=")) {
+      result.verifyVsix = arg.slice("--verify-vsix=".length);
     } else if (arg === "--amu-bin") {
       const val = argv[++i];
       if (!val || val.startsWith("-")) {
@@ -4887,6 +6709,9 @@ export function parseLspCliArgs(argv: string[]): LspCliArgs {
       throw new Error(`Unknown flag '${arg}'`);
     }
   }
+  if (result.packVsix && result.verifyVsix) {
+    throw new Error("--pack-vsix and --verify-vsix are mutually exclusive");
+  }
   return result;
 }
 
@@ -4902,18 +6727,57 @@ export function startStdioServer(argv: string[] = process.argv.slice(2)): void {
   if (cli.help) {
     process.stdout.write(
       [
-        "kotoba-lsp-server (Resident Incremental Kotoba LSP, stdio JSON-RPC 2.0)",
+        "kotoba-lsp-server v0.2.2 (Resident Incremental Kotoba LSP v2.2, stdio JSON-RPC 2.0)",
         "",
         "Usage:",
         "  node tools/kotoba-lsp-server.mts [--amu-bin <path>] [--source-path <dir>...] [--amu-on-change] [--no-amu-auto]",
+        "  node tools/kotoba-lsp-server.mts --pack-vsix <out.vsix> [--json]",
+        "  node tools/kotoba-lsp-server.mts --verify-vsix <file.vsix> [--json]",
         "",
         "Security posture:",
-        "  Fail-closed JSON-RPC 2.0 Content-Length framing; zero KBB/JVM fallback.",
+        "  Fail-closed JSON-RPC 2.0 Content-Length framing; zero KBB/JVM fallback; zero Hermes.",
         "  Explicit --amu-bin paths are strictly verified as native Mach-O/ELF binaries.",
         "",
       ].join("\n"),
     );
     process.exit(0);
+  }
+
+  if (cli.packVsix) {
+    try {
+      const res = packDeterministicVsix(cli.packVsix);
+      if (cli.json) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `kotoba-lsp-server: packed ${res.outputPath} (${res.bytes} bytes, sha256=${res.sha256})\n`,
+        );
+      }
+      process.exit(0);
+    } catch (err) {
+      const code = err instanceof VsixVerificationError ? err.code : "E_VSIX_PACK_FAILED";
+      const message = (err as Error).message;
+      if (cli.json) {
+        process.stdout.write(`${JSON.stringify({ ok: false, command: "pack-vsix", code, message }, null, 2)}\n`);
+      } else {
+        process.stderr.write(`kotoba-lsp-server: ${code}: ${message}\n`);
+      }
+      process.exit(1);
+    }
+  }
+
+  if (cli.verifyVsix) {
+    const res = verifyDeterministicVsix(cli.verifyVsix);
+    if (cli.json) {
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+    } else if (res.ok) {
+      process.stdout.write(
+        `kotoba-lsp-server: verified ${res.vsixPath} (version=${res.lspVersion}, entries=${res.entryCount}, sha256=${res.sha256})\n`,
+      );
+    } else {
+      process.stderr.write(`kotoba-lsp-server: ${res.code}: ${res.message}\n`);
+    }
+    process.exit(res.ok ? 0 : 1);
   }
 
   let amuBinary: NativeAmuBinaryInfo | null = null;

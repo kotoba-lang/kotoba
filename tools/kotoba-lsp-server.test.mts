@@ -1,25 +1,36 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   DiagnosticCache,
   JsonRpcFramingParser,
+  KTB_LINT_RULE_CATALOG,
   SEMANTIC_TOKEN_TYPES,
+  VSIX_INTEGRITY_SCHEMA,
+  VSIX_LSP_VERSION,
+  VsixVerificationError,
   analyzeKotobaSource,
   buildTextDocument,
+  buildVsixManifestBundle,
+  computeExpandMacro,
   encodeJsonRpcMessage,
   offsetToPosition,
+  packDeterministicVsix,
   parseAmuCheckOutput,
   positionToOffset,
+  verifyDeterministicVsix,
   verifyNativeAmuBinary,
   withinRange,
 } from "./kotoba-lsp-server.mts";
+import { executeNativeCli } from "./kotoba-native-cli.mts";
+import { buildDeterministicZip, parseAndVerifyZip } from "./kotoba-vsix-package.mts";
 
 const TOOLS_DIR = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const LSP_SERVER_PATH = join(TOOLS_DIR, "kotoba-lsp-server.mts");
@@ -656,7 +667,7 @@ test("LSP v2 stdio end-to-end: workspace index, cross-file def/refs, completion,
       serverInfo: { name: string; version: string };
     };
     assert.equal(initResult.serverInfo.name, "kotoba-lsp-server");
-    assert.equal(initResult.serverInfo.version, "0.2.1");
+    assert.equal(initResult.serverInfo.version, "0.2.2");
     assert.equal(initResult.capabilities.workspaceSymbolProvider, true);
     assert.equal(initResult.capabilities.referencesProvider, true);
     assert.deepEqual(initResult.capabilities.completionProvider.triggerCharacters, ["/", ":", "("]);
@@ -890,7 +901,7 @@ test("LSP v2.1 stdio end-to-end: pull diagnostics (textDocument/diagnostic), sem
       };
       serverInfo: { name: string; version: string };
     };
-    assert.equal(initResult.serverInfo.version, "0.2.1");
+    assert.equal(initResult.serverInfo.version, "0.2.2");
     assert.equal(initResult.capabilities.diagnosticProvider.identifier, "kotoba-lsp");
     assert.equal(initResult.capabilities.semanticTokensProvider.full, true);
     for (const expectedType of ["keyword", "function", "type", "capability", "string", "number", "comment"]) {
@@ -1049,5 +1060,520 @@ test("LSP v2.1 stdio end-to-end: pull diagnostics (textDocument/diagnostic), sem
     assert.equal(exitCode, 0);
   } finally {
     client.kill();
+  }
+});
+
+test("LSP v2.2 stdio: kotoba/expandMacro, hover preview, and fail-closed fuel/syntax/param checks", async () => {
+  const client = new StdioLspTestClient(["--no-amu-auto"]);
+  try {
+    const initResp = await client.request("initialize", {
+      processId: process.pid,
+      rootUri: null,
+      capabilities: {},
+    });
+    const initResult = initResp.result as {
+      capabilities: {
+        experimental?: {
+          kotoba?: {
+            version: string;
+            macroExpansionProvider: boolean;
+            sonzaiHoverProvider: boolean;
+            lintRules: string[];
+            workspaceExtensions: string[];
+            vsixPackaging: boolean;
+          };
+        };
+      };
+      serverInfo: { name: string; version: string };
+    };
+    assert.equal(initResult.serverInfo.version, "0.2.2");
+    assert.equal(initResult.capabilities.experimental?.kotoba?.version, "2.2");
+    assert.equal(initResult.capabilities.experimental?.kotoba?.macroExpansionProvider, true);
+    assert.equal(initResult.capabilities.experimental?.kotoba?.sonzaiHoverProvider, true);
+    assert.equal(initResult.capabilities.experimental?.kotoba?.vsixPackaging, true);
+    assert.deepEqual(initResult.capabilities.experimental?.kotoba?.workspaceExtensions, [".kotoba", ".cljk"]);
+    client.notify("initialized", {});
+
+    const uri = "file:///workspace/v22_macros.kotoba";
+    const macroSrc = [
+      "(ns demo.v22-macros)",
+      "(defmacro when-pos [x body] (if (> x 0) body nil))",
+      "(defmacro loop-self [x] (loop-self x))",
+      "(deftype Point \"2D point\" [x :i64 y :i64])",
+      "(defn pipe-a [x :i64] :i64 (-> x (+ 5) (* 2)))",
+      "(defn pipe-b [x :i64] :i64 (->> x (+ 1) (* 3)))",
+      "(defn maybe-inc [n :i64] :i64 (when-let [v n] (+ v 1)))",
+      "(defn use-user [n :i64] :i64 (when-pos n (+ n 1)))",
+      "(defn bad-loop [n :i64] :i64 (loop-self n))",
+      "",
+    ].join("\n");
+
+    const openDiag = client.waitForDiagnostics(uri, 1);
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri, languageId: "kotoba", version: 1, text: macroSrc },
+    });
+    await openDiag;
+
+    // 1. Thread-first `->`
+    const firstResp = await client.request("kotoba/expandMacro", {
+      textDocument: { uri },
+      position: { line: 4, character: 29 },
+    });
+    const firstExp = firstResp.result as {
+      ok: boolean;
+      macroName: string;
+      expanded: string;
+      depthReached: number;
+    };
+    assert.equal(firstExp.ok, true);
+    assert.equal(firstExp.macroName, "->");
+    assert.equal(firstExp.expanded, "(* (+ x 5) 2)");
+    assert.equal(firstExp.depthReached, 2);
+
+    // 2. Thread-last `->>`
+    const lastResp = await client.request("kotoba/expandMacro", {
+      textDocument: { uri },
+      position: { line: 5, character: 29 },
+    });
+    const lastExp = lastResp.result as { macroName: string; expanded: string };
+    assert.equal(lastExp.macroName, "->>");
+    assert.equal(lastExp.expanded, "(* 3 (+ 1 x))");
+
+    // 3. Nested macro expansion: `when-let` -> `let` + `when` -> `let` + `if`
+    const wlResp = await client.request("kotoba/expandMacro", {
+      textDocument: { uri },
+      position: { line: 6, character: 32 },
+    });
+    const wlExp = wlResp.result as { macroName: string; expanded: string; depthReached: number };
+    assert.equal(wlExp.macroName, "when-let");
+    assert.equal(wlExp.expanded, "(let [v n] (if v (+ v 1) nil))");
+    assert.equal(wlExp.depthReached, 2);
+
+    // 4. Sonzai S-form sugar `deftype` -> `class`
+    const dtResp = await client.request("kotoba/expandMacro", {
+      textDocument: { uri },
+      position: { line: 3, character: 2 },
+    });
+    const dtExp = dtResp.result as { macroName: string; expanded: string };
+    assert.equal(dtExp.macroName, "deftype");
+    assert.equal(dtExp.expanded, '(class Point :sonzai/sugar :deftype "2D point" [x :i64 y :i64])');
+
+    // 5. User defmacro expansion + structured hover preview
+    const usrResp = await client.request("kotoba/expandMacro", {
+      textDocument: { uri },
+      position: { line: 7, character: 31 },
+    });
+    const usrExp = usrResp.result as { macroName: string; expanded: string };
+    assert.equal(usrExp.macroName, "when-pos");
+    assert.equal(usrExp.expanded, "(if (> n 0) (+ n 1) nil)");
+
+    const hoverPreviewResp = await client.request("textDocument/hover", {
+      textDocument: { uri },
+      position: { line: 7, character: 32 },
+    });
+    const hoverPreview = hoverPreviewResp.result as { contents: { value: string } };
+    assert.match(hoverPreview.contents.value, /\*\*Macro Expansion Preview\*\*/);
+    assert.match(hoverPreview.contents.value, /\(if \(> n 0\) \(\+ n 1\) nil\)/);
+
+    const arrowHover = (
+      await client.request("textDocument/hover", {
+        textDocument: { uri },
+        position: { line: 4, character: 29 },
+      })
+    ).result as { contents: { value: string } };
+    assert.match(arrowHover.contents.value, /\*\*Macro Expansion Preview\*\*/);
+    assert.match(arrowHover.contents.value, /\(\* \(\+ x 5\) 2\)/);
+
+    // 6. Direct computeExpandMacro + fail-closed negative controls
+    const unitAnalysis = analyzeKotobaSource(macroSrc);
+    const unitExp = computeExpandMacro(unitAnalysis, { line: 4, character: 29 });
+    assert.equal(unitExp?.expanded, "(* (+ x 5) 2)");
+
+    const fuelResp = await client.request("kotoba/expandMacro", {
+      textDocument: { uri },
+      position: { line: 8, character: 31 },
+      maxDepth: 4,
+    });
+    assert.equal(fuelResp.error?.code, -32003);
+    assert.match(fuelResp.error?.message ?? "", /E_MACRO_FUEL_EXCEEDED/);
+
+    const badDepthResp = await client.request("kotoba/expandMacro", {
+      textDocument: { uri },
+      position: { line: 4, character: 29 },
+      maxDepth: 99,
+    });
+    assert.equal(badDepthResp.error?.code, -32602);
+
+    const badParamsResp = await client.request("kotoba/expandMacro", {
+      textDocument: { uri },
+    });
+    assert.equal(badParamsResp.error?.code, -32602);
+
+    const brokenUri = "file:///workspace/v22_broken.kotoba";
+    const brokenDiag = client.waitForDiagnostics(brokenUri, 1);
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: brokenUri, languageId: "kotoba", version: 1, text: "(defn f [] :i64 (when a" },
+    });
+    await brokenDiag;
+    const synErrResp = await client.request("kotoba/expandMacro", {
+      textDocument: { uri: brokenUri },
+      position: { line: 0, character: 18 },
+    });
+    assert.equal(synErrResp.error?.code, -32003);
+    assert.match(synErrResp.error?.message ?? "", /E_SYNTAX_ERROR/);
+
+    const exitCode = await client.closeGracefully();
+    assert.equal(exitCode, 0);
+  } finally {
+    client.kill();
+  }
+});
+
+test("LSP v2.2 stdio: kotoba.sonzai/v1 S-form & :cid/* hover, :cid-possession refusal, and KTB-L001..L008 parity", async () => {
+  assert.deepEqual(Object.keys(KTB_LINT_RULE_CATALOG).sort(), [
+    "KTB-L001",
+    "KTB-L002",
+    "KTB-L003",
+    "KTB-L004",
+    "KTB-L005",
+    "KTB-L006",
+    "KTB-L007",
+    "KTB-L008",
+  ]);
+
+  const client = new StdioLspTestClient(["--no-amu-auto"]);
+  const dir = mkdtempSync(join(tmpdir(), "kotoba-v22-sonzai-lint-"));
+  try {
+    await client.request("initialize", { processId: process.pid, rootUri: null, capabilities: {} });
+    client.notify("initialized", {});
+
+    const sonzaiUri = "file:///workspace/sonzai_oac.kotoba";
+    const sonzaiSrc = [
+      "(ns demo.sonzai-oac (:capabilities [:proc/spawn]))",
+      "(defontology :aiueos/o1-spec \"O1 boundary contract\" {:authority-source :kotoba/grant}",
+      "  (class :aiueos/gate {:cid-kind :cid/type :fields [addr :u64]}))",
+      "(defaction :aiueos/admit {:params [g :cid/grant] :returns :bool :capabilities [:proc/spawn] :authority-source :kotoba/grant :requires-owner true})",
+      "(defaction :bad/cid-possession-act {:authority-source :cid-possession})",
+      "(defn typed-no-ret [n :i64] (+ n 1))",
+      "",
+    ].join("\n");
+
+    const diagWait = client.waitForDiagnostics(sonzaiUri, 1);
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: sonzaiUri, languageId: "kotoba", version: 1, text: sonzaiSrc },
+    });
+    const pushed = (await diagWait).params as { diagnostics: Array<{ code: string }> };
+    const pushedCodes = new Set(pushed.diagnostics.map((d) => d.code));
+    assert.ok(pushedCodes.has("KTB-L006"), "Expected KTB-L006 for :authority-source :cid-possession");
+    assert.ok(pushedCodes.has("KTB-L008"), "Expected KTB-L008 for typed function missing return type");
+
+    // Hover checks for :cid/grant, :cid/type, :u64, :authority-source, defaction, :aiueos/gate, defontology
+    const hoverTargets: Array<[number, number, RegExp]> = [
+      [3, 38, /kotoba\.sonzai\/v1 CID kind/],
+      [2, 26, /Constrains the expected `:cid\/\*`/],
+      [2, 35, /:cid\/type \(kotoba\.sonzai\/v1 CID kind\)/],
+      [2, 57, /:u64 \(kotoba\.sonzai\/v1 scalar unsigned integer\)/],
+      [1, 56, /kotoba\/grant/],
+      [3, 2, /kotoba\.sonzai\/v1` capability-gated action declaration/],
+      [2, 11, /kotoba\.sonzai\/v1 \(class\)/],
+      [1, 2, /kotoba\.sonzai\/v1` top-level Ontology-as-Code/],
+    ];
+    for (const [line, character, pattern] of hoverTargets) {
+      const h = (
+        await client.request("textDocument/hover", {
+          textDocument: { uri: sonzaiUri },
+          position: { line, character },
+        })
+      ).result as { contents: { value: string } } | null;
+      assert.ok(h, `Expected hover at ${line}:${character}`);
+      assert.match(h.contents.value, pattern);
+    }
+
+    // KTB-L001..KTB-L008 parity between LSP and kotoba-native-cli lint
+    const allLintPath = join(dir, "all_lint.kotoba");
+    const allLintSrc = [
+      "(ns demo.all-lint)",
+      "(def dup 1)",
+      "(def dup 2)",
+      "(defaction :bad/auth {:authority-source :cid-possession})",
+      "(defn noisy [x :i64]",
+      "  (process/exec \"id\")",
+      "  (env/get-secret \"K\")",
+      "  (http/unsafe-get \"https://example.invalid\")",
+      "  (time/now-unchecked)",
+      "  (fs/rm-rf \"/tmp/x\"))",
+      "",
+    ].join("\n");
+    writeFileSync(allLintPath, allLintSrc, "utf8");
+    const allLintUri = pathToFileURL(allLintPath).href;
+    const allWait = client.waitForDiagnostics(allLintUri, 1);
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: allLintUri, languageId: "kotoba", version: 1, text: allLintSrc },
+    });
+    await allWait;
+
+    const pullRes = (
+      await client.request("textDocument/diagnostic", { textDocument: { uri: allLintUri } })
+    ).result as { items: Array<{ code: string }> };
+    const lspCodes = new Set(pullRes.items.map((d) => d.code));
+
+    const cliLint = executeNativeCli(["lint", allLintPath, "--json"], { cwd: dir });
+    assert.equal(cliLint.exitCode, 1);
+    const cliLintJson = JSON.parse(cliLint.stdout) as { diagnostics: Array<{ code: string }> };
+    const cliCodes = new Set(cliLintJson.diagnostics.map((d) => d.code));
+
+    for (const code of Object.keys(KTB_LINT_RULE_CATALOG)) {
+      assert.ok(lspCodes.has(code), `LSP missing ${code}`);
+      assert.ok(cliCodes.has(code), `CLI lint missing ${code}`);
+    }
+
+    const actions = (
+      await client.request("textDocument/codeAction", {
+        textDocument: { uri: allLintUri },
+        range: { start: { line: 0, character: 0 }, end: { line: 10, character: 0 } },
+        context: { diagnostics: pullRes.items },
+      })
+    ).result as Array<{ title: string }>;
+    assert.ok(actions.some((a) => a.title.includes("proc/spawn")));
+    assert.ok(actions.some((a) => a.title.includes(":i64")));
+
+    const exitCode = await client.closeGracefully();
+    assert.equal(exitCode, 0);
+  } finally {
+    client.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LSP v2.2 stdio: cross-file definition and workspace/symbol across .kotoba and .cljk (^:private + multi-arity)", async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), "kotoba-v22-cljk-ws-"));
+  const cljkPath = join(wsDir, "sonzai_core.cljk");
+  const kotobaPath = join(wsDir, "consumer.kotoba");
+  const cljkSrc = [
+    "(ns demo.sonzai-core)",
+    "(def ^:private hidden-factor 99)",
+    "(defn ^:private internal-helper [n] n)",
+    "(defn multi-op",
+    "  ([a] (+ a 1))",
+    "  ([a b] (+ a b)))",
+    "(defontology :demo/ont {:authority-source :kotoba/grant})",
+    "",
+  ].join("\n");
+  const kotobaSrc = [
+    "(ns demo.consumer",
+    "  (:require [demo.sonzai-core :as sc]))",
+    "(defn main [] :i64",
+    "  (+ (sc/multi-op 20 22) 0))",
+    "(def target-ref :demo/ont)",
+    "",
+  ].join("\n");
+  writeFileSync(cljkPath, cljkSrc, "utf8");
+  writeFileSync(kotobaPath, kotobaSrc, "utf8");
+
+  const cljkUri = pathToFileURL(cljkPath).href;
+  const kotobaUri = pathToFileURL(kotobaPath).href;
+  const client = new StdioLspTestClient(["--no-amu-auto"]);
+  try {
+    await client.request("initialize", {
+      processId: process.pid,
+      rootUri: pathToFileURL(wsDir).href,
+      capabilities: {},
+    });
+    client.notify("initialized", {});
+
+    // Opening .cljk must emit 0 false arity errors for ^:private and multi-arity defn
+    const cljkDiagWait = client.waitForDiagnostics(cljkUri, 1);
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: cljkUri, languageId: "clojure", version: 1, text: cljkSrc },
+    });
+    const cljkDiags = ((await cljkDiagWait).params as { diagnostics: Array<{ code: string }> }).diagnostics;
+    assert.equal(cljkDiags.filter((d) => String(d.code).startsWith("KOTOBA-ARITY")).length, 0);
+
+    const kotobaDiagWait = client.waitForDiagnostics(kotobaUri, 1);
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: kotobaUri, languageId: "kotoba", version: 1, text: kotobaSrc },
+    });
+    await kotobaDiagWait;
+
+    // workspace/symbol indexes both .cljk and .kotoba definitions
+    const wsSyms = (
+      await client.request("workspace/symbol", { query: "" })
+    ).result as Array<{ name: string; location: { uri: string } }>;
+    assert.ok(wsSyms.some((s) => s.name === "multi-op" && s.location.uri === cljkUri));
+    assert.ok(wsSyms.some((s) => s.name === ":demo/ont" && s.location.uri === cljkUri));
+    assert.ok(wsSyms.some((s) => s.name === "main" && s.location.uri === kotobaUri));
+
+    // Cross-file definition from .kotoba -> .cljk on sc/multi-op and :demo/ont
+    const defFn = (
+      await client.request("textDocument/definition", {
+        textDocument: { uri: kotobaUri },
+        position: { line: 3, character: 9 },
+      })
+    ).result as { uri: string; range: { start: { line: number } } } | null;
+    assert.ok(defFn);
+    assert.equal(defFn.uri, cljkUri);
+    assert.equal(defFn.range.start.line, 3);
+
+    const defOnt = (
+      await client.request("textDocument/definition", {
+        textDocument: { uri: kotobaUri },
+        position: { line: 4, character: 18 },
+      })
+    ).result as { uri: string; range: { start: { line: number } } } | null;
+    assert.ok(defOnt);
+    assert.equal(defOnt.uri, cljkUri);
+    assert.equal(defOnt.range.start.line, 6);
+
+    const exitCode = await client.closeGracefully();
+    assert.equal(exitCode, 0);
+  } finally {
+    client.kill();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test("LSP v2.2 VSIX packaging: deterministic CLI round-trip, zero Hermes, and fail-closed tamper refusal", () => {
+  const dir = mkdtempSync(join(tmpdir(), "kotoba-v22-vsix-"));
+  const vsixA = join(dir, "a.vsix");
+  const vsixB = join(dir, "b.vsix");
+  const badCrc = join(dir, "bad_crc.vsix");
+  const badDigest = join(dir, "bad_digest.vsix");
+  const badHermes = join(dir, "bad_hermes.vsix");
+  const badMissing = join(dir, "bad_missing.vsix");
+
+  try {
+    const cliPackA = spawnSync(process.execPath, [LSP_SERVER_PATH, "--pack-vsix", vsixA, "--json"], {
+      encoding: "utf8",
+    });
+    const cliPackB = spawnSync(process.execPath, [LSP_SERVER_PATH, "--pack-vsix", vsixB, "--json"], {
+      encoding: "utf8",
+    });
+    assert.equal(cliPackA.status, 0, cliPackA.stderr);
+    assert.equal(cliPackB.status, 0, cliPackB.stderr);
+
+    const packJsonA = JSON.parse(cliPackA.stdout) as {
+      ok: boolean;
+      lspVersion: string;
+      bytes: number;
+      sha256: string;
+      entryCount: number;
+      manifest: { schema: string; lspVersion: string; files: Record<string, { bytes: number; sha256: string }> };
+    };
+    const packJsonB = JSON.parse(cliPackB.stdout) as typeof packJsonA;
+    assert.equal(packJsonA.ok, true);
+    assert.equal(packJsonA.lspVersion, VSIX_LSP_VERSION);
+    assert.equal(packJsonA.manifest.schema, VSIX_INTEGRITY_SCHEMA);
+    assert.equal(packJsonA.bytes, packJsonB.bytes);
+    assert.equal(packJsonA.sha256, packJsonB.sha256);
+
+    const verifyCli = spawnSync(process.execPath, [LSP_SERVER_PATH, "--verify-vsix", vsixA, "--json"], {
+      encoding: "utf8",
+    });
+    assert.equal(verifyCli.status, 0, verifyCli.stderr);
+    const verifyJson = JSON.parse(verifyCli.stdout) as {
+      ok: boolean;
+      entryCount: number;
+      lspVersion: string;
+      sha256: string;
+      verifiedFiles: string[];
+    };
+    assert.equal(verifyJson.ok, true);
+    assert.equal(verifyJson.lspVersion, "0.2.2");
+    assert.equal(verifyJson.sha256, packJsonA.sha256);
+    assert.equal(verifyJson.entryCount, 6);
+    assert.ok(verifyJson.verifiedFiles.includes("extension/package.json"));
+
+    // Doctor check reports v0.2.2 LSP
+    const docCli = executeNativeCli(["doctor", "--json"], { cwd: dir });
+    assert.equal(docCli.exitCode, 0);
+    assert.equal(JSON.parse(docCli.stdout).lspServer.version, "0.2.2");
+
+    const origBuf = readFileSync(vsixA);
+    assert.equal(origBuf.toString("utf8").toLowerCase().includes("hermes"), false);
+    const parsed = parseAndVerifyZip(origBuf);
+
+    // 1. CRC corruption inside payload -> E_VSIX_CRC_MISMATCH + CLI exit 1
+    const crcCorrupt = Buffer.from(origBuf);
+    crcCorrupt[60] ^= 0xff;
+    writeFileSync(badCrc, crcCorrupt);
+    const crcRes = verifyDeterministicVsix(badCrc);
+    assert.equal(crcRes.ok, false);
+    if (!crcRes.ok) assert.equal(crcRes.code, "E_VSIX_CRC_MISMATCH");
+    assert.equal(
+      spawnSync(process.execPath, [LSP_SERVER_PATH, "--verify-vsix", badCrc, "--json"], { encoding: "utf8" }).status,
+      1,
+    );
+
+    // 2. Digest mismatch (modified payload without updating integrity manifest) -> E_VSIX_DIGEST_MISMATCH
+    const modEntries = Array.from(parsed.values()).map((e) =>
+      e.path === "extension/package.json"
+        ? { path: e.path, content: `${e.data.toString("utf8")}\n` }
+        : { path: e.path, content: e.data },
+    );
+    writeFileSync(badDigest, buildDeterministicZip(modEntries));
+    const digestRes = verifyDeterministicVsix(badDigest);
+    assert.equal(digestRes.ok, false);
+    if (!digestRes.ok) assert.equal(digestRes.code, "E_VSIX_DIGEST_MISMATCH");
+
+    // 3. Forbidden Hermes dependency -> E_VSIX_FORBIDDEN_DEP
+    const hermesPkg = Buffer.from(
+      JSON.stringify({
+        ...JSON.parse(parsed.get("extension/package.json")!.data.toString("utf8")),
+        dependencies: { hermes: "^1.0.0" },
+      }),
+      "utf8",
+    );
+    const hermesManifest = JSON.parse(parsed.get("extension/kotoba-vsix-integrity.json")!.data.toString("utf8")) as {
+      files: Record<string, { bytes: number; sha256: string }>;
+    };
+    const origPkgHash = hermesManifest.files["extension/package.json"].sha256;
+    const bundle = buildVsixManifestBundle();
+    assert.equal(bundle.integrityManifest.files["extension/package.json"].sha256, origPkgHash);
+    const hermesPkgHash = createHash("sha256").update(hermesPkg).digest("hex");
+    const hermesZip = buildDeterministicZip([
+      ...Array.from(parsed.values())
+        .filter((e) => e.path !== "extension/package.json" && e.path !== "extension/kotoba-vsix-integrity.json")
+        .map((e) => ({ path: e.path, content: e.data })),
+      { path: "extension/package.json", content: hermesPkg },
+      {
+        path: "extension/kotoba-vsix-integrity.json",
+        content: JSON.stringify({
+          ...hermesManifest,
+          files: {
+            ...hermesManifest.files,
+            "extension/package.json": { bytes: hermesPkg.length, sha256: hermesPkgHash },
+          },
+        }),
+      },
+    ]);
+    writeFileSync(badHermes, hermesZip);
+    const hermesRes = verifyDeterministicVsix(badHermes);
+    assert.equal(hermesRes.ok, false);
+    if (!hermesRes.ok) assert.equal(hermesRes.code, "E_VSIX_FORBIDDEN_DEP");
+
+    // 4. Missing required entry -> E_VSIX_MISSING_ENTRY
+    writeFileSync(
+      badMissing,
+      buildDeterministicZip(
+        Array.from(parsed.values())
+          .filter((e) => e.path !== "extension/syntaxes/kotoba.tmLanguage.json")
+          .map((e) => ({ path: e.path, content: e.data })),
+      ),
+    );
+    const missingRes = verifyDeterministicVsix(badMissing);
+    assert.equal(missingRes.ok, false);
+    if (!missingRes.ok) assert.equal(missingRes.code, "E_VSIX_MISSING_ENTRY");
+
+    // 5. Path traversal refusal inside buildDeterministicZip
+    assert.throws(
+      () => buildDeterministicZip([{ path: "../evil", content: "x" }]),
+      (e: unknown) => e instanceof VsixVerificationError && e.code === "E_VSIX_PATH_TRAVERSAL",
+    );
+
+    // Also test packDeterministicVsix direct export
+    const apiPacked = packDeterministicVsix(vsixB);
+    assert.equal(apiPacked.sha256, packJsonA.sha256);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

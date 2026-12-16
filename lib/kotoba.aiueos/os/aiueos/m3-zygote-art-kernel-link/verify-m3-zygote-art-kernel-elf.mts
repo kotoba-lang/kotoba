@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 /**
- * KOTOBA-1048 / KOTOBA-1045: M3 All-14 Pure-Kotoba Zygote/ART/APK ELF64
- * KERNEL_M3_7735HS.ELF Compiler, Linker, Symbol & W^X Auditor,
- * Live KVM/QEMU Boot Runner & 8-Mutant Negative Controller.
+ * KOTOBA-1048 / KOTOBA-1045: AIUEOS O1 C-Free Kernel Boundary + M3 All-17
+ * Pure-Kotoba KERNEL_M3_7735HS.ELF Compiler, Linker, Symbol & W^X Auditor,
+ * Dual-ISA (x86_64 + aarch64) ET_REL Verifier, Live KVM/QEMU Boot Runner &
+ * 11-Mutant Negative Controller.
  *
  * Pure Node 26 TypeScript (.mts) — ZERO .sh, ZERO .mjs, ZERO Python, ZERO heredocs.
  *
- * Links ALL 14 Amu-compiled pure-Kotoba ELF64 ET_REL objects (109 exported symbols):
- *   1-4  (7735HS HW): acpi_pcie_ecam, nvme_gpt14, net_r8169_e1000e_tcp, gpu_gop_amdgpu_hid
- *   5-8  (L1-L4 AOSP): aosp_avb2_ab, aosp_kernel_mm_sched, aosp_gki_syscall, aosp_binder_security
- *   9-14 (L5-L9 AOSP): aosp_bionic_elf_zygote, aosp_dex_art_vm, aosp_apk_pkg_installer,
- *                      aosp_treble_hal_vintf, aosp_system_server_core, aosp_surfaceflinger_lineage
+ * Links ALL 17 Amu-compiled pure-Kotoba ELF64 ET_REL objects (133 exported symbols):
+ *   1-4   (7735HS HW): acpi_pcie_ecam, nvme_gpt14, net_r8169_e1000e_tcp, gpu_gop_amdgpu_hid
+ *   5-8   (L1-L4 AOSP): aosp_avb2_ab, aosp_kernel_mm_sched, aosp_gki_syscall, aosp_binder_security
+ *   9-14  (L5-L9 AOSP): aosp_bionic_elf_zygote, aosp_dex_art_vm, aosp_apk_pkg_installer,
+ *                       aosp_treble_hal_vintf, aosp_system_server_core, aosp_surfaceflinger_lineage
+ *   15-17 (O1 Boundary): o1_pmm_vmm_pt_wx, o1_smp_irq_sched, o1_gki_binder_grant_dispatch
  */
 
 import { spawnSync } from "node:child_process";
@@ -43,6 +45,11 @@ export const SHF_WRITE = 0x1;
 export const SHF_ALLOC = 0x2;
 export const SHF_EXECINSTR = 0x4;
 export const SHT_SYMTAB = 2;
+export const SHT_RELA = 4;
+export const ET_REL = 1;
+export const ET_EXEC = 2;
+export const EM_X86_64 = 62;
+export const EM_AARCH64 = 183;
 export const STB_LOCAL = 0;
 export const STB_GLOBAL = 1;
 export const MAX_ALLOWED_C_LINES = 220;
@@ -57,6 +64,7 @@ export const EXPECTED_SERIAL_MARKERS = [
   "AIUEOS_M3_TREBLE_HAL_OK",
   "AIUEOS_M3_SYSTEM_SERVER_OK",
   "AIUEOS_M3_SF_LINEAGE_MEIJI_OK",
+  "AIUEOS_M3_O1_BOUNDARY_OK",
   "AIUEOS_M3_7735HS_PASS",
 ] as const;
 
@@ -260,7 +268,51 @@ export const M3_MODULES: readonly M3ModuleSpec[] = [
       "meiji-osdk-route",
     ],
   },
+  {
+    name: "o1_pmm_vmm_pt_wx",
+    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_pmm_vmm_pt_wx.kotoba",
+    exports: [
+      "o1-pte-pack",
+      "o1-pte-verify-wx",
+      "o1-pt-walk-admit",
+      "o1-pmm-vmm-map-step",
+      "o1-pmm-vmm-mprotect-wx",
+      "o1-pmm-cow-fault-step",
+      "o1-vmm-guard-unmap-check",
+      "o1-mm-boundary-selftest",
+    ],
+  },
+  {
+    name: "o1_smp_irq_sched",
+    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_smp_irq_sched.kotoba",
+    exports: [
+      "o1-irq-pack-state",
+      "o1-irq-dispatch-step",
+      "o1-timer-preempt-tick",
+      "o1-smp-ipi-route",
+      "o1-sched-context-switch",
+      "o1-smp-runqueue-pick",
+      "o1-sched-affinity-migrate",
+      "o1-smp-boundary-selftest",
+    ],
+  },
+  {
+    name: "o1_gki_binder_grant_dispatch",
+    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_gki_binder_grant_dispatch.kotoba",
+    exports: [
+      "o1-gki-dispatch",
+      "o1-binder-grant-dispatch",
+      "o1-ashmem-grant-gate",
+      "o1-keymint-slot-dispatch",
+      "o1-oac-stage-verdict",
+      "o1-k296-ceiling-gate",
+      "o1-grant-default-deny",
+      "o1-dispatch-boundary-selftest",
+    ],
+  },
 ];
+
+export const O1_MODULES: readonly M3ModuleSpec[] = M3_MODULES.slice(14);
 
 export type M3MutationName =
   | "none"
@@ -271,7 +323,10 @@ export type M3MutationName =
   | "treble-vintf-domain"
   | "elf-wx-rwx"
   | "gpt-crc32"
-  | "amdgpu-bar-wx";
+  | "amdgpu-bar-wx"
+  | "o1-pte-wx"
+  | "o1-irq-spurious"
+  | "o1-binder-wildcard";
 
 export interface SourceMutationSpec {
   moduleName: string;
@@ -331,6 +386,27 @@ export const M3_SOURCE_MUTATIONS: Record<Exclude<M3MutationName, "none" | "elf-w
     expectedFailMarker: "AIUEOS_M3_M2_HW_FAIL",
     description: "Weaken AMDGPU MMIO/VRAM BAR W^X PROT_EXEC refusal (-520) to admit RWX BAR",
   },
+  "o1-pte-wx": {
+    moduleName: "o1_pmm_vmm_pt_wx",
+    oldSnippet: "(and (= w-bit 1) (= nx-bit 0)) -603",
+    newSnippet: "(and (= w-bit 1) (= nx-bit 0)) 0",
+    expectedFailMarker: "AIUEOS_M3_O1_BOUNDARY_FAIL",
+    description: "Weaken O1 PTE W^X RWX refusal (-603) to admit writable+executable PTE",
+  },
+  "o1-irq-spurious": {
+    moduleName: "o1_smp_irq_sched",
+    oldSnippet: "(or (< irq-id 0) (and (= isa 1) (>= irq-id 1020)) (and (= isa 2) (or (< irq-id 32) (>= irq-id 256)))) -701",
+    newSnippet: "(or (< irq-id 0) (and (= isa 1) (>= irq-id 1020)) (and (= isa 2) (or (< irq-id 32) (>= irq-id 256)))) 0",
+    expectedFailMarker: "AIUEOS_M3_O1_BOUNDARY_FAIL",
+    description: "Weaken O1 spurious/OOB IRQ INTID refusal (-701) to admit spurious INTID 1023",
+  },
+  "o1-binder-wildcard": {
+    moduleName: "o1_gki_binder_grant_dispatch",
+    oldSnippet: "(and (= profile 1) (= has-wc 1)) -220",
+    newSnippet: "(and (= profile 1) (= has-wc 1)) 1",
+    expectedFailMarker: "AIUEOS_M3_O1_BOUNDARY_FAIL",
+    description: "Weaken O1 Binder/kotoba.grant production wildcard refusal (-220) to admit wildcard",
+  },
 };
 
 export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
@@ -342,6 +418,9 @@ export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
   "elf-wx-rwx",
   "gpt-crc32",
   "amdgpu-bar-wx",
+  "o1-pte-wx",
+  "o1-irq-spurious",
+  "o1-binder-wildcard",
 ];
 
 export interface ElfSegmentInfo {
@@ -376,11 +455,17 @@ export interface ElfWxAuditResult {
 }
 
 export interface ElfObjectInspection {
+  eType?: number;
+  eMachine?: number;
   textBytes: number;
   rodataBytes: number;
   dataBytes: number;
   globalSymbols: string[];
   localSymbols: string[];
+  relaSectionCount?: number;
+  relocationCount?: number;
+  relocationTypes?: number[];
+  hasWxViolation?: boolean;
 }
 
 export interface ObjectSymbolAuditResult {
@@ -395,12 +480,16 @@ export interface ObjectSymbolAuditResult {
 export interface CompiledObjectInfo {
   name: string;
   target: string;
+  eType?: number;
+  eMachine?: number;
   sourceSha256: string;
   objBytes: number;
   textBytes: number;
   objSha256: string;
   globalExports: string[];
   localSymbolCount: number;
+  relocationCount?: number;
+  relocationTypes?: number[];
   compilerStdout: string;
 }
 
@@ -477,8 +566,9 @@ export function discoverAmuCompiler(explicitPath?: string, repoRoot: string = di
     return resolve(envPath);
   }
   const candidates = [
-    "/Volumes/Extreme SSD/261201-development/worktrees/amu-aiueos-a64-kernel-t1/seed/bootstrap/aarch64-macos/amu-full-root.macho",
     join(repoRoot, "_native", "amu", "seed", "bootstrap", "aarch64-macos", "amu-full-root.macho"),
+    "/Volumes/Extreme SSD/261201-development/worktrees/wave7-amu-98/seed/bootstrap/aarch64-macos/amu-full-root.macho",
+    "/Volumes/Extreme SSD/261201-development/worktrees/amu-aiueos-a64-kernel-t1/seed/bootstrap/aarch64-macos/amu-full-root.macho",
     "/Users/junkawasaki/github/kotoba-lang/amu/seed/bootstrap/aarch64-macos/amu-full-root.macho",
   ];
   for (const c of candidates) {
@@ -506,6 +596,8 @@ export function inspectElf64ObjectBuffer(buf: Buffer): ElfObjectInspection {
   if (buf[4] !== 2 || buf[5] !== 1) {
     throw new Error(`Expected ELF64 LE object, got class=${buf[4]} data=${buf[5]}`);
   }
+  const eType = buf.readUInt16LE(16);
+  const eMachine = buf.readUInt16LE(18);
   const eShoff = Number(buf.readBigUInt64LE(40));
   const eShentsize = buf.readUInt16LE(58);
   const eShnum = buf.readUInt16LE(60);
@@ -525,12 +617,17 @@ export function inspectElf64ObjectBuffer(buf: Buffer): ElfObjectInspection {
   let symtabOff = 0;
   let symtabSz = 0;
   let symtabLink = 0;
+  let relaSectionCount = 0;
+  let relocationCount = 0;
+  const relocationTypesSet = new Set<number>();
+  let hasWxViolation = false;
 
   for (let i = 0; i < eShnum; i++) {
     const off = eShoff + i * eShentsize;
     if (off + 56 > buf.length) break;
     const shName = buf.readUInt32LE(off);
     const shType = buf.readUInt32LE(off + 4);
+    const shFlags = Number(buf.readBigUInt64LE(off + 8));
     const shOffset = Number(buf.readBigUInt64LE(off + 24));
     const shSize = Number(buf.readBigUInt64LE(off + 32));
     const shLink = buf.readUInt32LE(off + 40);
@@ -539,10 +636,20 @@ export function inspectElf64ObjectBuffer(buf: Buffer): ElfObjectInspection {
     if (name === ".text" || name.startsWith(".text.")) textBytes += shSize;
     else if (name === ".rodata" || name.startsWith(".rodata.")) rodataBytes += shSize;
     else if (name === ".data" || name.startsWith(".data.")) dataBytes += shSize;
+    if ((shFlags & SHF_ALLOC) !== 0 && (shFlags & SHF_WRITE) !== 0 && (shFlags & SHF_EXECINSTR) !== 0) {
+      hasWxViolation = true;
+    }
     if (shType === SHT_SYMTAB) {
       symtabOff = shOffset;
       symtabSz = shSize;
       symtabLink = shLink;
+    } else if (shType === SHT_RELA && shSize > 0 && shOffset + shSize <= buf.length) {
+      relaSectionCount++;
+      for (let r = shOffset; r + 24 <= shOffset + shSize; r += 24) {
+        relocationCount++;
+        const rInfo = buf.readBigUInt64LE(r + 8);
+        relocationTypesSet.add(Number(rInfo & 0xffffffffn));
+      }
     }
   }
 
@@ -568,7 +675,19 @@ export function inspectElf64ObjectBuffer(buf: Buffer): ElfObjectInspection {
     }
   }
 
-  return { textBytes, rodataBytes, dataBytes, globalSymbols, localSymbols };
+  return {
+    eType,
+    eMachine,
+    textBytes,
+    rodataBytes,
+    dataBytes,
+    globalSymbols,
+    localSymbols,
+    relaSectionCount,
+    relocationCount,
+    relocationTypes: [...relocationTypesSet].sort((a, b) => a - b),
+    hasWxViolation,
+  };
 }
 
 export function auditObjectSymbols(
@@ -974,12 +1093,16 @@ export function compileKotobaObject(
       info: {
         name,
         target,
+        eType: inspection.eType,
+        eMachine: inspection.eMachine,
         sourceSha256: createHash("sha256").update(srcText, "utf8").digest("hex"),
         objBytes: objBuf.length,
         textBytes: inspection.textBytes,
         objSha256: sha256Buffer(objBuf),
         globalExports: inspection.globalSymbols,
         localSymbolCount: inspection.localSymbols.length,
+        relocationCount: inspection.relocationCount ?? 0,
+        relocationTypes: inspection.relocationTypes ?? [],
         compilerStdout: (proc.stdout ?? "").trim(),
       },
     };
@@ -1631,9 +1754,202 @@ export function runVerifyLive(opts: {
   }
 }
 
+export interface DualIsaObjectAuditResult {
+  ok: boolean;
+  mode: "verify-dual-isa-o1";
+  amuCompiler: { path: string; bytes: number; sha256: string };
+  targets: Record<
+    string,
+    {
+      expectedMachine: number;
+      objects: CompiledObjectInfo[];
+      symbolAudit: ObjectSymbolAuditResult;
+      totalObjBytes: number;
+      totalRelocations: number;
+      wxClean: boolean;
+    }
+  >;
+  contractObjects: Record<string, CompiledObjectInfo>;
+  negativeControls: {
+    mutantShaDiverged: Record<string, { baselineSha256: string; mutantSha256: string; diverged: boolean }>;
+    wrongMachineRejected: boolean;
+    wxSectionRejected: boolean;
+  };
+  claimCeiling: ClaimCeiling;
+  errors: string[];
+}
+
+export function verifyDualIsaO1Objects(opts: {
+  amuBin?: string;
+  fuel?: number;
+  linkDir?: string;
+  keepTmp?: boolean;
+} = {}): DualIsaObjectAuditResult {
+  const linkDir = opts.linkDir ?? discoverLinkDir();
+  const repoRoot = discoverRepoRoot(linkDir);
+  const amuPath = discoverAmuCompiler(opts.amuBin, repoRoot);
+  if (!amuPath) {
+    throw new Error("Could not locate dual-ISA amu-full-root.macho; pass --amu <path> or set AMU_FULL_ROOT_MACHO");
+  }
+  const fuel = opts.fuel ?? 4194304;
+  const ssdTmp = "/Volumes/Extreme SSD/261201-development/tmp";
+  const parent = existsSync(ssdTmp) ? ssdTmp : tmpdir();
+  const workDir = mkdtempSync(join(parent, "w7-o1-dual-isa-"));
+  const errors: string[] = [];
+
+  try {
+    const amuInfo = {
+      path: amuPath,
+      bytes: statSync(amuPath).size,
+      sha256: sha256File(amuPath),
+    };
+
+    const targetSpecs: Array<{ target: "x86_64-aiueos-kernel-v1" | "aarch64-aiueos-kernel-v1"; expectedMachine: number }> = [
+      { target: "x86_64-aiueos-kernel-v1", expectedMachine: EM_X86_64 },
+      { target: "aarch64-aiueos-kernel-v1", expectedMachine: EM_AARCH64 },
+    ];
+
+    const targets: DualIsaObjectAuditResult["targets"] = {};
+    const contractObjects: Record<string, CompiledObjectInfo> = {};
+
+    for (const spec of targetSpecs) {
+      const scopeDir = join(workDir, spec.target);
+      const objects: CompiledObjectInfo[] = [];
+      const inspections: Array<{ name: string; inspection: ElfObjectInspection }> = [];
+      let wxClean = true;
+      let totalObjBytes = 0;
+      let totalRelocations = 0;
+
+      for (const mod of O1_MODULES) {
+        const srcText = readFileSync(join(repoRoot, mod.relPath), "utf8");
+        const compiled = compileKotobaObject(amuPath, scopeDir, mod.name, srcText, spec.target, fuel);
+        if (compiled.inspection.eType !== ET_REL) {
+          errors.push(`${spec.target}/${mod.name}: expected ET_REL(1), got ${compiled.inspection.eType}`);
+        }
+        if (compiled.inspection.eMachine !== spec.expectedMachine) {
+          errors.push(`${spec.target}/${mod.name}: expected e_machine=${spec.expectedMachine}, got ${compiled.inspection.eMachine}`);
+        }
+        if (compiled.inspection.hasWxViolation) {
+          wxClean = false;
+          errors.push(`${spec.target}/${mod.name}: W^X violation in ELF64 ET_REL section flags`);
+        }
+        if (compiled.inspection.textBytes <= 0) {
+          errors.push(`${spec.target}/${mod.name}: empty .text section`);
+        }
+        totalObjBytes += compiled.info.objBytes;
+        totalRelocations += compiled.info.relocationCount ?? 0;
+        objects.push(compiled.info);
+        inspections.push({ name: mod.name, inspection: compiled.inspection });
+      }
+
+      const symbolAudit = auditObjectSymbols(inspections, O1_MODULES);
+      if (!symbolAudit.ok) {
+        errors.push(`${spec.target} O1 symbol audit failed: missing=${symbolAudit.missingExports.join(",")}`);
+      }
+
+      // Also verify generated_contract.kotoba compiles cleanly to both kernel targets
+      const contractPath = join(repoRoot, "lib/kotoba.aiueos/os/aiueos/sonzai-oac/generated_contract.kotoba");
+      if (existsSync(contractPath)) {
+        const cSrc = readFileSync(contractPath, "utf8");
+        const cCompiled = compileKotobaObject(amuPath, scopeDir, "generated_contract", cSrc, spec.target, fuel);
+        if (cCompiled.inspection.eType !== ET_REL || cCompiled.inspection.eMachine !== spec.expectedMachine) {
+          errors.push(`${spec.target}/generated_contract: unexpected ELF header`);
+        }
+        contractObjects[spec.target] = cCompiled.info;
+      }
+
+      targets[spec.target] = {
+        expectedMachine: spec.expectedMachine,
+        objects,
+        symbolAudit,
+        totalObjBytes,
+        totalRelocations,
+        wxClean,
+      };
+    }
+
+    // Fail-closed negative controls on aarch64-aiueos-kernel-v1 ET_REL compilation
+    const mutantShaDiverged: Record<string, { baselineSha256: string; mutantSha256: string; diverged: boolean }> = {};
+    const a64Base = targets["aarch64-aiueos-kernel-v1"];
+    for (const mutName of ["o1-pte-wx", "o1-irq-spurious", "o1-binder-wildcard"] as const) {
+      const mSpec = M3_SOURCE_MUTATIONS[mutName];
+      const mod = O1_MODULES.find((x) => x.name === mSpec.moduleName);
+      if (!mod) continue;
+      const origSrc = readFileSync(join(repoRoot, mod.relPath), "utf8");
+      if (origSrc.split(mSpec.oldSnippet).length - 1 !== 1) {
+        errors.push(`Dual-ISA mutant ${mutName}: snippet not uniquely matched`);
+        continue;
+      }
+      const mutSrc = origSrc.replace(mSpec.oldSnippet, mSpec.newSnippet);
+      const mutCompiled = compileKotobaObject(
+        amuPath,
+        join(workDir, `mut-${mutName}`),
+        mod.name,
+        mutSrc,
+        "aarch64-aiueos-kernel-v1",
+        fuel,
+      );
+      const baseObj = a64Base?.objects.find((o) => o.name === mod.name);
+      const diverged = Boolean(baseObj && baseObj.objSha256 !== mutCompiled.info.objSha256);
+      mutantShaDiverged[mutName] = {
+        baselineSha256: baseObj?.objSha256 ?? "",
+        mutantSha256: mutCompiled.info.objSha256,
+        diverged,
+      };
+      if (!diverged) {
+        errors.push(`Dual-ISA mutant ${mutName} failed to produce distinct aarch64 ELF64 ET_REL bytes`);
+      }
+    }
+
+    // Synthetic fail-closed checks: wrong e_machine & W^X violation detection in .o object
+    const sampleA64Path = join(workDir, "aarch64-aiueos-kernel-v1", "obj", "o1_pmm_vmm_pt_wx.o");
+    const sampleBuf = Buffer.from(readFileSync(sampleA64Path));
+    const wrongMachBuf = Buffer.from(sampleBuf);
+    wrongMachBuf.writeUInt16LE(EM_X86_64, 18);
+    const wrongMachineRejected = inspectElf64ObjectBuffer(wrongMachBuf).eMachine !== EM_AARCH64;
+
+    const wxBadBuf = Buffer.from(sampleBuf);
+    const shoff = Number(wxBadBuf.readBigUInt64LE(40));
+    const shentsize = wxBadBuf.readUInt16LE(58);
+    const shnum = wxBadBuf.readUInt16LE(60);
+    for (let i = 0; i < shnum; i++) {
+      const off = shoff + i * shentsize;
+      const fl = Number(wxBadBuf.readBigUInt64LE(off + 8));
+      if ((fl & SHF_ALLOC) !== 0 && (fl & SHF_EXECINSTR) !== 0) {
+        wxBadBuf.writeBigUInt64LE(BigInt(fl | SHF_WRITE), off + 8);
+        break;
+      }
+    }
+    const wxSectionRejected = Boolean(inspectElf64ObjectBuffer(wxBadBuf).hasWxViolation);
+    if (!wrongMachineRejected || !wxSectionRejected) {
+      errors.push("Synthetic dual-ISA fail-closed ELF64 ET_REL checks did not reject violation");
+    }
+
+    return {
+      ok: errors.length === 0,
+      mode: "verify-dual-isa-o1",
+      amuCompiler: amuInfo,
+      targets,
+      contractObjects,
+      negativeControls: {
+        mutantShaDiverged,
+        wrongMachineRejected,
+        wxSectionRejected,
+      },
+      claimCeiling: M3_CLAIM_CEILING,
+      errors,
+    };
+  } finally {
+    if (!opts.keepTmp) {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+}
+
 function main(argv: string[]): number {
   let dryRun = false;
   let verifyLive = false;
+  let verifyDualIsaO1 = false;
   let backend: "gad" | "local" | "both" = "both";
   let runAllMutants = false;
   let mutation: M3MutationName = "none";
@@ -1649,6 +1965,7 @@ function main(argv: string[]): number {
     const a = argv[i];
     if (a === "--dry-run") dryRun = true;
     else if (a === "--verify-live") verifyLive = true;
+    else if (a === "--verify-dual-isa-o1") verifyDualIsaO1 = true;
     else if (a === "--run-all-mutants") runAllMutants = true;
     else if (a === "--json") jsonMode = true;
     else if (a === "--keep-tmp") keepTmp = true;
@@ -1661,7 +1978,7 @@ function main(argv: string[]): number {
     else if (a === "--json-out" && argv[i + 1]) jsonOut = argv[++i];
     else if (a === "--help" || a === "-h") {
       process.stdout.write(
-        "Usage: node verify-m3-zygote-art-kernel-elf.mts [--dry-run | --verify-live] [--backend gad|local|both] [--run-all-mutants] [--mutate <name>] [--amu <path>] [--json] [--json-out <file>]\n",
+        "Usage: node verify-m3-zygote-art-kernel-elf.mts [--dry-run | --verify-live | --verify-dual-isa-o1] [--backend gad|local|both] [--run-all-mutants] [--mutate <name>] [--amu <path>] [--json] [--json-out <file>]\n",
       );
       return 0;
     } else {
@@ -1670,8 +1987,22 @@ function main(argv: string[]): number {
     }
   }
 
-  if (!dryRun && !verifyLive) {
+  if (!dryRun && !verifyLive && !verifyDualIsaO1) {
     dryRun = true;
+  }
+
+  if (verifyDualIsaO1) {
+    const report = verifyDualIsaO1Objects({ amuBin, fuel, keepTmp });
+    if (jsonOut) writeFileSync(resolve(jsonOut), `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    if (jsonMode) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `O1 Dual-ISA ET_REL verify: ${report.ok ? "PASS" : "FAIL"} (x86_64=${report.targets["x86_64-aiueos-kernel-v1"]?.objects.length ?? 0}, aarch64=${report.targets["aarch64-aiueos-kernel-v1"]?.objects.length ?? 0}, mutantsDiverged=${Object.values(report.negativeControls.mutantShaDiverged).filter((x) => x.diverged).length}/3)\n`,
+      );
+      for (const e of report.errors) process.stderr.write(`  ERROR: ${e}\n`);
+    }
+    return report.ok ? 0 : 1;
   }
 
   if (dryRun) {

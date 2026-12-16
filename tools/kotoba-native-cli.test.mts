@@ -450,6 +450,8 @@ test("kotoba-native-cli v2 fmt, lint, test, and pkg-verify subcommands operate f
 test("kotoba-native-cli v2 native Amu end-to-end check/test when amu-cli.macho is present", (t) => {
   const candidates = [
     process.env.KOTOBA_AMU_BIN,
+    join(REPO_ROOT, "_native", "amu", "seed", "bootstrap", "aarch64-macos", "amu-cli.macho"),
+    "/Volumes/Extreme SSD/261201-development/worktrees/wave7-amu-98/seed/bootstrap/aarch64-macos/amu-cli.macho",
     "/Volumes/Extreme SSD/261201-development/worktrees/amu-aiueos-a64-kernel-t1/seed/bootstrap/aarch64-macos/amu-cli.macho",
   ].filter((p): p is string => Boolean(p));
 
