@@ -1,17 +1,24 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import {
+  ASM_PRIMITIVES,
   DRIVEN_EXPORTS,
+  DRIVER_CHECK_TAGS,
+  DRIVER_NIC_MAC,
+  DRIVER_PEER_MAC,
+  DRIVER_QEMU_ARGS,
+  DRIVER_SOURCES,
   HARNESS_STAGES,
   MAX_EXTERNS_PER_OBJECT,
   countAsmCodeLines,
   externAlias,
   generateHarness,
+  macWord,
   packWords,
   splitStage,
 } from "./m3-harness-kotoba.mts";
@@ -21,6 +28,7 @@ import {
   EM_AARCH64,
   EM_X86_64,
   ET_REL,
+  EXPECTED_DRIVER_MARKERS,
   EXPECTED_SERIAL_MARKERS,
   M3_CLAIM_CEILING,
   M3_MODULES,
@@ -93,7 +101,7 @@ test("M3+O1 dry-run contract: 17 Kotoba modules, 133 exports, zero C, Kotoba har
   assert.equal(MAX_ALLOWED_C_LINES, 0);
   assert.equal(report.harnessCLines, 0);
   assert.deepEqual(report.nonKotobaSourcesFound, []);
-  assert.equal(report.harnessKotobaObjects, 15);
+  assert.equal(report.harnessKotobaObjects, 16);
   assert.ok(report.entryAsmCodeLines > 0 && report.entryAsmCodeLines <= report.maxEntryAsmCodeLines);
   assert.equal(report.mutantCount, 11);
   assert.deepEqual(report.forbiddenScriptsFound, []);
@@ -133,9 +141,12 @@ test("M3 ELF64 W^X auditor and duplicate-symbol pre-check fail closed on violati
   assert.equal(symAuditBad.duplicateGlobals[0].symbol, "dup-sym");
 });
 
-test("M3+O1 boot evaluator enforces exit 85, all 11 serial markers, and rejects FAIL/MISMATCH/EXCEPTION", () => {
-  const goodLog = `${EXPECTED_SERIAL_MARKERS.join("\n")}\n`;
+test("M3+O1 boot evaluator enforces exit 85, all 11 serial markers plus the driver marker, and rejects FAIL/MISMATCH/EXCEPTION", () => {
+  const goodLog = `${[...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS].join("\n")}\n`;
   assert.equal(evaluateBootOutput(85, goodLog).passed, true);
+  // KOTOBA-1045 lever 1: a boot without the e1000e driver stage's OK line does not pass.
+  assert.equal(evaluateBootOutput(85, `${EXPECTED_SERIAL_MARKERS.join("\n")}\n`).passed, false);
+  assert.equal(evaluateBootOutput(85, `${goodLog}AIUEOS_M3_E1000E_DRIVER_FAIL\n`).passed, false);
   assert.equal(evaluateBootOutput(87, goodLog).passed, false);
   assert.equal(evaluateBootOutput(85, `${goodLog}AIUEOS_M3_MISMATCH zygote\n`).passed, false);
   assert.equal(
@@ -226,6 +237,8 @@ test("M3+O1 live local build + QEMU boot + all 11 negative mutants when Amu, Zig
   assert.equal(report.claimCeiling.physicalScorePct, 0);
   assert.equal(report.claimCeiling.strictHardwareVerified, false);
   assert.equal(report.claimCeiling.requiresOwnerPhysicalGate, true);
+  assert.equal(report.noNicControl?.trapped, true, "boot without the e1000e passed the driver stage");
+  assert.ok(report.positiveRuns[0].serialLog.includes("AIUEOS_M3_E1000E_DRIVER_OK mac=92699537462354 peer=2207613867346"));
   assert.equal(report.trappedMutantCount, 11);
   assert.equal(report.totalMutantCount, 11);
   for (const name of ALL_MUTANT_NAMES) {
@@ -285,4 +298,36 @@ test("KOTOBA-1045 Kotoba harness: every export driven, parts within the extern c
     encoding: "utf8",
   });
   assert.equal(check.status, 0, check.stderr);
+});
+
+test("KOTOBA-1045 lever 1: the e1000e driver stage is generated, required by the verdict and on the C-free path", () => {
+  const linkDir = discoverLinkDir();
+  const repoRoot = discoverRepoRoot(linkDir);
+  const gen = generateHarness({ repoRoot, linkDir, modules: M3_MODULES });
+  const drv = gen.sources.find((s) => s.name === "m3_harness_drv_a");
+  assert.ok(drv, "driver stage not generated");
+  for (const tag of DRIVER_CHECK_TAGS) assert.ok(drv.source.includes(packWords(tag)[0].toString()), `${tag} not checked`);
+  assert.equal(macWord(DRIVER_NIC_MAC), 92699537462354n);
+  assert.equal(macWord(DRIVER_PEER_MAC), 2207613867346n);
+  assert.ok(DRIVER_QEMU_ARGS.includes("user,id=n0,restrict=on"), "the NIC must not reach the host network");
+  // The verdict requires all ten stage bits (0..9), so a missing driver stage fails the boot.
+  const main = gen.sources.find((s) => s.name === "m3_harness_main");
+  assert.ok(main?.source.includes(" sm 1023 fails "));
+  assert.ok(ASM_PRIMITIVES.includes("m3_mmio_pd"));
+  for (const d of DRIVER_SOURCES) {
+    assert.ok(d.relPath.endsWith(".kotoba"));
+    assert.ok(existsSync(join(repoRoot, d.relPath)));
+  }
+  // A C file next to the driver source is caught by the C-free gate.
+  const scratch = mkdtempSync(join(tmpdir(), "m3-drv-cfree-"));
+  try {
+    const fakeRoot = join(scratch, "root");
+    const drvDir = join(fakeRoot, dirname(DRIVER_SOURCES[0].relPath));
+    mkdirSync(drvDir, { recursive: true });
+    writeFileSync(join(drvDir, "e1000e_shim.c"), "int x;\n", "utf8");
+    const res = auditCFreeKernelPath(linkDir, fakeRoot);
+    assert.ok(res.found.some((f) => f.endsWith("e1000e_shim.c")), JSON.stringify(res.found));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });

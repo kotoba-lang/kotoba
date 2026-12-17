@@ -41,6 +41,31 @@ node lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-
 node lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-kernel-elf.mts --verify-live --backend local --run-all-mutants
 ```
 
+### 0.1 KOTOBA-1045 lever 1: a C-free e1000e driver on the M3 boot path (2026-12-18)
+
+`native/o1_e1000e_driver.kotoba` is an Intel 82574L (QEMU `e1000e`) network driver in Kotoba, compiled on the same Amu object route (fuel `1,073,741,824`) and linked into `KERNEL_M3_7735HS.ELF`. It contains no C and no assembly. It reaches the machine only through:
+
+- PCI configuration through the allowlisted ports `0xcf8`/`0xcfc`, to find `8086:10d3`, enable memory decode and bus mastering, and read BAR0;
+- the BAR window `(bar, 131072)` the harness passes in, narrowed with `kernel-subregion` to the register pages it uses;
+- its own `.bss` arrays (8 TX and 8 RX legacy descriptors, one TX buffer, 8 RX buffers), handed to the device by address.
+
+The device registers sit above the 2 MiB the entry identity-maps, so `m3_entry.S` now links an empty page directory at PDPT[3] (`[3 GiB, 4 GiB)`) and exports its address as `m3_mmio_pd()`. The decision to map a BAR there is Kotoba. `o1_mmio_map_bar` refuses a window that is not one 4 KiB page (`-1113`), a BAR below 3 GiB, i.e. kernel RAM, or a misaligned one (`-1110`), and a range that crosses its 2 MiB page (`-1111`). It writes one RW, NX, uncached 2 MiB entry and accepts a remap only when the slot already holds that same entry. The three 4 KiB map loops of the entry became one subroutine, so the entry went from `217` to `210` code lines (`276` lines) while gaining the page directory.
+
+The driver stage (`harness/m3_harness_drv_a.kotoba`, generated, stage bit 9, so the verdict now requires mask `1023`) runs probe, the three refusals, map, remap, init (reset, MAC from RAL0/RAH0, RX and TX rings), one ARP request for `10.0.2.2` from `10.0.2.15`, and link-up. It prints `AIUEOS_M3_E1000E_DRIVER_OK mac=… peer=…` (`checks=154`). The NIC runs on QEMU's user network with `restrict=on`, so no frame leaves the host. The ARP reply comes from QEMU's built-in gateway. The negative control boots the same image with `-nic none`; without it q35 adds its own default e1000e. That boot must fail at `drv.probe got=-1101` and exit `87`.
+
+| Host | Accel | ELF bytes | Kernel SHA-256 | Driver line | Exit | no-NIC control | Mutants |
+|---|---|---:|---|---|---|---|---|
+| `gad` | KVM (`-enable-kvm -cpu host`) | `514,632` | `4644b90eb7cf5690ad30d4b851fbd816a1143acc73cd508d55de2fd1182431d8` | `mac=92699537462354 peer=2207613867346` | `85` PASS | exit `87`, `drv.probe got=-1101` | `11 / 11` trapped |
+| Local macOS | TCG | `514,872` | `ea7c280a9a6f271cd9e504b3def8a0150fa21d32b4dd4d387e0e69ba326991e8` | same | `85` PASS | exit `87`, `drv.probe got=-1101` | `11 / 11` trapped |
+
+The two numbers are the MACs with the first octet in the low byte: `52:54:00:4b:4f:54` (given to the NIC) and `52:55:0a:00:02:02` (the user-network gateway). Kotoba `.text`: driver `22,781 B`, driver stage `7,656 B`; harness plus drivers `148,580 B`; entry `980 B` (`99.8%` Kotoba).
+
+What this does not show: virtio (the kernel C path in `kernel/pci.c` still drives virtio); interrupts, since the driver polls; more than one frame in each direction; anything beyond ARP; and physical hardware. Physical hardware stays under `KOTOBA-296` and is not counted (§7).
+
+```text
+node lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-kernel-elf.mts --verify-live --backend both --run-all-mutants --amu <amu-full-root.macho>
+```
+
 ---
 
 ## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)

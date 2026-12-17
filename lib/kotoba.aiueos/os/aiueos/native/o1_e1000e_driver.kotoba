@@ -1,0 +1,230 @@
+(ns aiueos.native.o1-e1000e-driver
+  ;; KOTOBA-1045 (AIUEOS O1 C-free drivers, lever 1): an Intel 82574L (e1000e)
+  ;; network driver in Kotoba, compiled by the Amu object route
+  ;; (x86_64-aiueos-kernel-v1) and linked into KERNEL_M3_7735HS.ELF. No C and
+  ;; no assembly: the only machine access is
+  ;;   - PCI configuration through the allowlisted ports 0xcf8 / 0xcfc
+  ;;     (amu ADR 0399 / 0400);
+  ;;   - device registers through the bounded window (bar, bar-len) that the
+  ;;     caller hands in, narrowed with kernel-subregion (ADR 0373 / 0401);
+  ;;   - the descriptor rings and packet buffers, which are this object's own
+  ;;     .bss arrays (ADR 0385 / 0387), handed to the device by address.
+  ;; m3_entry.S identity-maps the kernel and links an empty device page
+  ;; directory at PDPT[3]; o1_mmio_map_bar decides, in Kotoba, whether a BAR
+  ;; may be mapped there and writes its RW + NX + uncached 2 MiB entry.
+  ;;
+  ;; The exchange it proves: reset, MAC from RAL0/RAH0, legacy RX and TX
+  ;; rings, one ARP request for 10.0.2.2 from 10.0.2.15, and the reply DMA'd
+  ;; back. Under QEMU that peer is the user-mode network's gateway, run with
+  ;; restrict=on, so nothing leaves the host.
+  ;;
+  ;; Error codes (negative; >= 0 is a value):
+  ;;   -1101 no e1000e (8086:10d3) on PCI bus 0
+  ;;   -1102 BAR0 is not a 32-bit memory BAR or is unassigned
+  ;;   -1110 BAR outside the device aperture [3 GiB, 4 GiB) or misaligned
+  ;;   -1111 BAR range crosses its 2 MiB page or size not in 1 .. 2 MiB
+  ;;   -1112 the page-directory slot already maps something else
+  ;;   -1113 device page-directory window is not one 4 KiB page
+  ;;   -1120 reset did not complete
+  ;;   -1121 no valid MAC in RAL0/RAH0
+  ;;   -1130 transmit descriptor not written back (DD)
+  ;;   -1131 no frame received
+  ;;   -1132 the received frame is not the ARP reply from 10.0.2.2 to us
+  (:export [o1_e1000e_probe
+            o1_mmio_map_bar
+            o1_e1000e_init
+            o1_e1000e_link
+            o1_e1000e_arp]))
+
+;; Own DMA memory: 8 TX descriptors, 8 RX descriptors (16 B each), one TX
+;; buffer, 8 RX buffers of 2048 B.
+(defn- bss-addr-0-128 [] 0)
+(defn- bss-addr-1-128 [] 0)
+(defn- bss-addr-2-2048 [] 0)
+(defn- bss-addr-3-16384 [] 0)
+
+;; PCI configuration, bus 0 function 0.
+(defn- cfg-addr [dev :i64 off :i64] :i64
+  (+ 2147483648 (* dev 2048) off))
+
+(defn- cfg-read [dev :i64 off :i64] :i64
+  (let [a (kernel-out-u32 3320 (cfg-addr dev off))]
+    (kernel-in-u32 3324)))
+
+(defn- cfg-write [dev :i64 off :i64 v :i64] :i64
+  (let [a (kernel-out-u32 3320 (cfg-addr dev off))]
+    (kernel-out-u32 3324 v)))
+
+(defn- find-dev [dev :i64] :i64
+  (cond
+    (>= dev 32) -1101
+    (= (cfg-read dev 0) 282296454) dev
+    :else (find-dev (+ dev 1))))
+
+(defn o1_e1000e_probe [] :i64
+  ;; BAR0 of the first 8086:10d3 on bus 0 after enabling memory decode and
+  ;; bus mastering, or a negative code.
+  (let [dev (find-dev 0)]
+    (if (< dev 0)
+      dev
+      (let [cmd (cfg-read dev 4)
+            w (cfg-write dev 4 (bit-or (bit-and cmd 65535) 6))
+            bar (cfg-read dev 16)
+            base (bit-and bar 4294967280)]
+        (if (or (not (= (bit-and bar 7) 0)) (= base 0))
+          -1102
+          base)))))
+
+(defn o1_mmio_map_bar [pd :i64 pd-len :i64 bar :i64 size :i64] :i64
+  ;; Admit a device BAR into the [3 GiB, 4 GiB) device page directory as one
+  ;; 2 MiB entry: Present | RW | PWT | PCD | PS, and NX (bit 63). Kernel RAM
+  ;; (below 3 GiB) is refused, a range that crosses its 2 MiB page is refused,
+  ;; and an occupied slot is only accepted when it already holds this entry.
+  (let [in-page (rem bar 2097152)
+        page (- bar in-page)
+        slot (quot (- bar 3221225472) 2097152)
+        entry (bit-or (bit-or page 155) -9223372036854775808)]
+    (cond
+      (not (= pd-len 4096)) -1113
+      (or (< bar 3221225472) (> bar 4294967295) (not (= (rem bar 4096) 0))) -1110
+      (or (<= size 0) (> size 2097152) (> (+ in-page size) 2097152)) -1111
+      :else
+      (let [old (kernel-load-u64-4k pd pd-len (* slot 8))]
+        (cond
+          (= old entry) slot
+          (not (= old 0)) -1112
+          :else (let [w (kernel-store-u64-4k pd pd-len (* slot 8) entry)] slot))))))
+
+(defn- wait-reset [r :i64 n :i64 budget :i64] :i64
+  (cond
+    (= (bit-and (kernel-load-u32-4k r n 0) 67108864) 0) 0
+    (<= budget 0) -1120
+    :else (wait-reset r n (- budget 1))))
+
+(defn- fill-rx [ring :i64 n :i64 i :i64] :i64
+  ;; Legacy RX descriptor i: buffer address, status cleared.
+  (if (>= i 8)
+    0
+    (let [a (kernel-store-u64 ring n (* i 16) (+ (bss-addr-3-16384) (* i 2048)))
+          b (kernel-store-u64 ring n (+ (* i 16) 8) 0)]
+      (fill-rx ring n (+ i 1)))))
+
+(defn o1_e1000e_init [bar :i64 bar-len :i64] :i64
+  ;; Reset, mask interrupts, program the rings and enable RX and TX.
+  ;; Answers the 48-bit MAC (first octet in the low byte) or a negative code.
+  (let [r0 (kernel-subregion bar bar-len 0 4096)
+        m0 (kernel-store-u32-4k r0 4096 216 4294967295)
+        c0 (kernel-load-u32-4k r0 4096 0)
+        rs (kernel-store-u32-4k r0 4096 0 (bit-or c0 67108864))
+        done (wait-reset r0 4096 1000000)]
+    (if (< done 0)
+      done
+      (let [m1 (kernel-store-u32-4k r0 4096 216 4294967295)
+            c1 (kernel-load-u32-4k r0 4096 0)
+            su (kernel-store-u32-4k r0 4096 0 (bit-or c1 64))
+            r5 (kernel-subregion bar bar-len 20480 4096)
+            ral (kernel-load-u32-4k r5 4096 1024)
+            rah (kernel-load-u32-4k r5 4096 1028)
+            mac (+ ral (* (bit-and rah 65535) 4294967296))]
+        (if (or (= mac 0) (= (bit-and rah 2147483648) 0))
+          -1121
+          (let [rx (fill-rx (bss-addr-1-128) 128 0)
+                r2 (kernel-subregion bar bar-len 8192 4096)
+                a1 (kernel-store-u32-4k r2 4096 2048 (bss-addr-1-128))
+                a2 (kernel-store-u32-4k r2 4096 2052 0)
+                a3 (kernel-store-u32-4k r2 4096 2056 128)
+                a4 (kernel-store-u32-4k r2 4096 2064 0)
+                a5 (kernel-store-u32-4k r2 4096 2072 7)
+                rc (kernel-store-u32-4k r0 4096 256 67141634)
+                r3 (kernel-subregion bar bar-len 12288 4096)
+                b1 (kernel-store-u32-4k r3 4096 2048 (bss-addr-0-128))
+                b2 (kernel-store-u32-4k r3 4096 2052 0)
+                b3 (kernel-store-u32-4k r3 4096 2056 128)
+                b4 (kernel-store-u32-4k r3 4096 2064 0)
+                b5 (kernel-store-u32-4k r3 4096 2072 0)
+                tg (kernel-store-u32-4k r0 4096 1040 6299658)
+                tc (kernel-store-u32-4k r0 4096 1024 258298)]
+            mac))))))
+
+(defn o1_e1000e_link [bar :i64 bar-len :i64] :i64
+  ;; 1 when STATUS.LU (link up) is set.
+  (let [r0 (kernel-subregion bar bar-len 0 4096)]
+    (if (= (bit-and (kernel-load-u32-4k r0 4096 8) 2) 2) 1 0)))
+
+(defn- put-mac [b :i64 n :i64 off :i64 v :i64 i :i64] :i64
+  ;; Six octets of v, low octet first, at off.
+  (if (>= i 6)
+    0
+    (let [w (kernel-store-u8-4k b n (+ off i) (bit-and v 255))]
+      (put-mac b n off (quot v 256) (+ i 1)))))
+
+(defn- put-be32 [b :i64 n :i64 off :i64 v :i64] :i64
+  (let [a (kernel-store-u8-4k b n off (bit-and (quot v 16777216) 255))
+        c (kernel-store-u8-4k b n (+ off 1) (bit-and (quot v 65536) 255))
+        d (kernel-store-u8-4k b n (+ off 2) (bit-and (quot v 256) 255))]
+    (kernel-store-u8-4k b n (+ off 3) (bit-and v 255))))
+
+(defn- get-be16 [b :i64 n :i64 off :i64] :i64
+  (+ (* (kernel-load-u8-4k b n off) 256) (kernel-load-u8-4k b n (+ off 1))))
+
+(defn- get-be32 [b :i64 n :i64 off :i64] :i64
+  (+ (* (get-be16 b n off) 65536) (get-be16 b n (+ off 2))))
+
+(defn- get-mac [b :i64 n :i64 off :i64 i :i64 acc :i64 scale :i64] :i64
+  (if (>= i 6)
+    acc
+    (get-mac b n off (+ i 1) (+ acc (* (kernel-load-u8-4k b n (+ off i)) scale)) (* scale 256))))
+
+(defn- build-arp [b :i64 n :i64 mac :i64] :i64
+  ;; Ethernet broadcast, ARP request: who has 10.0.2.2, tell 10.0.2.15.
+  (let [d0 (put-be32 b n 0 4294967295)
+        d1 (kernel-store-u8-4k b n 4 255)
+        d2 (kernel-store-u8-4k b n 5 255)
+        s (put-mac b n 6 mac 0)
+        t0 (kernel-store-u8-4k b n 12 8)
+        t1 (kernel-store-u8-4k b n 13 6)
+        h0 (put-be32 b n 14 67584)
+        h1 (put-be32 b n 18 100925441)
+        sha (put-mac b n 22 mac 0)
+        spa (put-be32 b n 28 167772687)
+        tpa (put-be32 b n 38 167772674)]
+    60))
+
+(defn- wait-dd [ring :i64 n :i64 off :i64 r0 :i64 m :i64 budget :i64] :i64
+  ;; Poll a descriptor's DD bit; each round also reads STATUS, which gives the
+  ;; device model a chance to run between looks.
+  (cond
+    (= (bit-and (kernel-load-u8 ring n off) 1) 1) 0
+    (<= budget 0) -1
+    :else (let [s (kernel-load-u32-4k r0 m 8)]
+            (wait-dd ring n off r0 m (- budget 1)))))
+
+(defn- arp-reply [b :i64 n :i64 mac :i64] :i64
+  (if (and (= (get-be16 b n 12) 2054)
+           (= (get-be16 b n 20) 2)
+           (= (get-be32 b n 28) 167772674)
+           (= (get-be32 b n 38) 167772687)
+           (= (get-mac b n 32 0 0 1) mac))
+    (get-mac b n 22 0 0 1)
+    -1132))
+
+(defn o1_e1000e_arp [bar :i64 bar-len :i64 mac :i64] :i64
+  ;; Send one ARP request through TX descriptor 0 and read the reply from RX
+  ;; descriptor 0. Answers the replying MAC or a negative code.
+  (let [len (build-arp (bss-addr-2-2048) 2048 mac)
+        a (kernel-store-u64 (bss-addr-0-128) 128 0 (bss-addr-2-2048))
+        l (kernel-store-u16 (bss-addr-0-128) 128 8 len)
+        c (kernel-store-u8 (bss-addr-0-128) 128 11 11)
+        st (kernel-store-u8 (bss-addr-0-128) 128 12 0)
+        f (kernel-fence-store)
+        r0 (kernel-subregion bar bar-len 0 4096)
+        r3 (kernel-subregion bar bar-len 12288 4096)
+        go (kernel-store-u32-4k r3 4096 2072 1)
+        tx (wait-dd (bss-addr-0-128) 128 12 r0 4096 2000000)]
+    (if (< tx 0)
+      -1130
+      (let [rx (wait-dd (bss-addr-1-128) 128 12 r0 4096 20000000)
+            fl (kernel-fence-load)]
+        (if (< rx 0)
+          -1131
+          (arp-reply (kernel-subregion (bss-addr-3-16384) 16384 0 2048) 2048 mac))))))
