@@ -35,6 +35,18 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  ALIAS_LD_NAME,
+  ENTRY_ASM_NAME,
+  HARNESS_DIR_NAME,
+  HARNESS_TARGET,
+  MAX_ENTRY_ASM_CODE_LINES,
+  countAsmCodeLines,
+  externAlias,
+  generateHarness,
+  staleHarnessFiles,
+  writeHarnessFiles,
+} from "./m3-harness-kotoba.mts";
 
 export const PF_X = 0x1;
 export const PF_W = 0x2;
@@ -52,7 +64,13 @@ export const EM_X86_64 = 62;
 export const EM_AARCH64 = 183;
 export const STB_LOCAL = 0;
 export const STB_GLOBAL = 1;
-export const MAX_ALLOWED_C_LINES = 220;
+/** KOTOBA-1045: the O1 kernel path is C-free; the former 187-line m3_harness.c is Kotoba now. */
+export const MAX_ALLOWED_C_LINES = 0;
+export { MAX_ENTRY_ASM_CODE_LINES };
+/** The only non-Kotoba source admitted on the O1 kernel path (see the header of m3_entry.S). */
+export const O1_NATIVE_SOURCE_ALLOWLIST: readonly string[] = [ENTRY_ASM_NAME];
+/** Extensions that count as C or assembly on the O1 kernel path. */
+export const C_OR_ASM_EXTENSIONS: readonly string[] = [".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".S", ".s", ".asm", ".inc"];
 
 export const EXPECTED_SERIAL_MARKERS = [
   "AIUEOS_M3_7735HS_BOOT",
@@ -519,8 +537,15 @@ export interface DryRunReport {
   linkDir: string;
   moduleCount: number;
   exportCount: number;
+  /** Lines of C on the O1 kernel path (must be 0). */
   harnessCLines: number;
   maxAllowedCLines: number;
+  /** C or assembly files on the O1 kernel path outside O1_NATIVE_SOURCE_ALLOWLIST. */
+  nonKotobaSourcesFound: string[];
+  harnessKotobaObjects: number;
+  entryAsmLines: number;
+  entryAsmCodeLines: number;
+  maxEntryAsmCodeLines: number;
   mutantCount: number;
   forbiddenScriptsFound: string[];
   errors: string[];
@@ -922,11 +947,54 @@ export function evaluateBootOutput(exitCode: number, serialText: string): { pass
   return { passed: true, reason: "" };
 }
 
+/**
+ * KOTOBA-1045 C-free gate: the O1 kernel path is the link directory (recursively)
+ * plus the native sources of the 17 linked modules. Any C or assembly file there,
+ * other than the allowlisted m3_entry.S, fails the check, and every linked module
+ * must be a .kotoba source.
+ */
+export function auditCFreeKernelPath(
+  linkDir: string,
+  repoRoot: string = discoverRepoRoot(linkDir),
+): { errors: string[]; found: string[]; cLines: number } {
+  const errors: string[] = [];
+  const found: string[] = [];
+  let cLines = 0;
+  const isCOrAsm = (f: string): boolean => C_OR_ASM_EXTENSIONS.some((ext) => f.endsWith(ext));
+  const walk = (dir: string, rel: string): void => {
+    if (!existsSync(dir)) return;
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const r = rel ? `${rel}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        walk(join(dir, ent.name), r);
+      } else if (isCOrAsm(ent.name) && !(rel === "" && O1_NATIVE_SOURCE_ALLOWLIST.includes(ent.name))) {
+        found.push(r);
+        if (/\.(c|h|cc|cpp|cxx|hpp)$/.test(ent.name)) {
+          cLines += readFileSync(join(dir, ent.name), "utf8").split(/\r?\n/).filter((l) => l.length > 0).length;
+        }
+      }
+    }
+  };
+  walk(linkDir, "");
+  const moduleDirs = new Set(M3_MODULES.map((m) => dirname(join(repoRoot, m.relPath))));
+  for (const mod of M3_MODULES) {
+    if (!mod.relPath.endsWith(".kotoba")) errors.push(`Linked module ${mod.name} is not a .kotoba source: ${mod.relPath}`);
+  }
+  for (const dir of moduleDirs) {
+    if (!existsSync(dir)) continue;
+    for (const f of readdirSync(dir)) {
+      if (isCOrAsm(f)) found.push(`${dir.slice(repoRoot.length + 1)}/${f}`);
+    }
+  }
+  for (const f of found) errors.push(`C or assembly source on the O1 kernel path: ${f} (only ${O1_NATIVE_SOURCE_ALLOWLIST.join(", ")} is admitted)`);
+  return { errors, found, cLines };
+}
+
 export function runDryCheck(linkDir: string = discoverLinkDir()): DryRunReport {
   const repoRoot = discoverRepoRoot(linkDir);
   const errors: string[] = [];
 
-  const requiredLocalFiles = ["m3_entry.S", "m3_harness.c", "m3_kernel.ld"];
+  const requiredLocalFiles = ["m3_entry.S", "m3_kernel.ld", ALIAS_LD_NAME, "m3-harness-kotoba.mts"];
   for (const f of requiredLocalFiles) {
     if (!existsSync(join(linkDir, f))) {
       errors.push(`Missing required file: ${f}`);
@@ -943,15 +1011,24 @@ export function runDryCheck(linkDir: string = discoverLinkDir()): DryRunReport {
     }
   }
 
-  const harnessPath = join(linkDir, "m3_harness.c");
-  let harnessCLines = 0;
-  let harnessSrc = "";
-  if (existsSync(harnessPath)) {
-    harnessSrc = readFileSync(harnessPath, "utf8");
-    harnessCLines = harnessSrc.split(/\r?\n/).filter((_, idx, arr) => idx < arr.length - 1 || arr[idx] !== "").length;
-    if (harnessCLines > MAX_ALLOWED_C_LINES) {
-      errors.push(`m3_harness.c has ${harnessCLines} lines (must be <= ${MAX_ALLOWED_C_LINES} lines)`);
+  const cFree = auditCFreeKernelPath(linkDir, repoRoot);
+  errors.push(...cFree.errors);
+  const harnessCLines = cFree.cLines;
+  if (harnessCLines > MAX_ALLOWED_C_LINES) {
+    errors.push(`O1 kernel path has ${harnessCLines} lines of C (must be <= ${MAX_ALLOWED_C_LINES})`);
+  }
+
+  let harnessKotobaObjects = 0;
+  let aliasLd = "";
+  try {
+    const gen = generateHarness({ repoRoot, linkDir, modules: M3_MODULES });
+    harnessKotobaObjects = gen.sources.length;
+    for (const p of staleHarnessFiles(linkDir, gen)) {
+      errors.push(`Generated harness file stale, missing or unexpected: ${p.slice(linkDir.length + 1)} (run --write-harness)`);
     }
+    aliasLd = gen.aliasLd;
+  } catch (e) {
+    errors.push(`Harness generator failed: ${(e as Error).message}`);
   }
 
   const ldPath = join(linkDir, "m3_kernel.ld");
@@ -965,8 +1042,15 @@ export function runDryCheck(linkDir: string = discoverLinkDir()): DryRunReport {
   }
 
   const entryPath = join(linkDir, "m3_entry.S");
+  let entryAsmLines = 0;
+  let entryAsmCodeLines = 0;
   if (existsSync(entryPath)) {
     const entrySrc = readFileSync(entryPath, "utf8");
+    entryAsmLines = entrySrc.split(/\r?\n/).filter((_, idx, arr) => idx < arr.length - 1 || arr[idx] !== "").length;
+    entryAsmCodeLines = countAsmCodeLines(entrySrc);
+    if (entryAsmCodeLines > MAX_ENTRY_ASM_CODE_LINES) {
+      errors.push(`m3_entry.S has ${entryAsmCodeLines} code lines (must be <= ${MAX_ENTRY_ASM_CODE_LINES})`);
+    }
     for (const reqToken of ["0x80010001", "0x900", "0x80000000", "aiueos_m3_harness_main"]) {
       if (!entrySrc.includes(reqToken)) {
         errors.push(`m3_entry.S missing required W^X/entry token: ${reqToken}`);
@@ -989,8 +1073,8 @@ export function runDryCheck(linkDir: string = discoverLinkDir()): DryRunReport {
       if (!src.includes(exp)) {
         errors.push(`Module ${mod.name} missing export '${exp}'`);
       }
-      if (harnessSrc && !harnessSrc.includes(`"${exp}"`)) {
-        errors.push(`m3_harness.c missing __asm__ reference to export '${exp}'`);
+      if (aliasLd && !aliasLd.includes(`${externAlias(exp)} = "${exp}";`)) {
+        errors.push(`${ALIAS_LD_NAME} missing alias for export '${exp}'`);
       }
     }
   }
@@ -1012,6 +1096,11 @@ export function runDryCheck(linkDir: string = discoverLinkDir()): DryRunReport {
     exportCount,
     harnessCLines,
     maxAllowedCLines: MAX_ALLOWED_C_LINES,
+    nonKotobaSourcesFound: cFree.found,
+    harnessKotobaObjects,
+    entryAsmLines,
+    entryAsmCodeLines,
+    maxEntryAsmCodeLines: MAX_ENTRY_ASM_CODE_LINES,
     mutantCount: ALL_MUTANT_NAMES.length,
     forbiddenScriptsFound,
     errors,
@@ -1131,7 +1220,8 @@ function formatAuditSummary(audit: ElfWxAuditResult): { readelfL: string; readel
 function computeTextSharePct(kotobaTextBytes: number, harnessTextBytes: number, entryTextBytes: number): number {
   const denom = kotobaTextBytes + harnessTextBytes + entryTextBytes;
   if (denom <= 0) return 0;
-  return Number(((kotobaTextBytes * 100) / denom).toFixed(2));
+  // KOTOBA-1045: the harness is Amu-compiled Kotoba too; only m3_entry.S is not.
+  return Number((((kotobaTextBytes + harnessTextBytes) * 100) / denom).toFixed(2));
 }
 
 export function buildAndBootLocal(
@@ -1141,10 +1231,10 @@ export function buildAndBootLocal(
   buildDir: string,
   mutation: M3MutationName,
   timeoutSec: number = 60,
+  harness: CompiledHarness = EMPTY_HARNESS,
 ): BootRunResult {
   mkdirSync(buildDir, { recursive: true });
   const entryO = join(buildDir, "m3_entry.o");
-  const harnessO = join(buildDir, "m3_harness.o");
   const kernelElf = join(buildDir, "KERNEL_M3_7735HS.ELF");
   const serialFile = join(buildDir, "serial.log");
 
@@ -1157,26 +1247,9 @@ export function buildAndBootLocal(
     entryO,
     join(linkDir, "m3_entry.S"),
   ]);
-  runChecked("zig", [
-    "cc",
-    "-target",
-    "x86_64-freestanding-none",
-    "-std=c11",
-    "-O2",
-    "-ffreestanding",
-    "-fno-stack-protector",
-    "-mno-red-zone",
-    "-Wall",
-    "-Wextra",
-    "-Werror",
-    "-c",
-    "-o",
-    harnessO,
-    join(linkDir, "m3_harness.c"),
-  ]);
 
   const entryTextBytes = inspectElf64ObjectBuffer(readFileSync(entryO)).textBytes;
-  const harnessTextBytes = inspectElf64ObjectBuffer(readFileSync(harnessO)).textBytes;
+  const harnessTextBytes = harness.textBytes;
   const kotobaTextSharePct = computeTextSharePct(kotobaTextBytes, harnessTextBytes, entryTextBytes);
 
   runChecked("zig", [
@@ -1190,8 +1263,9 @@ export function buildAndBootLocal(
     "-o",
     kernelElf,
     entryO,
-    harnessO,
+    ...harness.objPaths,
     ...objPaths,
+    join(linkDir, ALIAS_LD_NAME),
   ]);
 
   if (mutation === "elf-wx-rwx") {
@@ -1291,6 +1365,7 @@ export function buildAndBootGad(
   mutation: M3MutationName,
   timeoutSec: number = 60,
   sshHost: string = "gad",
+  harness: CompiledHarness = EMPTY_HARNESS,
 ): BootRunResult {
   mkdirSync(buildDir, { recursive: true });
   const remoteDir = `/tmp/w6-m3-${process.pid}-${Date.now()}-${mutation}`;
@@ -1299,8 +1374,9 @@ export function buildAndBootGad(
     runChecked("ssh", [sshHost, "mkdir", "-p", remoteDir]);
     const filesToCopy = [
       join(linkDir, "m3_kernel.ld"),
+      join(linkDir, ALIAS_LD_NAME),
       join(linkDir, "m3_entry.S"),
-      join(linkDir, "m3_harness.c"),
+      ...harness.objPaths,
       ...objPaths,
     ];
     runChecked("scp", ["-q", ...filesToCopy, `${sshHost}:${remoteDir}/`]);
@@ -1315,45 +1391,19 @@ export function buildAndBootGad(
       "-o",
       `${remoteDir}/m3_entry.o`,
     ]);
-    runChecked("ssh", [
-      sshHost,
-      "clang",
-      "-target",
-      "x86_64-unknown-none-elf",
-      "-std=c11",
-      "-O2",
-      "-ffreestanding",
-      "-fno-stack-protector",
-      "-mno-red-zone",
-      "-mcmodel=kernel",
-      "-fno-pic",
-      "-fno-pie",
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      "-c",
-      `${remoteDir}/m3_harness.c`,
-      "-o",
-      `${remoteDir}/m3_harness.o`,
-    ]);
 
     const localEntryO = join(buildDir, "m3_entry.gad.o");
-    const localHarnessO = join(buildDir, "m3_harness.gad.o");
     runChecked("scp", [
       "-q",
       `${sshHost}:${remoteDir}/m3_entry.o`,
       localEntryO,
     ]);
-    runChecked("scp", [
-      "-q",
-      `${sshHost}:${remoteDir}/m3_harness.o`,
-      localHarnessO,
-    ]);
     const entryTextBytes = inspectElf64ObjectBuffer(readFileSync(localEntryO)).textBytes;
-    const harnessTextBytes = inspectElf64ObjectBuffer(readFileSync(localHarnessO)).textBytes;
+    const harnessTextBytes = harness.textBytes;
     const kotobaTextSharePct = computeTextSharePct(kotobaTextBytes, harnessTextBytes, entryTextBytes);
 
     const remoteObjs = objPaths.map((p) => `${remoteDir}/${basename(p)}`);
+    const remoteHarnessObjs = harness.objPaths.map((p) => `${remoteDir}/${basename(p)}`);
     runChecked("ssh", [
       sshHost,
       "x86_64-linux-gnu-ld",
@@ -1366,8 +1416,9 @@ export function buildAndBootGad(
       "-o",
       `${remoteDir}/KERNEL_M3_7735HS.ELF`,
       `${remoteDir}/m3_entry.o`,
-      `${remoteDir}/m3_harness.o`,
+      ...remoteHarnessObjs,
       ...remoteObjs,
+      `${remoteDir}/${ALIAS_LD_NAME}`,
     ]);
 
     const localKernel = join(buildDir, "KERNEL_M3_7735HS.gad.ELF");
@@ -1473,6 +1524,46 @@ export function buildAndBootGad(
   }
 }
 
+export interface CompiledHarness {
+  objects: CompiledObjectInfo[];
+  objPaths: string[];
+  textBytes: number;
+}
+
+export const EMPTY_HARNESS: CompiledHarness = { objects: [], objPaths: [], textBytes: 0 };
+
+/** Compile the generated Kotoba harness (harness/*.kotoba) on the Amu object route. */
+export function compileHarnessObjects(opts: {
+  amuBin: string;
+  repoRoot: string;
+  linkDir: string;
+  scopeDir: string;
+  fuel: number;
+}): CompiledHarness {
+  rmSync(opts.scopeDir, { recursive: true, force: true });
+  mkdirSync(opts.scopeDir, { recursive: true });
+  const gen = generateHarness({ repoRoot: opts.repoRoot, linkDir: opts.linkDir, modules: M3_MODULES });
+  const objects: CompiledObjectInfo[] = [];
+  const objPaths: string[] = [];
+  let textBytes = 0;
+  for (const src of gen.sources) {
+    const onDisk = readFileSync(join(opts.linkDir, HARNESS_DIR_NAME, src.file), "utf8");
+    if (onDisk !== src.source) {
+      throw new Error(`${HARNESS_DIR_NAME}/${src.file} is stale; run node verify-m3-zygote-art-kernel-elf.mts --write-harness`);
+    }
+    const compiled = compileKotobaObject(opts.amuBin, opts.scopeDir, src.name, onDisk, HARNESS_TARGET, opts.fuel);
+    for (const exp of src.exports) {
+      if (!compiled.info.globalExports.includes(exp)) {
+        throw new Error(`harness object ${src.name} does not export ${exp}`);
+      }
+    }
+    objects.push(compiled.info);
+    objPaths.push(compiled.objPath);
+    textBytes += compiled.info.textBytes;
+  }
+  return { objects, objPaths, textBytes };
+}
+
 export interface CompiledBaselineCache {
   objects: CompiledObjectInfo[];
   objPathsByName: Map<string, string>;
@@ -1528,7 +1619,17 @@ export function runConfiguration(opts: {
   timeoutSec: number;
   sshHost: string;
   baselineCache?: CompiledBaselineCache;
+  harness?: CompiledHarness;
 }): { objects: CompiledObjectInfo[]; symbolAudit: ObjectSymbolAuditResult; runs: BootRunResult[] } {
+  const harness =
+    opts.harness ??
+    compileHarnessObjects({
+      amuBin: opts.amuBin,
+      repoRoot: opts.repoRoot,
+      linkDir: opts.linkDir,
+      scopeDir: join(opts.workDir, `harness-${opts.mutation}`),
+      fuel: opts.fuel,
+    });
   const scopeDir = join(opts.workDir, `run-${opts.mutation}`);
   rmSync(scopeDir, { recursive: true, force: true });
   mkdirSync(scopeDir, { recursive: true });
@@ -1594,6 +1695,7 @@ export function runConfiguration(opts: {
           opts.mutation,
           opts.timeoutSec,
           opts.sshHost,
+          harness,
         ),
       );
     } else {
@@ -1605,6 +1707,7 @@ export function runConfiguration(opts: {
           bDir,
           opts.mutation,
           opts.timeoutSec,
+          harness,
         ),
       );
     }
@@ -1622,6 +1725,7 @@ export interface LiveVerifyReport {
   claimCeiling: ClaimCeiling;
   symbolAudit: ObjectSymbolAuditResult;
   objects: CompiledObjectInfo[];
+  harnessObjects: CompiledObjectInfo[];
   positiveRuns: BootRunResult[];
   mutants: Record<string, { trapped: boolean; runs: BootRunResult[] }>;
   trappedMutantCount: number;
@@ -1678,6 +1782,14 @@ export function runVerifyLive(opts: {
       fuel,
     });
 
+    const harness = compileHarnessObjects({
+      amuBin: amuPath,
+      repoRoot,
+      linkDir,
+      scopeDir: join(workDir, "harness-cache"),
+      fuel,
+    });
+
     const mutation = opts.mutation ?? "none";
     const pos = runConfiguration({
       amuBin: amuPath,
@@ -1690,6 +1802,7 @@ export function runVerifyLive(opts: {
       timeoutSec,
       sshHost,
       baselineCache,
+      harness,
     });
 
     let ok = pos.symbolAudit.ok && pos.runs.every((r) => r.passed);
@@ -1710,6 +1823,7 @@ export function runVerifyLive(opts: {
           timeoutSec,
           sshHost,
           baselineCache,
+          harness,
         });
 
         let trapped = mutRes.runs.every((r) => !r.passed);
@@ -1742,6 +1856,7 @@ export function runVerifyLive(opts: {
       claimCeiling: M3_CLAIM_CEILING,
       symbolAudit: pos.symbolAudit,
       objects: pos.objects,
+      harnessObjects: harness.objects,
       positiveRuns: pos.runs,
       mutants,
       trappedMutantCount: trappedCount,
@@ -1968,6 +2083,22 @@ function main(argv: string[]): number {
     else if (a === "--verify-dual-isa-o1") verifyDualIsaO1 = true;
     else if (a === "--run-all-mutants") runAllMutants = true;
     else if (a === "--json") jsonMode = true;
+    else if (a === "--write-harness" || a === "--check-harness") {
+      const linkDir = discoverLinkDir();
+      const gen = generateHarness({ repoRoot: discoverRepoRoot(linkDir), linkDir, modules: M3_MODULES });
+      if (a === "--write-harness") {
+        const n = writeHarnessFiles(linkDir, gen);
+        process.stdout.write(`wrote ${n} files (${gen.sources.length} Kotoba harness objects, m3_entry.S code lines ${gen.entryAsmCodeLines})\n`);
+        return 0;
+      }
+      const stale = staleHarnessFiles(linkDir, gen);
+      if (stale.length) {
+        process.stderr.write(`stale generated harness files (run --write-harness):\n${stale.map((p) => `  ${p}`).join("\n")}\n`);
+        return 1;
+      }
+      process.stdout.write(`harness up to date (${gen.sources.length} Kotoba objects)\n`);
+      return 0;
+    }
     else if (a === "--keep-tmp") keepTmp = true;
     else if (a === "--backend" && argv[i + 1]) backend = argv[++i] as "gad" | "local" | "both";
     else if (a === "--mutate" && argv[i + 1]) mutation = argv[++i] as M3MutationName;
@@ -1978,7 +2109,7 @@ function main(argv: string[]): number {
     else if (a === "--json-out" && argv[i + 1]) jsonOut = argv[++i];
     else if (a === "--help" || a === "-h") {
       process.stdout.write(
-        "Usage: node verify-m3-zygote-art-kernel-elf.mts [--dry-run | --verify-live | --verify-dual-isa-o1] [--backend gad|local|both] [--run-all-mutants] [--mutate <name>] [--amu <path>] [--json] [--json-out <file>]\n",
+        "Usage: node verify-m3-zygote-art-kernel-elf.mts [--dry-run | --verify-live | --verify-dual-isa-o1 | --write-harness | --check-harness] [--backend gad|local|both] [--run-all-mutants] [--mutate <name>] [--amu <path>] [--json] [--json-out <file>]\n",
       );
       return 0;
     } else {

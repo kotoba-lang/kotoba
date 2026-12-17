@@ -6,12 +6,44 @@
 - **Scope**: `codex:KOTOBA-1045`
 - **Execution Model**: Strictly additive freestanding `ELF64 ET_EXEC` (`EM_X86_64`) `KERNEL_M3_7735HS.ELF` linking **all 17 Amu-compiled pure-Kotoba `ELF64 ET_REL` objects (8 M2 hardware + L1–L4 core objects + 6 M3 L5–L9 AOSP objects + 3 O1 C-free kernel boundary objects = 133 exported C-ABI symbols, 0 duplicate globals)** with strict 4 KiB page-aligned `W^X` ELF segments (`PF_R|PF_X`, `PF_R`, `PF_R|PF_W`) and live hardware `CR0.WP=1` + `EFER.NXE=1` page tables, booted LIVE under **`gad` KVM (`-enable-kvm -machine q35,accel=kvm -cpu host`)** and **local macOS QEMU (`-machine q35,accel=tcg`)**, alongside **Dual-ISA (`x86_64-aiueos-kernel-v1` + `aarch64-aiueos-kernel-v1`) O1 `ET_REL` object & relocation verification**.
 - **Automation Constraint**: Pure Node 26 TypeScript (`.mts`) verifier and `node --test` suite — **zero `.sh`, zero `.mjs`, zero new `.py`, zero heredocs**.
-- **C-Free Boundary Accounting (`O1`)**: Policy, page-table W^X checks, SMP IRQ/timer scheduling transitions, GKI/Binder default-deny dispatch, and pass/fail OaC verdict logic live in pure Kotoba; minimal glue stays in `m3_harness.c` (`187` lines `<= 220`, COM1 + `isa-debug-exit` shim delegating verdict to `o1-oac-stage-verdict`), `m3_entry.S` (`202` lines PVH/page-table/IDT entry stub), and `m3_kernel.ld` (`74` lines). Pure-Kotoba `.text` accounts for **`333,740` bytes (`96.05%` on `gad` / `96.16%` on local `zig`)** vs **`12,842` bytes** (`gad`) / **`12,475` bytes** (`zig`) in `m3_harness.o` and `868` bytes in `m3_entry.o`.
+- **C-Free Boundary Accounting (`O1`, current tree, 2026-12-18)**: The image contains **no C**. The former `187`-line `m3_harness.c` is replaced by `15` Kotoba objects (`harness/*.kotoba`) compiled by the same Amu object route as the 17 kernel objects; all `145` checks, expected values, serial messages, stage verdicts and the exit decision are Kotoba. **It is not assembly-free**: `m3_entry.S` keeps the PVH entry, page tables, long-mode switch, IDT and the COM1 / `isa-debug-exit` port primitives (`277` lines, `217` code lines; was `202` / `159`), for the reasons in §0. `m3_kernel.ld` (`74` lines) and the generated alias script `m3_extern_aliases.ld` (`136` lines) are linker input, not code. Amu-compiled `.text` is **`451,552` bytes (`99.78%`)** vs **`1,012` bytes** in `m3_entry.o`. §1–§6 below are the 2026-12-16 record with the C harness and are kept as history.
 - **VM Assumption**: Android OS VM (`awai-vm-android` / Awai OS Cuttlefish) only; Linux guest VM premises are retired (ADR-0011).
 
 ---
 
-## 1. Delivered Files & Boundary Accounting
+## 0. KOTOBA-1045: C Harness Replaced by Amu-Compiled Kotoba (2026-12-18)
+
+| | Before (`1a2a5ee5`, kotoba#1430) | After |
+|---|---|---|
+| C on the O1 kernel path | `m3_harness.c`, `187` lines | **none** (`0` lines; gate below) |
+| Harness | `m3_harness.c` (zig `cc` / gad `clang`) | `15` Kotoba objects, `harness/*.kotoba`, Amu `x86_64-aiueos-kernel-v1` object route |
+| Assembly | `m3_entry.S` `202` lines (`159` code lines) | `m3_entry.S` `277` lines (`217` code lines, ceiling `220`) |
+| Harness `.text` | `12,842` B (gad) / `12,475` B (zig) of C | `117,812` B of Kotoba (one copy of the print helpers per object, fuel accounting) |
+| Serial output | 11 markers, `checks=145`, exit `85` | identical bytes, `checks=145`, exit `85` |
+
+**Why assembly remains (measured on amu `1c083ca8e`, `amu-full-root.macho` sha256 `3fb74071a1efec134c2a56e108c68fa9af473e3b130de9f11fed59aaf69c2d1b`).** The object route emits 64-bit System V functions in an `ET_REL`. It has no `.code32`, no note section, no CR0/CR3 writes, no `lgdt`/`lidt`/`ljmp` (ADR 0390 bounds CR4/XCR0 only; ADR 0399 admits EFER writes of SCE/NXE only), so the PVH entry, the page tables and the long-mode switch stay in assembly. Output ports are a literal allowlist (ADR 0400: `0x20 0x21 0xa0 0xa1 0x80` for bytes, `0xcf8 0xcfc` for dwords) and port input is `0xcfc` only (ADR 0399); `kernel-out-u8 1016 …` (COM1) and `kernel-out-u32 244 …` (debug exit) are refused with `E7107`, and `kernel-in-u8` does not exist. So `m3_entry.S` exports four primitives the Kotoba harness calls as externs: `m3_com1_out(offset, value)` (COM1 register `0x3f8 + (offset & 7)`), `m3_com1_put(byte)` (the 1,000,000-poll LSR wait and THR write of the C `sput`), `m3_idt_init()` (32 gates and `lidt`) and `m3_qexit(code)`. The UART setup sequence, CR LF rendering, number printing, every check and the verdict are Kotoba. Admitting COM1 and `0xf4` in the Amu allowlist would be an owner decision under ADR 0400; it would remove `m3_com1_out`/`m3_com1_put`/`m3_qexit` (about 25 lines), not the entry.
+
+**Object-route limits that shape the harness.** At most `16` declared externs per object (`E7102`, measured with 17), and extern names must match `[a-z_][a-z0-9_]*`. The harness therefore reaches the hyphenated exports through `m3_extern_aliases.ld` (`acpi_verify_rsdp = "acpi-verify-rsdp";`, `dex-result-void?` -> `dex_result_void_p`), and each stage is split into parts of at most 16 externs that chain (`m3_part_hw_c` calls `m3_part_hw_b`, which calls `m3_part_hw_a`). `o1-oac-stage-verdict` now receives the `217` code lines of `m3_entry.S` and the `220` ceiling, where it received `187` / `220` for the C file.
+
+**Generator and gates.** `m3-harness-kotoba.mts` holds the 145 checks as data and writes the Kotoba sources; `node verify-m3-zygote-art-kernel-elf.mts --write-harness` regenerates and `--check-harness` fails on drift. `--dry-run` now fails when any `.c .h .cc .cpp .cxx .hpp .S .s .asm .inc` file other than `m3_entry.S` appears in `m3-zygote-art-kernel-link/` (recursively) or in the source directories of the 17 linked modules, when a linked module is not `.kotoba`, when the generated harness is stale, or when `m3_entry.S` exceeds `220` code lines (`node --test` covers each intruder kind).
+
+**Runs (2026-12-18).**
+
+| Host / Toolchain | Accel | ELF bytes | Amu `.text` (modules + harness) / entry `.text` | SHA-256 | Exit | Mutants |
+|---|---|---:|---|---|---|---|
+| `gad` (`clang` assembles `m3_entry.S` only, GNU `ld`) | KVM (`-enable-kvm -cpu host`) | `481,216` | `333,740 + 117,812 B` (`99.78%`) / `1,012 B` | `37675d93dec2584d64237bd94ff637e4c5514447c650bdf11bb653201eb570cd` | `85` PASS | `11 / 11` trapped |
+| Local macOS (`zig cc` assembles `m3_entry.S` only, `ld.lld`) | TCG | `481,392` | `333,740 + 117,812 B` (`99.78%`) / `1,012 B` | `f1da5663daff693c669933a75ae6cdffeabdf8a8708275150486e4c4979f63c4` | `85` PASS | `11 / 11` trapped |
+
+The gad run is QEMU/KVM on the bare-metal `gad` host, the runner this verifier has always used; it is not an Awai OS Cuttlefish guest. Each mutant prints the same `AIUEOS_M3_MISMATCH` lines and stage `FAIL` line as the C harness did (table in §5), and exits `87`.
+
+```text
+node lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-kernel-elf.mts --verify-live --backend gad --run-all-mutants
+node lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-kernel-elf.mts --verify-live --backend local --run-all-mutants
+```
+
+---
+
+## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)
 
 | Path | Role | LOC / Scope |
 |---|---|---|
@@ -74,7 +106,7 @@ Verification command: `node lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-lin
 
 ---
 
-## 3. Measured `KERNEL_M3_7735HS.ELF` Digests, `.text` Composition & `W^X` Audit
+## 3. Measured `KERNEL_M3_7735HS.ELF` Digests, `.text` Composition & `W^X` Audit (2026-12-16, with the C harness; current runs in §0)
 
 Verification command:
 ```text
@@ -181,8 +213,9 @@ AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=145
 **What this milestone proves**:
 1. All 17 Amu-compiled pure-Kotoba `ELF64 ET_REL` objects (8 M2/L1–L4 objects + 6 M3 L5–L9 AOSP objects + 3 O1 C-free kernel boundary objects = 133 exported C-ABI symbols) link cleanly with zero duplicate globals into a single 64-bit `W^X` (`4 KiB` `PT_LOAD`, `CR0.WP=1`, `EFER.NXE=1`) `KERNEL_M3_7735HS.ELF`.
 2. The 3 O1 pure-Kotoba modules + generated OaC contract compile cleanly via pinned Amu selfhost to BOTH `x86_64-aiueos-kernel-v1` and `aarch64-aiueos-kernel-v1` `ELF64 ET_REL` objects (`SHT_RELA` + `W^X` clean) with `3/3` mutant hash divergence on AArch64.
-3. `KERNEL_M3_7735HS.ELF` boots LIVE on bare-metal KVM node `gad` (`qemu-system-x86_64 -enable-kvm -machine q35,accel=kvm -cpu host`) and local macOS QEMU (`accel=tcg`), executing all 133 exported pure-Kotoba symbols across 145 checks (`96.05%` / `96.16%` pure-Kotoba `.text`) with `11 / 11` fail-closed negative mutation traps.
+3. `KERNEL_M3_7735HS.ELF` boots LIVE on bare-metal KVM node `gad` (`qemu-system-x86_64 -enable-kvm -machine q35,accel=kvm -cpu host`) and local macOS QEMU (`accel=tcg`), executing all 133 exported pure-Kotoba symbols across 145 checks with `11 / 11` fail-closed negative mutation traps. Since KOTOBA-1045 the harness is Kotoba too and the image has no C (`99.78%` Amu-compiled `.text`); `m3_entry.S` remains (§0).
 
 **What this milestone does NOT claim**:
+- An assembly-free kernel: `m3_entry.S` (`217` code lines) stays, for the reasons in §0.
 - Any physical hardware boot, flashing, or live MMIO/DMA execution on physical AMD Ryzen 7 7735HS hardware (`7735hs-609d34` and `glkvm.local` were NOT touched; `physicalScorePct = 0`, `strictHardwareVerified = false`, `requiresOwnerPhysicalGate = true`).
 - Real cryptographic APK/AVB RSA/ML-DSA verification, physical NVMe/NIC/AMDGPU register I/O, or Android CTS/VTS certification.

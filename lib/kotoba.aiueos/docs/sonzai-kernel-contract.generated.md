@@ -9,7 +9,7 @@
 - **Ontology CID (`:cid/ontology`)**: `bafyreid6hkit6o7zx3ql65zbrwqgyq2u56kn4qe32j5trwyajfaw323lai` (`21404` DAG-CBOR bytes)
 - **Canonical Source SHA-256**: `c9a9aae9116b57b5eb0c7750b0f029a120a95a58fbcdd365ec7263358c34b1bc`
 - **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `11` fail-closed negative mutation controls
-- **Harness Ceiling**: `m3_harness.c` = `187/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
+- **Harness**: Amu-compiled Kotoba (`harness/*.kotoba`); C = `0/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
 ## KOTOBA-296 Physical Claim Ceiling
 
