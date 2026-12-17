@@ -37,6 +37,9 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   ALIAS_LD_NAME,
+  DRIVER_FUEL,
+  DRIVER_QEMU_ARGS,
+  DRIVER_SOURCES,
   ENTRY_ASM_NAME,
   HARNESS_DIR_NAME,
   HARNESS_TARGET,
@@ -85,6 +88,12 @@ export const EXPECTED_SERIAL_MARKERS = [
   "AIUEOS_M3_O1_BOUNDARY_OK",
   "AIUEOS_M3_7735HS_PASS",
 ] as const;
+
+/** Negative control: q35 would otherwise add its default e1000e (52:54:00:12:34:56) on an unrestricted user network. */
+export const NO_NIC_QEMU_ARGS: readonly string[] = ["-nic", "none"];
+
+/** KOTOBA-1045 lever 1: markers of the C-free driver stage (QEMU e1000e attached). */
+export const EXPECTED_DRIVER_MARKERS = ["AIUEOS_M3_E1000E_DRIVER_OK"] as const;
 
 export interface M3ModuleSpec {
   name: string;
@@ -927,7 +936,7 @@ export function evaluateBootOutput(exitCode: number, serialText: string): { pass
       reason: `unexpected QEMU exit code ${exitCode} (expected 85 from isa-debug-exit 0x2a)`,
     };
   }
-  const missing = EXPECTED_SERIAL_MARKERS.filter((m) => !serialText.includes(m));
+  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS].filter((m) => !serialText.includes(m));
   if (missing.length > 0) {
     return {
       passed: false,
@@ -976,8 +985,9 @@ export function auditCFreeKernelPath(
     }
   };
   walk(linkDir, "");
-  const moduleDirs = new Set(M3_MODULES.map((m) => dirname(join(repoRoot, m.relPath))));
-  for (const mod of M3_MODULES) {
+  const linked = [...M3_MODULES, ...DRIVER_SOURCES];
+  const moduleDirs = new Set(linked.map((m) => dirname(join(repoRoot, m.relPath))));
+  for (const mod of linked) {
     if (!mod.relPath.endsWith(".kotoba")) errors.push(`Linked module ${mod.name} is not a .kotoba source: ${mod.relPath}`);
   }
   for (const dir of moduleDirs) {
@@ -1076,6 +1086,18 @@ export function runDryCheck(linkDir: string = discoverLinkDir()): DryRunReport {
       if (aliasLd && !aliasLd.includes(`${externAlias(exp)} = "${exp}";`)) {
         errors.push(`${ALIAS_LD_NAME} missing alias for export '${exp}'`);
       }
+    }
+  }
+
+  for (const drv of DRIVER_SOURCES) {
+    const absPath = join(repoRoot, drv.relPath);
+    if (!existsSync(absPath)) {
+      errors.push(`Missing driver source: ${drv.relPath}`);
+      continue;
+    }
+    const src = readFileSync(absPath, "utf8");
+    for (const exp of drv.exports) {
+      if (!new RegExp(`\\(defn ${exp} \\[`).test(src)) errors.push(`Driver ${drv.name} missing export '${exp}'`);
     }
   }
 
@@ -1232,6 +1254,7 @@ export function buildAndBootLocal(
   mutation: M3MutationName,
   timeoutSec: number = 60,
   harness: CompiledHarness = EMPTY_HARNESS,
+  nic: boolean = true,
 ): BootRunResult {
   mkdirSync(buildDir, { recursive: true });
   const entryO = join(buildDir, "m3_entry.o");
@@ -1317,6 +1340,7 @@ export function buildAndBootLocal(
       kernelElf,
       "-device",
       "isa-debug-exit,iobase=0xf4,iosize=0x04",
+      ...(nic ? DRIVER_QEMU_ARGS : NO_NIC_QEMU_ARGS),
       "-display",
       "none",
       "-serial",
@@ -1366,9 +1390,10 @@ export function buildAndBootGad(
   timeoutSec: number = 60,
   sshHost: string = "gad",
   harness: CompiledHarness = EMPTY_HARNESS,
+  nic: boolean = true,
 ): BootRunResult {
   mkdirSync(buildDir, { recursive: true });
-  const remoteDir = `/tmp/w6-m3-${process.pid}-${Date.now()}-${mutation}`;
+  const remoteDir = `/tmp/w6-m3-${process.pid}-${Date.now()}-${mutation}${nic ? "" : "-nonic"}`;
 
   try {
     runChecked("ssh", [sshHost, "mkdir", "-p", remoteDir]);
@@ -1476,6 +1501,7 @@ export function buildAndBootGad(
         `${remoteDir}/KERNEL_M3_7735HS.ELF`,
         "-device",
         "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        ...(nic ? DRIVER_QEMU_ARGS : NO_NIC_QEMU_ARGS),
         "-display",
         "none",
         "-serial",
@@ -1525,12 +1551,14 @@ export function buildAndBootGad(
 }
 
 export interface CompiledHarness {
+  /** Harness objects and the C-free driver objects (KOTOBA-1045 lever 1), all Kotoba. */
   objects: CompiledObjectInfo[];
   objPaths: string[];
   textBytes: number;
+  driverObjects: CompiledObjectInfo[];
 }
 
-export const EMPTY_HARNESS: CompiledHarness = { objects: [], objPaths: [], textBytes: 0 };
+export const EMPTY_HARNESS: CompiledHarness = { objects: [], objPaths: [], textBytes: 0, driverObjects: [] };
 
 /** Compile the generated Kotoba harness (harness/*.kotoba) on the Amu object route. */
 export function compileHarnessObjects(opts: {
@@ -1561,7 +1589,19 @@ export function compileHarnessObjects(opts: {
     objPaths.push(compiled.objPath);
     textBytes += compiled.info.textBytes;
   }
-  return { objects, objPaths, textBytes };
+  const driverObjects: CompiledObjectInfo[] = [];
+  for (const drv of DRIVER_SOURCES) {
+    const src = readFileSync(join(opts.repoRoot, drv.relPath), "utf8");
+    const compiled = compileKotobaObject(opts.amuBin, opts.scopeDir, drv.name, src, HARNESS_TARGET, DRIVER_FUEL);
+    for (const exp of drv.exports) {
+      if (!compiled.info.globalExports.includes(exp)) throw new Error(`driver object ${drv.name} does not export ${exp}`);
+    }
+    objects.push(compiled.info);
+    driverObjects.push(compiled.info);
+    objPaths.push(compiled.objPath);
+    textBytes += compiled.info.textBytes;
+  }
+  return { objects, objPaths, textBytes, driverObjects };
 }
 
 export interface CompiledBaselineCache {
@@ -1620,6 +1660,7 @@ export function runConfiguration(opts: {
   sshHost: string;
   baselineCache?: CompiledBaselineCache;
   harness?: CompiledHarness;
+  nic?: boolean;
 }): { objects: CompiledObjectInfo[]; symbolAudit: ObjectSymbolAuditResult; runs: BootRunResult[] } {
   const harness =
     opts.harness ??
@@ -1630,7 +1671,7 @@ export function runConfiguration(opts: {
       scopeDir: join(opts.workDir, `harness-${opts.mutation}`),
       fuel: opts.fuel,
     });
-  const scopeDir = join(opts.workDir, `run-${opts.mutation}`);
+  const scopeDir = join(opts.workDir, `run-${opts.mutation}${opts.nic === false ? "-nonic" : ""}`);
   rmSync(scopeDir, { recursive: true, force: true });
   mkdirSync(scopeDir, { recursive: true });
 
@@ -1696,6 +1737,7 @@ export function runConfiguration(opts: {
           opts.timeoutSec,
           opts.sshHost,
           harness,
+          opts.nic ?? true,
         ),
       );
     } else {
@@ -1708,6 +1750,7 @@ export function runConfiguration(opts: {
           opts.mutation,
           opts.timeoutSec,
           harness,
+          opts.nic ?? true,
         ),
       );
     }
@@ -1727,6 +1770,8 @@ export interface LiveVerifyReport {
   objects: CompiledObjectInfo[];
   harnessObjects: CompiledObjectInfo[];
   positiveRuns: BootRunResult[];
+  /** Negative control: the same image with no NIC attached must fail the driver stage (exit 87). */
+  noNicControl: { trapped: boolean; runs: BootRunResult[] } | null;
   mutants: Record<string, { trapped: boolean; runs: BootRunResult[] }>;
   trappedMutantCount: number;
   totalMutantCount: number;
@@ -1743,6 +1788,7 @@ export function runVerifyLive(opts: {
   workDir?: string;
   keepTmp?: boolean;
   linkDir?: string;
+  noNicControl?: boolean;
 }): LiveVerifyReport {
   const linkDir = opts.linkDir ?? discoverLinkDir();
   const repoRoot = discoverRepoRoot(linkDir);
@@ -1806,6 +1852,34 @@ export function runVerifyLive(opts: {
     });
 
     let ok = pos.symbolAudit.ok && pos.runs.every((r) => r.passed);
+
+    let noNicControl: LiveVerifyReport["noNicControl"] = null;
+    if (opts.runAllMutants || opts.noNicControl) {
+      const ctl = runConfiguration({
+        amuBin: amuPath,
+        repoRoot,
+        linkDir,
+        workDir,
+        backend: backend === "local" ? "local" : "gad",
+        mutation: "none",
+        fuel,
+        timeoutSec,
+        sshHost,
+        baselineCache,
+        harness,
+        nic: false,
+      });
+      const trapped = ctl.runs.every(
+        (r) =>
+          !r.passed &&
+          r.qemuExitCode === 87 &&
+          r.serialLog.includes("AIUEOS_M3_E1000E_DRIVER_FAIL") &&
+          r.serialLog.includes("AIUEOS_M3_MISMATCH drv.probe got=-1101 ") &&
+          !r.serialLog.includes("AIUEOS_M3_7735HS_PASS"),
+      );
+      noNicControl = { trapped, runs: ctl.runs };
+      ok = ok && trapped;
+    }
     const mutants: Record<string, { trapped: boolean; runs: BootRunResult[] }> = {};
     let trappedCount = 0;
 
@@ -1858,6 +1932,7 @@ export function runVerifyLive(opts: {
       objects: pos.objects,
       harnessObjects: harness.objects,
       positiveRuns: pos.runs,
+      noNicControl,
       mutants,
       trappedMutantCount: trappedCount,
       totalMutantCount: opts.runAllMutants ? ALL_MUTANT_NAMES.length : 0,
@@ -2075,6 +2150,7 @@ function main(argv: string[]): number {
   let jsonOut: string | undefined;
   let jsonMode = false;
   let keepTmp = false;
+  let noNicControl = false;
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -2100,6 +2176,7 @@ function main(argv: string[]): number {
       return 0;
     }
     else if (a === "--keep-tmp") keepTmp = true;
+    else if (a === "--no-nic-control") noNicControl = true;
     else if (a === "--backend" && argv[i + 1]) backend = argv[++i] as "gad" | "local" | "both";
     else if (a === "--mutate" && argv[i + 1]) mutation = argv[++i] as M3MutationName;
     else if (a === "--amu" && argv[i + 1]) amuBin = argv[++i];
@@ -2109,7 +2186,7 @@ function main(argv: string[]): number {
     else if (a === "--json-out" && argv[i + 1]) jsonOut = argv[++i];
     else if (a === "--help" || a === "-h") {
       process.stdout.write(
-        "Usage: node verify-m3-zygote-art-kernel-elf.mts [--dry-run | --verify-live | --verify-dual-isa-o1 | --write-harness | --check-harness] [--backend gad|local|both] [--run-all-mutants] [--mutate <name>] [--amu <path>] [--json] [--json-out <file>]\n",
+        "Usage: node verify-m3-zygote-art-kernel-elf.mts [--dry-run | --verify-live | --verify-dual-isa-o1 | --write-harness | --check-harness] [--backend gad|local|both] [--run-all-mutants] [--no-nic-control] [--mutate <name>] [--amu <path>] [--json] [--json-out <file>]\n",
       );
       return 0;
     } else {
@@ -2159,6 +2236,7 @@ function main(argv: string[]): number {
     timeoutSec,
     sshHost,
     keepTmp,
+    noNicControl,
   });
 
   if (jsonOut) {
@@ -2175,6 +2253,16 @@ function main(argv: string[]): number {
         `  [${r.backend}/${r.accel}] ${r.passed ? "PASS" : "FAIL"} exit=${r.qemuExitCode} bytes=${r.kernelBytes} kotobaText=${r.kotobaTextBytes}B harnessText=${r.harnessTextBytes}B (${r.kotobaTextSharePct}%) sha256=${r.kernelSha256.slice(0, 16)}...\n`,
       );
       if (!r.passed) process.stderr.write(`    reason: ${r.failureReason}\n`);
+    }
+    if (report.noNicControl) {
+      const r0 = report.noNicControl.runs[0];
+      process.stdout.write(
+        `  [control:no-nic] ${report.noNicControl.trapped ? "TRAPPED" : "ESCAPED"} exit=${r0?.qemuExitCode ?? -1}\n`,
+      );
+    }
+    for (const r of report.positiveRuns) {
+      const line = r.serialLog.split(/\r?\n/).find((l) => l.startsWith("AIUEOS_M3_E1000E_DRIVER"));
+      if (line) process.stdout.write(`  [${r.backend}] ${line}\n`);
     }
     for (const [mName, mRes] of Object.entries(report.mutants)) {
       const r0 = mRes.runs[0];
