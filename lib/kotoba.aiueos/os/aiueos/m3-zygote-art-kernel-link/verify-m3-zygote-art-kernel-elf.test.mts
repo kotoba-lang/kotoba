@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+
+import {
+  DRIVEN_EXPORTS,
+  HARNESS_STAGES,
+  MAX_EXTERNS_PER_OBJECT,
+  countAsmCodeLines,
+  externAlias,
+  generateHarness,
+  packWords,
+  splitStage,
+} from "./m3-harness-kotoba.mts";
 
 import {
   ALL_MUTANT_NAMES,
@@ -17,10 +31,12 @@ import {
   PF_X,
   PT_LOAD,
   PT_NOTE,
+  auditCFreeKernelPath,
   auditElf64WxBuffer,
   auditObjectSymbols,
   discoverAmuCompiler,
   discoverLinkDir,
+  discoverRepoRoot,
   evaluateBootOutput,
   injectElfWxMutationBuffer,
   runDryCheck,
@@ -68,16 +84,17 @@ function buildSyntheticValidElf64(): Buffer {
   return buf;
 }
 
-test("M3+O1 dry-run contract: 17 Kotoba modules, 133 exports, harness <= 220 C LOC, 11 mutants, zero legacy scripts", () => {
+test("M3+O1 dry-run contract: 17 Kotoba modules, 133 exports, zero C, Kotoba harness, 11 mutants, zero legacy scripts", () => {
   const report = runDryCheck(discoverLinkDir());
   assert.deepEqual(report.errors, []);
   assert.equal(report.ok, true);
   assert.equal(report.moduleCount, 17);
   assert.equal(report.exportCount, 133);
-  assert.ok(
-    report.harnessCLines > 0 && report.harnessCLines <= MAX_ALLOWED_C_LINES,
-    `Expected m3_harness.c <= ${MAX_ALLOWED_C_LINES} lines, got ${report.harnessCLines}`,
-  );
+  assert.equal(MAX_ALLOWED_C_LINES, 0);
+  assert.equal(report.harnessCLines, 0);
+  assert.deepEqual(report.nonKotobaSourcesFound, []);
+  assert.equal(report.harnessKotobaObjects, 15);
+  assert.ok(report.entryAsmCodeLines > 0 && report.entryAsmCodeLines <= report.maxEntryAsmCodeLines);
   assert.equal(report.mutantCount, 11);
   assert.deepEqual(report.forbiddenScriptsFound, []);
   assert.equal(M3_MODULES.length, 17);
@@ -214,4 +231,58 @@ test("M3+O1 live local build + QEMU boot + all 11 negative mutants when Amu, Zig
   for (const name of ALL_MUTANT_NAMES) {
     assert.equal(report.mutants[name]?.trapped, true, `Mutant ${name} was not trapped`);
   }
+});
+
+test("KOTOBA-1045 C-free gate: a new .c or .S file on the O1 kernel path fails the dry run", () => {
+  const linkDir = discoverLinkDir();
+  const repoRoot = discoverRepoRoot(linkDir);
+  assert.deepEqual(auditCFreeKernelPath(linkDir, repoRoot).errors, []);
+
+  const scratch = mkdtempSync(join(tmpdir(), "m3-cfree-"));
+  try {
+    const copy = join(scratch, "link");
+    cpSync(linkDir, copy, { recursive: true });
+    for (const intruder of ["m3_harness.c", "harness/shim.S", "boot.s", "glue.h"]) {
+      const p = join(copy, intruder);
+      writeFileSync(p, "/* intruder */\nint x;\n", "utf8");
+      const res = auditCFreeKernelPath(copy, repoRoot);
+      assert.ok(res.found.includes(intruder), `${intruder} not detected: ${JSON.stringify(res.found)}`);
+      assert.ok(res.errors.some((e) => e.includes(intruder)));
+      rmSync(p);
+    }
+    writeFileSync(join(copy, "m3_harness.c"), "int a;\nint b;\n", "utf8");
+    assert.equal(auditCFreeKernelPath(copy, repoRoot).cLines, 2);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("KOTOBA-1045 Kotoba harness: every export driven, parts within the extern ceiling, committed files current", () => {
+  const linkDir = discoverLinkDir();
+  const repoRoot = discoverRepoRoot(linkDir);
+  const gen = generateHarness({ repoRoot, linkDir, modules: M3_MODULES });
+  assert.equal(DRIVEN_EXPORTS.length, 133);
+  assert.equal(HARNESS_STAGES.reduce((n, st) => n + st.checks.length, 0), 145);
+  for (const st of HARNESS_STAGES) {
+    for (const part of splitStage(st)) {
+      const externs = part.exports.length + 1 + (part.index > 0 ? 1 : 0);
+      assert.ok(externs <= MAX_EXTERNS_PER_OBJECT, `${st.id} part ${part.index} declares ${externs} externs`);
+    }
+  }
+  for (const src of gen.sources) {
+    const declared = [...src.source.matchAll(/^\(defn- extern-([a-z0-9_]+) /gm)].length;
+    assert.ok(declared <= MAX_EXTERNS_PER_OBJECT, `${src.name}: ${declared} externs`);
+    assert.ok(!/m3_harness\.c\b.*#include|__asm__/.test(src.source));
+  }
+  for (const e of DRIVEN_EXPORTS) assert.ok(gen.aliasLd.includes(`${externAlias(e)} = "${e}";`));
+  assert.equal(externAlias("dex-result-void?"), "dex_result_void_p");
+  assert.throws(() => externAlias("Bad-Name"));
+  assert.deepEqual(packWords("AB"), [0x4241n]);
+  assert.equal(countAsmCodeLines("/* c\n c */\n  movl %eax, %ebx # x\n\n// y\n  ret\n"), 2);
+  const main = gen.sources.find((s) => s.name === "m3_harness_main");
+  assert.ok(main?.source.includes(` fails ${gen.entryAsmCodeLines} 220)`));
+  const check = spawnSync(process.execPath, [join(linkDir, "verify-m3-zygote-art-kernel-elf.mts"), "--check-harness"], {
+    encoding: "utf8",
+  });
+  assert.equal(check.status, 0, check.stderr);
 });

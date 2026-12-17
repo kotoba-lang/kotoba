@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   writeFileSync,
@@ -794,17 +795,27 @@ export function loadAndVerifyContract(
   // Live Cross-Check against m3-zygote-art-kernel-link & actual module sources
   const linkDir = join(repoRoot, "lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link");
   const verifierSrc = readFileSync(join(linkDir, "verify-m3-zygote-art-kernel-elf.mts"), "utf8");
-  const harnessSrc = readFileSync(join(linkDir, "m3_harness.c"), "utf8");
+  // KOTOBA-1045: the harness is Kotoba (harness/*.kotoba); the exports are reached
+  // through the generated underscore aliases, which name each export in quotes.
+  const harnessSrc = readFileSync(join(linkDir, "m3_extern_aliases.ld"), "utf8");
   const ldSrc = readFileSync(join(linkDir, "m3_kernel.ld"), "utf8");
   const entrySrc = readFileSync(join(linkDir, "m3_entry.S"), "utf8");
 
-  const harnessCLines = harnessSrc
-    .split(/\r?\n/)
-    .filter((_, idx, arr) => idx < arr.length - 1 || arr[idx] !== "").length;
+  // Lines of C left in the link directory; the C-free O1 path has none.
+  const harnessCLines = readdirSync(linkDir)
+    .filter((f) => f.endsWith(".c"))
+    .reduce(
+      (n, f) =>
+        n +
+        readFileSync(join(linkDir, f), "utf8")
+          .split(/\r?\n/)
+          .filter((_, idx, arr) => idx < arr.length - 1 || arr[idx] !== "").length,
+      0,
+    );
   if (harnessCLines > wxPolicy.maxHarnessCLines) {
     throw new DriverError(
       "m3/harness-loc-exceeded",
-      `m3_harness.c has ${harnessCLines} lines (> ${wxPolicy.maxHarnessCLines})`,
+      `link directory has ${harnessCLines} lines of C (> ${wxPolicy.maxHarnessCLines})`,
     );
   }
 
@@ -877,7 +888,7 @@ export function loadAndVerifyContract(
       }
       seenGlobals.add(exp);
       if (!harnessSrc.includes(`"${exp}"`)) {
-        throw new DriverError("m3/harness-missing-export", `m3_harness.c missing __asm__ reference to '${exp}'`);
+        throw new DriverError("m3/harness-missing-export", `m3_extern_aliases.ld missing alias for '${exp}'`);
       }
     }
     totalExports += cm.exports.length;
@@ -959,7 +970,7 @@ export function generateDesignMarkdown(model: AiueosContractModel): string {
 - **Ontology CID (\`:cid/ontology\`)**: \`${model.ontologyCid}\` (\`${model.cborBytes}\` DAG-CBOR bytes)
 - **Canonical Source SHA-256**: \`${model.contractSha256}\`
 - **M3 Scope**: \`${model.modules.length}\` pure-Kotoba \`ELF64 ET_REL\` modules, \`${model.totalExports}\` C-ABI exports, \`${model.mutants.length}\` fail-closed negative mutation controls
-- **Harness Ceiling**: \`m3_harness.c\` = \`${model.harnessCLines}/${model.maxHarnessCLines}\` LOC, QEMU exit code = \`${model.qemuExitCode}\`, expected serial markers = \`${model.serialMarkers.length}\`
+- **Harness**: Amu-compiled Kotoba (\`harness/*.kotoba\`); C = \`${model.harnessCLines}/${model.maxHarnessCLines}\` LOC, QEMU exit code = \`${model.qemuExitCode}\`, expected serial markers = \`${model.serialMarkers.length}\`
 
 ## KOTOBA-296 Physical Claim Ceiling
 

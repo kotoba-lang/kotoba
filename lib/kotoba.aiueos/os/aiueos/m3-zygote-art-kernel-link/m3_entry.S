@@ -1,15 +1,24 @@
-/* KOTOBA-1048 / KOTOBA-1045 (M3 All-14 Pure-Kotoba Zygote/ART/APK KERNEL_M3_7735HS.ELF)
+/* KOTOBA-1048 / KOTOBA-1045 (M3 All-17 Pure-Kotoba KERNEL_M3_7735HS.ELF)
  *
- * Minimal freestanding x86_64 PVH/Multiboot entry trampoline:
- *   1. Exposes PVH XEN_ELFNOTE_PHYS32_ENTRY so qemu-system-x86_64 -kernel
- *      boots KERNEL_M3_7735HS.ELF directly under both KVM and TCG.
- *   2. Builds 4 KiB page tables for [0x100000, 0x200000) enforcing hardware W^X
- *      (CR0.WP=1, EFER.NXE=1):
+ * The only non-Kotoba code in the image. The harness that drives the 17
+ * kernel objects is Kotoba (harness/*.kotoba, Amu object route); this file
+ * keeps what that route cannot emit:
+ *   1. The PVH XEN_ELFNOTE_PHYS32_ENTRY note and the 32-bit entry, so
+ *      qemu-system-x86_64 -kernel boots the ELF under KVM and TCG. The route
+ *      emits 64-bit System V functions only: no .code32, no note section.
+ *   2. 4 KiB page tables for [0x100000, 0x200000) with hardware W^X
+ *      (CR0.WP=1, EFER.NXE=1), lgdt and the far jump to long mode:
  *        - [text_start, text_end)     -> Present, RO, Exec  (W=0, NX=0)
  *        - [rodata_start, rodata_end) -> Present, RO, NX    (W=0, NX=1)
  *        - [data_start, bss_end)      -> Present, RW, NX    (W=1, NX=1)
  *        - [0x0, 0x100000)            -> Unmapped (null-page guard)
- *   3. Switches to 64-bit long mode, enables SSE, and invokes aiueos_m3_harness_main.
+ *      The route has no CR0/CR3 writes, lgdt or ljmp (amu ADR 0390 bounds
+ *      CR4/XCR0 only; ADR 0399 admits EFER writes of SCE/NXE only).
+ *   3. The 32 exception stubs, the IDT built from them, and lidt.
+ *   4. COM1 (0x3f8..0x3ff) byte I/O and the QEMU isa-debug-exit write (0xf4):
+ *      amu ADR 0400 gives output ports a literal allowlist that does not list
+ *      them, and ADR 0399 admits port input from 0xcfc only.
+ * Every policy, expected value, message and exit decision is in Kotoba.
  */
 
 .section .note.Xen,"a",@note
@@ -146,11 +155,73 @@ aiueos_m3_long64:
   hlt
   jmp 7b
 
-.global aiueos_m3_load_idt
-.type aiueos_m3_load_idt,@function
-aiueos_m3_load_idt:
-  lidt (%rdi)
+/* m3_idt_init(): 32 interrupt gates (selector 0x08, type 0x8e) at the stubs, then lidt. */
+.global m3_idt_init
+.type m3_idt_init,@function
+m3_idt_init:
+  movq $aiueos_m3_exc_stubs, %rax
+  movq $aiueos_m3_idt, %rdi
+  movl $32, %ecx
+9:
+  movq %rax, %rdx
+  movw %dx, 0(%rdi)
+  movl $0x8e000008, 2(%rdi)
+  shrq $16, %rdx
+  movw %dx, 6(%rdi)
+  shrq $16, %rdx
+  movl %edx, 8(%rdi)
+  movl $0, 12(%rdi)
+  addq $16, %rax
+  addq $16, %rdi
+  decl %ecx
+  jnz  9b
+  lidt aiueos_m3_idt_ptr
+  xorl %eax, %eax
   ret
+
+/* m3_com1_out(offset, value): one byte to COM1 register 0x3f8 + (offset & 7). */
+.global m3_com1_out
+.type m3_com1_out,@function
+m3_com1_out:
+  andl $7, %edi
+  leal 0x3f8(%rdi), %edx
+  movl %esi, %eax
+  outb %al, %dx
+  xorl %eax, %eax
+  ret
+
+/* m3_com1_put(byte): wait up to 1000000 polls for LSR.THRE, then write THR.
+ * Returns 1 when written, 0 when the poll budget ran out (the byte is dropped). */
+.global m3_com1_put
+.type m3_com1_put,@function
+m3_com1_put:
+  movl $1000000, %ecx
+  movw $0x3fd, %dx
+10:
+  inb  %dx, %al
+  testb $0x20, %al
+  jnz  11f
+  decl %ecx
+  jnz  10b
+  xorl %eax, %eax
+  ret
+11:
+  movw $0x3f8, %dx
+  movl %edi, %eax
+  outb %al, %dx
+  movl $1, %eax
+  ret
+
+/* m3_qexit(code): QEMU isa-debug-exit (iobase 0xf4), then halt forever. */
+.global m3_qexit
+.type m3_qexit,@function
+m3_qexit:
+  movl %edi, %eax
+  outl %eax, $0xf4
+  cli
+12:
+  hlt
+  jmp  12b
 
 .balign 16
 .global aiueos_m3_exc_stubs
@@ -190,6 +261,9 @@ aiueos_m3_gdt_end:
 aiueos_m3_gdt_ptr:
   .word aiueos_m3_gdt_end - aiueos_m3_gdt - 1
   .quad aiueos_m3_gdt
+aiueos_m3_idt_ptr:
+  .word 32 * 16 - 1
+  .quad aiueos_m3_idt
 
 .section .bss.m3,"aw",@nobits
 .balign 4096
@@ -197,6 +271,7 @@ aiueos_m3_pml4: .skip 4096
 aiueos_m3_pdpt: .skip 4096
 aiueos_m3_pd:   .skip 4096
 aiueos_m3_pt0:  .skip 4096
+aiueos_m3_idt:  .skip 32 * 16
 .balign 16
 aiueos_m3_stack_bottom: .skip 32768
 aiueos_m3_stack_top:

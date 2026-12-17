@@ -103,7 +103,7 @@ test("Driver --check passes on committed files and refuses 1-byte drift on any g
     copyRel(CONTRACT_REL_PATH);
     for (const f of [
       "lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-kernel-elf.mts",
-      "lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/m3_harness.c",
+      "lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/m3_extern_aliases.ld",
       "lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/m3_kernel.ld",
       "lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/m3_entry.S",
       ...model.modules.map((m) => m.sourcePath),
