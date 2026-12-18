@@ -1,0 +1,260 @@
+(ns aiueos.x86-64-7735hs.gpu-gop-amdgpu-hid
+  ;; KOTOBA-1045 / KOTOBA-1036 / KOTOBA-1048 / KOTOBA-296
+  ;; AMD Ryzen 7 7735HS UEFI GOP Framebuffer, AMDGPU Yellow Carp (Radeon 680M,
+  ;; RDNA2, 12 firmware blobs) PCIe BAR/MMIO W^X & Modeset Core, and xHCI USB
+  ;; HID Keyboard/Mouse Ring Parser.
+  ;;
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback). Exports <= 8 symbols, <= 5 parameters per symbol,
+  ;; pure i64/bool word ABI: compiles verbatim to BOTH aarch64-macos selfhost
+  ;; binaries AND bare-metal x86_64-aiueos-kernel-v1 ELF64 kernel objects.
+  ;;
+  ;; Required 12 AMDGPU Yellow Carp (Radeon 680M / RDNA2) Firmware Blobs
+  ;; (matching network-awai/awai-os manifest, bits 0..11 => mask 0xFFF = 4095):
+  ;;   bit  0 : amdgpu/yellow_carp_ce.bin
+  ;;   bit  1 : amdgpu/yellow_carp_dmcub.bin
+  ;;   bit  2 : amdgpu/yellow_carp_me.bin
+  ;;   bit  3 : amdgpu/yellow_carp_mec.bin
+  ;;   bit  4 : amdgpu/yellow_carp_mec2.bin
+  ;;   bit  5 : amdgpu/yellow_carp_pfp.bin
+  ;;   bit  6 : amdgpu/yellow_carp_rlc.bin
+  ;;   bit  7 : amdgpu/yellow_carp_sdma.bin
+  ;;   bit  8 : amdgpu/yellow_carp_ta.bin
+  ;;   bit  9 : amdgpu/yellow_carp_toc.bin
+  ;;   bit 10 : amdgpu/yellow_carp_vcn.bin
+  ;;   bit 11 : amdgpu/yellow_carp_asd.bin
+  ;;
+  ;; Scope ceiling: pure framebuffer, firmware manifest, BAR W^X, DCN 3.1.2
+  ;; modeset, and xHCI/HID ring parsing logic. Does NOT write live GPU/xHCI
+  ;; MMIO registers or claim physical-machine qualification (KOTOBA-1036 = 0%).
+  (:export [gop-verify-fb
+            amdgpu-verify-yc-fw12
+            amdgpu-map-bar-wx
+            amdgpu-verify-modeset
+            xhci-verify-trb-ring
+            hid-parse-boot-kbd
+            hid-parse-boot-mouse
+            gpu-pack-prot-cache]))
+
+;; ---------------------------------------------------------------------------
+;; Error codes (negative i64; >= 0 indicates valid admission / parsed value):
+;;   -501 : ERR_GOP_BAD_GEOMETRY       (resolution/stride/FB size out of bounds)
+;;   -502 : ERR_GOP_BAD_PIXEL_FORMAT   (non-32bpp linear BGRX/RGBX refused)
+;;   -503 : ERR_GOP_BAD_FB_ADDR        (FB physical base 0, unaligned, or >48b)
+;;   -509 : ERR_AMDGPU_WRONG_GPU       (PCI device != Yellow Carp 0x1681/0x164D)
+;;   -510 : ERR_AMDGPU_FW_MISSING      (fewer than all 12 Yellow Carp blobs)
+;;   -511 : ERR_AMDGPU_FW_UNSIGNED     (one or more firmware blobs unverified)
+;;   -512 : ERR_AMDGPU_FW_BAD_DIGEST   (zero/negative digest or invalid fw ver)
+;;   -520 : ERR_MMIO_WX_EXEC_REFUSED   (W^X: executable MMIO/VRAM/GOP refused!)
+;;   -521 : ERR_MMIO_BAD_CACHE_ATTR    (WB RAM caching refused on MMIO/VRAM)
+;;   -522 : ERR_GPU_UNGRANTED          (missing kotoba.grant CAP_GPU_MMIO=0x02)
+;;   -523 : ERR_AMDGPU_BAD_BAR         (BAR kind/size/alignment out of bounds)
+;;   -525 : ERR_MODESET_BAD_TIMING     (resolution/refresh outside DCN 3.1.2)
+;;   -526 : ERR_MODESET_BAD_PITCH      (pitch < width*4 or not 256B aligned)
+;;   -527 : ERR_MODESET_VRAM_OVERFLOW  (double-buffered FB exceeds BAR0 VRAM)
+;;   -530 : ERR_XHCI_CYCLE_MISMATCH    (TRB cycle bit != consumer cycle state)
+;;   -531 : ERR_XHCI_BAD_TRB_TYPE      (unsupported TRB type or ring geometry)
+;;   -532 : ERR_XHCI_TRANSFER_ERROR    (xHCI completion code not SUCCESS/SHORT)
+;;   -535 : ERR_HID_KBD_BAD_RESERVED   (USB boot keyboard reserved byte != 0)
+;;   -536 : ERR_HID_KBD_ROLLOVER       (ErrorRollOver 0x01 in boot kbd report)
+;;   -537 : ERR_HID_MOUSE_BAD_BUTTONS  (reserved button bits 3..7 non-zero)
+;;   -538 : ERR_HID_MOUSE_OVERFLOW     (HID mouse delta 0x80/-128 overflow)
+
+(defn phys48-ok? [addr :i64] :bool
+  (and (> addr 0) (<= addr 281474976710655)))
+
+(defn pow2-pos? [v :i64] :bool
+  (and (> v 0) (= (bit-and v (- v 1)) 0)))
+
+;; ---------------------------------------------------------------------------
+;; 1. UEFI GOP Linear Framebuffer Validator
+
+;; fb-base-prot:
+;;   bits  0..47 : physical framebuffer address (4 KiB aligned, > 0)
+;;   bits 48..50 : page_prot (bit 0=R, bit 1=W, bit 2=X; ANY X -> -520!)
+;; pixel-fmt: 0 = RGBX8888, 1 = BGRX8888
+;; Returns framebuffer size in bytes (stride-px * height * 4) on success.
+(defn gop-verify-fb-impl [width :i64 height :i64 stride-px :i64 pixel-fmt :i64 fb-base-prot :i64] :i64
+  (let [fb-base (bit-and fb-base-prot 281474976710655)
+        page-prot (bit-and (u64-shift-right fb-base-prot 48) 7)]
+    (cond
+      (not (= (bit-and page-prot 4) 0)) -520
+      (and (not (= pixel-fmt 0)) (not (= pixel-fmt 1))) -502
+      (or (not (phys48-ok? fb-base))
+          (not (= (bit-and fb-base 4095) 0))) -503
+      (or (< width 640) (> width 7680)
+          (< height 480) (> height 4320)
+          (< stride-px width) (> stride-px 8192)) -501
+      :else (let [fb-bytes (* (* stride-px height) 4)]
+              (if (or (<= fb-bytes 0) (> fb-bytes 268435456)
+                      (> (+ fb-base (- fb-bytes 1)) 281474976710655))
+                -501
+                fb-bytes)))))
+
+(defn gop-verify-fb [width :i64 height :i64 stride-px :i64 pixel-fmt :i64 fb-base-prot :i64] :i64
+  (gop-verify-fb-impl width height stride-px pixel-fmt fb-base-prot))
+
+;; ---------------------------------------------------------------------------
+;; 2. AMDGPU Yellow Carp (Radeon 680M) 12-Firmware-Blob Manifest Verifier
+
+;; Verifies PCI ID (0x1681=5761 or 0x164D=5709), exact 12-blob presence mask
+;; (0xFFF=4095), exact 12-blob signature/hash verification mask (0xFFF=4095),
+;; non-zero manifest digest, and firmware version >= 1.
+;; Returns 12 on success.
+(defn amdgpu-verify-yc-fw12-impl [pci-dev-id :i64 present-mask :i64 verified-mask :i64 manifest-digest-nz :i64 fw-ver :i64] :i64
+  (cond
+    (and (not (= pci-dev-id 5761)) (not (= pci-dev-id 5709))) -509
+    (not (= present-mask 4095)) -510
+    (not (= verified-mask 4095)) -511
+    (or (<= manifest-digest-nz 0) (< fw-ver 1)) -512
+    :else 12))
+
+(defn amdgpu-verify-yc-fw12 [pci-dev-id :i64 present-mask :i64 verified-mask :i64 manifest-digest-nz :i64 fw-ver :i64] :i64
+  (amdgpu-verify-yc-fw12-impl pci-dev-id present-mask verified-mask manifest-digest-nz fw-ver))
+
+;; ---------------------------------------------------------------------------
+;; 3. AMDGPU PCIe BAR/MMIO W^X Mapper & DCN 3.1.2 Modeset Core
+
+(defn gpu-pack-prot-cache-impl [page-prot :i64 cache-attr :i64] :i64
+  (if (or (< page-prot 0) (> page-prot 7) (< cache-attr 0) (> cache-attr 3))
+    -1
+    (bit-or page-prot (* cache-attr 16))))
+
+(defn gpu-pack-prot-cache [page-prot :i64 cache-attr :i64] :i64
+  (gpu-pack-prot-cache-impl page-prot cache-attr))
+
+(defn bar-bounds-ok? [bar-kind :i64 bar-size :i64 cache-attr :i64] :bool
+  (cond
+    ;; BAR0: VRAM aperture 256 MiB .. 8 GiB, Write-Combining (2)
+    (= bar-kind 0)
+    (and (>= bar-size 268435456) (<= bar-size 8589934592) (= cache-attr 2))
+    ;; BAR2: Doorbell aperture 2 MiB .. 64 MiB, UC (1) or WC (2)
+    (= bar-kind 2)
+    (and (>= bar-size 2097152) (<= bar-size 67108864) (or (= cache-attr 1) (= cache-attr 2)))
+    ;; BAR5: MMIO register block 512 KiB .. 4 MiB, Uncacheable (1)
+    (= bar-kind 5)
+    (and (>= bar-size 524288) (<= bar-size 4194304) (= cache-attr 1))
+    :else false))
+
+;; Enforce W^X (NEVER executable MMIO/VRAM!), cache attribute (UC/WC only),
+;; kotoba.grant CAP_GPU_MMIO (0x02), and natural power-of-2 BAR alignment.
+(defn amdgpu-map-bar-wx-impl [bar-kind :i64 bar-base :i64 bar-size :i64 prot-cache :i64 grant-mask :i64] :i64
+  (if (< prot-cache 0)
+    -520
+    (let [page-prot (bit-and prot-cache 7)
+          cache-attr (bit-and (u64-shift-right prot-cache 4) 3)]
+      (cond
+        ;; W^X: ANY executable bit (PROT_EXEC = 4) on MMIO/VRAM is strictly refused!
+        (not (= (bit-and page-prot 4) 0)) -520
+        ;; Grant check: CAP_GPU_MMIO = 0x02 (bit 1)
+        (= (bit-and grant-mask 2) 0) -522
+        ;; Cache attribute must be UC(1) or WC(2); WB(0)/reserved(3) refused
+        (and (not (= cache-attr 1)) (not (= cache-attr 2))) -521
+        (or (not (pow2-pos? bar-size))
+            (not (phys48-ok? bar-base))
+            (not (= (bit-and bar-base (- bar-size 1)) 0))
+            (> (+ bar-base (- bar-size 1)) 281474976710655)
+            (not (bar-bounds-ok? bar-kind bar-size cache-attr))) -523
+        :else 0))))
+
+(defn amdgpu-map-bar-wx [bar-kind :i64 bar-base :i64 bar-size :i64 prot-cache :i64 grant-mask :i64] :i64
+  (amdgpu-map-bar-wx-impl bar-kind bar-base bar-size prot-cache grant-mask))
+
+;; Verify Yellow Carp DCN 3.1.2 display modeset parameters.
+;; Returns single-frame scanout size (pitch-bytes * height) on success.
+(defn amdgpu-verify-modeset-impl [width :i64 height :i64 refresh-hz :i64 pitch-bytes :i64 vram-size :i64] :i64
+  (cond
+    (or (< width 640) (> width 7680)
+        (< height 480) (> height 4320)
+        (< refresh-hz 30) (> refresh-hz 240)) -525
+    (or (< pitch-bytes (* width 4))
+        (> pitch-bytes 32768)
+        (not (= (bit-and pitch-bytes 255) 0))) -526
+    :else (let [frame-bytes (* pitch-bytes height)
+                double-buf (* frame-bytes 2)]
+            (if (or (<= vram-size 0) (> double-buf vram-size))
+              -527
+              frame-bytes))))
+
+(defn amdgpu-verify-modeset [width :i64 height :i64 refresh-hz :i64 pitch-bytes :i64 vram-size :i64] :i64
+  (amdgpu-verify-modeset-impl width height refresh-hz pitch-bytes vram-size))
+
+;; ---------------------------------------------------------------------------
+;; 4. xHCI USB TRB Ring & HID Boot Keyboard/Mouse Parsers
+
+;; Verify xHCI TRB ring alignment (64B), power-of-2 TRB count (16..4096),
+;; cycle bit match, TRB type (1=Normal, 6=Link, 32=TransferEvent), and
+;; completion code (1=SUCCESS or 13=SHORT_PACKET for TransferEvent; 0 for TX).
+(defn xhci-verify-trb-ring-impl [ring-base :i64 trb-count :i64 trb-type :i64 cycle-match :i64 comp-code :i64] :i64
+  (cond
+    (or (not (phys48-ok? ring-base))
+        (not (= (bit-and ring-base 63) 0))
+        (< trb-count 16) (> trb-count 4096)
+        (not (pow2-pos? trb-count))) -531
+    (not (= cycle-match 1)) -530
+    (= trb-type 32)
+    (if (or (= comp-code 1) (= comp-code 13)) 0 -532)
+    (or (= trb-type 1) (= trb-type 6))
+    (if (= comp-code 0) 0 -532)
+    :else -531))
+
+(defn xhci-verify-trb-ring [ring-base :i64 trb-count :i64 trb-type :i64 cycle-match :i64 comp-code :i64] :i64
+  (xhci-verify-trb-ring-impl ring-base trb-count trb-type cycle-match comp-code))
+
+(defn key-active [k :i64] :i64
+  (if (>= k 4) 1 0))
+
+;; Parse USB HID Boot Keyboard 8-byte report:
+;;   mod-byte      : 0..255 (Ctrl/Shift/Alt/GUI modifier bitmap)
+;;   reserved-byte : MUST be 0 (USB HID 1.11 Appendix B.1)
+;;   key01/23/45   : packed pairs k0|(k1<<8), k2|(k3<<8), k4|(k5<<8)
+;; Refuses ErrorRollOver (0x01) with -536.
+;; Returns packed (pressed_count | (mod-byte << 8) | (k0 << 16)).
+(defn hid-parse-boot-kbd-impl [mod-byte :i64 reserved-byte :i64 key01 :i64 key23 :i64 key45 :i64] :i64
+  (cond
+    (or (< mod-byte 0) (> mod-byte 255) (not (= reserved-byte 0))) -535
+    (or (< key01 0) (> key01 65535)
+        (< key23 0) (> key23 65535)
+        (< key45 0) (> key45 65535)) -535
+    :else (let [k0 (bit-and key01 255)
+                k1 (bit-and (u64-shift-right key01 8) 255)
+                k2 (bit-and key23 255)
+                k3 (bit-and (u64-shift-right key23 8) 255)
+                k4 (bit-and key45 255)
+                k5 (bit-and (u64-shift-right key45 8) 255)]
+            (if (or (= k0 1) (= k1 1) (= k2 1) (= k3 1) (= k4 1) (= k5 1))
+              -536
+              (let [cnt (+ (+ (key-active k0) (key-active k1))
+                           (+ (+ (key-active k2) (key-active k3))
+                              (+ (key-active k4) (key-active k5))))]
+                (bit-or cnt
+                  (bit-or (* mod-byte 256)
+                          (* k0 65536))))))))
+
+(defn hid-parse-boot-kbd [mod-byte :i64 reserved-byte :i64 key01 :i64 key23 :i64 key45 :i64] :i64
+  (hid-parse-boot-kbd-impl mod-byte reserved-byte key01 key23 key45))
+
+(defn sign-ext-i8 [u :i64] :i64
+  (if (>= u 128) (- u 256) u))
+
+;; Parse USB HID Boot Mouse 4-byte report:
+;;   buttons  : bits 0..2 only (0..7); upper reserved bits -> -537
+;;   dx/dy/wh : 0..255 signed 8-bit; 0x80 (-128 overflow) -> -538
+;; Returns packed (buttons | ((dx+127)<<8) | ((dy+127)<<16) | ((wh+127)<<24)).
+(defn hid-parse-boot-mouse-impl [buttons :i64 dx-u8 :i64 dy-u8 :i64 wheel-u8 :i64] :i64
+  (cond
+    (or (< buttons 0) (> buttons 7)) -537
+    (or (< dx-u8 0) (> dx-u8 255)
+        (< dy-u8 0) (> dy-u8 255)
+        (< wheel-u8 0) (> wheel-u8 255)
+        (= dx-u8 128) (= dy-u8 128) (= wheel-u8 128)) -538
+    :else (let [dx (+ (sign-ext-i8 dx-u8) 127)
+                dy (+ (sign-ext-i8 dy-u8) 127)
+                wh (+ (sign-ext-i8 wheel-u8) 127)]
+            (bit-or buttons
+              (bit-or (* dx 256)
+                (bit-or (* dy 65536)
+                        (* wh 16777216)))))))
+
+(defn hid-parse-boot-mouse [buttons :i64 dx-u8 :i64 dy-u8 :i64 wheel-u8 :i64] :i64
+  (hid-parse-boot-mouse-impl buttons dx-u8 dy-u8 wheel-u8))

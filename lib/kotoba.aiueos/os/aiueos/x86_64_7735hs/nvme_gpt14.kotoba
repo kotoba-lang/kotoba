@@ -1,0 +1,359 @@
+(ns aiueos.x86-64-7735hs.nvme-gpt14
+  ;; KOTOBA-1045 / KOTOBA-1036 / KOTOBA-1048 / KOTOBA-296
+  ;; AMD Ryzen 7 7735HS PCIe NVMe Queue State Machine, Strict 512e Sector Gate,
+  ;; and Exact 14-Partition A/B GPT + IEEE CRC32 Verifier.
+  ;;
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback). Exports <= 8 symbols, <= 5 parameters per symbol,
+  ;; pure i64/bool word ABI: compiles verbatim to BOTH aarch64-macos selfhost
+  ;; binaries AND bare-metal x86_64-aiueos-kernel-v1 ELF64 kernel objects.
+  ;;
+  ;; Authoritative 7735HS NVMe & GPT Specification:
+  ;;   - Disk capacity: exact 256,060,514,304 bytes = 500,118,192 sectors (512e)
+  ;;   - Logical sector size: STRICTLY 512 bytes (4Kn / 4096B refused fail-closed!)
+  ;;   - GPT LBA geometry: my_lba=1, alt_lba=500118191, usable 34..500118158
+  ;;   - Exact 14-partition A/B layout (1 MiB / 2048-sector aligned, contiguous):
+  ;;       1  EFI              : LBA        2048 ..   1050623 (  512 MiB)
+  ;;       2  super            : LBA     1050624 ..  26216447 (12288 MiB)
+  ;;       3  misc             : LBA    26216448 ..  26224639 (    4 MiB)
+  ;;       4  persist          : LBA    26224640 ..  26290175 (   32 MiB)
+  ;;       5  awai_ab_metadata : LBA    26290176 ..  26292223 (    1 MiB)
+  ;;       6  firmware         : LBA    26292224 ..  26554367 (  128 MiB)
+  ;;       7  vendor_boot_a    : LBA    26554368 ..  26619903 (   32 MiB)
+  ;;       8  vendor_boot_b    : LBA    26619904 ..  26685439 (   32 MiB)
+  ;;       9  boot_a           : LBA    26685440 ..  26779647 (   46 MiB)
+  ;;      10  boot_b           : LBA    26779648 ..  26873855 (   46 MiB)
+  ;;      11  vbmeta_a         : LBA    26873856 ..  26875903 (    1 MiB)
+  ;;      12  vbmeta_b         : LBA    26875904 ..  26877951 (    1 MiB)
+  ;;      13  userdata         : LBA    26877952 ..  60432383 (16384 MiB)
+  ;;      14  awai_boot_state  : LBA    60432384 ..  60465151 (   16 MiB)
+  ;;
+  ;; Scope ceiling: pure NVMe controller/ring logic, 512e/4Kn admission, and
+  ;; GPT/CRC32/A-B layout verifier. Does NOT perform live NVMe DMA I/O or
+  ;; claim physical-machine qualification (KOTOBA-1036 stays at 0%).
+  (:export [nvme-verify-sector-512e
+            nvme-ctrl-transition
+            nvme-queue-step
+            gpt-crc32-step
+            gpt-verify-header
+            gpt-verify-lba-bounds
+            gpt-verify-part14
+            gpt-ab-slot-resolve]))
+
+;; ---------------------------------------------------------------------------
+;; Error codes (negative i64; >= 0 indicates valid admission / value):
+;;   -310 : ERR_NVME_4KN_REFUSED         (4096-byte native logical sector refused)
+;;   -311 : ERR_NVME_BAD_SECTOR_SIZE     (any non-512 logical sector size refused)
+;;   -312 : ERR_NVME_BAD_DISK_CAPACITY   (disk bytes != 256,060,514,304)
+;;   -313 : ERR_NVME_FATAL_STATUS        (CSTS.CFS == 1 controller fatal fault)
+;;   -314 : ERR_NVME_BAD_CC_CONFIG       (invalid MPS / IOSQES / IOCQES)
+;;   -315 : ERR_NVME_BAD_CAP             (invalid MQES or MPSMIN > MPSMAX)
+;;   -316 : ERR_NVME_BAD_DMA_RING        (unaligned/out-of-bounds queue DMA)
+;;   -317 : ERR_NVME_QUEUE_FULL          (SQ full; head == (tail + 1) mod depth)
+;;   -318 : ERR_NVME_QUEUE_EMPTY         (CQ empty; head == tail)
+;;   -319 : ERR_NVME_BAD_QUEUE_OP        (unknown queue op or invalid state)
+;;   -320 : ERR_GPT_BAD_SIGNATURE        (header signature != "EFI PART")
+;;   -321 : ERR_GPT_BAD_GEOMETRY         (header_size!=92 / entry_size!=128 / count<14)
+;;   -322 : ERR_GPT_BAD_LBA_BOUNDS       (my_lba/alt_lba/usable LBA mismatch)
+;;   -323 : ERR_GPT_BAD_PART_INDEX       (partition index outside 1..14)
+;;   -324 : ERR_GPT_CRC32_MISMATCH       (corrupted GPT header/array CRC32)
+;;   -325 : ERR_GPT_PART_BOUNDS_VIOLATION (overlap, unaligned, or wrong LBA bounds)
+;;   -326 : ERR_GPT_BAD_TYPE_GUID        (partition type GUID tag mismatch)
+;;   -327 : ERR_GPT_NO_BOOTABLE_SLOT     (both A and B slots unbootable)
+
+;; ---------------------------------------------------------------------------
+;; 1. Strict 512e Logical Sector & 256 GB NVMe Capacity Gate
+
+;; Refuses 4Kn (4096B) with distinct -310, any other non-512 sector size with
+;; -311, and any capacity != 256,060,514,304 bytes with -312.
+;; Returns exact 512-byte sector count 500,118,192 on success.
+(defn nvme-verify-sector-512e-impl [logical-sector-bytes :i64 total-bytes :i64] :i64
+  (cond
+    (= logical-sector-bytes 4096) -310
+    (not (= logical-sector-bytes 512)) -311
+    (not (= total-bytes 256060514304)) -312
+    :else 500118192))
+
+(defn nvme-verify-sector-512e [logical-sector-bytes :i64 total-bytes :i64] :i64
+  (nvme-verify-sector-512e-impl logical-sector-bytes total-bytes))
+
+;; ---------------------------------------------------------------------------
+;; 2. NVMe Controller CAP/CC/CSTS Transition Validator
+
+;; cap-mps-mqes:
+;;   bits  0..15 : MQES   (1..65535; 0-based max queue entries)
+;;   bits 16..19 : MPSMIN (0..15; 4096 << MPSMIN)
+;;   bits 20..23 : MPSMAX (0..15; >= MPSMIN)
+;; cc:
+;;   bit   0     : EN
+;;   bits  7..10 : MPS    (must be 0 for 4 KiB host pages, within MPSMIN..MPSMAX)
+;;   bits 16..19 : IOSQES (must be 6 -> 2^6 = 64B SQE)
+;;   bits 20..23 : IOCQES (must be 4 -> 2^4 = 16B CQE)
+;; csts:
+;;   bit 0 = RDY, bit 1 = CFS (Controller Fatal Status -> ALWAYS fail closed!)
+;; Returns: 0 = DISABLED, 1 = READY, 2 = TRANSITION_PENDING, or negative error.
+(defn nvme-ctrl-transition-impl [cap-mps-mqes :i64 cc :i64 csts :i64 want-en :i64] :i64
+  (let [mqes (bit-and cap-mps-mqes 65535)
+        mpsmin (bit-and (u64-shift-right cap-mps-mqes 16) 15)
+        mpsmax (bit-and (u64-shift-right cap-mps-mqes 20) 15)
+        en (bit-and cc 1)
+        mps (bit-and (u64-shift-right cc 7) 15)
+        iosqes (bit-and (u64-shift-right cc 16) 15)
+        iocqes (bit-and (u64-shift-right cc 20) 15)
+        rdy (bit-and csts 1)
+        cfs (bit-and (u64-shift-right csts 1) 1)]
+    (cond
+      (= cfs 1) -313
+      (or (< mqes 1) (> mpsmin mpsmax)) -315
+      (or (and (not (= want-en 0)) (not (= want-en 1)))
+          (< mps mpsmin) (> mps mpsmax) (not (= mps 0))
+          (and (= want-en 1) (or (not (= iosqes 6)) (not (= iocqes 4))))) -314
+      (and (= want-en 1) (= en 1) (= rdy 1)) 1
+      (and (= want-en 0) (= en 0) (= rdy 0)) 0
+      (= en want-en) 2
+      :else -314)))
+
+(defn nvme-ctrl-transition [cap-mps-mqes :i64 cc :i64 csts :i64 want-en :i64] :i64
+  (nvme-ctrl-transition-impl cap-mps-mqes cc csts want-en))
+
+;; ---------------------------------------------------------------------------
+;; 3. NVMe Admin/IO Submission & Completion Queue State Machine
+
+(defn pow2-q? [v :i64] :bool
+  (and (>= v 2) (<= v 4096) (= (bit-and v (- v 1)) 0)))
+
+(defn pack-q-state [head :i64 tail :i64 phase :i64 completed :i64] :i64
+  (bit-or head
+    (bit-or (* tail 65536)
+      (bit-or (* phase 4294967296)
+              (* completed 8589934592)))))
+
+;; q-state:
+;;   bits  0..15 : head      (0..q-depth-1)
+;;   bits 16..31 : tail      (0..q-depth-1)
+;;   bit  32     : phase     (0 or 1; toggles on wrap)
+;;   bits 33..48 : completed (0..65535)
+;; op: 1 = SUBMIT_SQ, 2 = COMPLETE_CQ, 3 = IN_FLIGHT_COUNT
+(defn nvme-queue-step-impl [q-state :i64 op :i64 q-depth :i64 dma-addr :i64 dma-limit :i64] :i64
+  (if (or (< q-state 0) (not (pow2-q? q-depth)))
+    -319
+    (let [ring-bytes (* q-depth 64)
+          head (bit-and q-state 65535)
+          tail (bit-and (u64-shift-right q-state 16) 65535)
+          phase (bit-and (u64-shift-right q-state 32) 1)
+          completed (bit-and (u64-shift-right q-state 33) 65535)
+          mask (- q-depth 1)]
+      (cond
+        (or (<= dma-addr 0)
+            (not (= (bit-and dma-addr 4095) 0))
+            (> (+ dma-addr ring-bytes) dma-limit)) -316
+        (or (>= head q-depth) (>= tail q-depth)) -319
+        (= op 1)
+        (let [next-tail (bit-and (+ tail 1) mask)
+              next-phase (if (= next-tail 0) (bit-xor phase 1) phase)]
+          (if (= next-tail head)
+            -317
+            (pack-q-state head next-tail next-phase completed)))
+        (= op 2)
+        (if (= head tail)
+          -318
+          (let [next-head (bit-and (+ head 1) mask)
+                next-comp (if (< completed 65535) (+ completed 1) completed)]
+            (pack-q-state next-head tail phase next-comp)))
+        (= op 3)
+        (bit-and (- tail head) mask)
+        :else -319))))
+
+(defn nvme-queue-step [q-state :i64 op :i64 q-depth :i64 dma-addr :i64 dma-limit :i64] :i64
+  (nvme-queue-step-impl q-state op q-depth dma-addr dma-limit))
+
+;; ---------------------------------------------------------------------------
+;; 4. Pure-Kotoba IEEE 802.3 CRC32 (GPT Header & Partition Array Integrity)
+
+(defn crc32-byte [crc :i64 byte-val :i64] :i64
+  (let [c0 (bit-and (bit-xor crc (bit-and byte-val 255)) 4294967295)]
+    (loop [i 0 c c0]
+      (if (= i 8)
+        c
+        (let [lsb (bit-and c 1)
+              shifted (u64-shift-right c 1)
+              next-c (if (= lsb 1) (bit-xor shifted 3988292384) shifted)]
+          (recur (+ i 1) (bit-and next-c 4294967295)))))))
+
+;; Feed byte-count (1..4) little-endian bytes of word32 into crc-in.
+;; Pass byte-count = 0 to finalize (XOR with 0xFFFFFFFF).
+(defn gpt-crc32-step-impl [crc-in :i64 word32 :i64 byte-count :i64] :i64
+  (let [c-init (bit-and crc-in 4294967295)]
+    (cond
+      (= byte-count 0) (bit-and (bit-xor c-init 4294967295) 4294967295)
+      (or (< byte-count 1) (> byte-count 4)) -324
+      :else (loop [k 0 c c-init w word32]
+              (if (= k byte-count)
+                c
+                (recur (+ k 1)
+                       (crc32-byte c (bit-and w 255))
+                       (u64-shift-right w 8)))))))
+
+(defn gpt-crc32-step [crc-in :i64 word32 :i64 byte-count :i64] :i64
+  (gpt-crc32-step-impl crc-in word32 byte-count))
+
+;; ---------------------------------------------------------------------------
+;; 5. GPT Header & 7735HS LBA Bounds Verifier
+
+;; Verify GPT Header:
+;;   sig-lo = 0x20494645 (541673029 = "EFI ")
+;;   sig-hi = 0x54524150 (1414676816 = "PART")
+;;   hdr-geom = bits 0..15 header_size (92), bits 16..31 num_entries (14..128),
+;;              bits 32..47 entry_size (128), bits 48..55 rev_major (1)
+;;   stored-crc / computed-crc: must be non-zero, 32-bit, and strictly equal.
+(defn gpt-verify-header-impl [sig-lo :i64 sig-hi :i64 hdr-geom :i64 stored-crc :i64 computed-crc :i64] :i64
+  (let [hdr-size (bit-and hdr-geom 65535)
+        num-entries (bit-and (u64-shift-right hdr-geom 16) 65535)
+        entry-size (bit-and (u64-shift-right hdr-geom 32) 65535)
+        rev-major (bit-and (u64-shift-right hdr-geom 48) 255)]
+    (cond
+      (or (not (= sig-lo 541673029))
+          (not (= sig-hi 1414676816))) -320
+      (or (not (= hdr-size 92))
+          (< num-entries 14) (> num-entries 128)
+          (not (= entry-size 128))
+          (not (= rev-major 1))) -321
+      (or (<= stored-crc 0) (> stored-crc 4294967295)
+          (not (= stored-crc computed-crc))) -324
+      :else num-entries)))
+
+(defn gpt-verify-header [sig-lo :i64 sig-hi :i64 hdr-geom :i64 stored-crc :i64 computed-crc :i64] :i64
+  (gpt-verify-header-impl sig-lo sig-hi hdr-geom stored-crc computed-crc))
+
+;; Verify exact 7735HS 256 GB 512e GPT LBA bounds:
+;;   total-sectors = 500,118,192
+;;   my-lba = 1, alt-lba = 500,118,191, first-usable = 34, last-usable = 500,118,158
+(defn gpt-verify-lba-bounds-impl [my-lba :i64 alt-lba :i64 first-usable :i64 last-usable :i64 total-sectors :i64] :i64
+  (if (and (= total-sectors 500118192)
+           (= my-lba 1)
+           (= alt-lba 500118191)
+           (= first-usable 34)
+           (= last-usable 500118158))
+    0
+    -322))
+
+(defn gpt-verify-lba-bounds [my-lba :i64 alt-lba :i64 first-usable :i64 last-usable :i64 total-sectors :i64] :i64
+  (gpt-verify-lba-bounds-impl my-lba alt-lba first-usable last-usable total-sectors))
+
+;; ---------------------------------------------------------------------------
+;; 6. Exact 7735HS 14-Partition A/B GPT Table & Slot Resolver
+
+(defn part14-expected-start [idx :i64] :i64
+  (cond
+    (= idx 1)  2048      ;; EFI
+    (= idx 2)  1050624   ;; super
+    (= idx 3)  26216448  ;; misc
+    (= idx 4)  26224640  ;; persist
+    (= idx 5)  26290176  ;; awai_ab_metadata
+    (= idx 6)  26292224  ;; firmware
+    (= idx 7)  26554368  ;; vendor_boot_a
+    (= idx 8)  26619904  ;; vendor_boot_b
+    (= idx 9)  26685440  ;; boot_a
+    (= idx 10) 26779648  ;; boot_b
+    (= idx 11) 26873856  ;; vbmeta_a
+    (= idx 12) 26875904  ;; vbmeta_b
+    (= idx 13) 26877952  ;; userdata (exact 7735HS pinned LBA)
+    (= idx 14) 60432384  ;; awai_boot_state (exact 7735HS pinned LBA)
+    :else -1))
+
+(defn part14-expected-end [idx :i64] :i64
+  (cond
+    (= idx 1)  1050623   ;; EFI (512 MiB)
+    (= idx 2)  26216447  ;; super (12288 MiB)
+    (= idx 3)  26224639  ;; misc (4 MiB)
+    (= idx 4)  26290175  ;; persist (32 MiB)
+    (= idx 5)  26292223  ;; awai_ab_metadata (1 MiB)
+    (= idx 6)  26554367  ;; firmware (128 MiB)
+    (= idx 7)  26619903  ;; vendor_boot_a (32 MiB)
+    (= idx 8)  26685439  ;; vendor_boot_b (32 MiB)
+    (= idx 9)  26779647  ;; boot_a (46 MiB)
+    (= idx 10) 26873855  ;; boot_b (46 MiB)
+    (= idx 11) 26875903  ;; vbmeta_a (1 MiB)
+    (= idx 12) 26877951  ;; vbmeta_b (1 MiB)
+    (= idx 13) 60432383  ;; userdata (16384 MiB = 16 GiB)
+    (= idx 14) 60465151  ;; awai_boot_state (16 MiB)
+    :else -1))
+
+;; Type GUID tags:
+;;   1=EFI_SYSTEM, 2=ANDROID_SUPER, 3=ANDROID_MISC, 4=ANDROID_PERSIST,
+;;   5=AWAI_AB_META, 6=AWAI_FIRMWARE, 7=ANDROID_VENDOR_BOOT, 8=ANDROID_BOOT,
+;;   9=ANDROID_VBMETA, 10=ANDROID_USERDATA, 11=AWAI_BOOT_STATE
+(defn part14-expected-guid-tag [idx :i64] :i64
+  (cond
+    (= idx 1)  1
+    (= idx 2)  2
+    (= idx 3)  3
+    (= idx 4)  4
+    (= idx 5)  5
+    (= idx 6)  6
+    (or (= idx 7) (= idx 8)) 7
+    (or (= idx 9) (= idx 10)) 8
+    (or (= idx 11) (= idx 12)) 9
+    (= idx 13) 10
+    (= idx 14) 11
+    :else -1))
+
+;; Verify partition entry (1..14) against exact 7735HS bounds, 1 MiB alignment,
+;; usable disk LBA range (34..500118158), strict non-overlap with prev-end-lba,
+;; and exact type GUID class tag. Returns partition sector count on success.
+(defn gpt-verify-part14-impl [part-idx :i64 start-lba :i64 end-lba :i64 type-guid-tag :i64 prev-end-lba :i64] :i64
+  (if (or (< part-idx 1) (> part-idx 14))
+    -323
+    (let [exp-start (part14-expected-start part-idx)
+          exp-end (part14-expected-end part-idx)
+          exp-tag (part14-expected-guid-tag part-idx)]
+      (cond
+        (or (< start-lba 34)
+            (> end-lba 500118158)
+            (> start-lba end-lba)
+            (<= start-lba prev-end-lba)
+            (not (= (bit-and start-lba 2047) 0))
+            (not (= start-lba exp-start))
+            (not (= end-lba exp-end))) -325
+        (not (= type-guid-tag exp-tag)) -326
+        :else (+ (- end-lba start-lba) 1)))))
+
+(defn gpt-verify-part14 [part-idx :i64 start-lba :i64 end-lba :i64 type-guid-tag :i64 prev-end-lba :i64] :i64
+  (gpt-verify-part14-impl part-idx start-lba end-lba type-guid-tag prev-end-lba))
+
+(defn pack-slot-resolution [sel :i64 fallback :i64] :i64
+  (let [vb-idx (if (= sel 0) 7 8)
+        b-idx (if (= sel 0) 9 10)
+        vm-idx (if (= sel 0) 11 12)]
+    (bit-or sel
+      (bit-or (* vb-idx 256)
+        (bit-or (* b-idx 4096)
+          (bit-or (* vm-idx 65536)
+                  (* fallback 16777216)))))))
+
+;; Resolve active A/B slot (0=A, 1=B) and its GPT partition indices for
+;; (vendor_boot, boot, vbmeta) with automatic fallback if preferred slot is
+;; unbootable (ok==0 && tries==0). Returns -327 if neither slot is bootable.
+(defn gpt-ab-slot-resolve-impl [pref-slot :i64 slot-a-ok :i64 slot-b-ok :i64 tries-a :i64 tries-b :i64] :i64
+  (if (or (and (not (= pref-slot 0)) (not (= pref-slot 1)))
+          (and (not (= slot-a-ok 0)) (not (= slot-a-ok 1)))
+          (and (not (= slot-b-ok 0)) (not (= slot-b-ok 1)))
+          (< tries-a 0) (> tries-a 7)
+          (< tries-b 0) (> tries-b 7))
+    -327
+    (let [a-bootable (or (= slot-a-ok 1) (> tries-a 0))
+          b-bootable (or (= slot-b-ok 1) (> tries-b 0))]
+      (cond
+        (= pref-slot 0)
+        (cond
+          a-bootable (pack-slot-resolution 0 0)
+          b-bootable (pack-slot-resolution 1 1)
+          :else -327)
+        :else
+        (cond
+          b-bootable (pack-slot-resolution 1 0)
+          a-bootable (pack-slot-resolution 0 1)
+          :else -327)))))
+
+(defn gpt-ab-slot-resolve [pref-slot :i64 slot-a-ok :i64 slot-b-ok :i64 tries-a :i64 tries-b :i64] :i64
+  (gpt-ab-slot-resolve-impl pref-slot slot-a-ok slot-b-ok tries-a tries-b))

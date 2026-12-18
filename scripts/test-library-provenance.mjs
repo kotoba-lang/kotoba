@@ -10,7 +10,7 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "kotoba-provenance-"));
 try {
   fs.cpSync(path.join(repo, "lib"), path.join(temporary, "lib"), { recursive: true });
-  fs.cpSync(path.join(repo, "hermes"), path.join(temporary, "hermes"), { recursive: true });
+  fs.cpSync(path.join(repo, "ontology"), path.join(temporary, "ontology"), { recursive: true });
   fs.mkdirSync(path.join(temporary, "scripts"));
   const checker = path.join(temporary, "scripts/check-libraries.mjs");
   fs.copyFileSync(path.join(repo, "scripts/check-libraries.mjs"), checker);
@@ -78,32 +78,38 @@ try {
     const data = JSON.parse(bytes); data.reviews.pop();
     return JSON.stringify(data);
   }, /worktree review inventory mismatch/);
-  const homes = JSON.parse(fs.readFileSync(path.join(temporary, "lib/profile-homes.json"), "utf8"));
-  mutate(homes.profiles[0].files[0].destination,
-    bytes => Buffer.concat([bytes, Buffer.from("\n; drift\n")]), /preserved profile source drift/);
-  mutate("lib/profile-homes.json", bytes => {
-    const data = JSON.parse(bytes); data.profiles[0].files = [];
-    return JSON.stringify(data);
-  }, /incomplete profile source inventory/);
-  const config = homes.profiles[0].files.find(file => file.destination.endsWith("/config.yaml"));
-  const configPath = path.join(temporary, config.destination);
-  const homesPath = path.join(temporary, "lib/profile-homes.json");
-  const oldConfig = fs.readFileSync(configPath);
-  const oldHomes = fs.readFileSync(homesPath);
+  // KOTOBA-262: a retired Hermes profile tree may not return, and a record may
+  // not drop or rebind a retired file digest.
+  fs.mkdirSync(path.join(temporary, "hermes/profiles/restored"), { recursive: true });
   try {
-    const changed = oldConfig.toString("utf8").replace("provider: openrouter", "provider: murakumo");
-    assert.notEqual(changed, oldConfig.toString("utf8"));
-    fs.writeFileSync(configPath, changed);
-    const forged = JSON.parse(oldHomes);
-    forged.profiles[0].files.find(file => file.destination === config.destination)["destination-sha256"] =
-      createHash("sha256").update(changed).digest("hex");
-    fs.writeFileSync(homesPath, JSON.stringify(forged));
     const result = check();
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /Hermes profile uses a reserved native inference rail/);
-  } finally {
-    fs.writeFileSync(configPath, oldConfig); fs.writeFileSync(homesPath, oldHomes);
-  }
+    assert.match(result.stderr, /retired Hermes profile tree was restored/);
+  } finally { fs.rmSync(path.join(temporary, "hermes"), { recursive: true, force: true }); }
+  const retiredReview = reviews.reviews.find(review => review["retired-by"]);
+  assert.ok(retiredReview, "exercise a retired branch output");
+  mutate("ontology/agent-profile-records.json", bytes => {
+    const data = JSON.parse(bytes);
+    const target = retiredReview["integrated-files"][0].path;
+    for (const profile of data.profiles) profile["retired-files"] = profile["retired-files"].filter(row => row.path !== target);
+    return JSON.stringify(data);
+  }, /retired branch output is not bound to a profile record/);
+  mutate("ontology/agent-profile-records.json", bytes => {
+    const data = JSON.parse(bytes); data.profiles[0].jobs[0].model = "pinned/model";
+    return JSON.stringify(data);
+  }, /job record pins an inference rail/);
+  // KOTOBA-262 stage 4: a retired runtime adapter may not return.
+  const restored = path.join(temporary, "lib/kotoba.kuro/src/kuro/host/hermes");
+  fs.mkdirSync(restored, { recursive: true });
+  try {
+    const result = check();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /retired runtime adapter was restored/);
+  } finally { fs.rmSync(restored, { recursive: true, force: true }); }
+  mutate("ontology/runtime-adapter-records.json", bytes => {
+    const data = JSON.parse(bytes); data.adapters[0]["retired-files"] = [];
+    return JSON.stringify(data);
+  }, /incomplete runtime adapter record/);
   mutate("lib/kotoba.lsp/derivations.json", bytes => {
     const data = JSON.parse(bytes);
     data.derivations[0]["licensed-origin"].repository = "kotoba-lang/lsp-position";

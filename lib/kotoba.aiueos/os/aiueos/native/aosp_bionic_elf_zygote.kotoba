@@ -1,0 +1,406 @@
+;; KOTOBA-1050 (Epic KOTOBA-1045): AIUEOS L6 AOSP Native ABI & Zygote Core.
+;; Pure Kotoba/Amu selfhost implementation (zero C, zero assembly, zero heap).
+;; Target-compatible with both aarch64-macos and x86_64-aiueos-kernel-v1
+;; (<= 5 params/fn, <= 8 exports, no bit-shift-left, fail-closed negative i64).
+;;
+;; Scope:
+;;   1. ELF64 dynamic binary & segment admission (ET_DYN/ET_EXEC, AArch64/x86_64,
+;;      PT_LOAD/PT_DYNAMIC/PT_INTERP/PT_GNU_RELRO/PT_GNU_STACK, strict W^X,
+;;      alignment & virtual address bounds).
+;;   2. Bionic linker64 / NDK relocation & symbol-version admission gate
+;;      (allowlisted AArch64/x86_64 reloc classes, DF_TEXTREL refusal, NDK ABI).
+;;   3. Zygote CoW fork & AdmissionCID re-intersection state machine aligned
+;;      with Kotoba Fast Sandbox (KOTOBA-1041): generation cap <= 192, zero
+;;      raw handle inheritance, mandatory UID/GID privilege drop (>= 10000),
+;;      and capability/AdmissionCID re-intersection before child execution.
+
+(ns aiueos.native.aosp-bionic-elf-zygote
+  (:export [admit-elf64-header
+            admit-elf64-segment
+            admit-linker64-reloc
+            admit-ndk-symbol-version
+            zygote-reintersect-caps
+            zygote-state-transition
+            zygote-cow-fork-admit]))
+
+;; ---------------------------------------------------------------------------
+;; Constants: ELF64 Header & Program Segments
+;; ---------------------------------------------------------------------------
+(def ELF-MAGIC-LE 1179403647)         ;; 0x464c457f ("\x7fELF" little-endian)
+(def ELF-CLASS-64 2)
+(def ELF-DATA-2LSB 1)
+(def ELF-VER-CURRENT 1)
+
+(def ET-EXEC 2)
+(def ET-DYN 3)
+
+(def EM-X86-64 62)
+(def EM-AARCH64 183)
+
+(def ELF64-EHSIZE 64)
+(def ELF64-PHENTSIZE 56)
+(def ELF64-MAX-PHNUM 64)
+(def ELF64-MAX-FILE-SIZE 268435456)   ;; 256 MiB bounded admission cap
+
+(def PT-LOAD 1)
+(def PT-DYNAMIC 2)
+(def PT-INTERP 3)
+(def PT-GNU-STACK 1685382481)         ;; 0x6474e551
+(def PT-GNU-RELRO 1685382482)         ;; 0x6474e552
+
+(def PF-X 1)
+(def PF-W 2)
+(def PF-R 4)
+(def PF-WX 3)                         ;; PF_W | PF_X (strictly forbidden)
+(def PF-KNOWN-MASK 7)
+
+(def PAGE-SIZE-4K 4096)
+(def MAX-LOAD-ALIGN 2097152)          ;; 2 MiB
+(def USER-VADDR-MAX 140737488351232)  ;; 0x00007ffffffff000 (canonical user max)
+
+;; ---------------------------------------------------------------------------
+;; Constants: Bionic linker64 Relocations & NDK Symbol Versions
+;; ---------------------------------------------------------------------------
+(def DF-TEXTREL 4)                    ;; DT_FLAGS: DF_TEXTREL (0x4)
+(def DYN-FLAG-DT-TEXTREL 256)         ;; Synthetic bit: DT_TEXTREL tag present
+
+(def R-X86-64-GLOB-DAT 6)
+(def R-X86-64-JUMP-SLOT 7)
+(def R-X86-64-RELATIVE 8)
+
+(def R-AARCH64-GLOB-DAT 1025)
+(def R-AARCH64-JUMP-SLOT 1026)
+(def R-AARCH64-RELATIVE 1027)
+
+(def NDK-API-MIN 21)                  ;; Android 5.0 64-bit Bionic floor
+(def NDK-API-MAX 36)                  ;; Android 16/17 Awai OS ceiling
+(def NDK-NS-MAX 6)                    ;; 1:libc 2:libm 3:libdl 4:liblog 5:libz 6:libandroid
+
+;; ---------------------------------------------------------------------------
+;; Constants: Zygote CoW Fork & Fast Sandbox (KOTOBA-1041)
+;; ---------------------------------------------------------------------------
+(def ZYGOTE-MAX-FORK-GEN 192)
+(def APP-UID-MIN 10000)
+(def APP-UID-MAX 999999)
+(def APP-CAP-ALLOW-MASK 65535)        ;; Bits 0..15: delegatable app capabilities
+
+(def ZYGOTE-STATE-IDLE 1)
+(def ZYGOTE-STATE-FORK-STAGED 2)
+(def ZYGOTE-STATE-PRIV-DROPPED 3)
+(def ZYGOTE-STATE-CAPS-INTERSECTED 4)
+(def ZYGOTE-STATE-CHILD-READY 5)
+
+;; ---------------------------------------------------------------------------
+;; Error Codes (Fail-Closed Negative i64)
+;; ---------------------------------------------------------------------------
+(def ERR-ELF-MAGIC -1001)
+(def ERR-ELF-CLASS -1002)
+(def ERR-ELF-ENDIAN -1003)
+(def ERR-ELF-IDENT-VER -1004)
+(def ERR-ELF-TYPE -1005)
+(def ERR-ELF-MACHINE -1006)
+(def ERR-ELF-EHSIZE -1007)
+(def ERR-ELF-PHENTSIZE -1008)
+(def ERR-ELF-PHNUM -1009)
+(def ERR-ELF-PHOFF-BOUNDS -1010)
+
+(def ERR-SEG-TYPE -1020)
+(def ERR-SEG-FLAGS-UNKNOWN -1021)
+(def ERR-SEG-WX-VIOLATION -1022)
+(def ERR-SEG-EXEC-NONCODE -1023)
+(def ERR-SEG-SIZE-ORDER -1024)
+(def ERR-SEG-FILE-BOUNDS -1025)
+(def ERR-SEG-VADDR-BOUNDS -1026)
+(def ERR-SEG-ALIGN -1027)
+
+(def ERR-RELOC-TEXTREL -1101)
+(def ERR-RELOC-MACHINE -1102)
+(def ERR-RELOC-TYPE -1103)
+(def ERR-RELOC-TARGET-EXEC -1104)
+(def ERR-RELOC-TARGET-NOT-WRITABLE -1105)
+
+(def ERR-NDK-NAMESPACE -1110)
+(def ERR-NDK-API-LEVEL -1111)
+(def ERR-NDK-SYM-VER-LOCAL -1112)
+(def ERR-NDK-SYM-VER-OOB -1113)
+(def ERR-NDK-SYM-FLAGS -1114)
+
+(def ERR-ZYGOTE-GEN-NEGATIVE -1201)
+(def ERR-ZYGOTE-GEN-CAP -1202)
+(def ERR-ZYGOTE-RAW-HANDLE-LEAK -1203)
+(def ERR-ZYGOTE-PARENT-NOT-ROOT -1204)
+(def ERR-ZYGOTE-CHILD-UID-PRIV -1205)
+(def ERR-ZYGOTE-CHILD-GID-PRIV -1206)
+(def ERR-ZYGOTE-CAP-FORBIDDEN -1207)
+(def ERR-ZYGOTE-CID-MISSING -1208)
+(def ERR-ZYGOTE-CID-NOT-REINTERSECTED -1209)
+(def ERR-ZYGOTE-STATE-INVALID -1210)
+
+;; ---------------------------------------------------------------------------
+;; Internal Helpers
+;; ---------------------------------------------------------------------------
+(defn power-of-two? [n :i64] :bool
+  (and (> n 0) (= (bit-and n (- n 1)) 0)))
+
+(defn known-seg-type? [p-type :i64] :bool
+  (or (= p-type PT-LOAD)
+      (= p-type PT-DYNAMIC)
+      (= p-type PT-INTERP)
+      (= p-type PT-GNU-STACK)
+      (= p-type PT-GNU-RELRO)))
+
+(defn valid-seg-align? [p-type :i64 p-align :i64 p-offset :i64 p-vaddr :i64] :bool
+  (if (= p-type PT-LOAD)
+    (and (power-of-two? p-align)
+         (>= p-align PAGE-SIZE-4K)
+         (<= p-align MAX-LOAD-ALIGN)
+         (= (mod p-offset p-align) (mod p-vaddr p-align)))
+    (or (= p-align 0)
+        (= p-align 1)
+        (and (power-of-two? p-align)
+             (<= p-align MAX-LOAD-ALIGN)
+             (= (mod p-offset p-align) (mod p-vaddr p-align))))))
+
+(defn valid-aarch64-reloc? [rtype :i64] :bool
+  (or (= rtype R-AARCH64-RELATIVE)
+      (= rtype R-AARCH64-GLOB-DAT)
+      (= rtype R-AARCH64-JUMP-SLOT)))
+
+(defn valid-x86-64-reloc? [rtype :i64] :bool
+  (or (= rtype R-X86-64-RELATIVE)
+      (= rtype R-X86-64-GLOB-DAT)
+      (= rtype R-X86-64-JUMP-SLOT)))
+
+;; ---------------------------------------------------------------------------
+;; 1. ELF64 Dynamic Binary Header & Program Segment Admission
+;; ---------------------------------------------------------------------------
+
+;; ident-word:
+;;   bits 0..31  : e_ident[0..3] LE (0x464c457f)
+;;   bits 32..39 : EI_CLASS (2)
+;;   bits 40..47 : EI_DATA (1)
+;;   bits 48..55 : EI_VERSION (1)
+;; type-machine-eh:
+;;   bits 0..15  : e_type (2=ET_EXEC, 3=ET_DYN)
+;;   bits 16..31 : e_machine (62=EM_X86_64, 183=EM_AARCH64)
+;;   bits 32..47 : e_ehsize (64)
+;; ph-meta:
+;;   bits 0..15  : e_phentsize (56)
+;;   bits 16..31 : e_phnum (1..64)
+;;   bits 32..62 : e_phoff (>= 64)
+(defn admit-elf64-header [ident-word :i64 type-machine-eh :i64 ph-meta :i64 file-size :i64] :i64
+  (let [magic     (bit-and ident-word 4294967295)
+        ei-class  (bit-and (u64-shift-right ident-word 32) 255)
+        ei-data   (bit-and (u64-shift-right ident-word 40) 255)
+        ei-ver    (bit-and (u64-shift-right ident-word 48) 255)
+        e-type    (bit-and type-machine-eh 65535)
+        e-machine (bit-and (u64-shift-right type-machine-eh 16) 65535)
+        e-ehsize  (bit-and (u64-shift-right type-machine-eh 32) 65535)
+        phentsize (bit-and ph-meta 65535)
+        phnum     (bit-and (u64-shift-right ph-meta 16) 65535)
+        phoff     (u64-shift-right ph-meta 32)]
+    (if (not (= magic ELF-MAGIC-LE))
+      ERR-ELF-MAGIC
+      (if (not (= ei-class ELF-CLASS-64))
+        ERR-ELF-CLASS
+        (if (not (= ei-data ELF-DATA-2LSB))
+          ERR-ELF-ENDIAN
+          (if (not (= ei-ver ELF-VER-CURRENT))
+            ERR-ELF-IDENT-VER
+            (if (not (or (= e-type ET-EXEC) (= e-type ET-DYN)))
+              ERR-ELF-TYPE
+              (if (not (or (= e-machine EM-AARCH64) (= e-machine EM-X86-64)))
+                ERR-ELF-MACHINE
+                (if (not (= e-ehsize ELF64-EHSIZE))
+                  ERR-ELF-EHSIZE
+                  (if (not (= phentsize ELF64-PHENTSIZE))
+                    ERR-ELF-PHENTSIZE
+                    (if (or (< phnum 1) (> phnum ELF64-MAX-PHNUM))
+                      ERR-ELF-PHNUM
+                      (if (or (< file-size ELF64-EHSIZE)
+                              (> file-size ELF64-MAX-FILE-SIZE)
+                              (< phoff ELF64-EHSIZE)
+                              (> (+ phoff (* phnum phentsize)) file-size))
+                        ERR-ELF-PHOFF-BOUNDS
+                        0))))))))))))
+
+;; seg-type-flags:
+;;   bits 0..31  : p_type
+;;   bits 32..47 : p_flags (PF_X=1, PF_W=2, PF_R=4)
+;;   bits 48..55 : e_type (2=ET_EXEC, 3=ET_DYN; 0 treated as ET_DYN)
+;; sizes-packed:
+;;   bits 0..29  : p_filesz
+;;   bits 30..59 : p_memsz
+;; file-align-packed:
+;;   bits 0..29  : file-size
+;;   bits 30..59 : p_align
+(defn admit-elf64-segment [seg-type-flags :i64 p-offset :i64 p-vaddr :i64 sizes-packed :i64 file-align-packed :i64] :i64
+  (let [p-type    (bit-and seg-type-flags 4294967295)
+        p-flags   (bit-and (u64-shift-right seg-type-flags 32) 65535)
+        e-type    (bit-and (u64-shift-right seg-type-flags 48) 255)
+        p-filesz  (bit-and sizes-packed 1073741823)
+        p-memsz   (bit-and (u64-shift-right sizes-packed 30) 1073741823)
+        file-size (bit-and file-align-packed 1073741823)
+        p-align   (bit-and (u64-shift-right file-align-packed 30) 1073741823)]
+    (if (not (known-seg-type? p-type))
+      ERR-SEG-TYPE
+      (if (not (= (bit-and p-flags (bit-not PF-KNOWN-MASK)) 0))
+        ERR-SEG-FLAGS-UNKNOWN
+        ;; Strictly enforce W^X on every segment
+        (if (= (bit-and p-flags PF-WX) PF-WX)
+          ERR-SEG-WX-VIOLATION
+          ;; Non-code segments (DYNAMIC, INTERP, GNU_STACK, GNU_RELRO) must never be executable
+          (if (and (not (= p-type PT-LOAD)) (= (bit-and p-flags PF-X) PF-X))
+            ERR-SEG-EXEC-NONCODE
+            (if (or (< sizes-packed 0)
+                    (< file-align-packed 0)
+                    (> p-filesz p-memsz)
+                    (> p-memsz ELF64-MAX-FILE-SIZE)
+                    (and (= p-type PT-LOAD) (= p-memsz 0)))
+              ERR-SEG-SIZE-ORDER
+              (if (or (< p-offset 0)
+                      (<= file-size 0)
+                      (> file-size ELF64-MAX-FILE-SIZE)
+                      (> p-offset file-size)
+                      (> (+ p-offset p-filesz) file-size))
+                ERR-SEG-FILE-BOUNDS
+                (if (or (< p-vaddr 0)
+                        (> p-vaddr USER-VADDR-MAX)
+                        (> (+ p-vaddr p-memsz) USER-VADDR-MAX)
+                        (and (= p-type PT-LOAD) (= e-type ET-EXEC) (< p-vaddr PAGE-SIZE-4K)))
+                  ERR-SEG-VADDR-BOUNDS
+                  (if (not (valid-seg-align? p-type p-align p-offset p-vaddr))
+                    ERR-SEG-ALIGN
+                    0))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Bionic linker64 / NDK Relocation & Symbol-Version Gate
+;; ---------------------------------------------------------------------------
+
+(defn admit-linker64-reloc [machine :i64 reloc-type :i64 dyn-flags :i64 target-seg-flags :i64] :i64
+  (if (or (< dyn-flags 0)
+          (not (= (bit-and dyn-flags DF-TEXTREL) 0))
+          (not (= (bit-and dyn-flags DYN-FLAG-DT-TEXTREL) 0)))
+    ERR-RELOC-TEXTREL
+    (if (not (or (= machine EM-AARCH64) (= machine EM-X86-64)))
+      ERR-RELOC-MACHINE
+      (let [type-ok (if (= machine EM-AARCH64)
+                      (valid-aarch64-reloc? reloc-type)
+                      (valid-x86-64-reloc? reloc-type))]
+        (if (not type-ok)
+          ERR-RELOC-TYPE
+          (if (not (= (bit-and target-seg-flags PF-X) 0))
+            ERR-RELOC-TARGET-EXEC
+            (if (= (bit-and target-seg-flags PF-W) 0)
+              ERR-RELOC-TARGET-NOT-WRITABLE
+              0)))))))
+
+;; sym-flags:
+;;   bit 0 (1): private/internal Bionic symbol (forbidden for NDK apps)
+;;   bit 1 (2): weak symbol (permitted)
+;;   bits 2+: unknown flags (refused fail-closed)
+(defn admit-ndk-symbol-version [ns-id :i64 api-level :i64 ver-ndx :i64 max-ver :i64 sym-flags :i64] :i64
+  (if (or (< ns-id 1) (> ns-id NDK-NS-MAX))
+    ERR-NDK-NAMESPACE
+    (if (or (< api-level NDK-API-MIN) (> api-level NDK-API-MAX))
+      ERR-NDK-API-LEVEL
+      (if (<= ver-ndx 1)
+        ERR-NDK-SYM-VER-LOCAL
+        (if (or (<= max-ver 1) (> ver-ndx max-ver))
+          ERR-NDK-SYM-VER-OOB
+          (if (or (< sym-flags 0)
+                  (not (= (bit-and sym-flags 1) 0))
+                  (not (= (bit-and sym-flags (bit-not 2)) 0)))
+            ERR-NDK-SYM-FLAGS
+            0))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Zygote CoW Fork & AdmissionCID Re-Intersection State Machine
+;; ---------------------------------------------------------------------------
+
+(defn reintersect-caps-impl [parent-caps :i64 child-req :i64 policy-grant :i64] :i64
+  (if (or (< parent-caps 0)
+          (< child-req 0)
+          (< policy-grant 0)
+          (not (= (bit-and child-req (bit-not APP-CAP-ALLOW-MASK)) 0)))
+    ERR-ZYGOTE-CAP-FORBIDDEN
+    (bit-and (bit-and parent-caps APP-CAP-ALLOW-MASK)
+             (bit-and child-req (bit-and policy-grant APP-CAP-ALLOW-MASK)))))
+
+(defn zygote-reintersect-caps [parent-caps :i64 child-req :i64 policy-grant :i64] :i64
+  (reintersect-caps-impl parent-caps child-req policy-grant))
+
+;; Strictly ordered Zygote fork lifecycle:
+;;   IDLE(1) -> FORK_STAGED(2) -> PRIV_DROPPED(3) -> CAPS_INTERSECTED(4) -> CHILD_READY(5)
+;; Zero raw handle inheritance is enforced at every step.
+(defn zygote-state-transition [cur-state :i64 next-state :i64 priv-dropped :i64 caps-intersected :i64 raw-handles :i64] :i64
+  (if (not (= raw-handles 0))
+    ERR-ZYGOTE-RAW-HANDLE-LEAK
+    (if (and (= cur-state ZYGOTE-STATE-IDLE) (= next-state ZYGOTE-STATE-FORK-STAGED))
+      ZYGOTE-STATE-FORK-STAGED
+      (if (and (= cur-state ZYGOTE-STATE-FORK-STAGED)
+               (= next-state ZYGOTE-STATE-PRIV-DROPPED)
+               (= priv-dropped 1))
+        ZYGOTE-STATE-PRIV-DROPPED
+        (if (and (= cur-state ZYGOTE-STATE-PRIV-DROPPED)
+                 (= next-state ZYGOTE-STATE-CAPS-INTERSECTED)
+                 (= priv-dropped 1)
+                 (= caps-intersected 1))
+          ZYGOTE-STATE-CAPS-INTERSECTED
+          (if (and (= cur-state ZYGOTE-STATE-CAPS-INTERSECTED)
+                   (= next-state ZYGOTE-STATE-CHILD-READY)
+                   (= priv-dropped 1)
+                   (= caps-intersected 1))
+            ZYGOTE-STATE-CHILD-READY
+            ERR-ZYGOTE-STATE-INVALID))))))
+
+;; uid-gid-packed:
+;;   bits 0..19  : parent-uid (must be 0 = zygote)
+;;   bits 20..39 : child-uid (must be 10000..999999)
+;;   bits 40..59 : child-gid (must be 10000..999999)
+;; caps-packed:
+;;   bits 0..19  : parent-caps
+;;   bits 20..39 : child-req-caps (bits 16..19 = forbidden root/zygote caps)
+;;   bits 40..59 : policy-grant-caps
+;; cid-packed:
+;;   bits 0..29  : parent-cid (> 0)
+;;   bits 30..59 : child-cid (> 0, != parent-cid)
+;;
+;; Returns positive packed child descriptor on admission:
+;;   bits 0..7   : next-gen (1..192)
+;;   bits 8..23  : effective-caps (re-intersected)
+;;   bits 24..27 : ZYGOTE-STATE-CHILD-READY (5)
+(defn zygote-cow-fork-admit [parent-gen :i64 inherited-handles :i64 uid-gid-packed :i64 caps-packed :i64 cid-packed :i64] :i64
+  (if (< parent-gen 0)
+    ERR-ZYGOTE-GEN-NEGATIVE
+    (let [next-gen (+ parent-gen 1)]
+      (if (> next-gen ZYGOTE-MAX-FORK-GEN)
+        ERR-ZYGOTE-GEN-CAP
+        (if (not (= inherited-handles 0))
+          ERR-ZYGOTE-RAW-HANDLE-LEAK
+          (let [parent-uid (bit-and uid-gid-packed 1048575)
+                child-uid  (bit-and (u64-shift-right uid-gid-packed 20) 1048575)
+                child-gid  (bit-and (u64-shift-right uid-gid-packed 40) 1048575)]
+            (if (or (< uid-gid-packed 0) (not (= parent-uid 0)))
+              ERR-ZYGOTE-PARENT-NOT-ROOT
+              (if (or (< child-uid APP-UID-MIN) (> child-uid APP-UID-MAX))
+                ERR-ZYGOTE-CHILD-UID-PRIV
+                (if (or (< child-gid APP-UID-MIN) (> child-gid APP-UID-MAX))
+                  ERR-ZYGOTE-CHILD-GID-PRIV
+                  (let [parent-caps (bit-and caps-packed 1048575)
+                        child-req   (bit-and (u64-shift-right caps-packed 20) 1048575)
+                        grant-caps  (bit-and (u64-shift-right caps-packed 40) 1048575)
+                        eff-caps    (if (< caps-packed 0)
+                                      ERR-ZYGOTE-CAP-FORBIDDEN
+                                      (reintersect-caps-impl parent-caps child-req grant-caps))]
+                    (if (< eff-caps 0)
+                      eff-caps
+                      (let [parent-cid (bit-and cid-packed 1073741823)
+                            child-cid  (bit-and (u64-shift-right cid-packed 30) 1073741823)]
+                        (if (or (< cid-packed 0) (<= parent-cid 0) (<= child-cid 0))
+                          ERR-ZYGOTE-CID-MISSING
+                          (if (= child-cid parent-cid)
+                            ERR-ZYGOTE-CID-NOT-REINTERSECTED
+                            (bit-or next-gen
+                                    (bit-or (* eff-caps 256)
+                                            (* ZYGOTE-STATE-CHILD-READY 16777216)))))))))))))))))

@@ -71,7 +71,7 @@
                                 array-items array-item encode-array
                                 map-entries map-entry encode-map encode-map-ordered
                                 fragment-bytes]
-                       :default [OrderedMap Tagged decode decode-bounded validate-decode-limits! encode encode-ordered ordered tag-number
+                       :default [OrderedMap Tagged decode decode-bounded decode-canonical decode-canonical-bounded validate-decode-limits! encode encode-ordered ordered tag-number
                                  tag-value tagged tagged?
                                  encode-null encode-bool encode-uint encode-nint encode-int
                                  encode-f64 encode-text encode-bytes encode-tag
@@ -251,6 +251,9 @@
                       (recur (+ i (utf8-width cp)) (utf8-code-point out cp)))
                     out)))))
 
+#?(:cljs (def ^:private utf8-encoder (js/TextEncoder.)))
+#?(:cljs (def ^:private utf8-decoder (js/TextDecoder. "utf-8" #js {:fatal true})))
+
 (defn- bytes->str [#?@(:kotoba [b :vector-i64] :default [b])] #?@(:kotoba [:string])
   #?(:clj (try (str (.decode (doto (.newDecoder java.nio.charset.StandardCharsets/UTF_8)
                                 (.onMalformedInput java.nio.charset.CodingErrorAction/REPORT)
@@ -258,7 +261,7 @@
                               (java.nio.ByteBuffer/wrap ^bytes b)))
                (catch java.nio.charset.CharacterCodingException _
                  (throw (ex-info "cbor: invalid UTF-8 text" {}))))
-     :cljs (try (.decode (js/TextDecoder. "utf-8" #js {:fatal true}) b)
+     :cljs (try (.decode utf8-decoder b)
                 (catch :default _ (throw (ex-info "cbor: invalid UTF-8 text" {}))))
      :default (string-from-utf8 (bytes-from-vector-i64 b))))
 
@@ -707,18 +710,18 @@
      (declare decode-from)
 
      (defn- decode-items [data pos n budget depth]
-       (loop [k 0 pos pos acc []]
+       (loop [k 0 pos pos acc (transient [])]
          (if (< k n)
-           (let [[v pos] (decode-from data pos budget depth)] (recur (inc k) pos (conj acc v)))
-           [acc pos])))
+           (let [[v pos] (decode-from data pos budget depth)] (recur (inc k) pos (conj! acc v)))
+           [(persistent! acc) pos])))
 
      (defn- decode-entries [data pos n budget depth]
-       (loop [k 0 pos pos acc {}]
+       (loop [k 0 pos pos acc (transient {})]
          (if (< k n)
            (let [[key pos] (decode-from data pos budget depth)
                  [v pos] (decode-from data pos budget depth)]
-             (recur (inc k) pos (assoc acc key v)))
-           [acc pos])))
+             (recur (inc k) pos (assoc! acc key v)))
+           [(persistent! acc) pos])))
 
      (defn- decode-from [data pos budget depth]
        (when budget
@@ -794,4 +797,194 @@
              [value pos] (decode-from b 0 budget 0)]
          (when (< pos (in-count b))
            (throw (ex-info "cbor: trailing bytes after top-level value" {})))
-         value))))
+         value))
+
+     ;; ── single-pass canonical CBOR / DAG-CBOR decode ────────────────────────
+
+     (defn- non-canonical! [problem data]
+       (throw (ex-info "ipld: bytes are not canonical DAG-CBOR"
+                       (merge {:ipld/problem :non-canonical-dag-cbor
+                               :cbor/problem problem}
+                              data))))
+
+     (defn- bytes->str-range [data pos n]
+       #?(:clj
+          (let [^bytes bs data
+                end (+ (int pos) (int n))]
+            (if (loop [i (int pos)]
+                  (cond (== i end) true
+                        (< (aget bs i) 0) false
+                        :else (recur (unchecked-inc-int i))))
+              (String. bs (int pos) (int n) java.nio.charset.StandardCharsets/US_ASCII)
+              (try (str (.decode (doto (.newDecoder java.nio.charset.StandardCharsets/UTF_8)
+                                   (.onMalformedInput java.nio.charset.CodingErrorAction/REPORT)
+                                   (.onUnmappableCharacter java.nio.charset.CodingErrorAction/REPORT))
+                                 (java.nio.ByteBuffer/wrap bs (int pos) (int n))))
+                   (catch java.nio.charset.CharacterCodingException _
+                     (throw (ex-info "cbor: invalid UTF-8 text" {}))))))
+          :cljs
+          (try (.decode utf8-decoder
+                        (if (instance? js/Uint8Array data)
+                          (.subarray data pos (+ pos n))
+                          (in-slice data pos (+ pos n))))
+               (catch :default _ (throw (ex-info "cbor: invalid UTF-8 text" {}))))
+          :default
+          (bytes->str (in-slice data pos (+ pos n)))))
+
+     (defn- read-arg-canonical [data pos info]
+       (cond
+         (< info 24) [info pos]
+         (= info 24) (let [v (read-byte data pos)]
+                       (when (< v 24)
+                         (non-canonical! :non-canonical-width {:info 24 :value v}))
+                       [v (inc pos)])
+         (= info 25) (let [[v pos'] (read-n data pos 2)]
+                       (when (< v 0x100)
+                         (non-canonical! :non-canonical-width {:info 25 :value v}))
+                       [v pos'])
+         (= info 26) (let [[v pos'] (read-n data pos 4)]
+                       (when (< v 0x10000)
+                         (non-canonical! :non-canonical-width {:info 26 :value v}))
+                       [v pos'])
+         (= info 27) (let [[v pos'] (read-n data pos 8)]
+                       (when (< v 0x100000000)
+                         (non-canonical! :non-canonical-width {:info 27 :value v}))
+                       [v pos'])
+         :else (throw (ex-info "cbor: indefinite/reserved length unsupported" {:info info}))))
+
+     (defn- key-range<
+       "Strict DAG-CBOR / RFC 8949 key order directly over raw byte ranges in DATA:
+       shorter byte length first, then unsigned bytewise. Returns false on equal
+       keys (rejecting duplicates) or reversed order."
+       [data a-start a-len b-start b-len]
+       (if (not= a-len b-len)
+         (< a-len b-len)
+         (loop [i 0]
+           (if (< i a-len)
+             (let [ba (in-byte data (+ a-start i))
+                   bb (in-byte data (+ b-start i))]
+               (if (not= ba bb)
+                 (< ba bb)
+                 (recur (inc i))))
+             false))))
+
+     (declare decode-from-canonical)
+
+     (defn- decode-items-canonical [data pos n budget depth opts]
+       (loop [k 0 pos pos acc (transient [])]
+         (if (< k n)
+           (let [[v pos] (decode-from-canonical data pos budget depth opts)]
+             (recur (inc k) pos (conj! acc v)))
+           [(persistent! acc) pos])))
+
+     (defn- decode-entries-canonical [data pos n budget depth opts]
+       (let [string-keys? (:string-keys? opts)]
+         (loop [k 0 pos pos acc (transient {}) prev-start -1 prev-len -1]
+           (if (< k n)
+             (if string-keys?
+               (do
+                 (when budget
+                   (when (> depth (:max-depth budget))
+                     (throw (ex-info "cbor: nesting limit exceeded" {:type :cbor/resource-limit :limit :max-depth})))
+                   (when (> (swap! (:items budget) inc) (:max-items budget))
+                     (throw (ex-info "cbor: item limit exceeded" {:type :cbor/resource-limit :limit :max-items}))))
+                 (let [ib (read-byte data pos)
+                       major (quot ib 32)
+                       info (bit-and ib 0x1f)]
+                   (when-not (= 3 major)
+                     (throw (ex-info "ipld: DAG-CBOR map keys must be strings"
+                                     {:type :ipld/invalid-data-model
+                                      :ipld/problem :non-string-map-key
+                                      :major major})))
+                   (let [[klen kstart] (read-arg-canonical data (inc pos) info)
+                         kend (+ kstart klen)]
+                     (when (> kend (in-count data)) (eof!))
+                     (when (and (>= prev-start 0)
+                                (not (key-range< data prev-start prev-len kstart klen)))
+                       (non-canonical! :non-canonical-map-order {}))
+                     (let [key (bytes->str-range data kstart klen)
+                           [v next-pos] (decode-from-canonical data kend budget depth opts)]
+                       (recur (inc k) next-pos (assoc! acc key v) kstart klen)))))
+               (let [kstart pos
+                     [key kend] (decode-from-canonical data pos budget depth opts)
+                     klen (- kend kstart)]
+                 (when (and (>= prev-start 0)
+                            (not (key-range< data prev-start prev-len kstart klen)))
+                   (non-canonical! :non-canonical-map-order {}))
+                 (let [[v next-pos] (decode-from-canonical data kend budget depth opts)]
+                   (recur (inc k) next-pos (assoc! acc key v) kstart klen))))
+             [(persistent! acc) pos]))))
+
+     (defn- decode-from-canonical [data pos budget depth opts]
+       (when budget
+         (when (> depth (:max-depth budget))
+           (throw (ex-info "cbor: nesting limit exceeded" {:type :cbor/resource-limit :limit :max-depth})))
+         (when (> (swap! (:items budget) inc) (:max-items budget))
+           (throw (ex-info "cbor: item limit exceeded" {:type :cbor/resource-limit :limit :max-items}))))
+       (let [ib (read-byte data pos)
+             pos (inc pos)
+             major (quot ib 32)
+             info (bit-and ib 0x1f)]
+         (case major
+           0 (read-arg-canonical data pos info)
+           1 (let [[n pos] (read-arg-canonical data pos info)] [(- -1 n) pos])
+           2 (let [[n pos] (read-arg-canonical data pos info)] (read-bytes data pos n))
+           3 (let [[n pos] (read-arg-canonical data pos info)
+                   end (+ pos n)]
+               (when (> end (in-count data)) (eof!))
+               [(bytes->str-range data pos n) end])
+           4 (let [[n pos] (read-arg-canonical data pos info)]
+               (when (and budget (> n (- (:max-items budget) @(:items budget))))
+                 (throw (ex-info "cbor: array exceeds item budget" {:type :cbor/resource-limit :limit :max-items})))
+               (decode-items-canonical data pos n budget (inc depth) opts))
+           5 (let [[n pos] (read-arg-canonical data pos info)]
+               (when (and budget (> n (quot (- (:max-items budget) @(:items budget)) 2)))
+                 (throw (ex-info "cbor: map exceeds item budget" {:type :cbor/resource-limit :limit :max-items})))
+               (decode-entries-canonical data pos n budget (inc depth) opts))
+           6 (let [[n pos] (read-arg-canonical data pos info)
+                   [v pos] (decode-from-canonical data pos budget (inc depth) opts)
+                   tag-fn (:tag-fn opts)]
+               [(if tag-fn (tag-fn n v) (Tagged. n v)) pos])
+           7 (case info
+               20 [false pos]
+               21 [true pos]
+               22 [nil pos]
+               27 (do
+                    (when (false? (:allow-float? opts))
+                      (non-canonical! :non-canonical-float {:info 27}))
+                    (let [[b pos] (read-bytes data pos 8)
+                          value (bytes->float64 b)]
+                      (when-not (finite-number? value)
+                        (throw (ex-info "cbor: non-finite float unsupported"
+                                        {:value value})))
+                      [value pos]))
+               (throw (ex-info "cbor: unsupported simple/float" {:info info})))
+           (throw (ex-info "cbor: unsupported major type" {:major major})))))
+
+     (defn decode-canonical
+       "Single-pass canonical CBOR / DAG-CBOR decoder. Enforces minimal-width
+       integers/lengths/tags, definite lengths, valid UTF-8 text, strictly sorted
+       non-duplicate map keys (RFC 8949 / DAG-CBOR order), finite IEEE-754
+       float64, and no trailing bytes. Options:
+         :string-keys?  require major-type 3 UTF-8 map keys
+         :tag-fn        (fn [tag-number value] -> decoded-value)
+         :allow-float?  default true; set false to reject CBOR float64."
+       ([b] (decode-canonical b nil))
+       ([b opts]
+        (let [[value pos] (decode-from-canonical b 0 nil 0 opts)]
+          (when (< pos (in-count b))
+            (throw (ex-info "cbor: trailing bytes after top-level value" {})))
+          value)))
+
+     (defn decode-canonical-bounded
+       "Bounded single-pass canonical CBOR / DAG-CBOR decoder."
+       ([b limits] (decode-canonical-bounded b limits nil))
+       ([b limits opts]
+        (validate-decode-limits! limits)
+        (when (> (in-count b) (:max-bytes limits))
+          (throw (ex-info "cbor: byte limit exceeded" {:type :cbor/resource-limit :limit :max-bytes})))
+        (let [budget (assoc limits :items (atom 0))
+              [value pos] (decode-from-canonical b 0 budget 0 opts)]
+          (when (< pos (in-count b))
+            (throw (ex-info "cbor: trailing bytes after top-level value" {})))
+          value)))))

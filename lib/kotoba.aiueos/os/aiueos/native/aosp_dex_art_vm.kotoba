@@ -1,0 +1,387 @@
+;; KOTOBA-1050 (Epic KOTOBA-1045): AIUEOS L7 ART / DEX Verifier & Bounded VM.
+;; Pure Kotoba/Amu selfhost implementation (zero C, zero assembly, zero heap).
+;; Target-compatible with both aarch64-macos and x86_64-aiueos-kernel-v1
+;; (<= 5 params/fn, <= 8 exports, no bit-shift-left, fail-closed negative i64).
+;;
+;; Scope:
+;;   1. DEX Binary Header & Section Verifier:
+;;      Validates magic ("dex\n035\0", "dex\n039\0", "dex\n041\0"), endian tag
+;;      (0x12345678), header size (112), file size bounds, link_size/link_off
+;;      invariant, data section bounds, and bounded section tables.
+;;   2. Deterministic Fuel-Metered DEX Core Bytecode Interpreter Slice:
+;;      8 x 16-bit packed word registers (v0..v7), up to 8 authentic 16-bit
+;;      Dalvik code units, executing all 16 core Dalvik opcodes:
+;;        nop (0x00), move (0x01), return-void (0x0e), return (0x0f),
+;;        const/4 (0x12), const/16 (0x13), goto (0x28),
+;;        if-eq (0x32), if-ne (0x33), if-lt (0x34),
+;;        add-int (0x90), sub-int (0x91), mul-int (0x92),
+;;        and-int (0x95), or-int (0x96), xor-int (0x97).
+;;      Fails closed on OOB register index, unknown opcode, invalid jump target,
+;;      truncated 2-unit instruction, fallthrough without return, or fuel exhaustion.
+
+(ns aiueos.native.aosp-dex-art-vm
+  (:export [admit-dex-header
+            admit-dex-section
+            dex-pack-meta
+            dex-exec
+            dex-exec-with-regs
+            dex-result-value
+            dex-result-fuel
+            dex-result-void?]))
+
+;; ---------------------------------------------------------------------------
+;; Constants: DEX Header
+;; ---------------------------------------------------------------------------
+(def DEX-MAGIC-035 14974463739159908)  ;; 0x003533300a786564 ("dex\n035\0" LE)
+(def DEX-MAGIC-039 16100363646002532)  ;; 0x003933300a786564 ("dex\n039\0" LE)
+(def DEX-MAGIC-041 13849663343945060)  ;; 0x003134300a786564 ("dex\n041\0" LE)
+
+(def DEX-ENDIAN-TAG 305419896)         ;; 0x12345678
+(def DEX-HEADER-SIZE 112)              ;; 0x70
+(def DEX-MAX-FILE-SIZE 67108864)       ;; 64 MiB
+
+;; ---------------------------------------------------------------------------
+;; Constants: Dalvik Opcodes
+;; ---------------------------------------------------------------------------
+(def OP-NOP 0)                         ;; 0x00
+(def OP-MOVE 1)                        ;; 0x01
+(def OP-RETURN-VOID 14)                ;; 0x0e
+(def OP-RETURN 15)                     ;; 0x0f
+(def OP-CONST-4 18)                    ;; 0x12
+(def OP-CONST-16 19)                   ;; 0x13
+(def OP-GOTO 40)                       ;; 0x28
+(def OP-IF-EQ 50)                      ;; 0x32
+(def OP-IF-NE 51)                      ;; 0x33
+(def OP-IF-LT 52)                      ;; 0x34
+(def OP-ADD-INT 144)                   ;; 0x90
+(def OP-SUB-INT 145)                   ;; 0x91
+(def OP-MUL-INT 146)                   ;; 0x92
+(def OP-AND-INT 149)                   ;; 0x95
+(def OP-OR-INT 150)                    ;; 0x96
+(def OP-XOR-INT 151)                   ;; 0x97
+
+(def VM-MAX-CODE-UNITS 8)
+(def VM-MAX-REGS 8)
+(def VM-MAX-FUEL 65535)
+
+;; ---------------------------------------------------------------------------
+;; Error Codes (Fail-Closed Negative i64)
+;; ---------------------------------------------------------------------------
+(def ERR-DEX-MAGIC -2001)
+(def ERR-DEX-ENDIAN -2002)
+(def ERR-DEX-HEADER-SIZE -2003)
+(def ERR-DEX-FILE-SIZE -2004)
+(def ERR-DEX-LINK-INVARIANT -2005)
+(def ERR-DEX-DATA-BOUNDS -2006)
+
+(def ERR-DEX-SEC-ARGS -2010)
+(def ERR-DEX-SEC-EMPTY-OFFSET -2011)
+(def ERR-DEX-SEC-COUNT-CAP -2012)
+(def ERR-DEX-SEC-ALIGN -2013)
+(def ERR-DEX-SEC-BOUNDS -2014)
+
+(def ERR-VM-BAD-CODE-LEN -2101)
+(def ERR-VM-BAD-REG-COUNT -2102)
+(def ERR-VM-BAD-FUEL -2103)
+(def ERR-VM-FUEL-EXHAUSTED -2104)
+(def ERR-VM-PC-OOB -2105)
+(def ERR-VM-TRUNCATED-INSN -2106)
+(def ERR-VM-REG-OOB -2107)
+(def ERR-VM-BAD-JUMP -2108)
+(def ERR-VM-UNKNOWN-OPCODE -2109)
+
+;; ---------------------------------------------------------------------------
+;; 1. DEX Binary Header & Section Verifier
+;; ---------------------------------------------------------------------------
+(defn valid-dex-magic? [magic-u64 :i64] :bool
+  (or (= magic-u64 DEX-MAGIC-035)
+      (= magic-u64 DEX-MAGIC-039)
+      (= magic-u64 DEX-MAGIC-041)))
+
+;; endian-hdr-packed:
+;;   bits 0..31  : endian_tag (must be 0x12345678)
+;;   bits 32..47 : header_size (must be 112)
+;; link-packed:
+;;   bits 0..29  : link_size
+;;   bits 30..59 : link_off
+;; data-packed:
+;;   bits 0..29  : data_off
+;;   bits 30..59 : data_size
+(defn admit-dex-header [magic-u64 :i64 endian-hdr-packed :i64 file-size :i64 link-packed :i64 data-packed :i64] :i64
+  (let [endian-tag (bit-and endian-hdr-packed 4294967295)
+        hdr-size   (bit-and (u64-shift-right endian-hdr-packed 32) 65535)
+        link-size  (bit-and link-packed 1073741823)
+        link-off   (bit-and (u64-shift-right link-packed 30) 1073741823)
+        data-off   (bit-and data-packed 1073741823)
+        data-size  (bit-and (u64-shift-right data-packed 30) 1073741823)]
+    (if (not (valid-dex-magic? magic-u64))
+      ERR-DEX-MAGIC
+      (if (or (< endian-hdr-packed 0) (not (= endian-tag DEX-ENDIAN-TAG)))
+        ERR-DEX-ENDIAN
+        (if (not (= hdr-size DEX-HEADER-SIZE))
+          ERR-DEX-HEADER-SIZE
+          (if (or (< file-size DEX-HEADER-SIZE) (> file-size DEX-MAX-FILE-SIZE))
+            ERR-DEX-FILE-SIZE
+            (if (or (< link-packed 0)
+                    (and (= link-size 0) (not (= link-off 0)))
+                    (and (> link-size 0)
+                         (or (< link-off DEX-HEADER-SIZE)
+                             (> (+ link-off link-size) file-size))))
+              ERR-DEX-LINK-INVARIANT
+              (if (or (< data-packed 0)
+                      (< data-off DEX-HEADER-SIZE)
+                      (<= data-size 0)
+                      (not (= (mod data-off 4) 0))
+                      (> (+ data-off data-size) file-size))
+                ERR-DEX-DATA-BOUNDS
+                0))))))))
+
+(defn admit-dex-section [count :i64 offset :i64 entry-size :i64 max-count :i64 file-size :i64] :i64
+  (if (or (< count 0) (< offset 0) (<= entry-size 0) (< max-count 0)
+          (< file-size DEX-HEADER-SIZE) (> file-size DEX-MAX-FILE-SIZE))
+    ERR-DEX-SEC-ARGS
+    (if (= count 0)
+      (if (= offset 0) 0 ERR-DEX-SEC-EMPTY-OFFSET)
+      (if (> count max-count)
+        ERR-DEX-SEC-COUNT-CAP
+        (if (not (= (mod offset 4) 0))
+          ERR-DEX-SEC-ALIGN
+          (let [span (* count entry-size)]
+            (if (or (< offset DEX-HEADER-SIZE)
+                    (< span 0)
+                    (> offset file-size)
+                    (> (+ offset span) file-size))
+              ERR-DEX-SEC-BOUNDS
+              0)))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Word-Packed Register & Code-Unit Helpers
+;; ---------------------------------------------------------------------------
+(defn get-u16 [word :i64 slot :i64] :i64
+  (if (= slot 0)
+    (bit-and word 65535)
+    (if (= slot 1)
+      (bit-and (u64-shift-right word 16) 65535)
+      (if (= slot 2)
+        (bit-and (u64-shift-right word 32) 65535)
+        (bit-and (u64-shift-right word 48) 65535)))))
+
+(defn set-u16 [word :i64 slot :i64 val16 :i64] :i64
+  (let [v (bit-and val16 65535)]
+    (if (= slot 0)
+      (bit-or (bit-and word (bit-not 65535)) v)
+      (if (= slot 1)
+        (bit-or (bit-and word (bit-not 4294901760)) (* v 65536))
+        (if (= slot 2)
+          (bit-or (bit-and word (bit-not 281470681743360)) (* v 4294967296))
+          (bit-or (bit-and word 281474976710655) (* v 281474976710656)))))))
+
+(defn fetch-unit [code0 :i64 code1 :i64 pc :i64] :i64
+  (if (< pc 4)
+    (get-u16 code0 pc)
+    (get-u16 code1 (- pc 4))))
+
+(defn reg-get [regs-lo :i64 regs-hi :i64 idx :i64] :i64
+  (if (< idx 4)
+    (get-u16 regs-lo idx)
+    (get-u16 regs-hi (- idx 4))))
+
+(defn reg-set-lo [regs-lo :i64 idx :i64 val16 :i64] :i64
+  (if (< idx 4)
+    (set-u16 regs-lo idx val16)
+    regs-lo))
+
+(defn reg-set-hi [regs-hi :i64 idx :i64 val16 :i64] :i64
+  (if (< idx 4)
+    regs-hi
+    (set-u16 regs-hi (- idx 4) val16)))
+
+(defn sign-ext-4 [raw4 :i64] :i64
+  (let [n (bit-and raw4 15)]
+    (if (>= n 8) (- n 16) n)))
+
+(defn sign-ext-8 [raw8 :i64] :i64
+  (let [n (bit-and raw8 255)]
+    (if (>= n 128) (- n 256) n)))
+
+(defn sign-ext-16 [raw16 :i64] :i64
+  (let [n (bit-and raw16 65535)]
+    (if (>= n 32768) (- n 65536) n)))
+
+(defn pack-state [pc :i64 code-len :i64 reg-count :i64 fuel :i64] :i64
+  (bit-or (bit-and pc 255)
+          (bit-or (* (bit-and code-len 255) 256)
+                  (bit-or (* (bit-and reg-count 255) 65536)
+                          (* (bit-and fuel 65535) 16777216)))))
+
+(defn alu-op [op :i64 b :i64 c :i64] :i64
+  (if (= op OP-ADD-INT)
+    (bit-and (+ b c) 65535)
+    (if (= op OP-SUB-INT)
+      (bit-and (- b c) 65535)
+      (if (= op OP-MUL-INT)
+        (bit-and (* (sign-ext-16 b) (sign-ext-16 c)) 65535)
+        (if (= op OP-AND-INT)
+          (bit-and b c)
+          (if (= op OP-OR-INT)
+            (bit-or b c)
+            (bit-and (bit-xor b c) 65535)))))))
+
+(defn is-alu-op? [op :i64] :bool
+  (or (= op OP-ADD-INT)
+      (= op OP-SUB-INT)
+      (= op OP-MUL-INT)
+      (= op OP-AND-INT)
+      (= op OP-OR-INT)
+      (= op OP-XOR-INT)))
+
+(defn is-cond-branch? [op :i64] :bool
+  (or (= op OP-IF-EQ)
+      (= op OP-IF-NE)
+      (= op OP-IF-LT)))
+
+(defn branch-cond-met? [op :i64 va :i64 vb :i64] :bool
+  (if (= op OP-IF-EQ)
+    (= va vb)
+    (if (= op OP-IF-NE)
+      (not (= va vb))
+      (< (sign-ext-16 va) (sign-ext-16 vb)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Deterministic Fuel-Metered DEX Core Bytecode Interpreter
+;; ---------------------------------------------------------------------------
+;; state word layout:
+;;   bits 0..7   : pc
+;;   bits 8..15  : code-len (1..8)
+;;   bits 16..23 : reg-count (1..8)
+;;   bits 24..39 : fuel (0..65535)
+(defn vm-step [code0 :i64 code1 :i64 regs-lo :i64 regs-hi :i64 state :i64] :i64
+  (let [pc        (bit-and state 255)
+        code-len  (bit-and (u64-shift-right state 8) 255)
+        reg-count (bit-and (u64-shift-right state 16) 255)
+        fuel      (bit-and (u64-shift-right state 24) 65535)]
+    (if (<= fuel 0)
+      ERR-VM-FUEL-EXHAUSTED
+      (if (or (< pc 0) (>= pc code-len))
+        ERR-VM-PC-OOB
+        (let [u0        (fetch-unit code0 code1 pc)
+              op        (bit-and u0 255)
+              next-fuel (- fuel 1)]
+          (if (= op OP-NOP)
+            (vm-step code0 code1 regs-lo regs-hi (pack-state (+ pc 1) code-len reg-count next-fuel))
+            (if (= op OP-RETURN-VOID)
+              (bit-or 65536 (* next-fuel 1048576))
+              (if (= op OP-RETURN)
+                (let [vaa (bit-and (u64-shift-right u0 8) 255)]
+                  (if (>= vaa reg-count)
+                    ERR-VM-REG-OOB
+                    (bit-or (reg-get regs-lo regs-hi vaa) (* next-fuel 1048576))))
+                (if (= op OP-MOVE)
+                  (let [va (bit-and (u64-shift-right u0 8) 15)
+                        vb (bit-and (u64-shift-right u0 12) 15)]
+                    (if (or (>= va reg-count) (>= vb reg-count))
+                      ERR-VM-REG-OOB
+                      (let [val (reg-get regs-lo regs-hi vb)]
+                        (vm-step code0 code1
+                                 (reg-set-lo regs-lo va val)
+                                 (reg-set-hi regs-hi va val)
+                                 (pack-state (+ pc 1) code-len reg-count next-fuel)))))
+                  (if (= op OP-CONST-4)
+                    (let [va   (bit-and (u64-shift-right u0 8) 15)
+                          imm4 (sign-ext-4 (u64-shift-right u0 12))
+                          v16  (bit-and imm4 65535)]
+                      (if (>= va reg-count)
+                        ERR-VM-REG-OOB
+                        (vm-step code0 code1
+                                 (reg-set-lo regs-lo va v16)
+                                 (reg-set-hi regs-hi va v16)
+                                 (pack-state (+ pc 1) code-len reg-count next-fuel))))
+                    (if (= op OP-GOTO)
+                      (let [off8   (sign-ext-8 (u64-shift-right u0 8))
+                            target (+ pc off8)]
+                        (if (or (< target 0) (>= target code-len))
+                          ERR-VM-BAD-JUMP
+                          (vm-step code0 code1 regs-lo regs-hi (pack-state target code-len reg-count next-fuel))))
+                      (if (= op OP-CONST-16)
+                        (if (>= (+ pc 1) code-len)
+                          ERR-VM-TRUNCATED-INSN
+                          (let [vaa   (bit-and (u64-shift-right u0 8) 255)
+                                imm16 (fetch-unit code0 code1 (+ pc 1))]
+                            (if (>= vaa reg-count)
+                              ERR-VM-REG-OOB
+                              (vm-step code0 code1
+                                       (reg-set-lo regs-lo vaa imm16)
+                                       (reg-set-hi regs-hi vaa imm16)
+                                       (pack-state (+ pc 2) code-len reg-count next-fuel)))))
+                        (if (is-cond-branch? op)
+                          (if (>= (+ pc 1) code-len)
+                            ERR-VM-TRUNCATED-INSN
+                            (let [va     (bit-and (u64-shift-right u0 8) 15)
+                                  vb     (bit-and (u64-shift-right u0 12) 15)
+                                  off16  (sign-ext-16 (fetch-unit code0 code1 (+ pc 1)))
+                                  target (+ pc off16)]
+                              (if (or (>= va reg-count) (>= vb reg-count))
+                                ERR-VM-REG-OOB
+                                (if (or (< target 0) (>= target code-len))
+                                  ERR-VM-BAD-JUMP
+                                  (let [taken   (branch-cond-met? op (reg-get regs-lo regs-hi va) (reg-get regs-lo regs-hi vb))
+                                        next-pc (if taken target (+ pc 2))]
+                                    (vm-step code0 code1 regs-lo regs-hi (pack-state next-pc code-len reg-count next-fuel)))))))
+                          (if (is-alu-op? op)
+                            (if (>= (+ pc 1) code-len)
+                              ERR-VM-TRUNCATED-INSN
+                              (let [u1  (fetch-unit code0 code1 (+ pc 1))
+                                    vaa (bit-and (u64-shift-right u0 8) 255)
+                                    vbb (bit-and u1 255)
+                                    vcc (bit-and (u64-shift-right u1 8) 255)]
+                                (if (or (>= vaa reg-count) (>= vbb reg-count) (>= vcc reg-count))
+                                  ERR-VM-REG-OOB
+                                  (let [res (alu-op op (reg-get regs-lo regs-hi vbb) (reg-get regs-lo regs-hi vcc))]
+                                    (vm-step code0 code1
+                                             (reg-set-lo regs-lo vaa res)
+                                             (reg-set-hi regs-hi vaa res)
+                                             (pack-state (+ pc 2) code-len reg-count next-fuel))))))
+                            ERR-VM-UNKNOWN-OPCODE))))))))))))))
+
+(defn dex-pack-meta [code-len :i64 reg-count :i64 fuel :i64] :i64
+  (bit-or (bit-and code-len 255)
+          (bit-or (* (bit-and reg-count 255) 256)
+                  (* (bit-and fuel 65535) 65536))))
+
+(defn dex-exec-with-regs [code0 :i64 code1 :i64 regs-lo :i64 regs-hi :i64 meta :i64] :i64
+  (if (< meta 0)
+    ERR-VM-BAD-CODE-LEN
+    (let [code-len  (bit-and meta 255)
+          reg-count (bit-and (u64-shift-right meta 8) 255)
+          fuel      (bit-and (u64-shift-right meta 16) 65535)]
+      (if (or (< code-len 1) (> code-len VM-MAX-CODE-UNITS))
+        ERR-VM-BAD-CODE-LEN
+        (if (or (< reg-count 1) (> reg-count VM-MAX-REGS))
+          ERR-VM-BAD-REG-COUNT
+          (if (or (<= fuel 0) (> fuel VM-MAX-FUEL))
+            ERR-VM-BAD-FUEL
+            (vm-step code0 code1 regs-lo regs-hi (pack-state 0 code-len reg-count fuel))))))))
+
+(defn dex-exec [code0 :i64 code1 :i64 code-len :i64 reg-count :i64 fuel :i64] :i64
+  (if (or (< code-len 1) (> code-len VM-MAX-CODE-UNITS))
+    ERR-VM-BAD-CODE-LEN
+    (if (or (< reg-count 1) (> reg-count VM-MAX-REGS))
+      ERR-VM-BAD-REG-COUNT
+      (if (or (<= fuel 0) (> fuel VM-MAX-FUEL))
+        ERR-VM-BAD-FUEL
+        (vm-step code0 code1 0 0 (pack-state 0 code-len reg-count fuel))))))
+
+(defn dex-result-value [res :i64] :i64
+  (if (< res 0)
+    res
+    (sign-ext-16 (bit-and res 65535))))
+
+(defn dex-result-fuel [res :i64] :i64
+  (if (< res 0)
+    res
+    (bit-and (u64-shift-right res 20) 65535)))
+
+(defn dex-result-void? [res :i64] :i64
+  (if (< res 0)
+    res
+    (bit-and (u64-shift-right res 16) 1)))

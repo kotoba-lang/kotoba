@@ -1,0 +1,551 @@
+(ns kotoba.ontology-runtime.schema
+  "Strict, fail-closed `@osdk/maker` IR schema loader and content-addressed
+  ontology registry (KOTOBA-1035).
+
+  Ingests Palantir `@osdk/maker` IR / Ontology model maps (ObjectTypes with
+  optional RIDs `ri.ontology.main.object-type.<rid>`, LinkTypes including 1:1,
+  1:N, and M:N with Palantir relation RIDs `ri.ontology.main.relation.<rid>`
+  and `<objectTypeApiName>_<relationApiName>` FK/join-table mapping,
+  InterfaceTypes, ValueTypes, ActionTypes, and QueryTypes) into a deterministic
+  descriptor whose `:schema-cid` is the CIDv1/DAG-CBOR/SHA2-256 of its
+  canonical normalized data shape.
+
+  Unknown IR fields and non-conforming interface implementations are rejected
+  fail-closed."
+  (:require [ipld.core :as ipld]
+            [kotoba.lang.text :as str]
+            [multiformats.core :as mf]))
+
+(defn- schema-error! [type msg data]
+  (throw (ex-info (str "kotoba.ontology-runtime.schema: " msg)
+                  (merge {:type type} data))))
+
+(defn- key-str [k]
+  (if (keyword? k)
+    (if (namespace k) (str (namespace k) "/" (name k)) (name k))
+    (str k)))
+
+(defn- check-allowed-keys! [m allowed context]
+  (when-not (map? m)
+    (schema-error! :ontology-runtime/invalid-ir-shape
+                   (str "expected map for " context)
+                   {:context context :got m}))
+  (doseq [k (keys m)]
+    (let [ks (key-str k)]
+      (when-not (contains? allowed ks)
+        (schema-error! :ontology-runtime/unknown-ir-field
+                       (str "unknown IR field " (pr-str k) " in " context)
+                       {:context context :field k})))))
+
+(defn- fetch-key [m & ks]
+  (loop [rem ks]
+    (when-let [k (first rem)]
+      (cond
+        (contains? m k) (get m k)
+        (and (string? k) (contains? m (keyword k))) (get m (keyword k))
+        (and (keyword? k) (contains? m (name k))) (get m (name k))
+        :else (recur (rest rem))))))
+
+(defn- normalize-type-name [t]
+  (cond
+    (nil? t) "string"
+    (keyword? t) (str/lower (name t))
+    (string? t) (str/lower t)
+    (and (map? t) (fetch-key t "type")) (normalize-type-name (fetch-key t "type"))
+    :else (str/lower (str t))))
+
+(defn- canonical-data
+  "Convert Clojure data into canonical DAG-CBOR-encodable string-keyed maps,
+  vectors, and scalars (omitting runtime function objects)."
+  [x]
+  (cond
+    (nil? x) nil
+    (or (boolean? x) (integer? x) (number? x) (string? x)) x
+    (keyword? x) (key-str x)
+    (symbol? x) (str x)
+    (map? x) (into (sorted-map)
+                   (keep (fn [[k v]]
+                           (when-not (fn? v)
+                             [(key-str k) (canonical-data v)])))
+                   x)
+    (set? x) (vec (sort-by pr-str (map canonical-data x)))
+    (coll? x) (mapv canonical-data x)
+    :else (str x)))
+
+;; ---------------------------------------------------------------------------
+;; ValueTypes
+;; ---------------------------------------------------------------------------
+
+(def ^:private allowed-value-type-keys
+  #{"apiName" "api-name" "displayName" "display-name" "description"
+    "baseType" "base-type" "type" "constraints" "rid"})
+
+(def ^:private allowed-constraint-keys
+  #{"min" "max" "minLength" "min-length" "maxLength" "max-length"
+    "pattern" "oneOf" "one-of" "enum" "nullable" "nullable?"})
+
+(defn- normalize-value-type [raw]
+  (check-allowed-keys! raw allowed-value-type-keys "valueType")
+  (let [api-name (fetch-key raw "apiName" "api-name")
+        base-type (normalize-type-name (or (fetch-key raw "baseType" "base-type" "type") "string"))
+        constraints (or (fetch-key raw "constraints") {})]
+    (when-not (and (string? api-name) (not (str/blank? api-name)))
+      (schema-error! :ontology-runtime/invalid-ir-shape
+                     "valueType requires non-empty string apiName" {:raw raw}))
+    (when (seq constraints)
+      (check-allowed-keys! constraints allowed-constraint-keys (str "valueType." api-name ".constraints")))
+    {:api-name api-name
+     :rid (fetch-key raw "rid")
+     :display-name (or (fetch-key raw "displayName" "display-name") api-name)
+     :description (fetch-key raw "description")
+     :base-type base-type
+     :constraints {:min (fetch-key constraints "min")
+                   :max (fetch-key constraints "max")
+                   :min-length (fetch-key constraints "minLength" "min-length")
+                   :max-length (fetch-key constraints "maxLength" "max-length")
+                   :pattern (fetch-key constraints "pattern")
+                   :one-of (when-let [xs (fetch-key constraints "oneOf" "one-of" "enum")]
+                             (vec xs))}}))
+
+;; ---------------------------------------------------------------------------
+;; Properties
+;; ---------------------------------------------------------------------------
+
+(def ^:private allowed-property-keys
+  #{"apiName" "api-name" "displayName" "display-name" "description"
+    "type" "dataType" "data-type" "valueType" "value-type"
+    "nullable" "nullable?" "array" "array?" "rid" "primaryKey"})
+
+(defn- normalize-properties [raw-props context]
+  (let [entries (cond
+                  (nil? raw-props) []
+                  (map? raw-props) (map (fn [[k v]]
+                                          (if (map? v)
+                                            (assoc v :api-name (or (fetch-key v "apiName" "api-name") (key-str k)))
+                                            {:api-name (key-str k) :type v}))
+                                        raw-props)
+                  (sequential? raw-props) raw-props
+                  :else (schema-error! :ontology-runtime/invalid-ir-shape
+                                       (str "properties must be map or sequence in " context)
+                                       {:context context}))]
+    (into (sorted-map)
+          (map (fn [p]
+                 (check-allowed-keys! p allowed-property-keys (str context ".property"))
+                 (let [pname (fetch-key p "apiName" "api-name")]
+                   (when-not (and (string? pname) (not (str/blank? pname)))
+                     (schema-error! :ontology-runtime/invalid-ir-shape
+                                    (str "property requires apiName in " context) {:raw p}))
+                   [pname {:api-name pname
+                           :type (normalize-type-name (fetch-key p "type" "dataType" "data-type"))
+                           :value-type (fetch-key p "valueType" "value-type")
+                           :nullable? (let [n (fetch-key p "nullable" "nullable?")]
+                                        (if (nil? n) true (boolean n)))
+                           :array? (boolean (fetch-key p "array" "array?"))
+                           :display-name (or (fetch-key p "displayName" "display-name") pname)
+                           :description (fetch-key p "description")}])))
+          entries)))
+
+;; ---------------------------------------------------------------------------
+;; InterfaceTypes
+;; ---------------------------------------------------------------------------
+
+(def ^:private allowed-interface-keys
+  #{"apiName" "api-name" "rid" "displayName" "display-name" "description"
+    "properties" "extends" "extendsInterfaces"})
+
+(defn- normalize-interface [raw]
+  (check-allowed-keys! raw allowed-interface-keys "interfaceType")
+  (let [api-name (fetch-key raw "apiName" "api-name")]
+    (when-not (and (string? api-name) (not (str/blank? api-name)))
+      (schema-error! :ontology-runtime/invalid-ir-shape
+                     "interfaceType requires non-empty string apiName" {:raw raw}))
+    {:api-name api-name
+     :rid (fetch-key raw "rid")
+     :display-name (or (fetch-key raw "displayName" "display-name") api-name)
+     :description (fetch-key raw "description")
+     :extends (vec (or (fetch-key raw "extends" "extendsInterfaces") []))
+     :properties (normalize-properties (fetch-key raw "properties") (str "interface." api-name))}))
+
+;; ---------------------------------------------------------------------------
+;; ObjectTypes
+;; ---------------------------------------------------------------------------
+
+(def ^:private allowed-object-type-keys
+  #{"apiName" "api-name" "rid" "displayName" "display-name" "pluralDisplayName"
+    "description" "primaryKey" "primary-key" "titleProperty" "title-property"
+    "titleKey" "title-key" "properties" "implements" "implementsInterfaces"
+    "derivedProperties" "derived-properties" "status" "visibility"})
+
+(defn- normalize-object-type [raw]
+  (check-allowed-keys! raw allowed-object-type-keys "objectType")
+  (let [api-name (fetch-key raw "apiName" "api-name")
+        pk (fetch-key raw "primaryKey" "primary-key")
+        title (or (fetch-key raw "titleProperty" "title-property" "titleKey" "title-key") pk)
+        props (normalize-properties (fetch-key raw "properties") (str "objectType." api-name))
+        impls (vec (or (fetch-key raw "implements" "implementsInterfaces") []))
+        derived (or (fetch-key raw "derivedProperties" "derived-properties") {})]
+    (when-not (and (string? api-name) (not (str/blank? api-name)))
+      (schema-error! :ontology-runtime/invalid-ir-shape
+                     "objectType requires non-empty string apiName" {:raw raw}))
+    (when-not (and (string? pk) (not (str/blank? pk)))
+      (schema-error! :ontology-runtime/invalid-ir-shape
+                     (str "objectType " api-name " requires non-empty string primaryKey") {:raw raw}))
+    {:api-name api-name
+     :rid (fetch-key raw "rid")
+     :display-name (or (fetch-key raw "displayName" "display-name") api-name)
+     :description (fetch-key raw "description")
+     :primary-key pk
+     :title-property title
+     :properties props
+     :implements impls
+     :derived-properties (into {} (map (fn [[k v]] [(key-str k) v])) derived)}))
+
+;; ---------------------------------------------------------------------------
+;; LinkTypes
+;; ---------------------------------------------------------------------------
+
+(def ^:private allowed-link-type-keys
+  #{"apiName" "api-name" "rid" "displayName" "display-name" "description"
+    "cardinality" "sourceObjectType" "source-object-type" "objectTypeApiName"
+    "targetObjectType" "target-object-type" "linkedObjectTypeApiName"
+    "foreignKeyProperty" "foreign-key-property" "foreignKeyPropertyApiName"
+    "reverseApiName" "reverse-api-name" "joinTable" "join-table" "one" "many"})
+
+(defn- normalize-cardinality [c]
+  (case (str/lower (if (keyword? c) (name c) (str (or c "one-to-many"))))
+    ("one-to-one" "one_to_one" "1:1" "one") :one-to-one
+    ("one-to-many" "one_to_many" "1:n" "many") :one-to-many
+    ("many-to-one" "many_to_one" "n:1") :many-to-one
+    ("many-to-many" "many_to_many" "m:n" "m2m") :many-to-many
+    (schema-error! :ontology-runtime/invalid-ir-shape
+                   (str "unknown linkType cardinality: " (pr-str c))
+                   {:cardinality c})))
+
+(defn- normalize-link-type [raw]
+  (check-allowed-keys! raw allowed-link-type-keys "linkType")
+  (let [one-side (fetch-key raw "one")
+        many-side (fetch-key raw "many")
+        api-name (or (fetch-key raw "apiName" "api-name")
+                     (when many-side (fetch-key many-side "linkDefinition" "apiName")))
+        src (or (fetch-key raw "sourceObjectType" "source-object-type" "objectTypeApiName")
+                (when one-side (fetch-key one-side "object" "objectType")))
+        tgt (or (fetch-key raw "targetObjectType" "target-object-type" "linkedObjectTypeApiName")
+                (when many-side (fetch-key many-side "object" "objectType")))
+        fk (or (fetch-key raw "foreignKeyProperty" "foreign-key-property" "foreignKeyPropertyApiName")
+               (when many-side (fetch-key many-side "foreignKeyProperty" "property")))
+        card (normalize-cardinality (fetch-key raw "cardinality"))
+        jtable (or (fetch-key raw "joinTable" "join-table")
+                   (str src "_" api-name))]
+    (when-not (and (string? api-name) (not (str/blank? api-name)))
+      (schema-error! :ontology-runtime/invalid-ir-shape
+                     "linkType requires non-empty string apiName" {:raw raw}))
+    (when-not (and (string? src) (string? tgt))
+      (schema-error! :ontology-runtime/invalid-ir-shape
+                     (str "linkType " api-name " requires sourceObjectType and targetObjectType")
+                     {:raw raw}))
+    {:api-name api-name
+     :rid (fetch-key raw "rid")
+     :display-name (or (fetch-key raw "displayName" "display-name") api-name)
+     :description (fetch-key raw "description")
+     :cardinality card
+     :source-type src
+     :target-type tgt
+     :foreign-key fk
+     :reverse-api-name (fetch-key raw "reverseApiName" "reverse-api-name")
+     :join-table jtable}))
+
+;; ---------------------------------------------------------------------------
+;; ActionTypes & QueryTypes
+;; ---------------------------------------------------------------------------
+
+(def ^:private allowed-action-type-keys
+  #{"apiName" "api-name" "rid" "displayName" "display-name" "description"
+    "parameters" "submissionCriteria" "submission-criteria" "criteria" "rules"})
+
+(defn- normalize-action-type [raw]
+  (check-allowed-keys! raw allowed-action-type-keys "actionType")
+  (let [api-name (fetch-key raw "apiName" "api-name")
+        raw-params (fetch-key raw "parameters")
+        params (cond
+                 (nil? raw-params) {}
+                 (map? raw-params)
+                 (into (sorted-map)
+                       (map (fn [[k v]]
+                              [(key-str k) (if (map? v)
+                                             (assoc v :api-name (or (fetch-key v "apiName" "api-name") (key-str k)))
+                                             {:api-name (key-str k) :type (normalize-type-name v)})]))
+                       raw-params)
+                 (sequential? raw-params)
+                 (into (sorted-map)
+                       (map (fn [p]
+                              (let [pn (or (fetch-key p "apiName" "api-name" "id") (str p))]
+                                [pn (assoc p :api-name pn)])))
+                       raw-params)
+                 :else (schema-error! :ontology-runtime/invalid-ir-shape
+                                      (str "actionType " api-name " parameters must be map or seq")
+                                      {:raw raw}))]
+    (when-not (and (string? api-name) (not (str/blank? api-name)))
+      (schema-error! :ontology-runtime/invalid-ir-shape
+                     "actionType requires non-empty string apiName" {:raw raw}))
+    {:api-name api-name
+     :rid (fetch-key raw "rid")
+     :display-name (or (fetch-key raw "displayName" "display-name") api-name)
+     :description (fetch-key raw "description")
+     :parameters params
+     :criteria (vec (or (fetch-key raw "submissionCriteria" "submission-criteria" "criteria") []))
+     :rules (vec (or (fetch-key raw "rules") []))}))
+
+(def ^:private allowed-query-type-keys
+  #{"apiName" "api-name" "rid" "displayName" "display-name" "description"
+    "parameters" "returnType" "return-type" "kind" "sql" "datalog"
+    "definitionCid" "definition-cid" "version"})
+
+(defn- normalize-query-type [raw]
+  (check-allowed-keys! raw allowed-query-type-keys "queryType")
+  (let [api-name (fetch-key raw "apiName" "api-name")]
+    (when-not (and (string? api-name) (not (str/blank? api-name)))
+      (schema-error! :ontology-runtime/invalid-ir-shape
+                     "queryType requires non-empty string apiName" {:raw raw}))
+    {:api-name api-name
+     :rid (fetch-key raw "rid")
+     :display-name (or (fetch-key raw "displayName" "display-name") api-name)
+     :description (fetch-key raw "description")
+     :parameters (or (fetch-key raw "parameters") {})
+     :return-type (or (fetch-key raw "returnType" "return-type") "any")
+     :kind (let [k (or (fetch-key raw "kind") (if (fetch-key raw "sql") :sql :datalog))]
+             (keyword (if (keyword? k) (name k) (str/lower (str k)))))
+     :sql (fetch-key raw "sql")
+     :datalog (fetch-key raw "datalog")
+     :definition-cid (fetch-key raw "definitionCid" "definition-cid")}))
+
+;; ---------------------------------------------------------------------------
+;; Top-level `load-ir` & interface conformance validation
+;; ---------------------------------------------------------------------------
+
+(def ^:private allowed-top-level-keys
+  #{"ontology" "version" "displayName" "display-name" "description" "rid"
+    "objectTypes" "object-types"
+    "linkTypes" "link-types"
+    "interfaceTypes" "interface-types" "interfaces"
+    "valueTypes" "value-types"
+    "actionTypes" "action-types"
+    "queryTypes" "query-types"})
+
+(defn- entries-seq [raw]
+  (cond
+    (nil? raw) []
+    (map? raw) (map (fn [[k v]]
+                      (if (map? v)
+                        (if (or (fetch-key v "apiName" "api-name"))
+                          v
+                          (assoc v "apiName" (key-str k)))
+                        v))
+                    raw)
+    (sequential? raw) raw
+    :else (schema-error! :ontology-runtime/invalid-ir-shape
+                         "expected collection or map of IR definitions" {:raw raw})))
+
+(defn- validate-interfaces! [object-types interfaces]
+  (doseq [[api-name ot] object-types
+          iface-name (:implements ot)]
+    (let [iface (get interfaces iface-name)]
+      (when-not iface
+        (schema-error! :ontology-runtime/interface-conformance-error
+                       (str "objectType " api-name " implements unknown interface " iface-name)
+                       {:object-type api-name :interface iface-name}))
+      (doseq [[prop-name iface-prop] (:properties iface)]
+        (let [obj-prop (get-in ot [:properties prop-name])]
+          (when-not obj-prop
+            (schema-error! :ontology-runtime/interface-conformance-error
+                           (str "objectType " api-name " missing required property "
+                                prop-name " from interface " iface-name)
+                           {:object-type api-name :interface iface-name :property prop-name}))
+          (when (and (:type iface-prop) (:type obj-prop)
+                     (not= (:type iface-prop) (:type obj-prop)))
+            (schema-error! :ontology-runtime/interface-conformance-error
+                           (str "objectType " api-name " property " prop-name
+                                " has type " (:type obj-prop) ", interface " iface-name
+                                " requires " (:type iface-prop))
+                           {:object-type api-name :interface iface-name :property prop-name
+                            :expected (:type iface-prop) :actual (:type obj-prop)})))))))
+
+(defn- validate-links! [object-types link-types]
+  (doseq [[api-name lt] link-types]
+    (when-not (contains? object-types (:source-type lt))
+      (schema-error! :ontology-runtime/invalid-link
+                     (str "linkType " api-name " references unknown sourceObjectType " (:source-type lt))
+                     {:link-type api-name :source-type (:source-type lt)}))
+    (when-not (contains? object-types (:target-type lt))
+      (schema-error! :ontology-runtime/invalid-link
+                     (str "linkType " api-name " references unknown targetObjectType " (:target-type lt))
+                     {:link-type api-name :target-type (:target-type lt)}))))
+
+(defn load-ir
+  "Ingest a Palantir `@osdk/maker` IR / Ontology model map into a deterministic,
+  content-addressed schema descriptor.
+
+  Rejects unknown IR keys, missing primary keys, unknown link targets, and
+  non-conforming interface implementations fail-closed.
+
+  Returns a normalized schema map with `:schema-cid` (CIDv1/DAG-CBOR/SHA2-256)
+  and O(1) lookup tables by API name, Palantir RID, and M:N join-table name."
+  [ir]
+  (check-allowed-keys! ir allowed-top-level-keys "ontology IR root")
+  (let [vtypes (into (sorted-map)
+                     (map (fn [v] (let [n (normalize-value-type v)] [(:api-name n) n])))
+                     (entries-seq (fetch-key ir "valueTypes" "value-types")))
+        ifaces (into (sorted-map)
+                     (map (fn [v] (let [n (normalize-interface v)] [(:api-name n) n])))
+                     (entries-seq (fetch-key ir "interfaceTypes" "interface-types" "interfaces")))
+        otypes (into (sorted-map)
+                     (map (fn [v] (let [n (normalize-object-type v)] [(:api-name n) n])))
+                     (entries-seq (fetch-key ir "objectTypes" "object-types")))
+        ltypes (into (sorted-map)
+                     (map (fn [v] (let [n (normalize-link-type v)] [(:api-name n) n])))
+                     (entries-seq (fetch-key ir "linkTypes" "link-types")))
+        atypes (into (sorted-map)
+                     (map (fn [v] (let [n (normalize-action-type v)] [(:api-name n) n])))
+                     (entries-seq (fetch-key ir "actionTypes" "action-types")))
+        qtypes (into (sorted-map)
+                     (map (fn [v] (let [n (normalize-query-type v)] [(:api-name n) n])))
+                     (entries-seq (fetch-key ir "queryTypes" "query-types")))
+        _ (validate-interfaces! otypes ifaces)
+        _ (validate-links! otypes ltypes)
+        canonical-core {"ontology" (or (fetch-key ir "ontology") "default")
+                        "version" (or (fetch-key ir "version") "1")
+                        "valueTypes" (canonical-data vtypes)
+                        "interfaceTypes" (canonical-data ifaces)
+                        "objectTypes" (canonical-data otypes)
+                        "linkTypes" (canonical-data ltypes)
+                        "actionTypes" (canonical-data atypes)
+                        "queryTypes" (canonical-data qtypes)}
+        schema-bytes (ipld/encode canonical-core)
+        schema-cid (mf/cidv1-dag-cbor schema-bytes)]
+    {:schema-cid schema-cid
+     :ontology (or (fetch-key ir "ontology") "default")
+     :version (or (fetch-key ir "version") "1")
+     :object-types otypes
+     :object-types-by-rid (into {} (keep (fn [[api ot]] (when (:rid ot) [(:rid ot) api]))) otypes)
+     :interfaces ifaces
+     :interfaces-by-rid (into {} (keep (fn [[api it]] (when (:rid it) [(:rid it) api]))) ifaces)
+     :link-types ltypes
+     :link-types-by-rid (into {} (keep (fn [[api lt]] (when (:rid lt) [(:rid lt) api]))) ltypes)
+     :link-types-by-table (into {} (map (fn [[api lt]] [(:join-table lt) api])) ltypes)
+     :value-types vtypes
+     :action-types atypes
+     :query-types qtypes}))
+
+;; ---------------------------------------------------------------------------
+;; Lookup & ValueType validation helpers
+;; ---------------------------------------------------------------------------
+
+(defn resolve-object-type
+  "Resolve an ObjectType by API name or Palantir RID, or nil."
+  [schema name-or-rid]
+  (let [s (key-str name-or-rid)]
+    (or (get-in schema [:object-types s])
+        (when-let [api (get-in schema [:object-types-by-rid s])]
+          (get-in schema [:object-types api])))))
+
+(defn resolve-interface
+  "Resolve an InterfaceType by API name or Palantir RID, or nil."
+  [schema name-or-rid]
+  (let [s (key-str name-or-rid)]
+    (or (get-in schema [:interfaces s])
+        (when-let [api (get-in schema [:interfaces-by-rid s])]
+          (get-in schema [:interfaces api])))))
+
+(defn implementing-types
+  "Return vector of ObjectType API names implementing `interface-name-or-rid`."
+  [schema interface-name-or-rid]
+  (when-let [iface (resolve-interface schema interface-name-or-rid)]
+    (let [iname (:api-name iface)]
+      (vec (keep (fn [[api ot]]
+                   (when (some #{iname} (:implements ot)) api))
+                 (:object-types schema))))))
+
+(defn resolve-link-type
+  "Resolve a LinkType by API name, reverse API name, Palantir relation RID,
+  or `<objectType>_<relation>` join-table name. Returns `{:link-type lt :reverse? bool}`."
+  [schema name-or-rid]
+  (let [s (key-str name-or-rid)]
+    (cond
+      (contains? (:link-types schema) s)
+      {:link-type (get-in schema [:link-types s]) :reverse? false}
+
+      (contains? (:link-types-by-rid schema) s)
+      {:link-type (get-in schema [:link-types (get-in schema [:link-types-by-rid s])]) :reverse? false}
+
+      (contains? (:link-types-by-table schema) s)
+      {:link-type (get-in schema [:link-types (get-in schema [:link-types-by-table s])]) :reverse? false}
+
+      :else
+      (first
+       (keep (fn [[_ lt]]
+               (when (= s (:reverse-api-name lt))
+                 {:link-type lt :reverse? true}))
+             (:link-types schema))))))
+
+(defn validate-value-type
+  "Validate a scalar value `v` against a ValueType descriptor.
+  Returns `{:valid? true}` or `{:valid? false :reason ...}`."
+  [vt v]
+  (if (nil? v)
+    {:valid? true}
+    (let [{:keys [base-type constraints api-name]} vt
+          {:keys [min max min-length max-length pattern one-of]} constraints]
+      (cond
+        (and (#{"integer" "int" "long" "bigint"} base-type) (not (integer? v)))
+        {:valid? false :value-type api-name :reason :type-mismatch :expected base-type :actual v}
+
+        (and (#{"double" "float" "decimal" "number"} base-type) (not (number? v)))
+        {:valid? false :value-type api-name :reason :type-mismatch :expected base-type :actual v}
+
+        (and (#{"string" "varchar" "text"} base-type) (not (string? v)))
+        {:valid? false :value-type api-name :reason :type-mismatch :expected base-type :actual v}
+
+        (and (#{"boolean" "bool"} base-type) (not (boolean? v)))
+        {:valid? false :value-type api-name :reason :type-mismatch :expected base-type :actual v}
+
+        (and (some? min) (number? v) (< v min))
+        {:valid? false :value-type api-name :reason :below-min :min min :actual v}
+
+        (and (some? max) (number? v) (> v max))
+        {:valid? false :value-type api-name :reason :above-max :max max :actual v}
+
+        (and (some? min-length) (string? v) (< (count v) min-length))
+        {:valid? false :value-type api-name :reason :below-min-length :min-length min-length :actual (count v)}
+
+        (and (some? max-length) (string? v) (> (count v) max-length))
+        {:valid? false :value-type api-name :reason :above-max-length :max-length max-length :actual (count v)}
+
+        (and (some? pattern) (string? v) (not (re-matches (re-pattern pattern) v)))
+        {:valid? false :value-type api-name :reason :pattern-mismatch :pattern pattern :actual v}
+
+        (and (seq one-of) (not (some #(= % v) one-of)))
+        {:valid? false :value-type api-name :reason :not-in-allowed-set :one-of one-of :actual v}
+
+        :else {:valid? true}))))
+
+(defn validate-object-properties
+  "Validate a property map `props` against ObjectType `ot` and `schema`'s
+  ValueTypes. Returns vector of failure maps (empty when valid)."
+  [schema ot props]
+  (let [prop-defs (:properties ot)]
+    (into []
+          (keep
+           (fn [[k v]]
+             (let [pname (key-str k)
+                   pdef (get prop-defs pname)]
+               (cond
+                 (and pdef (nil? v) (false? (:nullable? pdef)))
+                 {:kind :non-null-violation :property pname :object-type (:api-name ot)}
+
+                 (and pdef (:value-type pdef))
+                 (when-let [vt (get-in schema [:value-types (:value-type pdef)])]
+                   (let [res (validate-value-type vt v)]
+                     (when-not (:valid? res)
+                       (assoc res :kind :value-type-violation :property pname :object-type (:api-name ot)))))
+
+                 :else nil))))
+          props)))

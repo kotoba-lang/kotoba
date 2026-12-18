@@ -271,6 +271,12 @@ for (const review of reviews.reviews) {
       assert.ok(file.reason?.trim() && file.sources.length > 0);
       assert.ok(file.sources.every(source => review.files.includes(source)));
       assert.match(file.sha256, shaPattern);
+      // A retired output keeps its reviewed digest; the profile-record check
+      // below binds it to the record that replaced it.
+      if (review["retired-by"]) {
+        assert.ok(!fs.existsSync(destination), "retired branch output was restored");
+        continue;
+      }
       assert.ok(fs.lstatSync(destination).isFile());
       assert.equal(digest(fs.readFileSync(destination)), file.sha256,
                    `${review.repo}@${review.commit}: adapted source drift`);
@@ -320,62 +326,69 @@ for (const review of worktrees.reviews) {
   }
 }
 
-const homes = readJSON(path.join(repo, "lib/profile-homes.json"));
-assert.equal(homes.schema, "kotoba.library-profile-homes.v1");
-assert.deepEqual(homes.profiles.map(profile => profile.id).sort(),
-  ["server-operator-crawl", "whois-org-crawl", "wiki-standards-crawl"]);
-const retainedFiles = directory => fs.readdirSync(path.join(repo, directory), { withFileTypes: true })
-  .flatMap(entry => {
-    const file = `${directory}/${entry.name}`;
-    if (entry.isDirectory()) return retainedFiles(file);
-    assert.ok(entry.isFile(), "non-regular profile source");
-    return [file];
-  }).sort();
-for (const profile of homes.profiles) {
+// KOTOBA-262 (owner decision 2026-12-16): no Hermes dependency. The resident
+// agent profiles are Kotoba OaC data; every retired profile file stays bound
+// by its digest, and no hermes/ profile tree may return.
+const profileRecords = readJSON(path.join(repo, "ontology/agent-profile-records.json"));
+assert.equal(profileRecords.schema, "kotoba.agent-profile-records.v1");
+assert.equal(profileRecords.ontology, "ontology/agent-profiles.kotoba");
+assert.match(profileRecords["retired-from-commit"], /^[0-9a-f]{40}$/);
+assert.match(fs.readFileSync(path.join(repo, profileRecords.ontology), "utf8"),
+  /\(ontology kotoba\.agent-profiles\.oac[\s\S]*\(:schema-version "kotoba\/oac\/v1"\)/, "agent profile ontology missing");
+const retiredProfileFiles = new Map();
+const bindRetired = row => {
+  assert.match(row.sha256, shaPattern);
+  assert.ok(!retiredProfileFiles.has(row.path), "duplicate retired profile file");
+  retiredProfileFiles.set(row.path, row.sha256);
+};
+for (const home of profileRecords.homes) {
+  assert.ok(home === "hermes" || /^lib\/kotoba\.[A-Za-z0-9]+\/hermes$/.test(home));
+  assert.ok(!fs.existsSync(path.join(repo, home)), `retired Hermes profile tree was restored: ${home}`);
+}
+for (const row of profileRecords["retired-home-files"]) bindRetired(row);
+const profileKeys = new Set();
+for (const profile of profileRecords.profiles) {
   assert.match(profile.id, /^[a-z][a-z0-9-]+$/);
-  assert.equal(profile["source-repo"], "kotoba-lang/text");
-  assert.equal(profile["home-repo"], "kotoba-lang/kotoba");
-  assert.equal(profile["hermes-rail"].provider, "openrouter");
-  assert.match(profile["source-commit"], /^[0-9a-f]{40}$/);
-  assert.deepEqual(profile.files.map(file => file.source).sort(),
-    retainedFiles(`lib/kotoba.text/hermes/profiles/${profile.id}`), "incomplete profile source inventory");
-  assert.deepEqual(profile.files.map(file => file.destination).sort(),
-    retainedFiles(`hermes/profiles/${profile.id}`), "incomplete profile destination inventory");
-  for (const file of profile.files) {
-    assert.ok(file.source.startsWith(`lib/kotoba.text/hermes/profiles/${profile.id}/`));
-    assert.ok(file.destination.startsWith(`hermes/profiles/${profile.id}/`));
-    assert.match(file.sha256, shaPattern);
-    if (file["destination-sha256"]) {
-      assert.ok(file.source.endsWith("/config.yaml"));
-      assert.equal(file.adaptation, "hermes-openrouter-rail");
-      assert.ok(file.reason?.trim(), "unexplained profile adaptation");
-      assert.match(file["destination-sha256"], shaPattern);
-    }
-    for (const relative of [file.source, file.destination]) {
-      const destination = path.resolve(repo, relative);
-      assert.ok(destination.startsWith(repo + path.sep));
-      const expected = relative === file.destination ? file["destination-sha256"] ?? file.sha256 : file.sha256;
-      assert.equal(digest(fs.readFileSync(destination)), expected, "preserved profile source drift");
-    }
+  assert.ok(profileRecords.homes.includes(profile.home));
+  assert.ok(!profileKeys.has(`${profile.home}/${profile.id}`), "duplicate agent profile");
+  profileKeys.add(`${profile.home}/${profile.id}`);
+  assert.ok(profile["retired-files"].length > 0);
+  for (const row of profile["retired-files"]) {
+    assert.ok(row.path.startsWith(`${profile.home}/profiles/${profile.id}/`));
+    bindRetired(row);
   }
-  const config = fs.readFileSync(path.join(repo, `hermes/profiles/${profile.id}/config.yaml`), "utf8");
-  assert.doesNotMatch(config, /murakumo|mishima|api\.kotoba\.cloud/i,
-    "Hermes profile uses a reserved native inference rail");
-  const providers = [...config.matchAll(/^\s*(?:-\s+)?provider:\s*(\S+)\s*$/gm)].map(match => match[1]);
-  assert.ok(providers.length > 0 && providers.every(provider => provider === "openrouter"),
-    "Hermes profile has an undeclared inference provider");
-  const model = config.match(/^model:\n((?:[ \t]+[^\n]*\n)*)/m)?.[1];
-  assert.ok(model, "Hermes model declaration missing");
-  assert.equal(model.match(/^  default:\s*(\S+)\s*$/m)?.[1], profile["hermes-rail"].model);
-  assert.match(config, /^fallback_providers: \[\]\s*$/m, "implicit profile fallback");
-  for (const match of config.matchAll(/https?:\/\/[^\s]+/g)) {
-    assert.equal(new URL(match[0]).origin, "https://openrouter.ai", "unexpected Hermes inference endpoint");
-  }
-  const jobs = readJSON(path.join(repo, `hermes/profiles/${profile.id}/cron/jobs.json`));
-  for (const job of jobs.jobs) {
-    assert.equal(job.model, null, "cron must inherit the reviewed Hermes rail");
-    assert.equal(job.provider, null, "cron provider pin bypasses the reviewed rail");
-    assert.equal(job.base_url, null, "cron endpoint pin bypasses the reviewed rail");
+  for (const job of profile.jobs) {
+    assert.ok(job.id && job.name && job.schedule, "incomplete scheduled job record");
+    for (const pin of ["model", "provider", "base_url"]) assert.equal(job[pin], undefined, "job record pins an inference rail");
   }
 }
-console.log(`retained worktrees: ${worktrees.reviews.length}; relocated profile sources: ${homes.profiles.length}`);
+for (const review of reviews.reviews.filter(review => review["retired-by"])) {
+  assert.equal(review["retired-by"], profileRecords.ontology);
+  for (const output of review["integrated-files"]) {
+    assert.equal(retiredProfileFiles.get(output.path), output.sha256, "retired branch output is not bound to a profile record");
+  }
+}
+console.log(`retained worktrees: ${worktrees.reviews.length}; agent profiles as OaC records: ${profileRecords.profiles.length}`);
+// KOTOBA-262 stage 4: the Hermes plugin, the kuro Hermes host and the Hermes
+// receipt gate and A/B harness are retired into Kotoba OaC records. Each
+// retired file stays bound by its digest and may not return.
+const adapterRecords = readJSON(path.join(repo, "ontology/runtime-adapter-records.json"));
+assert.equal(adapterRecords.schema, "kotoba.runtime-adapter-records.v1");
+assert.equal(adapterRecords.ontology, "ontology/agent-tools.kotoba");
+assert.match(adapterRecords["retired-from-commit"], /^[0-9a-f]{40}$/);
+assert.match(fs.readFileSync(path.join(repo, adapterRecords.ontology), "utf8"),
+  /\(ontology kotoba\.agent-tools\.oac[\s\S]*\(:schema-version "kotoba\/oac\/v1"\)/, "agent tools ontology missing");
+const retiredAdapterFiles = new Set();
+for (const adapter of adapterRecords.adapters) {
+  assert.ok(["library", "host-adapter", "receipt-gate", "benchmark-harness"].includes(adapter.kind));
+  assert.ok(adapter.purpose?.trim() && adapter["retired-files"].length > 0, "incomplete runtime adapter record");
+  assert.ok(!fs.existsSync(path.join(repo, adapter.path)), `retired runtime adapter was restored: ${adapter.path}`);
+  for (const row of adapter["retired-files"]) {
+    assert.match(row.sha256, shaPattern);
+    assert.ok(!retiredAdapterFiles.has(row.path), "duplicate retired adapter file");
+    retiredAdapterFiles.add(row.path);
+    assert.ok(!fs.existsSync(path.join(repo, row.path)), `retired runtime adapter file was restored: ${row.path}`);
+  }
+}
+assert.ok(!catalogIDs.some(id => /hermes/i.test(id)), "a Hermes package is back in the catalog");
+console.log(`retired runtime adapters as OaC records: ${adapterRecords.adapters.length}`);

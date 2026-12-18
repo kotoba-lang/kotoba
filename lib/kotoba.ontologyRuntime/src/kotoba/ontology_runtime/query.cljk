@@ -1,0 +1,404 @@
+(ns kotoba.ontology-runtime.query
+  "Datalog-backed ObjectSet query engine for `kotoba.ontologyRuntime`
+  (KOTOBA-1035).
+
+  Supports:
+  - `object-set` (by ObjectType API name or Palantir RID)
+  - `interface-object-set` (union over all implementing ObjectTypes)
+  - `where` (`$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$contains`,
+    `$isNull`, `$and`, `$or`, `$not`)
+  - `search-around` (1:1, 1:N via FK forward/reverse, and M:N via link datoms)
+  - `order-by`, `limit`, `page-size`, `fetch-page` (reproducible page tokens
+    encoding `[commit-cid offset last-pk]`)
+  - `aggregate` (`count`, `sum`, `avg`, `min`, `max`, `count-distinct`, `group-by`)
+
+  Compiles selective equality predicates and link traversals cleanly to Wave
+  1B's optimized `datalog.core/q`."
+  (:require [datalog.core :as dl]
+            [kotoba.lang.text :as str]
+            [kotoba.ontology-runtime.schema :as schema]
+            [kotoba.ontology-runtime.store :as store]))
+
+;; ---------------------------------------------------------------------------
+;; ObjectSet builder API (pure, immutable)
+;; ---------------------------------------------------------------------------
+
+(defn object-set
+  "Create an ObjectSet over an ObjectType (by API name or Palantir RID)."
+  [snapshot object-type-api-name-or-rid]
+  (let [ot (or (schema/resolve-object-type (:schema snapshot) object-type-api-name-or-rid)
+               (throw (ex-info (str "unknown objectType: " object-type-api-name-or-rid)
+                               {:type :ontology-runtime/unknown-object-type
+                                :object-type object-type-api-name-or-rid})))]
+    {:kind :object-set
+     :snapshot snapshot
+     :types [(:api-name ot)]
+     :steps [{:op :base :types [(:api-name ot)]}]
+     :order-by []
+     :limit nil
+     :page-size nil}))
+
+(defn interface-object-set
+  "Create an ObjectSet unioning all ObjectTypes implementing `interface-api-name-or-rid`."
+  [snapshot interface-api-name-or-rid]
+  (let [iface (or (schema/resolve-interface (:schema snapshot) interface-api-name-or-rid)
+                  (throw (ex-info (str "unknown interfaceType: " interface-api-name-or-rid)
+                                  {:type :ontology-runtime/unknown-interface
+                                   :interface interface-api-name-or-rid})))
+        impls (schema/implementing-types (:schema snapshot) (:api-name iface))]
+    {:kind :object-set
+     :snapshot snapshot
+     :interface (:api-name iface)
+     :types impls
+     :steps [{:op :base :types impls}]
+     :order-by []
+     :limit nil
+     :page-size nil}))
+
+(defn where
+  "Add a filter predicate map to an ObjectSet.
+  Supports `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$contains`,
+  `$isNull`, `$and`, `$or`, `$not`, and shorthand `{:prop val}` (= `$eq`)."
+  [os filter-spec]
+  (update os :steps conj {:op :where :filter filter-spec}))
+
+(defn search-around
+  "Traverse a 1:1, 1:N, or M:N link (by API name, reverse API name, or
+  Palantir relation RID) from the current ObjectSet."
+  [os link-api-name-or-rid]
+  (let [resolved (or (schema/resolve-link-type (get-in os [:snapshot :schema]) link-api-name-or-rid)
+                     (throw (ex-info (str "unknown linkType: " link-api-name-or-rid)
+                                     {:type :ontology-runtime/unknown-link-type
+                                      :link-type link-api-name-or-rid})))
+        {:keys [link-type reverse?]} resolved
+        next-type (if reverse? (:source-type link-type) (:target-type link-type))]
+    (-> os
+        (assoc :types [next-type])
+        (update :steps conj {:op :search-around
+                             :link-type link-type
+                             :reverse? reverse?}))))
+
+(defn order-by
+  "Add a sort criterion (`dir` is `:asc` or `:desc`, default `:asc`)."
+  ([os field] (order-by os field :asc))
+  ([os field dir]
+   (update os :order-by conj {:field (if (keyword? field) (name field) (str field))
+                              :dir (or dir :asc)})))
+
+(defn limit
+  "Bound the maximum number of objects returned."
+  [os n]
+  (assoc os :limit n))
+
+(defn page-size
+  "Set default page size for `fetch-page`."
+  [os n]
+  (assoc os :page-size n))
+
+;; ---------------------------------------------------------------------------
+;; Filter evaluation & Datalog compilation
+;; ---------------------------------------------------------------------------
+
+(defn- key-str [k]
+  (if (keyword? k) (name k) (str k)))
+
+(defn- cmp-val [a b]
+  (cond
+    (= a b) 0
+    (and (number? a) (number? b)) (compare (double a) (double b))
+    (and (string? a) (string? b)) (compare a b)
+    (and (boolean? a) (boolean? b)) (compare a b)
+    :else (compare (str a) (str b))))
+
+(defn- eval-op [val op operand]
+  (let [op-k (keyword (key-str op))]
+    (case op-k
+      (:$eq :eq) (and (some? val) (some? operand) (= 0 (cmp-val val operand)))
+      (:$ne :ne) (or (nil? val) (not= 0 (cmp-val val operand)))
+      (:$gt :gt) (and (some? val) (some? operand) (pos? (cmp-val val operand)))
+      (:$gte :gte) (and (some? val) (some? operand) (>= (cmp-val val operand) 0))
+      (:$lt :lt) (and (some? val) (some? operand) (neg? (cmp-val val operand)))
+      (:$lte :lte) (and (some? val) (some? operand) (<= (cmp-val val operand) 0))
+      (:$in :in) (and (some? val) (boolean (some #(and (some? %) (= 0 (cmp-val val %))) operand)))
+      (:$contains :contains)
+      (cond
+        (nil? val) false
+        (string? val) (str/includes? val (str operand))
+        (coll? val) (boolean (some #(= % operand) val))
+        :else false)
+      (:$isNull :isNull :is-null) (if operand (nil? val) (some? val))
+      (throw (ex-info (str "unsupported ObjectSet filter operator: " op)
+                      {:type :ontology-runtime/unsupported-filter-op :op op})))))
+
+(defn- matches-filter?
+  [obj filter-spec]
+  (cond
+    (nil? filter-spec) true
+    (empty? filter-spec) true
+    :else
+    (every?
+     (fn [[k v]]
+       (let [ks (key-str k)]
+         (case ks
+           ("$and" "and") (every? #(matches-filter? obj %) v)
+           ("$or" "or") (boolean (some #(matches-filter? obj %) v))
+           ("$not" "not") (not (matches-filter? obj v))
+           (let [prop-val (get obj ks)]
+             (if (and (map? v)
+                      (every? #(str/starts-with? (key-str %) "$") (keys v)))
+               (every? (fn [[op operand]] (eval-op prop-val op operand)) v)
+               (eval-op prop-val :$eq v))))))
+     filter-spec)))
+
+(defn- extract-eq-clauses
+  "Extract selective `$eq` clauses from a filter map for direct Datalog pushdown."
+  [evar filter-spec]
+  (when (map? filter-spec)
+    (reduce-kv
+     (fn [acc k v]
+       (let [ks (key-str k)]
+         (cond
+           (or (= ks "$and") (= ks "and"))
+           (into acc (mapcat #(extract-eq-clauses evar %) v))
+
+           (#{"$or" "or" "$not" "not"} ks) acc
+
+           (and (map? v) (contains? v :$eq) (some? (:$eq v)))
+           (conj acc [evar (keyword ks) (:$eq v)])
+
+           (and (map? v) (contains? v "$eq") (some? (get v "$eq")))
+           (conj acc [evar (keyword ks) (get v "$eq")])
+
+           (and (not (map? v)) (some? v))
+           (conj acc [evar (keyword ks) v])
+
+           :else acc)))
+     []
+     filter-spec)))
+
+(defn- run-step-eids
+  "Execute one ObjectSet pipeline step, returning a set of `[type pk]` entity IDs."
+  [snapshot current-eids step visible?]
+  (let [db (:db snapshot)
+        sch (:schema snapshot)]
+    (case (:op step)
+      :base
+      (into #{}
+            (mapcat (fn [tname]
+                      (map first
+                           (dl/q db {:find '[?e]
+                                     :where [['?e :ontology/type tname]]}
+                                 visible?))))
+            (:types step))
+
+      :where
+      (let [fspec (:filter step)
+            eqs (extract-eq-clauses '?e fspec)
+            ;; Push selective equality predicates into `datalog.core/q`!
+            candidate-eids
+            (if (seq eqs)
+              (let [dl-matches (into #{}
+                                     (map first)
+                                     (dl/q db {:find '[?e] :where eqs} visible?))]
+                (if (< (count dl-matches) (count current-eids))
+                  (into #{} (filter current-eids) dl-matches)
+                  (into #{} (filter dl-matches) current-eids)))
+              current-eids)]
+        (into #{}
+              (filter (fn [[tname pk]]
+                        (when-let [obj (store/get-object snapshot tname pk visible?)]
+                          (matches-filter? obj fspec))))
+              candidate-eids))
+
+      :search-around
+      (let [{:keys [link-type reverse?]} step
+            {:keys [api-name cardinality source-type target-type foreign-key]} link-type]
+        (if (empty? current-eids)
+          #{}
+          (case cardinality
+            :many-to-many
+            (let [lpred (store/link-predicate api-name)
+                  dl-q (if reverse?
+                         {:find '[?src]
+                          :in '[?tgt]
+                          :where [['?src lpred '?tgt]]}
+                         {:find '[?tgt]
+                          :in '[?src]
+                          :where [['?src lpred '?tgt]]})]
+              (into #{}
+                    (mapcat (fn [eid]
+                              (map first (dl/q db dl-q visible? [eid]))))
+                    current-eids))
+
+            (:one-to-many :many-to-one :one-to-one)
+            (let [fk-kw (when foreign-key (keyword foreign-key))
+                  ;; For 1:N, source is the "one" side and target holds foreignKeyProperty
+                  ;; pointing to source's PK. For N:1, source holds foreignKeyProperty
+                  ;; pointing to target's PK.
+                  fk-on-target? (if (= cardinality :many-to-one) reverse? (not reverse?))
+                  next-type (if reverse? source-type target-type)]
+              (if fk-kw
+                (if fk-on-target?
+                  ;; Source PK -> target entities where target.fk = source.pk
+                  (let [dl-q {:find '[?tgt]
+                              :in '[?pk]
+                              :where [['?tgt :ontology/type next-type]
+                                      ['?tgt fk-kw '?pk]]}]
+                    (into #{}
+                          (mapcat (fn [[_ pk]]
+                                    (map first (dl/q db dl-q visible? [pk]))))
+                          current-eids))
+                  ;; Source holds FK -> target entity with PK = source.fk
+                  (let [dl-q {:find '[?tgt]
+                              :in '[?src]
+                              :where [['?src fk-kw '?fk]
+                                      ['?tgt :ontology/type next-type]
+                                      ['?tgt :ontology/pk '?fk]]}]
+                    (into #{}
+                          (mapcat (fn [eid]
+                                    (map first (dl/q db dl-q visible? [eid]))))
+                          current-eids)))
+                ;; Fallback to direct link edges when no FK column was declared
+                (let [lpred (store/link-predicate api-name)
+                      dl-q (if reverse?
+                             {:find '[?src] :in '[?tgt] :where [['?src lpred '?tgt]]}
+                             {:find '[?tgt] :in '[?src] :where [['?src lpred '?tgt]]})]
+                  (into #{}
+                        (mapcat (fn [eid]
+                                  (map first (dl/q db dl-q visible? [eid]))))
+                        current-eids))))))))))
+
+(defn resolve-entity-ids
+  "Execute an ObjectSet's pipeline against its snapshot, returning matching
+  `[objectType pk]` entity IDs."
+  ([os] (resolve-entity-ids os (constantly true)))
+  ([os visible?]
+   (let [snap (:snapshot os)]
+     (reduce (fn [eids step]
+               (run-step-eids snap eids step visible?))
+             #{}
+             (:steps os)))))
+
+(defn- sort-objects [objs order-specs]
+  (if (empty? order-specs)
+    objs
+    (vec
+     (sort
+      (fn [a b]
+        (loop [specs order-specs]
+          (if-let [{:keys [field dir]} (first specs)]
+            (let [va (get a field)
+                  vb (get b field)
+                  c (cond
+                      (and (nil? va) (nil? vb)) 0
+                      (nil? va) 1
+                      (nil? vb) -1
+                      :else (let [r (cmp-val va vb)]
+                              (if (= dir :desc) (- r) r)))]
+              (if (zero? c) (recur (rest specs)) c))
+            0)))
+      objs))))
+
+(defn fetch
+  "Materialize all objects matching `os`, applying `:order-by` and `:limit`."
+  ([os] (fetch os nil))
+  ([os {:keys [visible?] :or {visible? (constantly true)}}]
+   (let [snap (:snapshot os)
+         eids (resolve-entity-ids os visible?)
+         objs (into []
+                    (keep (fn [[tname pk]]
+                            (when-let [obj (store/get-object snap tname pk visible?)]
+                              (assoc obj "__type" tname "__pk" pk))))
+                    eids)
+         ;; Deterministic default ordering by [__type __pk] when no explicit order-by
+         sorted (if (seq (:order-by os))
+                  (sort-objects objs (:order-by os))
+                  (vec (sort-by (juxt #(get % "__type") #(str (get % "__pk"))) objs)))
+         cleaned (mapv #(dissoc % "__type" "__pk") sorted)]
+     (if-let [lim (:limit os)]
+       (vec (take lim cleaned))
+       cleaned))))
+
+(defn- encode-page-token [commit-cid offset last-pk]
+  (pr-str {:v 1 :commit commit-cid :offset offset :last-pk last-pk}))
+
+(defn- decode-page-token [tok expected-commit-cid]
+  (when tok
+    (let [parsed #?(:clj (clojure.edn/read-string tok)
+                    :cljs (cljs.reader/read-string tok))]
+      (when-not (and (map? parsed) (= 1 (:v parsed)))
+        (throw (ex-info "invalid ObjectSet page token"
+                        {:type :ontology-runtime/invalid-page-token :token tok})))
+      (when (and expected-commit-cid (not= expected-commit-cid (:commit parsed)))
+        (throw (ex-info "page token commit CID does not match current snapshot"
+                        {:type :ontology-runtime/stale-page-token
+                         :expected expected-commit-cid :actual (:commit parsed)})))
+      parsed)))
+
+(defn fetch-page
+  "Reproducibly paginate an ObjectSet using content-addressed tokens encoding
+  `[commit-cid offset last-pk]` (ADR §3)."
+  ([os] (fetch-page os nil))
+  ([os {:keys [page-size page-token visible?] :or {visible? (constantly true)}}]
+   (let [commit-cid (get-in os [:snapshot :commit-cid])
+         psize (or page-size (:page-size os) (:limit os) 50)
+         tok-data (decode-page-token page-token commit-cid)
+         offset (or (:offset tok-data) 0)
+         all-rows (fetch (assoc os :limit nil) {:visible? visible?})
+         total (count all-rows)
+         page (vec (take psize (drop offset all-rows)))
+         next-off (+ offset (count page))
+         next-tok (when (< next-off total)
+                    (encode-page-token commit-cid next-off (last page)))]
+     {:data page
+      :total-count total
+      :commit-cid commit-cid
+      :next-page-token next-tok})))
+
+;; ---------------------------------------------------------------------------
+;; Aggregations (`count`, `sum`, `avg`, `min`, `max`, `count-distinct`, `group-by`)
+;; ---------------------------------------------------------------------------
+
+(defn- compute-metric [rows {:keys [op field]}]
+  (let [op-k (keyword (key-str op))
+        fname (when field (key-str field))
+        vals (when fname (keep #(get % fname) rows))]
+    (case op-k
+      :count (if fname (count vals) (count rows))
+      :count-distinct (count (distinct (if fname vals rows)))
+      :sum (when (seq vals) (reduce + vals))
+      :avg (when (seq vals) (/ (double (reduce + vals)) (count vals)))
+      :min (when (seq vals) (reduce (fn [a b] (if (neg? (cmp-val b a)) b a)) vals))
+      :max (when (seq vals) (reduce (fn [a b] (if (pos? (cmp-val b a)) b a)) vals))
+      (throw (ex-info (str "unsupported aggregate op: " op)
+                      {:type :ontology-runtime/unsupported-aggregate :op op})))))
+
+(defn aggregate
+  "Run aggregations over `os`.
+
+  `agg-spec`:
+  ```clojure
+  {:metrics {:total {:op :count}
+             :sum-sal {:op :sum :field :salary}
+             :avg-sal {:op :avg :field :salary}
+             :min-sal {:op :min :field :salary}
+             :max-sal {:op :max :field :salary}
+             :depts {:op :count-distinct :field :dept}}
+   :group-by [:dept]} ; optional
+  ```"
+  ([os agg-spec] (aggregate os agg-spec nil))
+  ([os agg-spec {:keys [visible?] :or {visible? (constantly true)}}]
+   (let [metrics (:metrics agg-spec)
+         gb-cols (:group-by agg-spec)
+         rows (fetch os {:visible? visible?})
+         gb-fields (mapv key-str (or gb-cols []))]
+     (if (empty? gb-fields)
+       (into {} (map (fn [[k spec]] [k (compute-metric rows spec)])) metrics)
+       (let [grouped (group-by (fn [r] (mapv #(get r %) gb-fields)) rows)]
+         (vec
+          (sort-by
+           (fn [bucket] (mapv #(str (get (:group bucket) %)) gb-fields))
+           (map (fn [[gvals grp-rows]]
+                  {:group (zipmap gb-fields gvals)
+                   :metrics (into {} (map (fn [[k spec]] [k (compute-metric grp-rows spec)])) metrics)})
+                grouped))))))))

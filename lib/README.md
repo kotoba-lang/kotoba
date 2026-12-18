@@ -420,7 +420,6 @@ The bundled standard libraries live in this repository:
 | `kotoba.shacl` | `kotoba.shacl/src` | `` (Kotoba project library) |
 | `kotoba.screen` | `kotoba.screen/src` | `` (Kotoba project library) |
 | `kotoba.repository` | `kotoba.repository/src` | `` (Kotoba project library) |
-| `kotoba.pluginHermes` | `kotoba.pluginHermes/src` | `` (Kotoba project library) |
 | `kotoba.osMessaging` | `kotoba.osMessaging/src` | `` (Kotoba project library) |
 | `kotoba.ops` | `kotoba.ops/src` | `` (Kotoba project library) |
 | `kotoba.nQuads` | `kotoba.nQuads/src` | `` (Kotoba project library) |

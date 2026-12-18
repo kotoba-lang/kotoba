@@ -1,0 +1,333 @@
+(ns aiueos.aarch64.a64-kernel-selfhost-test
+  ;; KOTOBA-1048 (Track 2 — Wave 2D AArch64 Kernel Selfhost Verification Suite).
+  ;; Pure Kotoba compiled and executed natively on aarch64-macos via Amu
+  ;; selfhost root (zero C, zero assembly, zero JVM/Node/otehon fallback).
+  ;;
+  ;; Covers positive paths AND fail-closed negative cases across:
+  ;;   Suite 1: EL2 -> EL1 boot handoff (SPSR_EL2 / HCR_EL2 / SCTLR_EL1) & MMU off->on
+  ;;   Suite 2: 4KiB / 16KiB TTBR0/TTBR1 PTE construction & strict W^X enforcement
+  ;;   Suite 3: 8-bit / 16-bit ASID rollover allocator & DSB ISH / TLBI / ISB sequencing
+  ;;   Suite 4: EL0 SVC #0 ARM64 trap frame & user buffer bounds validator
+  ;;   Suite 5: GICv3 distributor/redistributor routing, priority masking, spurious >=1020 & ACK/EOI
+  ;;   Suite 6: ARM Generic Timer (CNTV_CTL_EL0) & SMP preemption runqueue selector
+  ;;   Suite 7: Logical SMP barrier ordering & bounded MMIO window/subregion alignment invariants
+  ;;
+  ;; Returns 0 iff all 7 suites pass; returns 1..7 identifying the failing suite.
+  (:require [aiueos.aarch64.a64-boot-mmu-wx :as mmu]
+            [aiueos.aarch64.a64-el0-sched-gic :as gic])
+  (:export [main]))
+
+;; ---------------------------------------------------------------------------
+;; Suite 1: EL2 -> EL1 boot handoff & MMU off -> on transitions
+(defn test-el2-boot-and-mmu-seq [] :bool
+  (let [;; Valid canonical EL2->EL1h handoff:
+        ;; SPSR_EL2 = 0x3C5 = 965 (EL1h=5 | DAIF=0xF<<6)
+        ;; HCR_EL2  = 0x80000000 = 2147483648 (RW=1, VM=0, TGE=0, IRQ/FIQ/SErr unmasked to EL1)
+        ;; SCTLR_EL1 (off) = 8 (SA=1, M=0, C=0, I=0)
+        ;; SCTLR_EL1 (on)  = 1 | 4 | 8 | 4096 | 524288 = 528397 (M|C|SA|I|WXN)
+        spsr-ok 965
+        hcr-ok 2147483648
+        sctlr-off 8
+        sctlr-on 528397
+        ttbr-4k 1077936128     ;; 0x40400000 (4KiB & 16KiB aligned)
+        ttbr-16k-bad 1077940224] ;; 0x40401000 (4KiB aligned, NOT 16KiB aligned)
+    (and
+      ;; Positive handoff
+      (= (mmu/a64-validate-el2-handoff spsr-ok hcr-ok sctlr-off) 0)
+      ;; Negative SPSR_EL2: EL2h (969), EL0t (960), AArch32 (981), unmasked DAIF (5)
+      (= (mmu/a64-validate-el2-handoff 969 hcr-ok sctlr-off) -201)
+      (= (mmu/a64-validate-el2-handoff 960 hcr-ok sctlr-off) -201)
+      (= (mmu/a64-validate-el2-handoff 981 hcr-ok sctlr-off) -201)
+      (= (mmu/a64-validate-el2-handoff 5 hcr-ok sctlr-off) -201)
+      ;; Negative HCR_EL2: RW=0 (0), VM=1 (+1), TGE=1 (+134217728), IMO=1 (+16)
+      (= (mmu/a64-validate-el2-handoff spsr-ok 0 sctlr-off) -202)
+      (= (mmu/a64-validate-el2-handoff spsr-ok (+ hcr-ok 1) sctlr-off) -202)
+      (= (mmu/a64-validate-el2-handoff spsr-ok (+ hcr-ok 134217728) sctlr-off) -202)
+      (= (mmu/a64-validate-el2-handoff spsr-ok (+ hcr-ok 16) sctlr-off) -202)
+      ;; Negative SCTLR_EL1: MMU already on (9), missing SA (0)
+      (= (mmu/a64-validate-el2-handoff spsr-ok hcr-ok 9) -203)
+      (= (mmu/a64-validate-el2-handoff spsr-ok hcr-ok 0) -203)
+      ;; Positive MMU off->on sequence (0 -> 1 -> 2 -> 3 -> 4)
+      (= (mmu/a64-mmu-transition-step 0 sctlr-off 0 0) 1)
+      (= (mmu/a64-mmu-transition-step 1 sctlr-off ttbr-4k 0) 2)
+      (= (mmu/a64-mmu-transition-step 2 sctlr-off ttbr-4k 0) 3)
+      (= (mmu/a64-mmu-transition-step 3 sctlr-on ttbr-4k 0) 4)
+      ;; Negative MMU transitions:
+      ;; Enabling MMU without WXN (528397 - 524288 = 4109) refused
+      (= (mmu/a64-mmu-transition-step 3 4109 ttbr-4k 0) -203)
+      ;; Unaligned 16KiB TTBR refused
+      (= (mmu/a64-mmu-transition-step 1 sctlr-off ttbr-16k-bad 1) -205)
+      ;; Invalid granule (2) refused
+      (= (mmu/a64-mmu-transition-step 0 sctlr-off 0 2) -204)
+      ;; Out-of-order phase (4) refused
+      (= (mmu/a64-mmu-transition-step 4 sctlr-on ttbr-4k 0) -214))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 2: 4KiB & 16KiB PTE construction, TCR_EL1, TTBR & strict W^X enforcement
+(defn test-mmu-pte-wx [] :bool
+  (let [pa-4k 1077940224    ;; 0x40401000 (4KiB aligned, NOT 16KiB aligned)
+        pa-16k 1077952512   ;; 0x40404000 (16KiB aligned)
+        ;; Valid PTEs:
+        ;; perm bits: 1=R, 2=W, 4=X, 8=USER, 16=DEVICE
+        pte-k-rx (mmu/a64-build-pte pa-4k 5 0)    ;; Kernel RX (R|X)
+        pte-k-ro (mmu/a64-build-pte pa-4k 1 0)    ;; Kernel RO (R)
+        pte-k-rw (mmu/a64-build-pte pa-4k 3 0)    ;; Kernel RW (R|W)
+        pte-dev  (mmu/a64-build-pte 150994944 19 0) ;; Device RW (0x09000000 PL011, R|W|DEV)
+        pte-u-rx (mmu/a64-build-pte pa-16k 13 1)  ;; User RX 16KiB (R|X|USER)
+        pte-u-rw (mmu/a64-build-pte pa-16k 11 1)  ;; User RW 16KiB (R|W|USER)
+        ;; Forged raw RWX PTE (Kernel RW with PXN=0, UXN=1):
+        forged-rwx (bit-or pa-4k (bit-or 1799 18014398509481984))
+        ;; Forged raw User RX with PXN=0 (violates SMEP/PXN):
+        forged-user-nopxn (bit-or pa-16k 1991)
+        ;; Valid TCR_EL1 (T0SZ=25, T1SZ=25, 4KiB, 16-bit ASID, IPS=2 40-bit)
+        tcr-4k (mmu/a64-tcr-build 25 25 0 16 2)
+        tcr-16k (mmu/a64-tcr-build 25 25 1 8 5)]
+    (and
+      ;; Built descriptors are positive and pass independent W^X audit
+      (> pte-k-rx 0) (= (mmu/a64-audit-pte-wx pte-k-rx 0) 0)
+      (> pte-k-ro 0) (= (mmu/a64-audit-pte-wx pte-k-ro 0) 0)
+      (> pte-k-rw 0) (= (mmu/a64-audit-pte-wx pte-k-rw 0) 0)
+      (> pte-dev 0)  (= (mmu/a64-audit-pte-wx pte-dev 0) 0)
+      (> pte-u-rx 0) (= (mmu/a64-audit-pte-wx pte-u-rx 1) 0)
+      (> pte-u-rw 0) (= (mmu/a64-audit-pte-wx pte-u-rw 1) 0)
+      ;; Verify exact PXN/UXN bit assignments:
+      ;; Kernel RX -> PXN=0, UXN=1
+      (= (bit-and (u64-shift-right pte-k-rx 53) 1) 0)
+      (= (bit-and (u64-shift-right pte-k-rx 54) 1) 1)
+      ;; Kernel RW -> PXN=1, UXN=1
+      (= (bit-and (u64-shift-right pte-k-rw 53) 1) 1)
+      (= (bit-and (u64-shift-right pte-k-rw 54) 1) 1)
+      ;; User RX -> PXN=1 (EL1 cannot exec EL0!), UXN=0
+      (= (bit-and (u64-shift-right pte-u-rx 53) 1) 1)
+      (= (bit-and (u64-shift-right pte-u-rx 54) 1) 0)
+      ;; Strict W^X fail-closed rejections:
+      (= (mmu/a64-build-pte pa-4k 7 0) -206)     ;; Kernel RWX -> refused
+      (= (mmu/a64-build-pte pa-16k 15 1) -206)   ;; User RWX -> refused
+      (= (mmu/a64-build-pte pa-4k 21 0) -207)    ;; Device+Exec -> refused
+      (= (mmu/a64-build-pte pa-4k 2 0) -208)     ;; Write without Read -> refused
+      (= (mmu/a64-build-pte (+ pa-4k 4) 1 0) -205) ;; Unaligned 4KiB PA -> refused
+      (= (mmu/a64-build-pte pa-4k 1 1) -205)     ;; 4KiB PA in 16KiB granule -> refused
+      ;; Independent raw PTE auditor catches forged descriptors
+      (= (mmu/a64-audit-pte-wx forged-rwx 0) -206)
+      (= (mmu/a64-audit-pte-wx forged-user-nopxn 1) -209)
+      (= (mmu/a64-audit-pte-wx pte-k-rx 1) -205) ;; 4KiB PTE audited as 16KiB -> unaligned
+      ;; TTBR & TCR validation
+      (= (mmu/a64-validate-ttbr pa-4k 42 0 8) 0)
+      (= (mmu/a64-validate-ttbr pa-16k 65535 1 16) 0)
+      (= (mmu/a64-validate-ttbr pa-4k 256 0 8) -210)  ;; 8-bit ASID overflow
+      (= (mmu/a64-validate-ttbr 0 1 0 8) -205)        ;; Null TTBR refused
+      (> tcr-4k 0)
+      (> tcr-16k 0)
+      (= (mmu/a64-tcr-build 15 25 0 8 2) -215))))     ;; T0SZ < 16 refused
+
+;; ---------------------------------------------------------------------------
+;; Suite 3: ASID 8-bit / 16-bit rollover allocator & TLBI + DSB ISH / ISB sequencing
+(defn test-asid-and-tlbi-seq [] :bool
+  (let [;; Initial state: gen=1 (1 << 20 = 1048576), asid=0
+        init-st 1048576
+        s1 (mmu/a64-asid-alloc init-st 8)
+        ;; State at 8-bit max: gen=1, asid=255
+        st-max8 (+ 1048576 255)
+        r8 (mmu/a64-asid-alloc st-max8 8)
+        ;; State at 16-bit max: gen=3, asid=65535
+        st-max16 (+ (* 3 1048576) 65535)
+        r16 (mmu/a64-asid-alloc st-max16 16)
+        ;; Exhausted generation (gen=4294967295, asid=255)
+        st-exhaust (+ (* 4294967295 1048576) 255)]
+    (and
+      ;; Normal increment: asid=1, need-tlbi=0, gen=1
+      (= (bit-and s1 65535) 1)
+      (= (bit-and (u64-shift-right s1 16) 1) 0)
+      (= (bit-and (u64-shift-right s1 20) 4294967295) 1)
+      ;; 8-bit rollover: wraps to asid=1, sets need-tlbi=1, bumps gen to 2
+      (= (bit-and r8 65535) 1)
+      (= (bit-and (u64-shift-right r8 16) 1) 1)
+      (= (bit-and (u64-shift-right r8 20) 4294967295) 2)
+      ;; 16-bit rollover: wraps to asid=1, sets need-tlbi=1, bumps gen to 4
+      (= (bit-and r16 65535) 1)
+      (= (bit-and (u64-shift-right r16 16) 1) 1)
+      (= (bit-and (u64-shift-right r16 20) 4294967295) 4)
+      ;; Fail-closed ASID errors
+      (= (mmu/a64-asid-alloc st-exhaust 8) -212)
+      (= (mmu/a64-asid-alloc init-st 12) -210)
+      (= (mmu/a64-asid-alloc 0 8) -211)          ;; gen=0 corrupt
+      ;; Positive TLBI break-before-make sequence: 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 1
+      (= (mmu/a64-tlbi-seq-step 0 1) 1)
+      (= (mmu/a64-tlbi-seq-step 1 2) 2)
+      (= (mmu/a64-tlbi-seq-step 2 3) 3)
+      (= (mmu/a64-tlbi-seq-step 3 4) 4)
+      (= (mmu/a64-tlbi-seq-step 4 5) 5)
+      (= (mmu/a64-tlbi-seq-step 5 1) 1)
+      ;; Negative out-of-order barrier steps:
+      (= (mmu/a64-tlbi-seq-step 1 3) -213)       ;; TLBI without pre-DSB ISH
+      (= (mmu/a64-tlbi-seq-step 3 5) -213)       ;; ISB without post-DSB ISH
+      (= (mmu/a64-tlbi-seq-step 0 5) -213))))    ;; ISB from idle
+
+;; ---------------------------------------------------------------------------
+;; Suite 4: EL0 SVC #0 Trap Frame & User Buffer Bounds Validator
+(defn test-el0-svc-validator [] :bool
+  (let [;; Valid ESR_EL1 for SVC #0: EC=0x15 (21 << 26 = 1409286144) | IL=1 (1 << 25 = 33554432) | ISS=0
+        esr-svc0 (+ 1409286144 33554432)
+        ;; Bad EC (0x25 Data Abort = 37 << 26 = 2483027968 | IL=1)
+        esr-dabt (+ 2483027968 33554432)
+        ;; Non-zero SVC #1 immediate
+        esr-svc1 (+ esr-svc0 1)
+        ;; Valid EL0t SPSR_EL1: mode=0, DAIF=0, NZCV=0x60000000 (allowed condition flags)
+        spsr-el0 0
+        spsr-el1h 5         ;; EL1 privilege escalation!
+        spsr-el2h 9         ;; EL2 privilege escalation!
+        spsr-a32 16         ;; AArch32 bit set!
+        spsr-daif 128       ;; IRQ masked in EL0 SPSR!
+        elr-ok 4198400      ;; 0x401000 (4B aligned, in user VA)
+        sp-ok 140737488289792 ;; 16B aligned, below USER_VA_LIMIT (2^47)
+        va-kern 140737488355328] ;; 2^47 (at/above USER_VA_LIMIT)
+    (and
+      ;; Positive SVC #0 frame (x8=64 write, x8=222 mmap)
+      (= (gic/a64-validate-svc-frame esr-svc0 spsr-el0 elr-ok sp-ok 64) 0)
+      (= (gic/a64-validate-svc-frame esr-svc0 spsr-el0 elr-ok sp-ok 222) 0)
+      ;; Negative ESR / SPSR / ELR / SP / x8 rejections
+      (= (gic/a64-validate-svc-frame esr-dabt spsr-el0 elr-ok sp-ok 64) -301)
+      (= (gic/a64-validate-svc-frame esr-svc1 spsr-el0 elr-ok sp-ok 64) -302)
+      (= (gic/a64-validate-svc-frame esr-svc0 spsr-el1h elr-ok sp-ok 64) -303)
+      (= (gic/a64-validate-svc-frame esr-svc0 spsr-el2h elr-ok sp-ok 64) -303)
+      (= (gic/a64-validate-svc-frame esr-svc0 spsr-a32 elr-ok sp-ok 64) -303)
+      (= (gic/a64-validate-svc-frame esr-svc0 spsr-daif elr-ok sp-ok 64) -304)
+      (= (gic/a64-validate-svc-frame esr-svc0 spsr-el0 (+ elr-ok 2) sp-ok 64) -305)
+      (= (gic/a64-validate-svc-frame esr-svc0 spsr-el0 va-kern sp-ok 64) -305)
+      (= (gic/a64-validate-svc-frame esr-svc0 spsr-el0 elr-ok (+ sp-ok 8) 64) -306)
+      (= (gic/a64-validate-svc-frame esr-svc0 spsr-el0 elr-ok sp-ok 999) -307)
+      ;; User buffer bounds (x0..x5) positive & negative
+      (= (gic/a64-validate-svc-user-buf elr-ok 4096 4) 0)
+      (= (gic/a64-validate-svc-user-buf 0 64 0) -308)
+      (= (gic/a64-validate-svc-user-buf (- va-kern 16) 64 0) -308)
+      (= (gic/a64-validate-svc-user-buf (+ elr-ok 4) 64 2) -309))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 5: GICv3 Distributor/Redistributor Routing, Spurious >=1020 & ACK/EOI
+(defn test-gicv3-routing-and-eoi [] :bool
+  (let [r-sgi (gic/a64-gicv3-route-irq 3 1 128 0 240)     ;; SGI 3 -> kind=1
+        r-ppi (gic/a64-gicv3-route-irq 27 1 128 2 240)    ;; CNTV PPI 27 -> kind=2
+        r-spi (gic/a64-gicv3-route-irq 33 1 160 5 240)    ;; PL011 SPI 33 -> kind=3
+        st1 (gic/a64-gicv3-ack-eoi 0 1 27 240)            ;; ACK PPI 27
+        st2 (gic/a64-gicv3-ack-eoi st1 2 27 240)]         ;; EOI PPI 27 -> 0
+    (and
+      ;; Verify packed route descriptors: (aff << 16) | (kind << 12) | irq
+      (= r-sgi (+ 4096 3))
+      (= r-ppi (+ (* 2 65536) (+ (* 2 4096) 27)))
+      (= r-spi (+ (* 5 65536) (+ (* 3 4096) 33)))
+      ;; Spurious IDs (1020..1023) & out-of-range ALWAYS fail closed (-310)
+      (= (gic/a64-gicv3-route-irq 1020 1 128 0 240) -310)
+      (= (gic/a64-gicv3-route-irq 1023 1 128 0 240) -310)
+      (= (gic/a64-gicv3-route-irq -1 1 128 0 240) -310)
+      ;; Group 0 (Secure) refused for EL1 NS
+      (= (gic/a64-gicv3-route-irq 27 0 128 0 240) -311)
+      ;; Masked by PMR (prio 160 >= PMR 128)
+      (= (gic/a64-gicv3-route-irq 33 1 160 0 128) -313)
+      ;; Priority preemption gate
+      (= (gic/a64-gicv3-prio-admit 64 240 128) 1)
+      (= (gic/a64-gicv3-prio-admit 160 240 128) 0)
+      (= (gic/a64-gicv3-prio-admit 255 240 128) -312)
+      ;; ACK/EOI state machine positive & negative
+      (= st1 (+ 65536 27))
+      (= st2 0)
+      (= (gic/a64-gicv3-ack-eoi 0 1 1023 240) -310)     ;; Spurious ACK refused
+      (= (gic/a64-gicv3-ack-eoi st1 2 1023 240) -310)   ;; Spurious EOI refused
+      (= (gic/a64-gicv3-ack-eoi 0 2 27 240) -316)       ;; EOI underflow refused
+      (= (gic/a64-gicv3-ack-eoi st1 2 33 240) -317))))  ;; Mismatched EOI refused
+
+;; ---------------------------------------------------------------------------
+;; Suite 6: ARM Generic Timer (CNTV_CTL_EL0) & SMP Preemption Runqueue Selector
+(defn test-timer-and-smp-sched [] :bool
+  (let [;; Task descriptors (id, prio, state: 1=RUNNABLE 2=RUNNING, slice, aff-mask)
+        t-cur (gic/a64-sched-pack-task 10 50 2 4 15)      ;; CPU 0..3 affine, prio 50, slice 4
+        t-hi  (gic/a64-sched-pack-task 20 10 1 8 15)      ;; Higher priority (10 < 50)
+        t-eq  (gic/a64-sched-pack-task 30 50 1 8 15)      ;; Equal priority (50), round-robin candidate
+        t-cpu1-only (gic/a64-sched-pack-task 40 5 1 8 2)  ;; Priority 5, affine ONLY to CPU 1 (bit 1 = 2)
+        t-blocked (gic/a64-sched-pack-task 50 1 0 8 15)]  ;; BLOCKED (state=0)
+    (and
+      ;; Generic timer:
+      ;; ENABLE=0 -> 0
+      (= (gic/a64-timer-check-deadline 0 1000 500) 0)
+      ;; ENABLE=1, IMASK=1 (ctl=3) -> 1 (masked)
+      (= (gic/a64-timer-check-deadline 3 1000 500) 1)
+      ;; ENABLE=1, IMASK=0, cntvct < cval -> 0 (waiting)
+      (= (gic/a64-timer-check-deadline 1 400 500) 0)
+      ;; ENABLE=1, IMASK=0, cntvct >= cval -> 2 (PREEMPT FIRE)
+      (= (gic/a64-timer-check-deadline 1 500 500) 2)
+      (= (gic/a64-timer-check-deadline 5 600 500) 2)
+      ;; Inconsistent ISTATUS=1 (bit 2) when cntvct < cval -> -321
+      (= (gic/a64-timer-check-deadline 5 400 500) -321)
+      ;; Invalid CNTV_CTL_EL0 bits -> -320
+      (= (gic/a64-timer-check-deadline 8 500 500) -320)
+      ;; SMP Runqueue selector:
+      ;; Higher priority candidate preempts even with preempt-flag=0
+      (= (gic/a64-smp-select-next t-cur t-hi t-eq 0 0) 20)
+      ;; Equal priority does NOT preempt when preempt-flag=0 and slice>0
+      (= (gic/a64-smp-select-next t-cur t-eq t-blocked 0 0) 10)
+      ;; Equal priority DOES preempt on timer tick (preempt-flag=1) for round-robin fairness
+      (= (gic/a64-smp-select-next t-cur t-eq t-blocked 0 1) 30)
+      ;; Affinity enforcement: t-cpu1-only (prio 5) is ignored on CPU 0, chosen on CPU 1
+      (= (gic/a64-smp-select-next t-cur t-cpu1-only t-blocked 0 1) 10)
+      (= (gic/a64-smp-select-next t-cur t-cpu1-only t-blocked 1 0) 40)
+      ;; All blocked -> idle task 0
+      (= (gic/a64-smp-select-next t-blocked t-blocked t-blocked 0 0) 0)
+      ;; Invalid CPU ID / preempt flag / task fields fail closed
+      (= (gic/a64-smp-select-next t-cur t-hi t-eq 16 0) -322)
+      (= (gic/a64-smp-select-next t-cur t-hi t-eq 0 2) -323)
+      (= (gic/a64-sched-pack-task 10 140 1 4 1) -324))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 7: Logical SMP Barrier & Bounded MMIO Window / Subregion Invariants
+;; (Mirrors the runtime guard rules compiled into a64_smp_barrier_probe.o)
+(defn mmio-window-admit? [base :i64 len :i64 tier-max :i64 idx :i64 width :i64] :bool
+  (and (> base 0)
+       (> len 0)
+       (<= len tier-max)
+       (>= idx 0)
+       (< idx len)
+       (>= (- len idx) width)
+       (= (bit-and idx (- width 1)) 0)))
+
+(defn mmio-subregion-admit? [base :i64 len :i64 off :i64 sublen :i64] :bool
+  (and (> base 0)
+       (>= off 0)
+       (> sublen 0)
+       (<= off len)
+       (<= sublen (- len off))))
+
+(defn test-barrier-window-invariants [] :bool
+  (let [pl011-base 150994944   ;; 0x09000000
+        gicd-base 134217728    ;; 0x08000000
+        gicr-base 134873088]   ;; 0x080A0000
+    (and
+      ;; PL011 512B tier: DR@0 u32, FR@24 u32, LCRH@44 u8
+      (mmio-window-admit? pl011-base 512 512 0 4)
+      (mmio-window-admit? pl011-base 512 512 24 4)
+      (mmio-window-admit? pl011-base 512 512 44 1)
+      ;; GICD 4KiB tier: ISENABLER0@256 u32, IPRIORITYR@1024 u8, IROUTER@2048 u64
+      (mmio-window-admit? gicd-base 4096 4096 256 4)
+      (mmio-window-admit? gicd-base 4096 4096 1024 1)
+      (mmio-window-admit? gicd-base 4096 4096 2048 8)
+      ;; GICR 16KiB tier + subregion(64, 128)
+      (mmio-window-admit? gicr-base 16384 16384 16 2)
+      (mmio-subregion-admit? gicr-base 16384 64 128)
+      ;; Negative fail-closed window controls (would trap to brk #0 in hardware):
+      (not (mmio-window-admit? 0 512 512 0 4))          ;; null base
+      (not (mmio-window-admit? pl011-base 1024 512 0 4)) ;; len > tier max
+      (not (mmio-window-admit? pl011-base 512 512 510 4)) ;; partial tail overflow
+      (not (mmio-window-admit? pl011-base 512 512 2 4))   ;; misaligned u32
+      (not (mmio-window-admit? gicd-base 4096 4096 4 8))  ;; misaligned u64
+      (not (mmio-subregion-admit? gicr-base 16384 16320 128))))) ;; subregion overflow
+
+;; ---------------------------------------------------------------------------
+;; Entry point: returns 0 on full pass, or 1..7 identifying first failing suite.
+(defn main [] :i64
+  (cond
+    (not (test-el2-boot-and-mmu-seq)) 1
+    (not (test-mmu-pte-wx)) 2
+    (not (test-asid-and-tlbi-seq)) 3
+    (not (test-el0-svc-validator)) 4
+    (not (test-gicv3-routing-and-eoi)) 5
+    (not (test-timer-and-smp-sched)) 6
+    (not (test-barrier-window-invariants)) 7
+    :else 0))

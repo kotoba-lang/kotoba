@@ -118,39 +118,67 @@
                       :else (recur (inc i))))
               (= (byte-vector a) (byte-vector b)))))))
 
-(defn- finish-decode [bytes node]
-  (data-model/validate! node)
-  (let [canonical (cbor/encode (->cbor-data node))]
-    (when-not (same-bytes? bytes canonical)
-      (throw (ex-info "ipld: bytes are not canonical DAG-CBOR"
-                      {:ipld/problem :non-canonical-dag-cbor
-                       :given-bytes (byte-count bytes)
-                       :canonical-bytes (byte-count canonical)}))))
-  node)
+(defn- decode-dag-cbor-tag [n v]
+  (when-not (= 42 n)
+    (throw (ex-info "ipld: DAG-CBOR allows tag 42 only" {:tag n})))
+  (when-not (data-model/bytes? v)
+    (throw (ex-info "ipld: tag-42 value must be a byte string" {:tag 42 :value v})))
+  (tag->link (cbor/tagged 42 v)))
+
+(def ^:private dag-cbor-decode-opts
+  {:string-keys? true
+   :tag-fn decode-dag-cbor-tag})
+
+#?(:default
+   (def ^:private verified-block-cids
+     #?(:clj (java.util.Collections/synchronizedMap (java.util.WeakHashMap.))
+        :cljs (js/WeakMap.))))
+
+#?(:default
+   (defn- weak-keyable-bytes? [x]
+     #?(:clj (bytes? x)
+        :cljs (or (instance? js/Uint8Array x) (instance? js/Int8Array x)))))
+
+#?(:default
+   (defn mark-verified!
+     "Record that the exact byte buffer reference BYTES has just passed
+     cryptographic CID verification against CID. Only called after actual
+     SHA-256 verification on the read path."
+     [cid bytes]
+     (when (and (string? cid) (weak-keyable-bytes? bytes))
+       #?(:clj (.put ^java.util.Map verified-block-cids bytes cid)
+          :cljs (.set verified-block-cids bytes cid)))
+     bytes))
+
+#?(:default
+   (defn verified-for?
+     "True iff the exact byte buffer reference BYTES was already verified
+     against EXPECTED-CID on this host. Any new/copied/untrusted buffer or
+     mismatched CID returns false (fail closed)."
+     [expected-cid bytes]
+     (boolean
+      (and (string? expected-cid)
+           (weak-keyable-bytes? bytes)
+           (= expected-cid
+              #?(:clj (.get ^java.util.Map verified-block-cids bytes)
+                 :cljs (.get verified-block-cids bytes)))))))
 
 (defn decode
   "DAG-CBOR bytes → Clojure data; tag 42 becomes a `Link`, any other tag throws.
 
   DAG-CBOR is a *canonical* codec: for any node there is exactly one valid
-  encoding. Decoding alone does not enforce that, and the ways it fails to are
-  not exotic -- `18 05` reads as the integer 5, out-of-order map keys read as a
-  map, and duplicate map keys read as the last one wins. Bytes the encoder
-  would never have produced would then be accepted as the node they merely
-  resemble, which is the one thing a content-addressed identity layer cannot
-  afford: two byte strings would denote one value while having different CIDs.
-
-  So the round trip is required to be an identity, not a coincidence. The cost
-  is one extra encode per decode, paid at the layer whose entire job is
-  canonical form."
+  encoding. Canonicality (minimal-width integers/lengths/tags, definite lengths,
+  strictly sorted non-duplicate UTF-8 string map keys, tag 42 only, finite
+  float64, no trailing bytes) is enforced in a single pass during decode."
   [bytes]
-  (finish-decode bytes (<-cbor-data (cbor/decode bytes))))
+  (cbor/decode-canonical bytes dag-cbor-decode-opts))
 
 #?(:default
    (defn decode-bounded
      "Host-only canonical DAG-CBOR decode with CBOR byte, depth and item limits.
      The normal decode API remains unchanged; this does not qualify Native."
      [bytes limits]
-     (finish-decode bytes (<-cbor-data (cbor/decode-bounded bytes limits)))))
+     (cbor/decode-canonical-bounded bytes limits dag-cbor-decode-opts)))
 
 (defn cid
   "CIDv1 dag-cbor sha2-256 of already-encoded block bytes."
@@ -253,13 +281,15 @@
       ;; construction for all of them. The `if` this replaces named two codecs
       ;; and would have had to name a third; naming the DECLARED codec instead
       ;; is what the CID already says.
-      (let [actual (mf/cidv1 codec (mf/multihash-sha256 bytes))]
-        (when-not (= expected-cid actual)
-          (throw (ex-info "ipld: block CID mismatch"
-                          {:type :ipld/cid-mismatch
-                           :expected-cid expected-cid
-                           :actual-cid actual})))
-        bytes))))
+      (if (verified-for? expected-cid bytes)
+        bytes
+        (let [actual (mf/cidv1 codec (mf/multihash-sha256 bytes))]
+          (when-not (= expected-cid actual)
+            (throw (ex-info "ipld: block CID mismatch"
+                            {:type :ipld/cid-mismatch
+                             :expected-cid expected-cid
+                             :actual-cid actual})))
+          (mark-verified! expected-cid bytes))))))
 
 (defn block->node
   "The Data Model node a verified block represents, by its CID's codec.

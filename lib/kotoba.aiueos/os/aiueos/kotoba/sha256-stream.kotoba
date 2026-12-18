@@ -1,72 +1,220 @@
-(ns aiueos.sha256-stream
-  (:require [aiueos.lib.sha256-stream :as sha])
-  (:export [aiueos-sha256-stream main]))
+;; KOTOBA-1047: built on amu's native object route (single-file source, C export name only, no test main, private
+;; helpers, aiueos/lib/sha256_stream.kotoba inlined since the single-file route has no :require). After the old
+;; st-len < 512 check, the export narrows `st` to 512 bytes with kernel-subregion so every helper's 512-byte
+;; window is rooted in the narrowed subregion; loops use loop/recur for O(1) stack. The ABI and refusals are unchanged.
+(ns aiueos.sha256-stream (:export [kotoba_aiueos_sha256_stream]))
 
 ;; The streaming SHA-256 entry for the freestanding aiueos kernel.
 ;;
-;;   (aiueos-sha256-stream mode st st-len src src-len)
-;;
-;; ---------------------------------------------------------------------------
-;; NOT A BOOLEAN. ZERO IS THE SUCCESS VALUE.
-;; ---------------------------------------------------------------------------
-;; The convention of its two neighbours, `aiueos-aes128-gcm` and
-;; `aiueos-hkdf-sha256`, and NOT the `aiueos-qwen35-*` positive-length one:
-;; this object's useful output is bytes in a region, so there is no length to
-;; return and no value space to share with a reason.
+;;   (kotoba_aiueos_sha256_stream mode st st-len src src-len)
 ;;
 ;;     0   done
 ;;     1   st-len below the 512 bytes the state region requires
 ;;     2   mode is none of 0, 1, 2
 ;;     3   mode 1 (block) with src-len other than exactly 64
 ;;     4   mode 2 (final) with src-len outside 0..63
-;;
-;; ---------------------------------------------------------------------------
-;; THREE MODES
-;; ---------------------------------------------------------------------------
-;;   0  init   write the eight initial words and a zero length into `st`.
-;;             `src` and `src-len` are not read.
-;;   1  block  compress EXACTLY ONE 64-byte block from `src` into `st` and
-;;             advance the length by 64. This is the hot path: a caller
-;;             streaming a megabyte calls it 16,384 times and the state never
-;;             leaves its own 512 bytes.
-;;   2  final  pad the 0..63 bytes at `src`, append the bit length, compress
-;;             the one or two blocks that produces, and write the 32 raw
-;;             big-endian digest bytes to `st` at offset 424.
-;;
-;; The digest is RAW, not hex. Hex is a total injective encoding of it --
-;; mechanism, in ADR-0015's sense -- and the C callers that need it already
-;; own a hex writer for the model digest.
-;;
-;; ---------------------------------------------------------------------------
-;; WHY THIS IS A SEPARATE OBJECT FROM `aiueos-sha256-region`
-;; ---------------------------------------------------------------------------
-;; A kernel object exports one symbol and cannot call another, so two objects
-;; would mean two copies of the compression function -- except that both
-;; import `aiueos.lib.sha256-stream`, which amu#742 made possible, so the
-;; rounds exist once in source and the two `.o` files are two INSTANCES of it,
-;; not two implementations.
-;;
-;; What is genuinely different is the FUEL. The prologue's replenish is a
-;; per-CALL budget, so folding these two into one symbol would force a
-;; single-block call -- the one a driver makes 16,384 times -- to carry the
-;; budget a whole-megabyte call needs. That is not a cost (fuel is not
-;; consumed by being granted), it is a loss of information: a runaway
-;; single-block call would then be able to spend a megabyte's worth of steps
-;; before the counter noticed. Two symbols keep the two bounds separate, which
-;; is the same argument `elf64.cljc` makes for keeping `canonical` and `body`
-;; on separate arms even where their constants agree.
 
-(defn aiueos-sha256-stream [mode st st-len src src-len]
+;; Inlined from aiueos/lib/sha256_stream.kotoba.
+(defn- sl [st i] (kernel-load-u8 st 512 i))
+(defn- ss [st i v] (kernel-store-u8 st 512 i v))
+
+(defn- u32 [x] (bit-and x 4294967295))
+(defn- bxor3 [a b c] (bit-xor (bit-xor a b) c))
+(defn- rotr2 [x] (u32 (+ (quot x 4) (* (bit-and x 3) 1073741824))))
+(defn- rotr6 [x] (u32 (+ (quot x 64) (* (bit-and x 63) 67108864))))
+(defn- rotr7 [x] (u32 (+ (quot x 128) (* (bit-and x 127) 33554432))))
+(defn- rotr11 [x] (u32 (+ (quot x 2048) (* (bit-and x 2047) 2097152))))
+(defn- rotr13 [x] (u32 (+ (quot x 8192) (* (bit-and x 8191) 524288))))
+(defn- rotr17 [x] (u32 (+ (quot x 131072) (* (bit-and x 131071) 32768))))
+(defn- rotr18 [x] (u32 (+ (quot x 262144) (* (bit-and x 262143) 16384))))
+(defn- rotr19 [x] (u32 (+ (quot x 524288) (* (bit-and x 524287) 8192))))
+(defn- rotr22 [x] (u32 (+ (quot x 4194304) (* (bit-and x 4194303) 1024))))
+(defn- rotr25 [x] (u32 (+ (quot x 33554432) (* (bit-and x 33554431) 128))))
+(defn- shr3 [x] (quot x 8))
+(defn- shr10 [x] (quot x 1024))
+
+(defn- load32 [st w]
+  (let [o (* w 4)]
+    (+ (* (sl st o) 16777216)
+       (+ (* (sl st (+ o 1)) 65536)
+          (+ (* (sl st (+ o 2)) 256)
+             (sl st (+ o 3)))))))
+
+(defn- store32 [st w v]
+  (let [o (* w 4)
+        s0 (ss st o (bit-and (quot v 16777216) 255))
+        s1 (ss st (+ o 1) (bit-and (quot v 65536) 255))
+        s2 (ss st (+ o 2) (bit-and (quot v 256) 255))]
+    (+ (ss st (+ o 3) (bit-and v 255))
+       (* 0 (+ s0 (+ s1 s2))))))
+
+(defn- round-k [i]
+  (if (= i 0) 1116352408 (if (= i 1) 1899447441 (if (= i 2) 3049323471 (if (= i 3) 3921009573
+  (if (= i 4) 961987163 (if (= i 5) 1508970993 (if (= i 6) 2453635748 (if (= i 7) 2870763221
+  (if (= i 8) 3624381080 (if (= i 9) 310598401 (if (= i 10) 607225278 (if (= i 11) 1426881987
+  (if (= i 12) 1925078388 (if (= i 13) 2162078206 (if (= i 14) 2614888103 (if (= i 15) 3248222580
+  (if (= i 16) 3835390401 (if (= i 17) 4022224774 (if (= i 18) 264347078 (if (= i 19) 604807628
+  (if (= i 20) 770255983 (if (= i 21) 1249150122 (if (= i 22) 1555081692 (if (= i 23) 1996064986
+  (if (= i 24) 2554220882 (if (= i 25) 2821834349 (if (= i 26) 2952996808 (if (= i 27) 3210313671
+  (if (= i 28) 3336571891 (if (= i 29) 3584528711 (if (= i 30) 113926993 (if (= i 31) 338241895
+  (if (= i 32) 666307205 (if (= i 33) 773529912 (if (= i 34) 1294757372 (if (= i 35) 1396182291
+  (if (= i 36) 1695183700 (if (= i 37) 1986661051 (if (= i 38) 2177026350 (if (= i 39) 2456956037
+  (if (= i 40) 2730485921 (if (= i 41) 2820302411 (if (= i 42) 3259730800 (if (= i 43) 3345764771
+  (if (= i 44) 3516065817 (if (= i 45) 3600352804 (if (= i 46) 4094571909 (if (= i 47) 275423344
+  (if (= i 48) 430227734 (if (= i 49) 506948616 (if (= i 50) 659060556 (if (= i 51) 883997877
+  (if (= i 52) 958139571 (if (= i 53) 1322822218 (if (= i 54) 1537002063 (if (= i 55) 1747873779
+  (if (= i 56) 1955562222 (if (= i 57) 2024104815 (if (= i 58) 2227730452 (if (= i 59) 2361852424
+  (if (= i 60) 2428436474 (if (= i 61) 2756734187 (if (= i 62) 3204031479 3329325298
+  ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+(defn- bb [blk i] (kernel-load-u8 blk 64 i))
+
+(defn- prepare [st blk]
+  (loop [i 0]
+    (if (= i 16) 1
+      (let [j (* i 4)
+            s (store32 st i
+                       (+ (* (bb blk j) 16777216)
+                          (+ (* (bb blk (+ j 1)) 65536)
+                             (+ (* (bb blk (+ j 2)) 256)
+                                (bb blk (+ j 3))))))]
+        (recur (+ i 1 (* 0 s)))))))
+
+(defn- extend [st]
+  (loop [i 16]
+    (if (= i 64) 1
+      (let [x (load32 st (- i 15))
+            y (load32 st (- i 2))
+            s0 (bxor3 (rotr7 x) (rotr18 x) (shr3 x))
+            s1 (bxor3 (rotr17 y) (rotr19 y) (shr10 y))
+            s (store32 st i (u32 (+ (load32 st (- i 16))
+                                    (+ s0 (+ (load32 st (- i 7)) s1)))))]
+        (recur (+ i 1 (* 0 s)))))))
+
+(defn- copy-working [st]
+  (loop [i 0]
+    (if (= i 8) 1
+      (recur (+ i 1 (* 0 (store32 st (+ 72 i) (load32 st (+ 64 i)))))))))
+
+(defn- copy-round [st]
+  (loop [i 0]
+    (if (= i 8) 1
+      (recur (+ i 1 (* 0 (store32 st (+ 72 i) (load32 st (+ 80 i)))))))))
+
+(defn- round-step [st i]
+  (let [a (load32 st 72) b (load32 st 73)
+        c (load32 st 74) d (load32 st 75)
+        e (load32 st 76) f (load32 st 77)
+        g (load32 st 78) h (load32 st 79)
+        sum1 (bxor3 (rotr6 e) (rotr11 e) (rotr25 e))
+        choice (bit-xor (bit-and e f) (bit-and (bit-xor e 4294967295) g))
+        temp1 (u32 (+ h (+ sum1 (+ choice (+ (round-k i) (load32 st i))))))
+        sum0 (bxor3 (rotr2 a) (rotr13 a) (rotr22 a))
+        majority (bxor3 (bit-and a b) (bit-and a c) (bit-and b c))
+        temp2 (u32 (+ sum0 majority))
+        s7 (store32 st 87 g) s6 (store32 st 86 f)
+        s5 (store32 st 85 e) s4 (store32 st 84 (u32 (+ d temp1)))
+        s3 (store32 st 83 c) s2 (store32 st 82 b)
+        s1 (store32 st 81 a) s0 (store32 st 80 (u32 (+ temp1 temp2)))]
+    (+ 1 (* 0 (+ (copy-round st)
+                 (+ s7 (+ s6 (+ s5 (+ s4 (+ s3 (+ s2 (+ s1 s0))))))))))))
+
+(defn- round-block [st]
+  (loop [i 0]
+    (if (= i 64) 1
+      (recur (+ i 1 (* 0 (round-step st i)))))))
+
+(defn- add-state [st]
+  (loop [i 0]
+    (if (= i 8) 1
+      (recur (+ i 1 (* 0 (store32 st (+ 64 i)
+                                  (u32 (+ (load32 st (+ 64 i))
+                                          (load32 st (+ 72 i)))))))))))
+
+(defn- get-len [st] (+ (* (load32 st 88) 4294967296) (load32 st 89)))
+
+(defn- set-len [st n]
+  (+ 1 (* 0 (+ (store32 st 88 (quot n 4294967296))
+               (store32 st 89 (bit-and n 4294967295))))))
+
+(defn- sha-init [st]
+  (let [s0 (store32 st 64 1779033703) s1 (store32 st 65 3144134277)
+        s2 (store32 st 66 1013904242) s3 (store32 st 67 2773480762)
+        s4 (store32 st 68 1359893119) s5 (store32 st 69 2600822924)
+        s6 (store32 st 70 528734635) s7 (store32 st 71 1541459225)]
+    (+ 1 (* 0 (+ (set-len st 0)
+                 (+ s0 (+ s1 (+ s2 (+ s3 (+ s4 (+ s5 (+ s6 s7))))))))))))
+
+(defn- sha-block [st blk]
+  (+ 1 (* 0 (+ (prepare st blk)
+               (+ (extend st)
+                  (+ (copy-working st)
+                     (+ (round-block st)
+                        (add-state st))))))))
+
+(defn- sha-absorb [st blk]
+  (+ 1 (* 0 (+ (sha-block st blk)
+               (set-len st (+ (get-len st) 64))))))
+
+(defn- zero-from [st start]
+  (loop [i start]
+    (if (= i 64) 1
+      (recur (+ i 1 (* 0 (ss st (+ 360 i) 0)))))))
+
+(defn- copy-tail [st src src-len]
+  (loop [i 0]
+    (if (= i src-len) 1
+      (recur (+ i 1 (* 0 (ss st (+ 360 i) (kernel-load-u8 src src-len i))))))))
+
+(defn- length-byte [bits p]
+  (if (= p 0) (bit-and (quot bits 72057594037927936) 255)
+  (if (= p 1) (bit-and (quot bits 281474976710656) 255)
+  (if (= p 2) (bit-and (quot bits 1099511627776) 255)
+  (if (= p 3) (bit-and (quot bits 4294967296) 255)
+  (if (= p 4) (bit-and (quot bits 16777216) 255)
+  (if (= p 5) (bit-and (quot bits 65536) 255)
+  (if (= p 6) (bit-and (quot bits 256) 255)
+    (bit-and bits 255)))))))))
+
+(defn- put-len [st bits]
+  (loop [i 0]
+    (if (= i 8) 1
+      (recur (+ i 1 (* 0 (ss st (+ 416 i) (length-byte bits i))))))))
+
+(defn- final-short [st bits]
+  (+ 1 (* 0 (+ (put-len st bits)
+               (sha-block st (kernel-subregion st 512 360 64))))))
+
+(defn- final-long [st bits]
+  (let [b1 (sha-block st (kernel-subregion st 512 360 64))
+        z (zero-from st 0)
+        l (put-len st bits)]
+    (+ 1 (* 0 (+ b1 (+ z (+ l (sha-block st (kernel-subregion st 512 360 64)))))))))
+
+(defn- emit-digest [st]
+  (loop [i 0]
+    (if (= i 8) 1
+      (recur (+ i 1 (* 0 (store32 st (+ 106 i) (load32 st (+ 64 i)))))))))
+
+(defn- sha-final [st src src-len]
+  (let [bits (* (+ (get-len st) src-len) 8)
+        c (copy-tail st src src-len)
+        z (zero-from st src-len)
+        m (ss st (+ 360 src-len) 128)
+        r (if (< src-len 56) (final-short st bits) (final-long st bits))]
+    (+ 1 (* 0 (+ c (+ z (+ m (+ r (emit-digest st)))))))))
+
+(defn kotoba_aiueos_sha256_stream [mode st st-len src src-len]
   (if (< st-len 512) 1
-    (if (= mode 0) (* 0 (sha/sha-init st))
+    (if (= mode 0)
+      (* 0 (sha-init (kernel-subregion st st-len 0 512)))
       (if (= mode 1)
         (if (= src-len 64)
-          (* 0 (sha/sha-absorb st (kernel-subregion src src-len 0 64)))
+          (* 0 (sha-absorb (kernel-subregion st st-len 0 512)
+                           (kernel-subregion src src-len 0 64)))
           3)
         (if (= mode 2)
           (if (< src-len 0) 4
             (if (> src-len 63) 4
-              (* 0 (sha/sha-final st src src-len))))
+              (* 0 (sha-final (kernel-subregion st st-len 0 512) src src-len))))
           2)))))
-
-(defn main [] 0)

@@ -1,0 +1,418 @@
+(ns aiueos.native.aosp-surfaceflinger-lineage
+  ;; KOTOBA-1051 (Track 5 — L8/L9 SurfaceFlinger/HWC, LineageOS 24.0 Trust/
+  ;; PrivacyGuard/A-B Updater, and Awai OS Meiji Selfhost Contract Router).
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback). Exports <= 8 symbols, <= 5 parameters per symbol,
+  ;; zero internal calls to exported shims, pure i64/bool scalar ABI:
+  ;; compiles directly to BOTH aarch64-macos selfhost binaries AND bare-metal
+  ;; x86_64-aiueos-kernel-v1 ELF64 kernel objects.
+  ;;
+  ;; Subsystems:
+  ;;   1. SurfaceFlinger / HWC Retained Layer Composition Gate (aligned with
+  ;;      aiueos.compositor / browser-frame):
+  ;;      - Bounding-box clip/damage intersection.
+  ;;      - Framebuffer overflow & bounds check.
+  ;;      - Vsync cadence & strictly monotonic frame-sequence enforcement.
+  ;;      - W^X pixel-buffer handle enforcement (forbids PROT_EXEC / W+X).
+  ;;   2. LineageOS 24.0 Trust / PrivacyGuard / A-B Updater Policy Gate:
+  ;;      - Trust posture scoring (AVB + SELinux enforcing + patch freshness
+  ;;        + HW attestation + locked bootloader).
+  ;;      - PrivacyGuard per-app sensor/clipboard/network override taking the
+  ;;        stricter intersection with kotoba.grant (+ global sensor kill).
+  ;;      - Updater A/B slot transition admission (inactive target slot,
+  ;;        PQ-hybrid signature floor, anti-rollback, verified preconditions).
+  ;;   3. Awai OS Meiji (Awai Home, Itonami Store, Manimani Bots, Awai FS)
+  ;;      Selfhost OSDK Contract Router:
+  ;;      - Deterministic ConfirmationPolicy tier computation:
+  ;;        1 = 1-click-apply, 2 = double-confirm, 3 = host-auth.
+  ;;      - Strict Green-Cross default egress-off (ADR-2608130100) and
+  ;;        AWAI-4100 fail-closed research-only image model refusal.
+  ;;      - Strict Credential Cards host-keystore-only (ADR-0093): forbids
+  ;;        raw secret or prompt/chat credential extraction under all tiers.
+  ;;
+  ;; Scope ceiling: pure deterministic policy, geometry, and admission core.
+  ;; Does NOT implement GPU command submission, Vulkan/Wayland drivers,
+  ;; real OTA block streaming, or full Android SurfaceFlinger graphics/CTS.
+  (:export [sf-pack-layer
+            sf-pack-frame
+            sf-compose-admit
+            lineage-trust-score
+            lineage-privacy-guard
+            lineage-updater-admit
+            meiji-pack-action
+            meiji-osdk-route]))
+
+;; ---------------------------------------------------------------------------
+;; Constants & Error Codes (L8/L9 SurfaceFlinger + Lineage + Meiji: -401..-428)
+;;
+;; SurfaceFlinger damage comp-flags (low 8 bits of damage-word):
+;;   1 = SF_FLAG_BROWSER_FRAME  (browser-frame surface handoff)
+;;   2 = SF_FLAG_COMPOSITOR_CAP (aiueos.compositor capability grant)
+;;   4 = SF_FLAG_BUFFER_SEALED  (sealed buffer handoff, required with browser-frame)
+;;
+;; SurfaceFlinger vsync-word bit layout (bits 0..47, strictly non-negative):
+;;   bits  0..19 : delta_us   (0..1048575 us elapsed since previous vsync)
+;;   bits 20..39 : period_us  (4000..33334 us nominal frame period; 60Hz=16667, 120Hz=8333)
+;;   bits 40..47 : jitter_pct (0..25 allowed cadence tolerance percent)
+;;
+;; LineageOS 24.0 Trust:
+;;   avb_state        : 0=RED/FAILED, 1=ORANGE, 2=YELLOW/SELF_SIGNED, 3=GREEN/LOCKED
+;;   selinux_mode     : 0=DISABLED, 1=PERMISSIVE, 2=ENFORCING
+;;   hw_attest        : 0=NONE, 1=TEE, 2=STRONGBOX_PQ
+;;   bootloader_locked: 0=UNLOCKED, 1=LOCKED
+;;
+;; LineageOS 24.0 PrivacyGuard bitmask (0..255):
+;;   0x01 (1)   = PG_CAMERA
+;;   0x02 (2)   = PG_MICROPHONE
+;;   0x04 (4)   = PG_LOCATION
+;;   0x08 (8)   = PG_CLIPBOARD_READ
+;;   0x10 (16)  = PG_CLIPBOARD_WRITE
+;;   0x20 (32)  = PG_NETWORK_EGRESS
+;;   0x40 (64)  = PG_SENSORS_BODY
+;;   0x80 (128) = PG_CONTACTS_STORAGE
+;;   Sensor kill-switch mask = 0x47 (71) = CAMERA|MIC|LOCATION|SENSORS_BODY
+;;
+;; LineageOS Updater pkg-word bit layout (bits 0..39, strictly non-negative):
+;;   bits  0..15 : new_build_seq (1..65535)
+;;   bits 16..31 : cur_build_seq (0..65535)
+;;   bits 32..35 : sig_alg       (0=UNSIGNED, 1=CLASSICAL, 2=PQ_HYBRID_MLDSA65_ED25519)
+;;   bits 36..39 : ota_flags     (1=PAYLOAD_VERIFIED, 2=BATTERY_OK,
+;;                                4=TARGET_SLOT_PREPARED, 8=ALLOW_DOWNGRADE [forbidden])
+;;
+;; Awai OS Meiji Apps:
+;;   1 = MEIJI_AWAI_HOME      (network.awai.home)
+;;   2 = MEIJI_ITONAMI_STORE  (network.awai.store)
+;;   3 = MEIJI_MANIMANI_BOTS  (network.itonami.app)
+;;   4 = MEIJI_AWAI_FS        (network.awai.fs / WNFS)
+;;
+;; Meiji ConfirmationPolicy return tiers:
+;;   1 = POLICY_1_CLICK_APPLY
+;;   2 = POLICY_DOUBLE_CONFIRM
+;;   3 = POLICY_HOST_AUTH
+;;
+;; Error codes:
+;;   SurfaceFlinger / HWC:
+;;     -401 : ERR_SF_BAD_INPUT           (negative/zero dims, bad vsync params)
+;;     -402 : ERR_SF_BAD_BUFFER_HANDLE   (handle_id outside 1..4095)
+;;     -403 : ERR_SF_WX_BUFFER_FORBIDDEN (prot == 0, W+X, or PROT_EXEC on fb)
+;;     -404 : ERR_SF_CAP_DENIED          (missing compositor cap or unsealed browser-frame)
+;;     -405 : ERR_SF_FB_OUT_OF_BOUNDS    (layer/damage exceeds fb or > 64 MiB cap)
+;;     -406 : ERR_SF_NON_MONOTONIC_SEQ   (frame_seq != prev_seq + 1)
+;;     -407 : ERR_SF_VSYNC_VIOLATION     (delta_us outside period +/- jitter)
+;;   LineageOS 24.0:
+;;     -410 : ERR_LINEAGE_BAD_INPUT      (out-of-range arguments)
+;;     -411 : ERR_TRUST_AVB_BROKEN       (AVB RED or green/unlocked spoof)
+;;     -412 : ERR_TRUST_SELINUX_NOT_ENFORCING (SELinux disabled or permissive)
+;;     -413 : ERR_TRUST_UNLOCKED_BOOTLOADER (bootloader unlocked)
+;;     -414 : ERR_TRUST_STALE_PATCH      (security patch > 180 days old)
+;;     -415 : ERR_PG_GRANT_MISSING       (kotoba.grant lacks requested op)
+;;     -416 : ERR_PG_SENSOR_KILLED       (global sensor kill-switch active)
+;;     -417 : ERR_PG_DENIED_BY_GUARD     (PrivacyGuard override denies op)
+;;     -418 : ERR_UPDATER_ACTIVE_SLOT_TARGET (cannot flash active slot)
+;;     -419 : ERR_UPDATER_LOW_TRUST      (trust_score < 70)
+;;     -420 : ERR_UPDATER_BAD_SIGNATURE  (missing PQ-hybrid signature floor)
+;;     -421 : ERR_UPDATER_ROLLBACK_OR_PRECOND (rollback/downgrade/missing flags)
+;;   Awai OS Meiji:
+;;     -422 : ERR_MEIJI_BAD_INPUT        (invalid action/consent/flags)
+;;     -423 : ERR_MEIJI_CRED_LEAK_FORBIDDEN (ADR-0093 prompt/raw secret export)
+;;     -424 : ERR_MEIJI_UNGRANTED        (missing app or cred-card grant)
+;;     -425 : ERR_MEIJI_GREEN_CROSS_UNREVIEWED (unreviewed fallback provider)
+;;     -426 : ERR_MEIJI_RESEARCH_MODEL_BLOCKED (AWAI-4100 research image model)
+;;     -427 : ERR_MEIJI_EGRESS_OFF_DEFAULT (ADR-2608130100 egress off / unreviewed)
+;;     -428 : ERR_MEIJI_CONSENT_INSUFFICIENT (host_consent < ConfirmationPolicy tier)
+
+;; ---------------------------------------------------------------------------
+;; Internal helpers (unexported; zero calls to exported shims)
+
+(defn has-bit [mask :i64 bit :i64] :bool
+  (= (bit-and mask bit) bit))
+
+(defn max2 [a :i64 b :i64] :i64
+  (if (>= a b) a b))
+
+(defn min2 [a :i64 b :i64] :i64
+  (if (<= a b) a b))
+
+(defn inv-u8 [m :i64] :i64
+  (bit-xor m 255))
+
+(defn app-required-grant [app-id :i64] :i64
+  (if (= app-id 1) 1
+    (if (= app-id 2) 2
+      (if (= app-id 3) 4
+        (if (= app-id 4) 8 0)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. SurfaceFlinger / HWC Retained Layer Composition Gate
+
+;; Pack layer or damage rect (bits 0..55, strictly non-negative):
+;;   bits  0..7  : id_or_flags (0..255)
+;;   bits  8..19 : x           (0..4095)
+;;   bits 20..31 : y           (0..4095)
+;;   bits 32..43 : w           (0..4095)
+;;   bits 44..55 : h           (0..4095)
+(defn sf-pack-layer [id-or-flags :i64 x :i64 y :i64 w :i64 h :i64] :i64
+  (if (or (< id-or-flags 0) (> id-or-flags 255)
+          (< x 0) (> x 4095)
+          (< y 0) (> y 4095)
+          (< w 0) (> w 4095)
+          (< h 0) (> h 4095))
+    -1
+    (bit-or id-or-flags
+      (bit-or (* x 256)
+        (bit-or (* y 1048576)
+          (bit-or (* w 4294967296)
+                  (* h 17592186044416)))))))
+
+;; Pack framebuffer & buffer-handle descriptor (bits 0..58, strictly non-negative):
+;;   bits  0..11 : fb_w      (1..4095)
+;;   bits 12..23 : fb_h      (1..4095)
+;;   bits 24..26 : prot      (0..7; 1=R, 2=W, 4=X; W^X forbids X and W|X)
+;;   bits 27..38 : handle_id (1..4095)
+;;   bits 39..58 : frame_seq (0..1048575)
+(defn sf-pack-frame [fb-w :i64 fb-h :i64 prot :i64 handle-id :i64 frame-seq :i64] :i64
+  (if (or (< fb-w 0) (> fb-w 4095)
+          (< fb-h 0) (> fb-h 4095)
+          (< prot 0) (> prot 7)
+          (< handle-id 0) (> handle-id 4095)
+          (< frame-seq 0) (> frame-seq 1048575))
+    -1
+    (bit-or fb-w
+      (bit-or (* fb-h 4096)
+        (bit-or (* prot 16777216)
+          (bit-or (* handle-id 134217728)
+                  (* frame-seq 549755813888)))))))
+
+(defn sf-check-vsync [vsync-word :i64] :i64
+  (let [delta-us (bit-and vsync-word 1048575)
+        period-us (bit-and (u64-shift-right vsync-word 20) 1048575)
+        jitter-pct (bit-and (u64-shift-right vsync-word 40) 255)]
+    (if (or (< period-us 4000) (> period-us 33334)
+            (> jitter-pct 25))
+      -401
+      (let [lhs (* delta-us 100)
+            lo (* period-us (- 100 jitter-pct))
+            hi (* period-us (+ 100 jitter-pct))]
+        (if (or (= delta-us 0) (< lhs lo) (> lhs hi))
+          -407
+          0)))))
+
+(defn sf-clip-area [layer-word :i64 damage-word :i64] :i64
+  (let [lx (bit-and (u64-shift-right layer-word 8) 4095)
+        ly (bit-and (u64-shift-right layer-word 20) 4095)
+        lw (bit-and (u64-shift-right layer-word 32) 4095)
+        lh (bit-and (u64-shift-right layer-word 44) 4095)
+        dx (bit-and (u64-shift-right damage-word 8) 4095)
+        dy (bit-and (u64-shift-right damage-word 20) 4095)
+        dw (bit-and (u64-shift-right damage-word 32) 4095)
+        dh (bit-and (u64-shift-right damage-word 44) 4095)
+        ix1 (max2 lx dx)
+        iy1 (max2 ly dy)
+        ix2 (min2 (+ lx lw) (+ dx dw))
+        iy2 (min2 (+ ly lh) (+ dy dh))]
+    (if (or (<= ix2 ix1) (<= iy2 iy1))
+      0
+      (* (- ix2 ix1) (- iy2 iy1)))))
+
+(defn sf-check-bounds [layer-word :i64 damage-word :i64 fb-w :i64 fb-h :i64] :i64
+  (let [lx (bit-and (u64-shift-right layer-word 8) 4095)
+        ly (bit-and (u64-shift-right layer-word 20) 4095)
+        lw (bit-and (u64-shift-right layer-word 32) 4095)
+        lh (bit-and (u64-shift-right layer-word 44) 4095)
+        dx (bit-and (u64-shift-right damage-word 8) 4095)
+        dy (bit-and (u64-shift-right damage-word 20) 4095)
+        dw (bit-and (u64-shift-right damage-word 32) 4095)
+        dh (bit-and (u64-shift-right damage-word 44) 4095)]
+    (if (or (= lw 0) (= lh 0) (= dw 0) (= dh 0))
+      -401
+      (if (or (> (+ lx lw) fb-w) (> (+ ly lh) fb-h)
+              (> (+ dx dw) fb-w) (> (+ dy dh) fb-h)
+              (> (* fb-w fb-h) 16777216))
+        -405
+        0))))
+
+;; Admit retained layer composition frame.
+;; Returns clipped damage area in pixels (>= 0) on admit, or negative error (-401..-407).
+(defn sf-compose-admit [layer-word :i64 damage-word :i64 frame-word :i64
+                        prev-seq :i64 vsync-word :i64] :i64
+  (if (or (< layer-word 0) (< damage-word 0) (< frame-word 0)
+          (< prev-seq 0) (< vsync-word 0))
+    -401
+    (let [layer-id (bit-and layer-word 255)
+          comp-flags (bit-and damage-word 255)
+          fb-w (bit-and frame-word 4095)
+          fb-h (bit-and (u64-shift-right frame-word 12) 4095)
+          prot (bit-and (u64-shift-right frame-word 24) 7)
+          handle-id (bit-and (u64-shift-right frame-word 27) 4095)
+          frame-seq (bit-and (u64-shift-right frame-word 39) 1048575)]
+      (if (or (= layer-id 0) (= fb-w 0) (= fb-h 0) (> comp-flags 7))
+        -401
+        (if (= handle-id 0)
+          -402
+          ;; W^X buffer handle check: forbid unreadable (0), W+X (6), or any PROT_EXEC (4).
+          (if (or (= prot 0) (= (bit-and prot 6) 6) (not (= (bit-and prot 4) 0)))
+            -403
+            ;; Require compositor capability; browser-frame handoff also requires sealed buffer.
+            (if (or (not (has-bit comp-flags 2))
+                    (and (has-bit comp-flags 1) (not (has-bit comp-flags 4))))
+              -404
+              (let [b-res (sf-check-bounds layer-word damage-word fb-w fb-h)]
+                (if (< b-res 0)
+                  b-res
+                  ;; Strictly monotonic +1 frame sequence enforcement.
+                  (if (not (= frame-seq (+ prev-seq 1)))
+                    -406
+                    (let [v-res (sf-check-vsync vsync-word)]
+                      (if (< v-res 0)
+                        v-res
+                        (sf-clip-area layer-word damage-word)))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. LineageOS 24.0 Trust / PrivacyGuard / A-B Updater Policy Gate
+
+;; Deterministic Trust security posture score (0..100) or negative fail-closed refusal.
+(defn lineage-trust-score [avb-state :i64 selinux-mode :i64 patch-age-days :i64
+                           hw-attest :i64 bootloader-locked :i64] :i64
+  (if (or (< avb-state 0) (> avb-state 3)
+          (< selinux-mode 0) (> selinux-mode 2)
+          (< patch-age-days 0) (> patch-age-days 3650)
+          (< hw-attest 0) (> hw-attest 2)
+          (< bootloader-locked 0) (> bootloader-locked 1))
+    -410
+    (if (or (= avb-state 0) (and (= avb-state 3) (= bootloader-locked 0)))
+      -411
+      (if (not (= selinux-mode 2))
+        -412
+        (if (= bootloader-locked 0)
+          -413
+          (if (> patch-age-days 180)
+            -414
+            (let [avb-pts (if (= avb-state 3) 40 (if (= avb-state 2) 25 10))
+                  patch-pts (if (<= patch-age-days 30) 20 (if (<= patch-age-days 90) 10 0))
+                  hw-pts (if (= hw-attest 2) 15 (if (= hw-attest 1) 10 0))]
+              (+ avb-pts (+ 25 (+ patch-pts hw-pts))))))))))
+
+;; PrivacyGuard per-app override intersecting with kotoba.grant (always stricter).
+;; Returns effective intersected allow mask (0..255) on admit, or negative error (-410, -415..-417).
+(defn lineage-privacy-guard [app-grant-mask :i64 pg-deny-mask :i64
+                             req-ops :i64 sensor-kill-switch :i64] :i64
+  (if (or (< app-grant-mask 0) (> app-grant-mask 255)
+          (< pg-deny-mask 0) (> pg-deny-mask 255)
+          (< req-ops 1) (> req-ops 255)
+          (< sensor-kill-switch 0) (> sensor-kill-switch 1))
+    -410
+    (if (not (= (bit-and req-ops (inv-u8 app-grant-mask)) 0))
+      -415
+      (if (and (= sensor-kill-switch 1) (not (= (bit-and req-ops 71) 0)))
+        -416
+        (if (not (= (bit-and req-ops pg-deny-mask) 0))
+          -417
+          (let [kill-allow (if (= sensor-kill-switch 1) (inv-u8 71) 255)]
+            (bit-and app-grant-mask (bit-and (inv-u8 pg-deny-mask) kill-allow))))))))
+
+;; LineageOS 24.0 Updater A/B slot transition admission.
+;; Returns target-slot (0 or 1) on admit, or negative error (-410, -418..-421).
+(defn lineage-updater-admit [cur-slot :i64 target-slot :i64 pkg-word :i64 trust-score :i64] :i64
+  (if (or (< cur-slot 0) (> cur-slot 1)
+          (< target-slot 0) (> target-slot 1)
+          (< pkg-word 0)
+          (< trust-score 0) (> trust-score 100))
+    -410
+    (if (= cur-slot target-slot)
+      -418
+      (if (< trust-score 70)
+        -419
+        (let [new-seq (bit-and pkg-word 65535)
+              cur-seq (bit-and (u64-shift-right pkg-word 16) 65535)
+              sig-alg (bit-and (u64-shift-right pkg-word 32) 15)
+              ota-flags (bit-and (u64-shift-right pkg-word 36) 15)]
+          ;; Enforce post-quantum hybrid signature floor (ML-DSA-65 + Ed25519 = 2).
+          (if (not (= sig-alg 2))
+            -420
+            ;; Enforce anti-rollback, forbid ALLOW_DOWNGRADE(8), require PAYLOAD|BATTERY|PREPARED (7).
+            (if (or (= new-seq 0)
+                    (<= new-seq cur-seq)
+                    (has-bit ota-flags 8)
+                    (not (has-bit ota-flags 7)))
+              -421
+              target-slot)))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Awai OS Meiji Selfhost Contract Router (Awai Home / Itonami Store /
+;;    Manimani Bots / Awai FS)
+
+;; Pack Meiji OSDK Action descriptor (bits 0..31, strictly non-negative):
+;;   bits  0..7  : app_id        (1=Awai Home, 2=Itonami Store, 3=Manimani Bots, 4=Awai FS)
+;;   bits  8..11 : reversibility (0=REVERSIBLE, 1=PARTIAL, 2=IRREVERSIBLE)
+;;   bits 12..15 : blast_radius  (0=LOCAL_SINGLE, 1=WORKSPACE, 2=SYSTEM_OR_EXTERNAL)
+;;   bits 16..23 : egress_flags  (1=EXTERNAL_NET, 2=RESEARCH_IMAGE_MODEL, 4=UNREVIEWED_PROVIDER)
+;;   bits 24..31 : cred_flags    (1=OPAQUE_CARD, 2=EXPORT_TO_PROMPT, 4=EXPORT_RAW_SECRET)
+(defn meiji-pack-action [app-id :i64 reversibility :i64 blast-radius :i64
+                         egress-flags :i64 cred-flags :i64] :i64
+  (if (or (< app-id 0) (> app-id 255)
+          (< reversibility 0) (> reversibility 15)
+          (< blast-radius 0) (> blast-radius 15)
+          (< egress-flags 0) (> egress-flags 255)
+          (< cred-flags 0) (> cred-flags 255))
+    -1
+    (bit-or app-id
+      (bit-or (* reversibility 256)
+        (bit-or (* blast-radius 4096)
+          (bit-or (* egress-flags 65536)
+                  (* cred-flags 16777216)))))))
+
+(defn meiji-compute-tier [reversibility :i64 blast-radius :i64 egress-flags :i64 cred-flags :i64] :i64
+  (if (or (= reversibility 2)
+          (= blast-radius 2)
+          (has-bit egress-flags 1)
+          (has-bit cred-flags 1))
+    3
+    (if (or (= reversibility 1) (= blast-radius 1))
+      2
+      1)))
+
+;; Route Awai OS Meiji action with OSDK ConfirmationPolicy + Green-Cross (ADR-2608130100)
+;; + Credential Cards (ADR-0093) + AWAI-4100 enforcement.
+;; Returns computed ConfirmationPolicy tier (1=1-click-apply, 2=double-confirm, 3=host-auth)
+;; on admit, or negative fail-closed error code (-422..-428).
+(defn meiji-osdk-route [action-word :i64 grant-mask :i64 host-consent :i64
+                        green-cross-reviewed :i64] :i64
+  (if (or (< action-word 0)
+          (< grant-mask 0) (> grant-mask 255)
+          (< host-consent 0) (> host-consent 3)
+          (< green-cross-reviewed 0) (> green-cross-reviewed 1))
+    -422
+    (let [app-id (bit-and action-word 255)
+          reversibility (bit-and (u64-shift-right action-word 8) 15)
+          blast-radius (bit-and (u64-shift-right action-word 12) 15)
+          egress-flags (bit-and (u64-shift-right action-word 16) 255)
+          cred-flags (bit-and (u64-shift-right action-word 24) 255)
+          req-app-bit (app-required-grant app-id)]
+      (if (or (= req-app-bit 0)
+              (> reversibility 2)
+              (> blast-radius 2)
+              (> egress-flags 7)
+              (> cred-flags 7))
+        -422
+        ;; ADR-0093: Credential Cards host-keystore-only; never expose secrets to prompts or raw export.
+        (if (or (has-bit cred-flags 2) (has-bit cred-flags 4))
+          -423
+          ;; ADR-2608130100: zero silent unreviewed fallback providers.
+          (if (has-bit egress-flags 4)
+            -425
+            ;; AWAI-4100: research-only image models fail closed.
+            (if (has-bit egress-flags 2)
+              -426
+              ;; ADR-2608130100: default egress-off unless reviewed AND explicitly granted.
+              (if (and (has-bit egress-flags 1)
+                       (or (= green-cross-reviewed 0)
+                           (not (has-bit grant-mask 16))))
+                -427
+                ;; App-specific kotoba.grant + opaque Credential Card handle grant check.
+                (if (or (not (has-bit grant-mask req-app-bit))
+                        (and (has-bit cred-flags 1) (not (has-bit grant-mask 32))))
+                  -424
+                  (let [req-tier (meiji-compute-tier reversibility blast-radius egress-flags cred-flags)]
+                    (if (< host-consent req-tier)
+                      -428
+                      req-tier)))))))))))

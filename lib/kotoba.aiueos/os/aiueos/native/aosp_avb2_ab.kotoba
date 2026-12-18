@@ -1,0 +1,298 @@
+(ns aiueos.native.aosp-avb2-ab
+  ;; KOTOBA-1048 (Track 2 — L1 Verified Boot & A/B Slot State Machine).
+  ;; Pure Kotoba / Amu selfhost implementation (zero C, zero assembly, zero
+  ;; hosted fallback). Exports <= 8 symbols, <= 5 parameters per symbol,
+  ;; pure i64/bool word ABI: compiles verbatim to BOTH aarch64-macos selfhost
+  ;; binaries AND bare-metal x86_64-aiueos-kernel-v1 ELF64 kernel objects!
+  ;;
+  ;; Scope ceiling: implements deterministic AVB 2.0 vbmeta header/rollback
+  ;; admission logic and Android boot_control A/B slot transitions. Does NOT
+  ;; perform cryptographic signature verification, NVMe I/O, or UEFI boot.
+  (:export [avb-magic-from-bytes
+            avb-pack-layout
+            avb-pack-meta
+            avb-verify-policy
+            avb-verify-vbmeta
+            slot-pack
+            ab-slot-op
+            ab-boot-step]))
+
+;; ---------------------------------------------------------------------------
+;; Error codes (negative i64; 0 = AVB_OK / success).
+;;
+;; -101 : ERR_AVB_BAD_MAGIC
+;; -102 : ERR_AVB_BAD_HEADER_SIZE
+;; -103 : ERR_AVB_BAD_BLOCK_LAYOUT
+;; -104 : ERR_AVB_UNSUPPORTED_ALG
+;; -105 : ERR_AVB_TAMPERED_FLAGS
+;; -106 : ERR_AVB_ROLLBACK_REGRESSION
+;; -107 : ERR_AVB_INVALID_ROLLBACK_SPEC
+;; -108 : ERR_AVB_BAD_VERSION
+;; -109 : ERR_AVB_BAD_DIGEST_LEN
+;; -110 : ERR_AB_INVALID_SLOT_ID
+;; -111 : ERR_AB_CORRUPT_METADATA
+;; -112 : ERR_AB_NO_BOOTABLE_SLOT
+;; -113 : ERR_AB_INVALID_TRANSITION
+
+;; Construct big-endian 32-bit AVB magic from 4 bytes.
+;; "AVB0" = (65, 86, 66, 48) -> 0x41564230 = 1096172080.
+(defn avb-magic-from-bytes [b0 :i64 b1 :i64 b2 :i64 b3 :i64] :i64
+  (if (or (< b0 0) (> b0 255)
+          (< b1 0) (> b1 255)
+          (< b2 0) (> b2 255)
+          (< b3 0) (> b3 255))
+    -1
+    (bit-or (* b0 16777216)
+      (bit-or (* b1 65536)
+        (bit-or (* b2 256) b3)))))
+
+;; Algorithm IDs (AOSP libavb/avb_crypto.h + AIUEOS PQ extension):
+;;   0 = AVB_ALGORITHM_TYPE_NONE (ALWAYS REFUSED — unsigned)
+;;   1 = SHA256_RSA2048 (digest 32, sig 256)
+;;   2 = SHA256_RSA4096 (digest 32, sig 512)
+;;   3 = SHA256_RSA8192 (digest 32, sig 1024)
+;;   4 = SHA512_RSA2048 (digest 64, sig 256)
+;;   5 = SHA512_RSA4096 (digest 64, sig 512)
+;;   6 = SHA512_RSA8192 (digest 64, sig 1024)
+;;   7 = AIUEOS_HYBRID_MLDSA65_ED25519 (digest 64, sig 3373 — PQ floor)
+(defn expected-digest-len [alg :i64] :i64
+  (cond
+    (or (= alg 1) (= alg 2) (= alg 3)) 32
+    (or (= alg 4) (= alg 5) (= alg 6) (= alg 7)) 64
+    :else 0))
+
+(defn alg-admitted? [alg :i64 require-pq :i64] :bool
+  (cond
+    (= require-pq 1) (= alg 7)
+    (= require-pq 0) (and (>= alg 1) (<= alg 7))
+    :else false))
+
+;; Pack vbmeta block layout into one i64 word:
+;;   bits  0..15 : header-size (0..65535; must be 256)
+;;   bits 16..33 : auth-size   (0..262143; > 0, 64-byte aligned)
+;;   bits 34..51 : aux-size    (0..262143; > 0, 64-byte aligned)
+(defn avb-pack-layout [header-size :i64 auth-size :i64 aux-size :i64] :i64
+  (if (or (< header-size 0) (> header-size 65535)
+          (< auth-size 0) (> auth-size 262143)
+          (< aux-size 0) (> aux-size 262143))
+    -1
+    (bit-or header-size
+      (bit-or (* auth-size 65536)
+              (* aux-size 17179869184)))))
+
+(defn layout-header-size [layout :i64] :i64 (bit-and layout 65535))
+(defn layout-auth-size [layout :i64] :i64 (bit-and (u64-shift-right layout 16) 262143))
+(defn layout-aux-size [layout :i64] :i64 (bit-and (u64-shift-right layout 34) 262143))
+
+;; Pack vbmeta metadata fields into one i64 word:
+;;   bits  0..7  : required_libavb_version_major (0..255; must be 1)
+;;   bits  8..15 : required_libavb_version_minor (0..255; must be 0..3)
+;;   bits 16..23 : algorithm_type                (0..255; must be 1..7)
+;;   bits 24..39 : flags                         (0..65535; must be 0)
+;;   bits 40..55 : digest_len                    (0..65535; must match alg)
+(defn avb-pack-meta [ver-major :i64 ver-minor :i64 alg :i64 flags :i64 digest-len :i64] :i64
+  (if (or (< ver-major 0) (> ver-major 255)
+          (< ver-minor 0) (> ver-minor 255)
+          (< alg 0) (> alg 255)
+          (< flags 0) (> flags 65535)
+          (< digest-len 0) (> digest-len 65535))
+    -1
+    (bit-or ver-major
+      (bit-or (* ver-minor 256)
+        (bit-or (* alg 65536)
+          (bit-or (* flags 16777216)
+                  (* digest-len 1099511627776)))))))
+
+(defn meta-ver-major [m :i64] :i64 (bit-and m 255))
+(defn meta-ver-minor [m :i64] :i64 (bit-and (u64-shift-right m 8) 255))
+(defn meta-alg [m :i64] :i64 (bit-and (u64-shift-right m 16) 255))
+(defn meta-flags [m :i64] :i64 (bit-and (u64-shift-right m 24) 65535))
+(defn meta-digest-len [m :i64] :i64 (bit-and (u64-shift-right m 40) 65535))
+
+;; Verify vbmeta magic ("AVB0"=0x41564230), 256-byte header size, 64-byte
+;; block alignment, non-zero auth & aux blocks, and 64 KiB max size ceiling.
+(defn verify-structure-impl [magic :i64 header-size :i64 auth-size :i64 aux-size :i64] :i64
+  (cond
+    (not (= magic 1096172080)) -101
+    (not (= header-size 256)) -102
+    (or (<= auth-size 0)
+        (<= aux-size 0)
+        (not (= (bit-and auth-size 63) 0))
+        (not (= (bit-and aux-size 63) 0))
+        (> (+ header-size (+ auth-size aux-size)) 65536)) -103
+    :else 0))
+
+;; Verify vbmeta policy: version, algorithm (with optional PQ floor), zero
+;; flags, exact digest length, rollback location (0..31), and anti-downgrade.
+(defn verify-policy-impl [meta-word :i64 rollback-index :i64 stored-floor :i64 rollback-loc :i64 require-pq :i64] :i64
+  (if (< meta-word 0)
+    -108
+    (let [maj (meta-ver-major meta-word)
+          min (meta-ver-minor meta-word)
+          alg (meta-alg meta-word)
+          flags (meta-flags meta-word)
+          dlen (meta-digest-len meta-word)
+          exp-dlen (expected-digest-len alg)]
+      (cond
+        (or (not (= maj 1)) (< min 0) (> min 3)) -108
+        (not (alg-admitted? alg require-pq)) -104
+        (not (= flags 0)) -105
+        (or (= exp-dlen 0) (not (= dlen exp-dlen))) -109
+        (or (< stored-floor 0) (< rollback-index 0) (< rollback-loc 0) (> rollback-loc 31)) -107
+        (< rollback-index stored-floor) -106
+        :else 0))))
+
+(defn avb-verify-policy [meta-word :i64 rollback-index :i64 stored-floor :i64 rollback-loc :i64 require-pq :i64] :i64
+  (verify-policy-impl meta-word rollback-index stored-floor rollback-loc require-pq))
+
+;; Unified fail-closed AVB 2.0 vbmeta verifier (AOSP compat mode: alg 1..7,
+;; rollback location 0). Checks structure first, then policy + anti-downgrade.
+(defn avb-verify-vbmeta [magic :i64 layout-word :i64 meta-word :i64 rollback-index :i64 stored-floor :i64] :i64
+  (if (< layout-word 0)
+    -103
+    (let [s-rc (verify-structure-impl
+                 magic
+                 (layout-header-size layout-word)
+                 (layout-auth-size layout-word)
+                 (layout-aux-size layout-word))]
+      (if (not (= s-rc 0))
+        s-rc
+        (verify-policy-impl meta-word rollback-index stored-floor 0 0)))))
+
+;; ---------------------------------------------------------------------------
+;; Android boot_control A/B Slot State Machine
+;;
+;; Packed slot word layout (9 bits used; -1 = invalid):
+;;   bits 0..3 : priority        (0..15; 0 = unbootable)
+;;   bits 4..6 : tries_remaining (0..7)
+;;   bit  7    : successful_boot (0..1)
+;;   bit  8    : valid_marker    (always 1 for valid slot encoding)
+
+(defn slot-pack-impl [priority :i64 tries :i64 successful :i64] :i64
+  (if (or (< priority 0) (> priority 15)
+          (< tries 0) (> tries 7)
+          (and (not (= successful 0)) (not (= successful 1))))
+    -1
+    (bit-or 256
+      (bit-or priority
+        (bit-or (* tries 16) (* successful 128))))))
+
+(defn slot-pack [priority :i64 tries :i64 successful :i64] :i64
+  (slot-pack-impl priority tries successful))
+
+(defn slot-valid-impl? [s :i64] :bool
+  (and (>= s 256) (<= s 511)))
+
+(defn slot-priority-impl [s :i64] :i64
+  (if (slot-valid-impl? s) (bit-and s 15) 0))
+
+(defn slot-tries-impl [s :i64] :i64
+  (if (slot-valid-impl? s) (bit-and (u64-shift-right s 4) 7) 0))
+
+(defn slot-successful-impl [s :i64] :i64
+  (if (slot-valid-impl? s) (bit-and (u64-shift-right s 7) 1) 0))
+
+(defn slot-bootable-impl? [s :i64] :bool
+  (and (slot-valid-impl? s)
+       (> (slot-priority-impl s) 0)
+       (or (= (slot-successful-impl s) 1)
+           (> (slot-tries-impl s) 0))))
+
+(defn select-slot-impl [slot-a :i64 slot-b :i64] :i64
+  (if (or (not (slot-valid-impl? slot-a)) (not (slot-valid-impl? slot-b)))
+    -111
+    (let [ba (slot-bootable-impl? slot-a)
+          bb (slot-bootable-impl? slot-b)]
+      (cond
+        (and (not ba) (not bb)) -112
+        (and ba (not bb)) 0
+        (and (not ba) bb) 1
+        :else
+        (let [pa (slot-priority-impl slot-a)
+              pb (slot-priority-impl slot-b)]
+          (cond
+            (> pa pb) 0
+            (> pb pa) 1
+            (> (slot-successful-impl slot-b) (slot-successful-impl slot-a)) 1
+            :else 0))))))
+
+(defn mark-attempt-impl [slot :i64] :i64
+  (cond
+    (not (slot-valid-impl? slot)) -111
+    (not (slot-bootable-impl? slot)) -112
+    (= (slot-successful-impl slot) 1) slot
+    :else (slot-pack-impl (slot-priority-impl slot) (- (slot-tries-impl slot) 1) 0)))
+
+(defn mark-successful-impl [slot :i64] :i64
+  (cond
+    (not (slot-valid-impl? slot)) -111
+    (<= (slot-priority-impl slot) 0) -113
+    :else (slot-pack-impl (slot-priority-impl slot) 0 1)))
+
+(defn mark-unbootable-impl [slot :i64] :i64
+  (if (not (slot-valid-impl? slot))
+    -111
+    (slot-pack-impl 0 0 0)))
+
+(defn demote-peer-impl [slot :i64] :i64
+  (let [p (slot-priority-impl slot)
+        new-p (if (> p 14) 14 p)]
+    (slot-pack-impl new-p (slot-tries-impl slot) (slot-successful-impl slot))))
+
+(defn set-active-pair-impl [slot-a :i64 slot-b :i64 target :i64] :i64
+  (cond
+    (or (not (slot-valid-impl? slot-a)) (not (slot-valid-impl? slot-b))) -111
+    (= target 0) (bit-or (slot-pack-impl 15 7 0) (* (demote-peer-impl slot-b) 4096))
+    (= target 1) (bit-or (demote-peer-impl slot-a) (* (slot-pack-impl 15 7 0) 4096))
+    :else -110))
+
+;; Unified boot_control A/B slot operator:
+;;   op = 1 : SELECT_ACTIVE    (uses slot-a, slot-b) -> 0 (A), 1 (B), -111, -112
+;;   op = 2 : MARK_ATTEMPT     (uses slot-a)         -> decremented slot or -111/-112
+;;   op = 3 : MARK_SUCCESSFUL  (uses slot-a)         -> successful=1, tries=0 or -111/-113
+;;   op = 4 : MARK_UNBOOTABLE  (uses slot-a)         -> prio=0, tries=0, succ=0 or -111
+;;   op = 5 : SET_ACTIVE_PAIR  (uses slot-a, slot-b, arg=target 0|1) -> newA | (newB << 12)
+;;   op = 6 : IS_BOOTABLE      (uses slot-a)         -> 1 bootable, 0 not, -111 corrupt
+(defn ab-slot-op [slot-a :i64 slot-b :i64 op :i64 arg :i64] :i64
+  (cond
+    (= op 1) (select-slot-impl slot-a slot-b)
+    (= op 2) (mark-attempt-impl slot-a)
+    (= op 3) (mark-successful-impl slot-a)
+    (= op 4) (mark-unbootable-impl slot-a)
+    (= op 5) (set-active-pair-impl slot-a slot-b arg)
+    (= op 6) (if (not (slot-valid-impl? slot-a)) -111 (if (slot-bootable-impl? slot-a) 1 0))
+    :else -113))
+
+(defn slot-exhausted? [s :i64] :bool
+  (and (slot-valid-impl? s)
+       (> (slot-priority-impl s) 0)
+       (= (slot-successful-impl s) 0)
+       (= (slot-tries-impl s) 0)))
+
+(defn slot-scrub-exhausted [s :i64] :i64
+  (if (slot-exhausted? s) (slot-pack-impl 0 0 0) s))
+
+;; Complete bootloader A/B step with automatic fallback/rollback when an
+;; unconfirmed slot has exhausted tries_remaining == 0.
+;; Packed result word (>= 0):
+;;   bits  0..7  : selected slot (0 = A, 1 = B)
+;;   bits  8..19 : updated slot A
+;;   bits 20..31 : updated slot B
+;;   bit  32     : fallback_occurred (1 if an exhausted unconfirmed slot rolled back)
+(defn ab-boot-step [slot-a :i64 slot-b :i64] :i64
+  (if (or (not (slot-valid-impl? slot-a)) (not (slot-valid-impl? slot-b)))
+    -111
+    (let [ex-a (slot-exhausted? slot-a)
+          ex-b (slot-exhausted? slot-b)
+          clean-a (slot-scrub-exhausted slot-a)
+          clean-b (slot-scrub-exhausted slot-b)
+          sel (select-slot-impl clean-a clean-b)]
+      (if (< sel 0)
+        sel
+        (let [next-a (if (= sel 0) (mark-attempt-impl clean-a) clean-a)
+              next-b (if (= sel 1) (mark-attempt-impl clean-b) clean-b)
+              fb (if (or (and (= sel 1) ex-a) (and (= sel 0) ex-b)) 1 0)]
+          (bit-or sel
+            (bit-or (* next-a 256)
+              (bit-or (* next-b 1048576)
+                      (* fb 4294967296)))))))))

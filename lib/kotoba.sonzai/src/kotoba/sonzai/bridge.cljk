@@ -1,0 +1,243 @@
+(ns kotoba.sonzai.bridge
+  "Bidirectional interop bridge uniting `kotoba/oac/v1` S-forms, `@osdk/maker` IR
+  (`kotoba.ontology-runtime/load-ir`), and `kotoba.ontology` /
+  `kotoba.ontology.connector` provenance tagging."
+  (:require [kotoba.lang.text :as str]
+            [kotoba.ontology :as legacy-ont]
+            [kotoba.ontology-runtime :as ont]
+            [kotoba.ontology.connector :as connector]
+            [kotoba.sonzai.sform :as sform]))
+
+(defn- kw->api-name [k]
+  (cond
+    (keyword? k) (name k)
+    (symbol? k) (name k)
+    :else (str k)))
+
+(defn- kv-map [forms]
+  (reduce (fn [acc f]
+            (if (and (sequential? f) (>= (count f) 2) (keyword? (first f)))
+              (assoc acc (first f) (if (= 2 (count f)) (second f) (vec (rest f))))
+              acc))
+          {}
+          forms))
+
+(defn- oac-type->maker-type [t]
+  (case t
+    :kotoba/Str "string"
+    :kotoba/Keyword "string"
+    :kotoba/Symbol "string"
+    :kotoba/I64 "integer"
+    :kotoba/F64 "double"
+    :kotoba/Bool "boolean"
+    :kotoba/Iso8601Date "string"
+    :kotoba/Iri "string"
+    (if (keyword? t) (name t) "string")))
+
+(defn- collect-properties [decls]
+  (into {}
+        (keep (fn [d]
+                (when (= "property" (str (first d)))
+                  (let [pname (kw->api-name (second d))
+                        attrs (kv-map (drop 2 d))]
+                    [pname {"type" (oac-type->maker-type (:range attrs))
+                            "description" (:meaning attrs)}]))))
+        decls))
+
+(defn oac-sform->maker-ir
+  "Validate a pure Kotoba S-form `(ontology ...)` via `sform/validate-l1-ontology`
+  and compile it into `@osdk/maker` IR consumable by `kotoba.ontology-runtime/load-ir`."
+  [ont-form]
+  (let [v (sform/validate-l1-ontology ont-form)]
+    (when-not (:ok? v)
+      (throw (ex-info (str "oac-sform->maker-ir refused: " (or (:message v) (:reason v)))
+                      (assoc v :type :sonzai/invalid-oac-sform))))
+    (let [ont-name (str (second ont-form))
+          body (drop 2 ont-form)
+          header (kv-map (filter #(and (sequential? %) (keyword? (first %))) body))
+          decls (filter #(and (sequential? %) (symbol? (first %))) body)
+          props-by-name (collect-properties decls)
+          ifaces
+          (vec (keep (fn [d]
+                       (when (= "interface" (str (first d)))
+                         (let [iname (kw->api-name (second d))
+                               attrs (kv-map (drop 2 d))
+                               req-props (into {}
+                                               (map (fn [p]
+                                                      (let [pn (kw->api-name p)]
+                                                        [pn (get props-by-name pn {"type" "string"})])))
+                                               (:required attrs))]
+                           {"apiName" iname
+                            "displayName" (or (:display-name attrs) iname)
+                            "description" (:meaning attrs)
+                            "properties" req-props})))
+                     decls))
+          obj-types
+          (vec (keep (fn [d]
+                       (when (= "class" (str (first d)))
+                         (let [cname (kw->api-name (second d))
+                               attrs (kv-map (drop 2 d))
+                               req-list (vec (:required attrs))
+                               opt-list (vec (:optional attrs))
+                               pk (or (some-> (:primary-key attrs) kw->api-name)
+                                      (when (seq req-list) (kw->api-name (first req-list)))
+                                      "id")
+                               prop-map (into {pk {"type" "string" "nullable" false}}
+                                              (concat
+                                               (map (fn [p]
+                                                      (let [pn (kw->api-name p)]
+                                                        [pn (assoc (get props-by-name pn {"type" "string"}) "nullable" false)]))
+                                                    req-list)
+                                               (map (fn [p]
+                                                      (let [pn (kw->api-name p)]
+                                                        [pn (get props-by-name pn {"type" "string"})]))
+                                                    opt-list)))]
+                           (cond-> {"apiName" cname
+                                    "primaryKey" pk
+                                    "titleProperty" pk
+                                    "properties" prop-map}
+                             (:meaning attrs) (assoc "description" (:meaning attrs))
+                             (seq (:implements attrs))
+                             (assoc "implements" (mapv kw->api-name (:implements attrs)))))))
+                     decls))
+          link-types
+          (vec (keep (fn [d]
+                       (when (= "relation" (str (first d)))
+                         (let [lname (kw->api-name (second d))
+                               attrs (kv-map (drop 2 d))
+                               card (case (:cardinality attrs)
+                                      :one-to-one "ONE_TO_ONE"
+                                      :many-to-many "MANY_TO_MANY"
+                                      "ONE_TO_MANY")]
+                           {"apiName" lname
+                            "cardinality" card
+                            "sourceObjectType" (kw->api-name (:domain attrs))
+                            "targetObjectType" (kw->api-name (:range attrs))
+                            "description" (:meaning attrs)})))
+                     decls))
+          action-types
+          (vec (keep (fn [d]
+                       (when (= "action" (str (first d)))
+                         (let [aname (kw->api-name (second d))
+                               attrs (kv-map (drop 2 d))
+                               params (into {}
+                                            (map (fn [[pname ptype]]
+                                                   [(kw->api-name pname)
+                                                    {"type" (oac-type->maker-type ptype)
+                                                     "required" true}]))
+                                            (or (:params attrs) []))]
+                           {"apiName" aname
+                            "description" (:meaning attrs)
+                            "parameters" params
+                            "rules" []})))
+                     decls))]
+      {"ontology" ont-name
+       "version" (str (or (:version header) "1"))
+       "displayName" ont-name
+       "objectTypes" obj-types
+       "interfaceTypes" ifaces
+       "linkTypes" link-types
+       "actionTypes" action-types})))
+
+(defn maker-ir->oac-sform
+  "Project `@osdk/maker` IR (or a loaded `kotoba.ontology-runtime` schema) into
+  a valid `kotoba/oac/v1` S-expression `(ontology ...)` form."
+  [ir-or-schema]
+  (let [loaded (if (and (map? ir-or-schema) (:schema-cid ir-or-schema))
+                 ir-or-schema
+                 (ont/load-ir ir-or-schema))
+        ont-sym (symbol (or (:ontology loaded) "kotoba.sonzai.projected"))
+        class-forms
+        (map (fn [[api ot]]
+               (let [req-kws (mapv #(keyword "oac" %)
+                                    (sort (keys (:properties ot))))]
+                 (list 'class (keyword "oac" api)
+                       (list :primary-key (keyword "oac" (:primary-key ot)))
+                       (list :required req-kws)
+                       (list :meaning (or (:description ot) (str "Projected ObjectType " api))))))
+             (sort-by key (:object-types loaded)))
+        rel-forms
+        (map (fn [[api lt]]
+               (list 'relation (keyword "oac" api)
+                     (list :domain (keyword "oac" (:source-type lt)))
+                     (list :range (keyword "oac" (:target-type lt)))
+                     (list :cardinality (:cardinality lt))
+                     (list :meaning (or (:description lt) (str "Projected LinkType " api)))))
+             (sort-by key (:link-types loaded)))
+        act-forms
+        (map (fn [[api act]]
+               (let [pvec (mapv (fn [[pname _]] [(keyword "oac" pname) :kotoba/Str])
+                                (sort-by key (:parameters act)))]
+                 (list 'action (keyword "oac" api)
+                       (list :params pvec)
+                       (list :effect-row #{})
+                       (list :capabilities #{})
+                       (list :modes #{:validate-only})
+                       (list :receipt-required true)
+                       (list :authority-source :pure-no-authority)
+                       (list :meaning (or (:description act) (str "Projected ActionType " api))))))
+             (sort-by key (:action-types loaded)))]
+    (apply list 'ontology ont-sym
+           '(:version 1)
+           '(:schema-version "kotoba/oac/v1")
+           '(:status :active)
+           (concat class-forms rel-forms act-forms))))
+
+;; ---------------------------------------------------------------------------
+;; Legacy `kotoba.ontology` + `kotoba.ontology.connector` Provenance Bridge
+;; ---------------------------------------------------------------------------
+
+(defn legacy-ontology->maker-ir
+  "Convert a `kotoba.ontology` type registry into `@osdk/maker` IR with
+  explicit provenance metadata properties."
+  ([] (legacy-ontology->maker-ir legacy-ont/registry))
+  ([onto-reg]
+   {"ontology" "kotoba.ontology.legacy-bridge"
+    "version" (str (or (:kotoba.registry/version onto-reg) 1))
+    "objectTypes"
+    (mapv (fn [t]
+            (let [api (name (:id t))
+                  base-props (into {}
+                                   (map (fn [[ak at]]
+                                          [(name ak) {"type" (if (= at :keyword) "string" (name at))
+                                                      "nullable" false}]))
+                                   (:attributes t))
+                  pk (if (contains? base-props "id") "id" "entity_id")]
+              {"apiName" api
+               "displayName" (:name t)
+               "primaryKey" pk
+               "titleProperty" pk
+               "properties" (merge base-props
+                                   {pk {"type" "string" "nullable" false}
+                                    "ontology_type" {"type" "string"}
+                                    "ontology_source" {"type" "string"}})}))
+          (legacy-ont/object-types onto-reg))}))
+
+(defn ingest-tagged-fact
+  "Tag `fact` via `kotoba.ontology.connector/tag`, verify conformance with
+  `kotoba.ontology.connector/tagged-conforms?`, and write into `snapshot`
+  (preserving `pk`). Refuses unregistered connectors or non-conforming facts."
+  ([snapshot connector-id pk fact]
+   (ingest-tagged-fact snapshot legacy-ont/registry connector/registry connector-id pk fact))
+  ([snapshot onto-reg conn-reg connector-id pk fact]
+   (let [tagged (connector/tag connector-id fact :reg conn-reg)]
+     (when-not (connector/tagged-conforms? conn-reg onto-reg connector-id tagged)
+       (throw (ex-info (str "fact failed conformance for connector " connector-id)
+                       {:type :sonzai/non-conforming-fact
+                        :connector-id connector-id
+                        :object-type (:ontology/type tagged)})))
+     (let [ot-name (name (:ontology/type tagged))
+           ot (or (ont/resolve-object-type (:schema snapshot) ot-name)
+                  (throw (ex-info (str "snapshot schema lacks objectType " ot-name)
+                                  {:type :sonzai/missing-object-type :object-type ot-name})))
+           pk-col (:primary-key ot)
+           normalized (into {}
+                            (map (fn [[k v]]
+                                   (cond
+                                     (= k :ontology/type) ["ontology_type" (name v)]
+                                     (= k :ontology/source) ["ontology_source" (name v)]
+                                     (keyword? k) [(name k) (if (keyword? v) (name v) v)]
+                                     :else [(str k) v])))
+                            tagged)
+           obj (assoc normalized pk-col pk)]
+       (ont/put-objects snapshot ot-name [obj])))))

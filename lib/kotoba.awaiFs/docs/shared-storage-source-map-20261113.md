@@ -15,7 +15,7 @@ Native I/O or distributed durability is qualified.
 | CAR | `lib/kotoba.ioIpldCar/src/ipld/car/pack.kotoba`: bounded Native constructor for the legacy indexless leaves-root profile, not a general reader or a logical-file root. Its total output limit is 65536 bytes. |
 | Kotoba filesystem | `lib/kotoba.fs/src/kotoba/fs/filesystem.cljk` and `kotoba.lang.fs` provide separate effect interfaces. These existing host/oracle surfaces do not prove a Native logical-file adapter or POSIX database filesystem. |
 | Kotobase | `lib/kotoba.kotobaseStorage/src/kotobase/storage/core.cljk`: immutable `IBlockStore`, mutable `IRefStore`, and explicit linearizable versus single-writer ref capabilities. Native equivalence and a logical-file bridge remain unqualified. |
-| Ayatori | `lib/kotoba.ayatori/src/ayatori/{remote,pack,query}.cljk`: verified block reads, CAR ranges and query over arrangement snapshots. Query and authority are not implied by storing a CID. |
+| Ayatori | `lib/kotoba.ayatori/src/ayatori/{remote,pack,query,awai_fs_car}.cljk`: verified block reads, CAR ranges, CARv1 `IBlockStore` bridge (`ayatori.awai-fs-car`), and query over arrangement snapshots. Query and authority are not implied by storing a CID. |
 | Yataverse | `kotoba-lang/yataverse` at `c875a39db9a2ddd79c9666284673696ae02fd9b9`, `src/client.mjs`: verified CID-based byte access. The proposed shared view is an architectural target; this host client is not proof of a Native integration. |
 | Awai Otehon | `network-awai/network-awai-apex` main `f913f784c18fac0810e233ddec95fc7ef112c005`: `src/awai/fs/{chunk_profile,large_file,car,node_store,wal}.cljc`, `oracle/awai-fs-format/v1/`. It implements additional physical storage and recovery surfaces, separate from Kotoba Native. |
 
@@ -64,6 +64,12 @@ end-to-end execution through the Native storage adapter.
 - PostgreSQL as a Kotobase backend, the limited PostgreSQL wire query surface,
   a PostgreSQL backup stored in Awai, and PostgreSQL `PGDATA` on an Awai mount
   are four different integration claims. None follows from this source map.
+- `ayatori.awai-fs-car` (`lib/kotoba.ayatori/src/ayatori/awai_fs_car.cljk`)
+  implements a portable hosted CLJ/CLJS/SCI CARv1 `IBlockStore` adapter over
+  `ipld.car` with fail-closed SHA-256 verification on every read and write,
+  wiring CARv1 packs to `arrangement.core/commit!` + `restore`, `ayatori`,
+  `kotoba.ontologyRuntime`, and `kotobase.pg.sql`. It does not claim Native
+  binary I/O qualification, OS crash recovery, or a full WNFS filesystem mount.
 
 Tracking: AWAI-531 (format/index), AWAI-532 (I/O/recovery), AWAI-534
 (placement/repair), AWAI-173/174 (private tree/query), AWAI-2858 (research).

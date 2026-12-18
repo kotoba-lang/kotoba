@@ -1,0 +1,498 @@
+(ns kotoba.ontology-runtime.store
+  "Datom storage, immutable content-addressed commit snapshots, non-destructive
+  read-time `branch`/`scenario` overlays, and CIDv1 SHA-256-verified Awai FS
+  CARv1 snapshot persistence for `kotoba.ontologyRuntime` (KOTOBA-1035).
+
+  Every object is stored in `datalog.index` / `arrangement` under entity ID
+  `[objectTypeApiName primaryKey]` with `:kotobase/coll`, `:kotobase/key`,
+  `:ontology/type`, `:ontology/pk`, and property datoms so BOTH `datalog.core/q`
+  and `kotobase.pg.sql` query the exact same 4-covering datom index."
+  (:require [arrangement.core :as arr]
+            [ayatori.awai-fs-car :as car-store]
+            [datalog.index :as idx]
+            [ipld.core :as ipld]
+            [kotoba.ontology-runtime.schema :as schema]
+            [multiformats.core :as mf]))
+
+(defn- entity-ref?
+  "Recognize entity vector references `[type pk]` and `ipld/link?` for `:vaet`
+  reverse indexing."
+  [v]
+  (or (ipld/link? v)
+      (and (vector? v) (= 2 (count v)) (string? (first v)))))
+
+(defn object-entity-id
+  "Canonical entity ID `[objectTypeApiName primaryKey]` (ADR §2)."
+  [object-type-api-name pk]
+  [object-type-api-name pk])
+
+(defn link-entity-id
+  "Canonical join-table entity ID for an M:N link edge."
+  [link-api-name source-pk target-pk]
+  [:ontology/link link-api-name source-pk target-pk])
+
+(defn link-predicate
+  "Datom predicate keyword for a direct link edge."
+  [link-api-name]
+  (keyword "ontology.link" link-api-name))
+
+(defn- prop-key [k]
+  (if (keyword? k)
+    (if (namespace k) (str (namespace k) "/" (name k)) (name k))
+    (str k)))
+
+(defn- object-datoms
+  [ot pk props]
+  (let [tname (:api-name ot)
+        pk-col (:primary-key ot)
+        eid (object-entity-id tname pk)
+        normalized (into {} (map (fn [[k v]] [(prop-key k) v])) props)
+        normalized (assoc normalized pk-col pk)]
+    (into [{:s eid :p :kotobase/coll :o tname}
+           {:s eid :p :kotobase/key :o (str pk)}
+           {:s eid :p :ontology/type :o tname}
+           {:s eid :p :ontology/pk :o pk}]
+          (keep (fn [[k v]]
+                  (when (some? v)
+                    {:s eid :p (keyword k) :o v})))
+          normalized)))
+
+(defn- link-datoms
+  [schema lt source-pk target-pk props]
+  (let [src-ot (schema/resolve-object-type schema (:source-type lt))
+        tgt-ot (schema/resolve-object-type schema (:target-type lt))
+        src-eid (object-entity-id (:source-type lt) source-pk)
+        tgt-eid (object-entity-id (:target-type lt) target-pk)
+        l-eid (link-entity-id (:api-name lt) source-pk target-pk)
+        src-pk-col (:primary-key src-ot)
+        tgt-pk-col (:primary-key tgt-ot)
+        extra (keep (fn [[k v]]
+                      (when (some? v)
+                        {:s l-eid :p (keyword (prop-key k)) :o v}))
+                    (or props {}))]
+    (into [{:s src-eid :p (link-predicate (:api-name lt)) :o tgt-eid}
+           {:s l-eid :p :kotobase/coll :o (:join-table lt)}
+           {:s l-eid :p :kotobase/key :o (str source-pk "__" target-pk)}
+           {:s l-eid :p :ontology/link-type :o (:api-name lt)}
+           {:s l-eid :p :ontology/source-pk :o source-pk}
+           {:s l-eid :p :ontology/target-pk :o target-pk}
+           {:s l-eid :p (keyword src-pk-col) :o source-pk}
+           {:s l-eid :p (keyword tgt-pk-col) :o target-pk}]
+          extra)))
+
+(defn- retract-entity-all [db eid]
+  (let [attrs (idx/entity-attrs db eid)]
+    (reduce (fn [d [p os]]
+              (reduce (fn [d2 o]
+                        (idx/retract-quad d2 {:s eid :p p :o o} entity-ref?))
+                      d os))
+            db attrs)))
+
+(defn- retract-entity-attr [db eid attr]
+  (let [os (get (idx/entity-attrs db eid) attr)]
+    (reduce (fn [d o]
+              (idx/retract-quad d {:s eid :p attr :o o} entity-ref?))
+            db os)))
+
+(defn- canonical-commit-cid [schema-cid parent-cid tx-id branch edits]
+  (let [enc (fn enc [x]
+              (cond
+                (nil? x) nil
+                (or (boolean? x) (integer? x) (number? x) (string? x)) x
+                (keyword? x) (prop-key x)
+                (map? x) (into (sorted-map) (map (fn [[k v]] [(prop-key k) (enc v)])) x)
+                (coll? x) (mapv enc x)
+                :else (str x)))
+        block {"schema-cid" schema-cid
+               "parent" parent-cid
+               "tx-id" tx-id
+               "branch" branch
+               "edits" (enc edits)}]
+    (mf/cidv1-dag-cbor (ipld/encode block))))
+
+(defn empty-snapshot
+  "Create an empty immutable Ontology Runtime snapshot for `schema`."
+  [schema]
+  (let [db (idx/empty-db)
+        cid (canonical-commit-cid (:schema-cid schema) nil 0 "main" [])]
+    {:schema schema
+     :db db
+     :commit-cid cid
+     :parent-cid nil
+     :tx-id 0
+     :branch "main"
+     :branches {"main" {:db db :commit-cid cid :parent-cid nil :tx-id 0}}
+     :scenario nil
+     :overlays []}))
+
+(defn- apply-single-edit [schema db edit]
+  (case (:op edit)
+    :add-object
+    (let [ot (or (schema/resolve-object-type schema (:object-type edit))
+                 (throw (ex-info (str "unknown objectType: " (:object-type edit))
+                                 {:type :ontology-runtime/unknown-object-type
+                                  :object-type (:object-type edit)})))
+          pk (or (:pk edit) (get (:props edit) (:primary-key ot))
+                 (get (:props edit) (keyword (:primary-key ot))))
+          _ (when (nil? pk)
+              (throw (ex-info (str "missing primary key " (:primary-key ot) " for " (:api-name ot))
+                              {:type :ontology-runtime/missing-primary-key :edit edit})))
+          eid (object-entity-id (:api-name ot) pk)
+          db (retract-entity-all db eid)]
+      (idx/assert-quads db (object-datoms ot pk (:props edit)) entity-ref?))
+
+    :modify-object
+    (let [ot (or (schema/resolve-object-type schema (:object-type edit))
+                 (throw (ex-info (str "unknown objectType: " (:object-type edit))
+                                 {:type :ontology-runtime/unknown-object-type
+                                  :object-type (:object-type edit)})))
+          eid (object-entity-id (:api-name ot) (:pk edit))]
+      (when (empty? (idx/entity-attrs db eid))
+        (throw (ex-info (str "cannot modify missing object " (pr-str eid))
+                        {:type :ontology-runtime/object-not-found :entity eid})))
+      (reduce (fn [d [k v]]
+                (let [attr (keyword (prop-key k))
+                      d (retract-entity-attr d eid attr)]
+                  (if (some? v)
+                    (idx/assert-quad d {:s eid :p attr :o v} entity-ref?)
+                    d)))
+              db
+              (:props edit)))
+
+    :delete-object
+    (let [ot (or (schema/resolve-object-type schema (:object-type edit))
+                 (throw (ex-info (str "unknown objectType: " (:object-type edit))
+                                 {:type :ontology-runtime/unknown-object-type
+                                  :object-type (:object-type edit)})))
+          eid (object-entity-id (:api-name ot) (:pk edit))]
+      (retract-entity-all db eid))
+
+    :add-link
+    (let [{:keys [link-type]} (or (schema/resolve-link-type schema (:link-type edit))
+                                  (throw (ex-info (str "unknown linkType: " (:link-type edit))
+                                                  {:type :ontology-runtime/unknown-link-type
+                                                   :link-type (:link-type edit)})))]
+      (idx/assert-quads db (link-datoms schema link-type (:source-pk edit) (:target-pk edit) (:props edit))
+                        entity-ref?))
+
+    :delete-link
+    (let [{:keys [link-type]} (or (schema/resolve-link-type schema (:link-type edit))
+                                  (throw (ex-info (str "unknown linkType: " (:link-type edit))
+                                                  {:type :ontology-runtime/unknown-link-type
+                                                   :link-type (:link-type edit)})))
+          src-eid (object-entity-id (:source-type link-type) (:source-pk edit))
+          tgt-eid (object-entity-id (:target-type link-type) (:target-pk edit))
+          l-eid (link-entity-id (:api-name link-type) (:source-pk edit) (:target-pk edit))]
+      (-> db
+          (idx/retract-quad {:s src-eid :p (link-predicate (:api-name link-type)) :o tgt-eid} entity-ref?)
+          (retract-entity-all l-eid)))
+
+    (throw (ex-info (str "unknown ontology edit op: " (:op edit))
+                    {:type :ontology-runtime/unknown-edit-op :edit edit}))))
+
+(defn apply-edits
+  "Apply an atomic batch of edits to `snapshot`, returning a new immutable
+  snapshot with a new content-addressed `:commit-cid` and `:parent-cid`."
+  [snapshot edits]
+  (let [edits (vec edits)
+        schema (:schema snapshot)
+        next-db (reduce #(apply-single-edit schema %1 %2) (:db snapshot) edits)
+        next-tx (inc (:tx-id snapshot))
+        branch (:branch snapshot)
+        next-cid (canonical-commit-cid (:schema-cid schema) (:commit-cid snapshot) next-tx branch edits)
+        branch-state {:db next-db :commit-cid next-cid :parent-cid (:commit-cid snapshot) :tx-id next-tx}]
+    (-> snapshot
+        (assoc :db next-db
+               :commit-cid next-cid
+               :parent-cid (:commit-cid snapshot)
+               :tx-id next-tx)
+        (assoc-in [:branches branch] branch-state))))
+
+(defn put-objects
+  "Insert or replace a sequence of object maps for `object-type-api-name-or-rid`.
+  Returns a new immutable snapshot."
+  [snapshot object-type-api-name-or-rid objects]
+  (let [ot (or (schema/resolve-object-type (:schema snapshot) object-type-api-name-or-rid)
+               (throw (ex-info (str "unknown objectType: " object-type-api-name-or-rid)
+                               {:type :ontology-runtime/unknown-object-type
+                                :object-type object-type-api-name-or-rid})))
+        pk-col (:primary-key ot)
+        edits (mapv (fn [obj]
+                      (let [pk (or (get obj pk-col) (get obj (keyword pk-col)))]
+                        {:op :add-object :object-type (:api-name ot) :pk pk :props obj}))
+                    objects)]
+    (apply-edits snapshot edits)))
+
+(defn put-links
+  "Insert a sequence of M:N link edges `[{:source-pk ... :target-pk ... :props {...}}]`
+  for `link-api-name-or-rid`. Returns a new immutable snapshot."
+  [snapshot link-api-name-or-rid edges]
+  (let [edits (mapv (fn [{:keys [source-pk target-pk props]}]
+                      {:op :add-link
+                       :link-type link-api-name-or-rid
+                       :source-pk source-pk
+                       :target-pk target-pk
+                       :props props})
+                    edges)]
+    (apply-edits snapshot edits)))
+
+(defn get-object
+  "Fetch a single object map by `[objectType primaryKey]`, or nil if absent."
+  ([snapshot object-type-api-name-or-rid pk]
+   (get-object snapshot object-type-api-name-or-rid pk (constantly true)))
+  ([snapshot object-type-api-name-or-rid pk visible?]
+   (when-let [ot (schema/resolve-object-type (:schema snapshot) object-type-api-name-or-rid)]
+     (let [eid (object-entity-id (:api-name ot) pk)
+           attrs (idx/entity-attrs (:db snapshot) eid)]
+       (when (seq attrs)
+         (let [base (reduce-kv
+                     (fn [m k vs]
+                       (let [vis-vals (filter #(visible? {:s eid :p k :o %}) vs)]
+                         (cond
+                           (empty? vis-vals) m
+                           (#{:kotobase/coll :kotobase/key :ontology/type :ontology/pk} k) m
+                           (= "ontology.link" (namespace k)) m
+                           (keyword? k) (assoc m (name k) (if (= 1 (count vis-vals)) (first vis-vals) (vec vis-vals)))
+                           :else (assoc m (str k) (if (= 1 (count vis-vals)) (first vis-vals) (vec vis-vals))))))
+                     {}
+                     attrs)]
+           (when (seq base)
+             (let [derived (reduce-kv
+                            (fn [m prop-name f]
+                              (if (fn? f) (assoc m prop-name (f base)) m))
+                            {}
+                            (:derived-properties ot))]
+               (merge base derived)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Non-destructive read-time `branch` and `scenario` overlays
+;; ---------------------------------------------------------------------------
+
+(defn create-branch
+  "Fork a named branch from `snapshot`'s current commit without mutating the
+  current branch. Returns the snapshot with the new branch registered and
+  checked out."
+  [snapshot branch-name]
+  (let [state {:db (:db snapshot)
+               :commit-cid (:commit-cid snapshot)
+               :parent-cid (:parent-cid snapshot)
+               :tx-id (:tx-id snapshot)}]
+    (-> snapshot
+        (assoc :branch branch-name :scenario nil :overlays [])
+        (assoc-in [:branches branch-name] state))))
+
+(defn checkout-branch
+  "Switch active view to an existing named branch."
+  [snapshot branch-name]
+  (let [state (get-in snapshot [:branches branch-name])]
+    (when-not state
+      (throw (ex-info (str "unknown branch: " branch-name)
+                      {:type :ontology-runtime/unknown-branch :branch branch-name})))
+    (assoc snapshot
+           :branch branch-name
+           :db (:db state)
+           :commit-cid (:commit-cid state)
+           :parent-cid (:parent-cid state)
+           :tx-id (:tx-id state)
+           :scenario nil
+           :overlays [])))
+
+(defn with-scenario
+  "Apply `edits` as a non-destructive read-time scenario overlay on top of
+  `snapshot`. The base snapshot and branch commits remain completely untouched."
+  [snapshot scenario-name edits]
+  (let [edits (vec edits)
+        schema (:schema snapshot)
+        overlaid-db (reduce #(apply-single-edit schema %1 %2) (:db snapshot) edits)
+        overlay-cid (canonical-commit-cid (:schema-cid schema) (:commit-cid snapshot)
+                                          (inc (:tx-id snapshot))
+                                          (str (:branch snapshot) "/scenario:" scenario-name)
+                                          edits)]
+    (assoc snapshot
+           :db overlaid-db
+           :commit-cid overlay-cid
+           :base-commit-cid (or (:base-commit-cid snapshot) (:commit-cid snapshot))
+           :scenario scenario-name
+           :overlays (conj (vec (:overlays snapshot))
+                           {:scenario scenario-name :edits edits}))))
+
+(defn overlay-diff
+  "Summarize the non-destructive edits accumulated in a scenario snapshot."
+  [scenario-snapshot]
+  (let [all-edits (mapcat :edits (:overlays scenario-snapshot))]
+    {:scenario (:scenario scenario-snapshot)
+     :base-commit-cid (:base-commit-cid scenario-snapshot)
+     :overlay-commit-cid (:commit-cid scenario-snapshot)
+     :added-objects (vec (filter #(= :add-object (:op %)) all-edits))
+     :modified-objects (vec (filter #(= :modify-object (:op %)) all-edits))
+     :deleted-objects (vec (filter #(= :delete-object (:op %)) all-edits))
+     :added-links (vec (filter #(= :add-link (:op %)) all-edits))
+     :deleted-links (vec (filter #(= :delete-link (:op %)) all-edits))}))
+
+;; ---------------------------------------------------------------------------
+;; Awai FS CARv1 <-> Arrangement / IPLD Snapshot Persistence
+;; ---------------------------------------------------------------------------
+
+(defn- default-blind-fn [x] (str "ont:" (pr-str x)))
+
+(defn- db->quad-records [db]
+  (vec (for [[s pm] (:eavt db)
+             [p os] pm
+             o os]
+         [(if (vector? s)
+            ["vec" (mapv #(if (keyword? %) ["kw" (prop-key %)] %) s)]
+            (if (keyword? s) ["kw" (prop-key s)] s))
+          (prop-key p)
+          (cond
+            (vector? o) ["vec" (mapv #(if (keyword? %) ["kw" (prop-key %)] %) o)]
+            (keyword? o) ["kw" (prop-key o)]
+            :else o)])))
+
+(defn- decode-quad-val [x]
+  (cond
+    (and (vector? x) (= 2 (count x)) (= "kw" (first x)))
+    (keyword (second x))
+
+    (and (vector? x) (= 2 (count x)) (= "vec" (first x)))
+    (mapv decode-quad-val (second x))
+
+    :else x))
+
+(defn- quad-records->db [records]
+  (idx/assert-quads
+   (idx/empty-db)
+   (map (fn [[s p o]]
+          {:s (decode-quad-val s)
+           :p (keyword p)
+           :o (decode-quad-val o)})
+        records)
+   entity-ref?))
+
+(defn- encode-arrangement-val
+  "Encode non-blindable scalar types (such as IEEE-754 floats/doubles, which
+  `arrangement.core/blind-input` deliberately refuses to `pr-str`) into a
+  canonical blindable vector tag so `arrangement.core/commit!` preserves them
+  losslessly."
+  [v]
+  (if (and (number? v) (not (integer? v)))
+    ["ontology/f64" (str (double v))]
+    v))
+
+(defn- decode-arrangement-val [v]
+  (if (and (vector? v) (= 2 (count v)) (= "ontology/f64" (first v)))
+    #?(:clj (Double/parseDouble (second v))
+       :cljs (js/parseFloat (second v)))
+    v))
+
+(defn- prepare-arrangement-db [db]
+  (idx/assert-quads
+   (idx/empty-db)
+   (for [[s pm] (:eavt db)
+         [p os] pm
+         o os]
+     {:s s :p p :o (encode-arrangement-val o)})
+   entity-ref?))
+
+(defn- unwrap-arrangement-db [db]
+  (idx/assert-quads
+   (idx/empty-db)
+   (for [[s pm] (:eavt db)
+         [p os] pm
+         o os]
+     {:s s :p p :o (decode-arrangement-val o)})
+   entity-ref?))
+
+(defn commit-to-block-store!
+  "Persist `snapshot` into an `IBlockStore` (such as `ayatori.awai-fs-car/car-block-store`).
+  On JVM Clojure, commits the 4-covering arrangement via `arrangement.core/commit!`
+  and writes a root IPLD metadata block linking it; on CLJS/SCI writes verified
+  IPLD DAG-CBOR snapshot blocks synchronously. Returns the root snapshot CID."
+  ([snapshot store] (commit-to-block-store! snapshot store nil))
+  ([snapshot store {:keys [blind-fn encrypt-fn]
+                    :or {blind-fn default-blind-fn
+                         encrypt-fn identity}}]
+   (let [{:keys [put!]} (car-store/block-ports store)
+         meta-base {"format" "kotoba.ontology-runtime.snapshot.v1"
+                    "schema-cid" (get-in snapshot [:schema :schema-cid])
+                    "commit-cid" (:commit-cid snapshot)
+                    "parent-cid" (:parent-cid snapshot)
+                    "tx-id" (:tx-id snapshot)
+                    "branch" (:branch snapshot)}]
+     #?(:clj
+        (let [arr-cid (arr/commit! put! (prepare-arrangement-db (:db snapshot)) nil
+                                   arr/current-schema-version blind-fn encrypt-fn)
+              root-cid (ipld/put-node! put! (assoc meta-base
+                                                   "storage" "arrangement-v2"
+                                                   "arrangement" (ipld/link arr-cid)))]
+          root-cid)
+        :cljs
+        (let [quads-cid (ipld/put-node! put! {"quads" (db->quad-records (:db snapshot))})
+              root-cid (ipld/put-node! put! (assoc meta-base
+                                                   "storage" "ipld-quads-v1"
+                                                   "quads-block" (ipld/link quads-cid)))]
+          root-cid)))))
+
+(defn load-from-block-store
+  "Restore an immutable `kotoba.ontologyRuntime` snapshot from a verified
+  `IBlockStore` (e.g., `ayatori.awai-fs-car/car-block-store`) and `root-cid`.
+  Verifies schema CID match fail-closed."
+  ([schema store root-cid] (load-from-block-store schema store root-cid nil))
+  ([schema store root-cid {:keys [decrypt-fn] :or {decrypt-fn identity}}]
+   (let [getter (car-store/block-getter store)
+         meta-node (or (ipld/get-node getter root-cid)
+                       (throw (ex-info "ontology snapshot root block not found"
+                                       {:type :ontology-runtime/snapshot-not-found :cid root-cid})))]
+     (when-not (= (:schema-cid schema) (get meta-node "schema-cid"))
+       (throw (ex-info "ontology snapshot schema CID mismatch"
+                       {:type :ontology-runtime/schema-cid-mismatch
+                        :expected (:schema-cid schema)
+                        :actual (get meta-node "schema-cid")})))
+     (let [db (case (get meta-node "storage")
+                "arrangement-v2"
+                #?(:clj (let [arr-cid (ipld/link-cid (get meta-node "arrangement"))]
+                          (unwrap-arrangement-db (arr/restore getter arr-cid decrypt-fn)))
+                   :cljs (throw (ex-info "arrangement-v2 sync restore is JVM-only; use ipld-quads-v1 on CLJS"
+                                         {:type :ontology-runtime/unsupported-storage})))
+                "ipld-quads-v1"
+                (let [qcid (ipld/link-cid (get meta-node "quads-block"))
+                      qnode (ipld/get-node getter qcid)]
+                  (quad-records->db (get qnode "quads")))
+                (throw (ex-info (str "unknown ontology snapshot storage: " (get meta-node "storage"))
+                                {:type :ontology-runtime/unknown-storage})))
+           commit-cid (get meta-node "commit-cid")
+           parent-cid (get meta-node "parent-cid")
+           tx-id (get meta-node "tx-id")
+           branch (or (get meta-node "branch") "main")]
+       {:schema schema
+        :db db
+        :commit-cid commit-cid
+        :parent-cid parent-cid
+        :tx-id tx-id
+        :branch branch
+        :branches {branch {:db db :commit-cid commit-cid :parent-cid parent-cid :tx-id tx-id}}
+        :scenario nil
+        :overlays []
+        :root-cid root-cid}))))
+
+(defn export-car-snapshot
+  "Serialize `snapshot` into a CIDv1 SHA-256-verified Awai FS CARv1 pack.
+  Returns `{:root-cid <cid> :car-bytes <bytes> :store <CarBlockStore>}`."
+  ([snapshot] (export-car-snapshot snapshot nil))
+  ([snapshot opts]
+   (let [store (car-store/car-block-store)
+         root-cid (commit-to-block-store! snapshot store opts)
+         _ (car-store/set-car-roots! store [root-cid])
+         car-bytes (car-store/export-car-bytes store [root-cid])]
+     {:root-cid root-cid :car-bytes car-bytes :store store})))
+
+(defn load-from-car-snapshot
+  "Decode and SHA-256-verify an Awai FS CARv1 byte pack into a live
+  `kotoba.ontologyRuntime` snapshot (fail-closed on any tampered byte!)."
+  ([schema car-bytes] (load-from-car-snapshot schema car-bytes nil))
+  ([schema car-bytes opts]
+   (let [store (car-store/car-block-store car-bytes {:lazy? (boolean (:lazy? opts))})
+         root-cid (first (car-store/car-roots store))]
+     (when-not root-cid
+       (throw (ex-info "CARv1 snapshot has no root CID"
+                       {:type :ontology-runtime/missing-car-root})))
+     (load-from-block-store schema store root-cid opts))))

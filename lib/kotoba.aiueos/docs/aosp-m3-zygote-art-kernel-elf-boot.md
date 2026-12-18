@@ -1,0 +1,246 @@
+# AIUEOS M3 + O1 C-Free Boundary Pure-Kotoba `KERNEL_M3_7735HS.ELF` Live KVM, QEMU & Dual-ISA Boot Proof
+
+- **Linear Epic**: `KOTOBA-1045`
+- **Track 2 (`schedIpcSyscallAbi`, `kernelMemoryIsolation`, O1 C-Free Boundary & M3 All-17 Link)**: `KOTOBA-1048`, `KOTOBA-988`, `KOTOBA-987`
+- **Physical Readiness Tracking**: `KOTOBA-296`, `KOTOBA-1036`
+- **Scope**: `codex:KOTOBA-1045`
+- **Execution Model**: Strictly additive freestanding `ELF64 ET_EXEC` (`EM_X86_64`) `KERNEL_M3_7735HS.ELF` linking **all 17 Amu-compiled pure-Kotoba `ELF64 ET_REL` objects (8 M2 hardware + L1–L4 core objects + 6 M3 L5–L9 AOSP objects + 3 O1 C-free kernel boundary objects = 133 exported C-ABI symbols, 0 duplicate globals)** with strict 4 KiB page-aligned `W^X` ELF segments (`PF_R|PF_X`, `PF_R`, `PF_R|PF_W`) and live hardware `CR0.WP=1` + `EFER.NXE=1` page tables, booted LIVE under **`gad` KVM (`-enable-kvm -machine q35,accel=kvm -cpu host`)** and **local macOS QEMU (`-machine q35,accel=tcg`)**, alongside **Dual-ISA (`x86_64-aiueos-kernel-v1` + `aarch64-aiueos-kernel-v1`) O1 `ET_REL` object & relocation verification**.
+- **Automation Constraint**: Pure Node 26 TypeScript (`.mts`) verifier and `node --test` suite — **zero `.sh`, zero `.mjs`, zero new `.py`, zero heredocs**.
+- **C-Free Boundary Accounting (`O1`, current tree, 2026-12-18)**: The image contains **no C**. The former `187`-line `m3_harness.c` is replaced by `15` Kotoba objects (`harness/*.kotoba`) compiled by the same Amu object route as the 17 kernel objects; all `145` checks, expected values, serial messages, stage verdicts and the exit decision are Kotoba. **It is not assembly-free**: `m3_entry.S` keeps the PVH entry, page tables, long-mode switch, IDT and the COM1 / `isa-debug-exit` port primitives (`277` lines, `217` code lines; was `202` / `159`), for the reasons in §0. `m3_kernel.ld` (`74` lines) and the generated alias script `m3_extern_aliases.ld` (`136` lines) are linker input, not code. Amu-compiled `.text` is **`451,552` bytes (`99.78%`)** vs **`1,012` bytes** in `m3_entry.o`. §1–§6 below are the 2026-12-16 record with the C harness and are kept as history.
+- **VM Assumption**: Android OS VM (`awai-vm-android` / Awai OS Cuttlefish) only; Linux guest VM premises are retired (ADR-0011).
+
+---
+
+## 0. KOTOBA-1045: C Harness Replaced by Amu-Compiled Kotoba (2026-12-18)
+
+| | Before (`1a2a5ee5`, kotoba#1430) | After |
+|---|---|---|
+| C on the O1 kernel path | `m3_harness.c`, `187` lines | **none** (`0` lines; gate below) |
+| Harness | `m3_harness.c` (zig `cc` / gad `clang`) | `15` Kotoba objects, `harness/*.kotoba`, Amu `x86_64-aiueos-kernel-v1` object route |
+| Assembly | `m3_entry.S` `202` lines (`159` code lines) | `m3_entry.S` `277` lines (`217` code lines, ceiling `220`) |
+| Harness `.text` | `12,842` B (gad) / `12,475` B (zig) of C | `117,812` B of Kotoba (one copy of the print helpers per object, fuel accounting) |
+| Serial output | 11 markers, `checks=145`, exit `85` | identical bytes, `checks=145`, exit `85` |
+
+**Why assembly remains (measured on amu `1c083ca8e`, `amu-full-root.macho` sha256 `3fb74071a1efec134c2a56e108c68fa9af473e3b130de9f11fed59aaf69c2d1b`).** The object route emits 64-bit System V functions in an `ET_REL`. It has no `.code32`, no note section, no CR0/CR3 writes, no `lgdt`/`lidt`/`ljmp` (ADR 0390 bounds CR4/XCR0 only; ADR 0399 admits EFER writes of SCE/NXE only), so the PVH entry, the page tables and the long-mode switch stay in assembly. Output ports are a literal allowlist (ADR 0400: `0x20 0x21 0xa0 0xa1 0x80` for bytes, `0xcf8 0xcfc` for dwords) and port input is `0xcfc` only (ADR 0399); `kernel-out-u8 1016 …` (COM1) and `kernel-out-u32 244 …` (debug exit) are refused with `E7107`, and `kernel-in-u8` does not exist. So `m3_entry.S` exports four primitives the Kotoba harness calls as externs: `m3_com1_out(offset, value)` (COM1 register `0x3f8 + (offset & 7)`), `m3_com1_put(byte)` (the 1,000,000-poll LSR wait and THR write of the C `sput`), `m3_idt_init()` (32 gates and `lidt`) and `m3_qexit(code)`. The UART setup sequence, CR LF rendering, number printing, every check and the verdict are Kotoba. Admitting COM1 and `0xf4` in the Amu allowlist would be an owner decision under ADR 0400; it would remove `m3_com1_out`/`m3_com1_put`/`m3_qexit` (about 25 lines), not the entry.
+
+**Object-route limits that shape the harness.** At most `16` declared externs per object (`E7102`, measured with 17), and extern names must match `[a-z_][a-z0-9_]*`. The harness therefore reaches the hyphenated exports through `m3_extern_aliases.ld` (`acpi_verify_rsdp = "acpi-verify-rsdp";`, `dex-result-void?` -> `dex_result_void_p`), and each stage is split into parts of at most 16 externs that chain (`m3_part_hw_c` calls `m3_part_hw_b`, which calls `m3_part_hw_a`). `o1-oac-stage-verdict` now receives the `217` code lines of `m3_entry.S` and the `220` ceiling, where it received `187` / `220` for the C file.
+
+**Generator and gates.** `m3-harness-kotoba.mts` holds the 145 checks as data and writes the Kotoba sources; `node verify-m3-zygote-art-kernel-elf.mts --write-harness` regenerates and `--check-harness` fails on drift. `--dry-run` now fails when any `.c .h .cc .cpp .cxx .hpp .S .s .asm .inc` file other than `m3_entry.S` appears in `m3-zygote-art-kernel-link/` (recursively) or in the source directories of the 17 linked modules, when a linked module is not `.kotoba`, when the generated harness is stale, or when `m3_entry.S` exceeds `220` code lines (`node --test` covers each intruder kind).
+
+**Runs (2026-12-18).**
+
+| Host / Toolchain | Accel | ELF bytes | Amu `.text` (modules + harness) / entry `.text` | SHA-256 | Exit | Mutants |
+|---|---|---:|---|---|---|---|
+| `gad` (`clang` assembles `m3_entry.S` only, GNU `ld`) | KVM (`-enable-kvm -cpu host`) | `481,216` | `333,740 + 117,812 B` (`99.78%`) / `1,012 B` | `37675d93dec2584d64237bd94ff637e4c5514447c650bdf11bb653201eb570cd` | `85` PASS | `11 / 11` trapped |
+| Local macOS (`zig cc` assembles `m3_entry.S` only, `ld.lld`) | TCG | `481,392` | `333,740 + 117,812 B` (`99.78%`) / `1,012 B` | `f1da5663daff693c669933a75ae6cdffeabdf8a8708275150486e4c4979f63c4` | `85` PASS | `11 / 11` trapped |
+
+The gad run is QEMU/KVM on the bare-metal `gad` host, the runner this verifier has always used; it is not an Awai OS Cuttlefish guest. Each mutant prints the same `AIUEOS_M3_MISMATCH` lines and stage `FAIL` line as the C harness did (table in §5), and exits `87`.
+
+```text
+node lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-kernel-elf.mts --verify-live --backend gad --run-all-mutants
+node lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-kernel-elf.mts --verify-live --backend local --run-all-mutants
+```
+
+### 0.1 KOTOBA-1045 lever 1: a C-free e1000e driver on the M3 boot path (2026-12-18)
+
+`native/o1_e1000e_driver.kotoba` is an Intel 82574L (QEMU `e1000e`) network driver in Kotoba, compiled on the same Amu object route (fuel `1,073,741,824`) and linked into `KERNEL_M3_7735HS.ELF`. It contains no C and no assembly. It reaches the machine only through:
+
+- PCI configuration through the allowlisted ports `0xcf8`/`0xcfc`, to find `8086:10d3`, enable memory decode and bus mastering, and read BAR0;
+- the BAR window `(bar, 131072)` the harness passes in, narrowed with `kernel-subregion` to the register pages it uses;
+- its own `.bss` arrays (8 TX and 8 RX legacy descriptors, one TX buffer, 8 RX buffers), handed to the device by address.
+
+The device registers sit above the 2 MiB the entry identity-maps, so `m3_entry.S` now links an empty page directory at PDPT[3] (`[3 GiB, 4 GiB)`) and exports its address as `m3_mmio_pd()`. The decision to map a BAR there is Kotoba. `o1_mmio_map_bar` refuses a window that is not one 4 KiB page (`-1113`), a BAR below 3 GiB, i.e. kernel RAM, or a misaligned one (`-1110`), and a range that crosses its 2 MiB page (`-1111`). It writes one RW, NX, uncached 2 MiB entry and accepts a remap only when the slot already holds that same entry. The three 4 KiB map loops of the entry became one subroutine, so the entry went from `217` to `210` code lines (`276` lines) while gaining the page directory.
+
+The driver stage (`harness/m3_harness_drv_a.kotoba`, generated, stage bit 9, so the verdict now requires mask `1023`) runs probe, the three refusals, map, remap, init (reset, MAC from RAL0/RAH0, RX and TX rings), one ARP request for `10.0.2.2` from `10.0.2.15`, and link-up. It prints `AIUEOS_M3_E1000E_DRIVER_OK mac=… peer=…` (`checks=154`). The NIC runs on QEMU's user network with `restrict=on`, so no frame leaves the host. The ARP reply comes from QEMU's built-in gateway. The negative control boots the same image with `-nic none`; without it q35 adds its own default e1000e. That boot must fail at `drv.probe got=-1101` and exit `87`.
+
+| Host | Accel | ELF bytes | Kernel SHA-256 | Driver line | Exit | no-NIC control | Mutants |
+|---|---|---:|---|---|---|---|---|
+| `gad` | KVM (`-enable-kvm -cpu host`) | `514,632` | `4644b90eb7cf5690ad30d4b851fbd816a1143acc73cd508d55de2fd1182431d8` | `mac=92699537462354 peer=2207613867346` | `85` PASS | exit `87`, `drv.probe got=-1101` | `11 / 11` trapped |
+| Local macOS | TCG | `514,872` | `ea7c280a9a6f271cd9e504b3def8a0150fa21d32b4dd4d387e0e69ba326991e8` | same | `85` PASS | exit `87`, `drv.probe got=-1101` | `11 / 11` trapped |
+
+The two numbers are the MACs with the first octet in the low byte: `52:54:00:4b:4f:54` (given to the NIC) and `52:55:0a:00:02:02` (the user-network gateway). Kotoba `.text`: driver `22,781 B`, driver stage `7,656 B`; harness plus drivers `148,580 B`; entry `980 B` (`99.8%` Kotoba).
+
+What this does not show: virtio (the kernel C path in `kernel/pci.c` still drives virtio); interrupts, since the driver polls; more than one frame in each direction; anything beyond ARP; and physical hardware. Physical hardware stays under `KOTOBA-296` and is not counted (§7).
+
+```text
+node lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-kernel-elf.mts --verify-live --backend both --run-all-mutants --amu <amu-full-root.macho>
+```
+
+---
+
+## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)
+
+| Path | Role | LOC / Scope |
+|---|---|---|
+| `lib/kotoba.aiueos/os/aiueos/native/o1_pmm_vmm_pt_wx.kotoba` | Pure-Kotoba O1 dynamic PMM / VMM / 4 KiB `W^X` PTE & CoW fault policy (8 exports) | Pure Kotoba |
+| `lib/kotoba.aiueos/os/aiueos/native/o1_smp_irq_sched.kotoba` | Pure-Kotoba O1 preemptive SMP IRQ, timer tick, IPI & runqueue scheduling transitions (8 exports) | Pure Kotoba |
+| `lib/kotoba.aiueos/os/aiueos/native/o1_gki_binder_grant_dispatch.kotoba` | Pure-Kotoba O1 GKI syscall, Binder/Ashmem/KeyMint `kotoba.grant` default-deny & `KOTOBA-296` gate (8 exports) | Pure Kotoba |
+| `lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/m3_kernel.ld` | Strict 4 KiB page-aligned `W^X` ELF64 linker script (`PT_LOAD` `R E`, `R`, `RW` + `PT_NOTE` PVH `XEN_ELFNOTE_PHYS32_ENTRY`, asserts `aiueos_m3_bss_end <= 0x200000`) | `74` LOC |
+| `lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/m3_entry.S` | Minimal 32-to-64-bit PVH trampoline constructing 4 KiB page tables with hardware `CR0.WP=1` + `EFER.NXE=1` (`RX` `.text`, `R+NX` `.rodata`, `RW+NX` `.data`/`.bss`, unmapped `< 0x100000` null guard) and 32-vector IDT exception stubs | `202` LOC ASM |
+| `lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/m3_harness.c` | Minimal freestanding COM1 (`0x3F8`) + `isa-debug-exit` (`0xF4`) harness invoking all `133` pure-Kotoba exports across `145` checks; delegates pass/fail exit code (`0x2a`/`0x2b`) to `o1-oac-stage-verdict` | `187` LOC C (`<= 220`) |
+| `lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-kernel-elf.mts` | Pure Node 26 `.mts` Dual-ISA compiler, ELF64 symbol/relocation/`W^X` auditor, linker (`gad` + local `zig`), live KVM/QEMU runner, `--verify-dual-isa-o1`, `--dry-run`, and 11-mutant fail-closed negative controller | Pure `.mts` |
+| `lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-kernel-elf.test.mts` | `node --test` contract, symbol-collision, `SHT_RELA` + `W^X` auditor, boot-evaluator, Dual-ISA O1 `ET_REL`, and 11-mutant verification suite | Pure `.mts` |
+| `lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba` | Canonical OaC specification (17 modules, 133 exports, 11 mutants, Dual-ISA O1 contract; generated artifacts synced via `tools/sonzai-aiueos-driver.mts`) | `kotoba/oac/v1` |
+| `lib/kotoba.aiueos/docs/aosp-m3-zygote-art-kernel-elf-boot.md` | This verification record and explicit `KOTOBA-296` Claim Ceiling | Docs |
+
+All merged read-only assets (`m1-kernel-link/`, `m2-7735hs-kernel-link/`, `x86_64_7735hs/*.kotoba`, pre-existing `native/*.kotoba`, `aarch64/`, `bin/kotoba`) remain unmodified.
+
+---
+
+## 2. Pinned Dual-ISA Amu Toolchain & All 17 Linked `ELF64 ET_REL` Objects (`133` Exports, `0` Collisions)
+
+- **Dual-ISA Amu Selfhost Compiler (`wave7-amu-98/seed/bootstrap/aarch64-macos/amu-full-root.macho`)**:
+  - Size: `4,237,184` bytes
+  - SHA-256: `5a861017cdfb715f49d18d3704b1cd48bd8f40fa9d693e9103f6982b0dab7320`
+  - Compile flags: `--target {x86_64-aiueos-kernel-v1,aarch64-aiueos-kernel-v1} --artifact object --fuel 4194304`
+- **Duplicate-Symbol Audit**: Amu emits only `:export` symbols as `STB_GLOBAL`; private helpers remain local, yielding **`0` duplicate globals** and **`133 / 133`** expected ABI exports across all 17 objects.
+
+| # | Module (`x86_64-aiueos-kernel-v1`) | Source SHA-256 | `.text` Bytes | Object Bytes | Object SHA-256 | Exports |
+|---:|---|---|---:|---:|---|---:|
+| 1 | `acpi_pcie_ecam.o` (M2 7735HS) | `ee8ffdd0924ec8b4b04306a154bdff9c3e2aad6c8f7653cc7a2d2b809818cd86` | `17,134` | `18,360` | `906c6bf73be5fddb62cf153990fb85e64c6ce13d9db40fdbe1c6310cbdbc398b` | 8 |
+| 2 | `nvme_gpt14.o` (M2 7735HS) | `01609e178c4c4c8477ad11c483a26689affaa0c8721b5f9476796872d44f8c50` | `19,874` | `21,111` | `c5aeb1ac24e476253a2f7f319ed0c54c166597f248de3acd26e15e9472b5dd21` | 8 |
+| 3 | `net_r8169_e1000e_tcp.o` (M2 7735HS) | `50c940f1573793701874303b4c45905b4aba3b7fe59990b168fad8edc8461969` | `22,232` | `23,453` | `1e594a23acab0509cff7e0b6b5d9af43ce1072841a4ec06756cdd31cec8a5eed` | 8 |
+| 4 | `gpu_gop_amdgpu_hid.o` (M2 7735HS) | `bc68a32efb3d145f939b86d34173661d9dee3ecaff6f419424a98af26a292170` | `14,650` | `15,890` | `d0d740b88d462614de8e23bd7ac8bf7faa913a2e0ebf2ae8a584634433456bd7` | 8 |
+| 5 | `aosp_avb2_ab.o` (L1) | `4b85a7c7e1592cd87af16cd440e938264a2de3255da1176a55245a4327693e36` | `17,282` | `18,486` | `9164accbcc06d80aa03e0adce0ff4cd69505d91ef8bf11e57985e8e8513e1a2f` | 8 |
+| 6 | `aosp_kernel_mm_sched.o` (L2) | `5c5fb2c957d2892d8d3a6b71a84b602960b6b45e5fdeec0513bfdac8ba99d309` | `36,967` | `38,176` | `936e2c768df0aa3fd9e4a4617aa9375e0f3d235a2d0e22d2125f98e0e645f168` | 8 |
+| 7 | `aosp_gki_syscall.o` (L3) | `ee45a54fe294a32a5c5093e735e33ba3218042dc8e6eb4065cc7dc53f4e6fa4c` | `12,985` | `14,193` | `5a9fdce84de680417334115e293c17941d463de213a4800aca42b5bf65c2e7ea` | 8 |
+| 8 | `aosp_binder_security.o` (L4) | `3897fac9c5298622772d123bb0a040b603c3af71221330db3b0b8a84588d2ca7` | `25,313` | `26,535` | `03163ea1ebf5361a6224256322c4c87c1328d430fba7e7fe67fbf9e1a5434a5e` | 8 |
+| 9 | `aosp_bionic_elf_zygote.o` (L6) | `c2f374d957c5e7fcd55f3b28818263ffae8138defbb02b7708ab512d91bf1884` | `15,810` | `17,000` | `c0267c2d74b9fe93876e6846b78f8cd0abc36d629ccd1fc8b08fc305c8ef5528` | 7 |
+| 10 | `aosp_dex_art_vm.o` (L7) | `a0c1fbd5667f28b7238cd57d696e71ff93e4087c5171fcdf548bdc99ea6c952b` | `22,830` | `24,040` | `cdff07863c83d9eefe4a6108753708f283be77cb6a645f934d3cb0d50aac8097` | 8 |
+| 11 | `aosp_apk_pkg_installer.o` (L7) | `c9378f34d989a459f613fd15862252475fb446d0df01fd5bbfad1455d1f034aa` | `8,262` | `9,373` | `e9cb84fa37bb6b8eb16ea3e66bdbfd2c7def52e9f4fc050efc514e6f57ca1670` | 6 |
+| 12 | `aosp_treble_hal_vintf.o` (L5) | `41979174504d1afa5d7a15b6aa3cb11c9d39d442bd7503b07fa2eeae94acb2b5` | `20,940` | `22,166` | `9e0caec876dcf4c7b18e142d3d1153362d8360c6729af98b68ba8c47eb34b162` | 8 |
+| 13 | `aosp_system_server_core.o` (L8) | `e816e6b3167cf7abfb9f05b83d7fee674e59a43a48e97b8649c1e9029109cfe9` | `22,806` | `24,008` | `79f3effee2d85487f0fd34bbb6bc3c6c868d983934897479e57495cda22dfebc` | 8 |
+| 14 | `aosp_surfaceflinger_lineage.o` (L8-L9) | `f4b2ce11815e34691611d19fe57c37478deaab85732c289f6293c92a42641437` | `21,451` | `22,678` | `65f1729ce0bae8d52359b64ad9e70af07688c7d8c9e17ce513dfcda262053720` | 8 |
+| 15 | `o1_pmm_vmm_pt_wx.o` (O1 MM) | `246ee94a17539bf1570c3d10fe10d153f755a1e4f8449a1d41df51043ab913b3` | `18,143` | `19,386` | `985aec6b91a9421ad5f3f8b22e725f2ac23ce59fb63d1fbe892f5c3996e4813e` | 8 |
+| 16 | `o1_smp_irq_sched.o` (O1 SMP/IRQ) | `a7a07cfb1f1b2beed093310bf03815b5b6e5d2a004c96f0736d8562a6979af09` | `18,220` | `19,477` | `8b37423d9652dfabff67aeb62814ad227cac046c99c3461d8ab84278c259d6c6` | 8 |
+| 17 | `o1_gki_binder_grant_dispatch.o` (O1 Grant) | `cab59fc414a4f04c269cb18d049f60db3923114b094e48101d72c5ec6ee317d5` | `18,841` | `20,105` | `8361fd1885e65400009335518c7f3427806b1ad8b2521cf0c72f4454ccb5c4bb` | 8 |
+| **Total** | **17 Pure-Kotoba Objects** | — | **`333,740`** | **`354,437`** | — | **133** |
+
+### 2.1 Dual-ISA O1 C-Free Boundary `ELF64 ET_REL` Objects (`x86_64` + `aarch64`)
+
+Verification command: `node lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-kernel-elf.mts --verify-dual-isa-o1`
+
+| Module | `x86_64` (`eMachine=62`) Bytes / `.text` / Relocs | `x86_64` SHA-256 | `aarch64` (`eMachine=183`) Bytes / `.text` / Relocs | `aarch64` SHA-256 | Exports |
+|---|---|---|---|---|---:|
+| `o1_pmm_vmm_pt_wx` | `19,386` / `18,143` / `8` (type `2`) | `985aec6b91a9421ad5f3f8b22e725f2ac23ce59fb63d1fbe892f5c3996e4813e` | `15,579` / `14,140` / `16` (`275,277`) | `724fcbb13faa529b310ac069fafbb9899c95fb48053b8590686189e734c477a2` | 8 |
+| `o1_smp_irq_sched` | `19,477` / `18,220` / `8` (type `2`) | `8b37423d9652dfabff67aeb62814ad227cac046c99c3461d8ab84278c259d6c6` | `15,585` / `14,136` / `16` (`275,277`) | `33d61069183c52fa74732085c71e778290afec55469d44fa4f090be541207661` | 8 |
+| `o1_gki_binder_grant_dispatch` | `20,105` / `18,841` / `8` (type `2`) | `8361fd1885e65400009335518c7f3427806b1ad8b2521cf0c72f4454ccb5c4bb` | `16,232` / `14,776` / `16` (`275,277`) | `1e9c1840eee2dbd7e6e3c078ef8b20b4d7dd614f671308ebe801f964f1e33b55` | 8 |
+| `generated_contract` (OaC) | `11,499` / `10,193` / `8` (type `2`) | `5ec85c5d18475af33f330e82a606ce5d37e1ead43e7db1130b1e685c73f76383` | `9,570` / `8,068` / `16` (`275,277`) | `8094cfd09a61553544be83d928f89cbb101533212ac17d843a28d27916ca9f0f` | 8 |
+
+- Dual-ISA O1 mutant divergence (`aarch64-aiueos-kernel-v1`): `3 / 3` (`o1-pte-wx` -> `87c02d4b...`, `o1-irq-spurious` -> `b83b3c79...`, `o1-binder-wildcard` -> `5adecb85...`), wrong-machine rejected (`true`), W^X section mutant rejected (`true`).
+
+---
+
+## 3. Measured `KERNEL_M3_7735HS.ELF` Digests, `.text` Composition & `W^X` Audit (2026-12-16, with the C harness; current runs in §0)
+
+Verification command:
+```text
+node lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-kernel-elf.mts --verify-live --backend both --run-all-mutants
+```
+
+| Host / Toolchain | Accel | `KERNEL_M3_7735HS.ELF` Bytes | Pure Kotoba `.text` / Harness `.text` / Entry `.text` | SHA-256 | W^X Audit | Exit | Verdict |
+|---|---|---:|---|---|---|---|---|
+| `gad` (`clang` + `GNU ld`) | **Hardware KVM (`-enable-kvm`)** | `370,912` | `333,740 B` (`96.05%`) / `12,842 B` / `868 B` | `b32c62c1133f74913eabcd8fcc8e966ec189fda3cd75292c18487fb4c913250d` | PASS (`R E` / `R` / `RW`) | `85` (`0x2a`) | **PASS** |
+| Local macOS (`zig` `cc` + `ld.lld`) | TCG (`-machine q35,accel=tcg`) | `415,776` | `333,740 B` (`96.16%`) / `12,475 B` / `868 B` | `c739fe6c1697bf5de7bfd2ad2cfb1f52303e4497f10dc74b48b664779949a2d4` | PASS (`R E` / `R` / `RW`) | `85` (`0x2a`) | **PASS** |
+
+### 3.1 Verbatim `readelf -Wl` (`gad` `KERNEL_M3_7735HS.ELF`)
+
+```text
+Elf file type is EXEC (Executable file)
+Entry point 0x100000
+There are 4 program headers, starting at offset 64
+
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x001000 0x0000000000100000 0x0000000000100000 0x054dc9 0x054dc9 R E 0x1000
+  LOAD           0x056000 0x0000000000155000 0x0000000000155000 0x001858 0x001858 R   0x1000
+  LOAD           0x058000 0x0000000000157000 0x0000000000157000 0x000578 0x00d208 RW  0x1000
+  NOTE           0x056000 0x0000000000155000 0x0000000000155000 0x000014 0x000014 R   0x4
+
+ Section to Segment mapping:
+  Segment Sections...
+   00     .text
+   01     .note.Xen .rodata
+   02     .data .bss
+   03     .note.Xen
+```
+
+### 3.2 Verbatim `readelf -WS` (`gad` `KERNEL_M3_7735HS.ELF`)
+
+```text
+Section Headers:
+  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            0000000000000000 000000 000000 00      0   0  0
+  [ 1] .text             PROGBITS        0000000000100000 001000 054dc9 00  AX  0   0 4096
+  [ 2] .note.Xen         NOTE            0000000000155000 056000 000014 00   A  0   0  4
+  [ 3] .rodata           PROGBITS        0000000000156000 057000 000858 00   A  0   0 4096
+  [ 4] .data             PROGBITS        0000000000157000 058000 000578 00  WA  0   0 4096
+  [ 5] .bss              NOBITS          0000000000158000 058578 00c208 00  WA  0   0 4096
+  [ 6] .symtab           SYMTAB          0000000000000000 058578 001380 18      7  64  8
+  [ 7] .strtab           STRTAB          0000000000000000 0598f8 000d64 00      0   0  1
+  [ 8] .shstrtab         STRTAB          0000000000000000 05a65c 00003e 00      0   0  1
+```
+
+---
+
+## 4. Verbatim Live KVM & QEMU COM1 Serial Transcript
+
+Captured identically from BOTH `gad` KVM (`-enable-kvm -machine q35,accel=kvm -cpu host`) and local macOS QEMU (`-machine q35,accel=tcg`):
+
+```text
+AIUEOS_M3_7735HS_BOOT hw_wx=4k_wp_nxe objects=17 exports=133
+AIUEOS_M3_M2_HW_OK exports=32
+AIUEOS_M3_M2_AOSP_OK exports=32
+AIUEOS_M3_BIONIC_ZYGOTE_OK exports=7
+AIUEOS_M3_DEX_ART_VM_OK exports=8
+AIUEOS_M3_APK_INSTALLER_OK exports=6
+AIUEOS_M3_TREBLE_HAL_OK exports=8
+AIUEOS_M3_SYSTEM_SERVER_OK exports=8
+AIUEOS_M3_SF_LINEAGE_MEIJI_OK exports=8
+AIUEOS_M3_O1_BOUNDARY_OK exports=24
+AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=145
+```
+
+---
+
+## 5. Fail-Closed Negative Mutation Boots (`11 / 11` Trapped on `gad` KVM & Local macOS)
+
+| # | Mutant | Mutation Injected (Isolated Scratch Copy) | Mutant `KERNEL_M3_7735HS.ELF` SHA-256 (`gad`) | W^X Audit | Exit | Observed Fail-Closed Evidence |
+|---:|---|---|---|---|---:|---|
+| 1 | `zygote-uid-priv` | Weakened Zygote child UID `< 10000` refusal (`-1205` -> `0`) in `aosp_bionic_elf_zygote.kotoba` | `6246d010be82f544ff537d61e48e65c72500fee4a77e53151403f0813f62ba84` | PASS | `87` | `AIUEOS_M3_MISMATCH zyg.uid_deny got=0 want=-1205`, `AIUEOS_M3_ZYGOTE_PRIV_FAIL`, `AIUEOS_M3_BIONIC_ZYGOTE_FAIL`, `AIUEOS_M3_7735HS_FAIL checks=145` |
+| 2 | `dex-unknown-op` | Weakened Dalvik VM unknown opcode refusal (`-2109` -> `0`) in `aosp_dex_art_vm.kotoba` | `5c2762aa1855ff783509eb5d9fc9d4c76b1d8611a501e763e16ee1a2b74db989` | PASS | `87` | `AIUEOS_M3_MISMATCH dex.bad_op got=0 want=-2109`, `AIUEOS_M3_DEX_ART_VM_FAIL`, `AIUEOS_M3_7735HS_FAIL checks=145` |
+| 3 | `dex-fuel-exhaust` | Weakened Dalvik VM fuel exhaustion refusal (`-2104` -> `0`) in `aosp_dex_art_vm.kotoba` | `906235cd3ec57b523326938bf0d0e8650f371e4e8d1ec6f665a1290e78a511d2` | PASS | `87` | `AIUEOS_M3_MISMATCH dex.fuel_out got=0 want=-2104`, `AIUEOS_M3_DEX_ART_VM_FAIL`, `AIUEOS_M3_7735HS_FAIL checks=145` |
+| 4 | `apk-v1-only` | Weakened APK v1-only JAR signing refusal (`-3010` -> `2`) in `aosp_apk_pkg_installer.kotoba` | `b09106db49395235a089b666265bfb635c319d5df7c72d5e627662d1b9d29aa2` | PASS | `87` | `AIUEOS_M3_MISMATCH apk.v1_deny got=2 want=-3010`, `AIUEOS_M3_APK_INSTALLER_FAIL`, `AIUEOS_M3_7735HS_FAIL checks=145` |
+| 5 | `treble-vintf-domain` | Weakened Treble VINTF domain mismatch refusal (`-502` -> `1024`) in `aosp_treble_hal_vintf.kotoba` | `d82f792df1f3a2d4e38e18872a8d1c291e736a4e449a549bb106fad1d1b87e13` | PASS | `87` | `AIUEOS_M3_MISMATCH vn.dom_deny got=1024 want=-502`, `AIUEOS_M3_TREBLE_HAL_FAIL`, `AIUEOS_M3_7735HS_FAIL checks=145` |
+| 6 | `elf-wx-rwx` | Mutated `PT_LOAD[0]` `p_flags` from `R E` (`0x5`) to `RWE` (`0x7`) | `e5eee927efd5741842561cb8972bae91972fbf9a469af9d2930dc0f1a9b0e5db` | **FAIL** | `-1` | Blocked pre-boot: `W^X VIOLATION: PT_LOAD[0] has both PF_W and PF_X (flags=0x7)` |
+| 7 | `gpt-crc32` | Weakened GPT CRC32 mismatch `-324` -> `14` in `nvme_gpt14.kotoba` | `4996ad119c719b47958572dc150696674cba75b5c0f3a514ef2f004ad21050f2` | PASS | `87` | `AIUEOS_M3_MISMATCH gpt.crc_deny got=14 want=-324`, `AIUEOS_M3_M2_HW_FAIL`, `AIUEOS_M3_7735HS_FAIL checks=145` |
+| 8 | `amdgpu-bar-wx` | Weakened AMDGPU BAR `PROT_EXEC` W^X refusal (`-520` -> `0`) in `gpu_gop_amdgpu_hid.kotoba` | `0607d91fb0fe1d7e0c2e622fc7c9d20f60a35129a82b4b3e910ab1f4718c55c5` | PASS | `87` | `AIUEOS_M3_MISMATCH amd.bar_wx got=0 want=-520`, `AIUEOS_M3_M2_HW_FAIL`, `AIUEOS_M3_7735HS_FAIL checks=145` |
+| 9 | `o1-pte-wx` | Weakened O1 PTE `PROT_WRITE \| PROT_EXEC` W^X refusal (`-603` -> `0`) in `o1_pmm_vmm_pt_wx.kotoba` | `9e933dba2b314fefd5cfc09a4646e54c65f304045b62d1d1635c979609df5b6a` | PASS | `87` | `AIUEOS_M3_MISMATCH o1.pwx_deny got=0 want=-603`, `AIUEOS_M3_MISMATCH o1.mms_x64 got=-603 want=0`, `AIUEOS_M3_O1_BOUNDARY_FAIL`, `AIUEOS_M3_7735HS_FAIL checks=145` |
+| 10 | `o1-irq-spurious` | Weakened O1 spurious IRQ refusal (`-701` -> `0`) in `o1_smp_irq_sched.kotoba` | `d66b382ef242c657e861547921459ca47528b8ff8ba15a9e4151463b9b2761da` | PASS | `87` | `AIUEOS_M3_MISMATCH o1.irq_spur got=0 want=-701`, `AIUEOS_M3_O1_BOUNDARY_FAIL`, `AIUEOS_M3_7735HS_FAIL checks=145` |
+| 11 | `o1-binder-wildcard` | Weakened O1 Binder wildcard grant default-deny refusal (`-220` -> `1`) in `o1_gki_binder_grant_dispatch.kotoba` | `aab33e39bd707493f8160c461ab7909b8c775c07e85e2cb5d0a1050e492974c1` | PASS | `87` | `AIUEOS_M3_MISMATCH o1.bnd_wc got=1 want=-220`, `AIUEOS_M3_O1_BOUNDARY_FAIL`, `AIUEOS_M3_7735HS_FAIL checks=145` |
+
+---
+
+## 6. Source-Pin & OaC Drift Audits
+
+- `python3 scripts/check-library-local-changes-pins.py --root lib/kotoba.aiueos --manifest lib/kotoba.aiueos/local-changes.json` -> `PASS_SOURCE_PIN_AUDIT`.
+- `node tools/sonzai-aiueos-driver.mts --check --json` -> `ok=true`, Ontology CID `bafyreid6hkit6o7zx3ql65zbrwqgyq2u56kn4qe32j5trwyajfaw323lai`, `drifted=[]`.
+
+---
+
+## 7. `KOTOBA-296` Claim Ceiling (Explicit Physical Hardware Boundary)
+
+- **`physicalScorePct = 0`**
+- **`strictHardwareVerified = false`**
+- **`requiresOwnerPhysicalGate = true`**
+- **`devicePassCounted = false`**
+
+**What this milestone proves**:
+1. All 17 Amu-compiled pure-Kotoba `ELF64 ET_REL` objects (8 M2/L1–L4 objects + 6 M3 L5–L9 AOSP objects + 3 O1 C-free kernel boundary objects = 133 exported C-ABI symbols) link cleanly with zero duplicate globals into a single 64-bit `W^X` (`4 KiB` `PT_LOAD`, `CR0.WP=1`, `EFER.NXE=1`) `KERNEL_M3_7735HS.ELF`.
+2. The 3 O1 pure-Kotoba modules + generated OaC contract compile cleanly via pinned Amu selfhost to BOTH `x86_64-aiueos-kernel-v1` and `aarch64-aiueos-kernel-v1` `ELF64 ET_REL` objects (`SHT_RELA` + `W^X` clean) with `3/3` mutant hash divergence on AArch64.
+3. `KERNEL_M3_7735HS.ELF` boots LIVE on bare-metal KVM node `gad` (`qemu-system-x86_64 -enable-kvm -machine q35,accel=kvm -cpu host`) and local macOS QEMU (`accel=tcg`), executing all 133 exported pure-Kotoba symbols across 145 checks with `11 / 11` fail-closed negative mutation traps. Since KOTOBA-1045 the harness is Kotoba too and the image has no C (`99.78%` Amu-compiled `.text`); `m3_entry.S` remains (§0).
+
+**What this milestone does NOT claim**:
+- An assembly-free kernel: `m3_entry.S` (`217` code lines) stays, for the reasons in §0.
+- Any physical hardware boot, flashing, or live MMIO/DMA execution on physical AMD Ryzen 7 7735HS hardware (`7735hs-609d34` and `glkvm.local` were NOT touched; `physicalScorePct = 0`, `strictHardwareVerified = false`, `requiresOwnerPhysicalGate = true`).
+- Real cryptographic APK/AVB RSA/ML-DSA verification, physical NVMe/NIC/AMDGPU register I/O, or Android CTS/VTS certification.

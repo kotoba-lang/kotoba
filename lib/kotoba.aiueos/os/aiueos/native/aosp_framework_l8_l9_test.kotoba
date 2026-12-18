@@ -1,0 +1,357 @@
+(ns aiueos.native.aosp-framework-l8-l9-test
+  ;; KOTOBA-1051 (Track 5) — Amu Selfhost Native Test Suite for L8-L9
+  ;; Framework, SurfaceFlinger/HWC, LineageOS 24.0 & Awai OS Meiji Cores:
+  ;;   - L8:    aiueos.native.aosp-system-server-core (AMS, PMS, WMS)
+  ;;   - L8/L9: aiueos.native.aosp-surfaceflinger-lineage
+  ;;            (SurfaceFlinger/HWC, LineageOS 24.0 Trust/PrivacyGuard/Updater,
+  ;;             Awai OS Meiji OSDK ConfirmationPolicy + Green-Cross + ADR-0093)
+  ;;
+  ;; Compiled and executed purely via Amu selfhost (zero C, zero assembly,
+  ;; zero JVM/Node/otehon fallback). Returns 0 iff all 12 positive + negative
+  ;; fail-closed test suites pass; returns 1..12 identifying the failing suite.
+  (:require [aiueos.native.aosp-system-server-core :as sys]
+            [aiueos.native.aosp-surfaceflinger-lineage :as sfl])
+  (:export [main]))
+
+;; Helper to pack SurfaceFlinger vsync-word:
+;;   bits  0..19 : delta_us
+;;   bits 20..39 : period_us
+;;   bits 40..47 : jitter_pct
+(defn pack-vsync [delta-us :i64 period-us :i64 jitter-pct :i64] :i64
+  (bit-or delta-us
+    (bit-or (* period-us 1048576)
+            (* jitter-pct 1099511627776))))
+
+;; Helper to pack LineageOS Updater pkg-word:
+;;   bits  0..15 : new_build_seq
+;;   bits 16..31 : cur_build_seq
+;;   bits 32..35 : sig_alg (2 = PQ hybrid ML-DSA-65 + Ed25519)
+;;   bits 36..39 : ota_flags
+(defn pack-ota [new-seq :i64 cur-seq :i64 sig-alg :i64 ota-flags :i64] :i64
+  (bit-or new-seq
+    (bit-or (* cur-seq 65536)
+      (bit-or (* sig-alg 4294967296)
+              (* ota-flags 68719476736)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 1: L8 AMS Activity lifecycle FSM positive paths
+(defn test-ams-fsm-positive [] :bool
+  (and (= (sys/ams-transition 0 1 0) 1) ;; NONE -> CREATED
+       (= (sys/ams-transition 1 2 0) 2) ;; CREATED -> STARTED
+       (= (sys/ams-transition 2 3 0) 3) ;; STARTED -> RESUMED
+       (= (sys/ams-transition 3 4 0) 4) ;; RESUMED -> PAUSED
+       (= (sys/ams-transition 4 3 0) 3) ;; PAUSED -> RESUMED
+       (= (sys/ams-transition 4 5 0) 5) ;; PAUSED -> STOPPED
+       (= (sys/ams-transition 5 2 1) 2) ;; STOPPED -> STARTED (AMS_FLAG_RESTART)
+       (= (sys/ams-transition 2 5 0) 5) ;; STARTED -> STOPPED
+       (= (sys/ams-transition 5 6 0) 6) ;; STOPPED -> DESTROYED
+       (= (sys/ams-transition 1 6 2) 6))) ;; CREATED -> DESTROYED (AMS_FLAG_FORCE_FINISH)
+
+;; ---------------------------------------------------------------------------
+;; Suite 2: L8 AMS Activity lifecycle FSM negative fail-closed controls
+(defn test-ams-fsm-negative [] :bool
+  (and (= (sys/ams-transition -1 1 0) -301) ;; out-of-range cur
+       (= (sys/ams-transition 0 7 0) -301)  ;; out-of-range next
+       (= (sys/ams-transition 0 1 4) -301)  ;; unknown flags
+       (= (sys/ams-transition 6 1 0) -303)  ;; terminal DESTROYED -> CREATED
+       (= (sys/ams-transition 6 6 0) -303)  ;; terminal DESTROYED -> DESTROYED
+       (= (sys/ams-transition 3 3 0) -302)  ;; self-transition
+       (= (sys/ams-transition 0 3 0) -302)  ;; skipped NONE -> RESUMED
+       (= (sys/ams-transition 1 3 0) -302)  ;; skipped CREATED -> RESUMED
+       (= (sys/ams-transition 3 5 0) -302)  ;; skipped RESUMED -> STOPPED
+       (= (sys/ams-transition 3 6 0) -302)  ;; skipped RESUMED -> DESTROYED
+       (= (sys/ams-transition 4 6 0) -302)  ;; skipped PAUSED -> DESTROYED
+       (= (sys/ams-transition 5 2 0) -302)  ;; STOPPED -> STARTED without RESTART flag
+       (= (sys/ams-transition 1 6 0) -302)  ;; CREATED -> DESTROYED without FORCE_FINISH
+       (= (sys/ams-transition 3 1 0) -302))) ;; illegal backward RESUMED -> CREATED
+
+;; ---------------------------------------------------------------------------
+;; Suite 3: L8 AMS Intent resolution & UID/process isolation
+(defn test-ams-intent [] :bool
+  (let [same-exp (sys/ams-pack-intent 1 10042 0 1)       ;; explicit same-UID private
+        same-imp (sys/ams-pack-intent 2 10042 1 17)      ;; implicit resolved (bit 16 + NEW_TASK)
+        unres-imp (sys/ams-pack-intent 2 10042 1 1)      ;; implicit UNRESOLVED
+        xuid-exp (sys/ams-pack-intent 1 10099 1 1)       ;; cross-UID exported
+        xuid-priv (sys/ams-pack-intent 1 10099 0 1)      ;; cross-UID private
+        xuid-fg (sys/ams-pack-intent 1 10099 1 2)        ;; cross-UID foreground hijack
+        bg-flag (sys/ams-pack-intent 1 10042 0 4)        ;; explicit BG launch flag
+        sys-bcast (sys/ams-pack-intent 3 10099 1 0)      ;; system broadcast
+        bad-kind (sys/ams-pack-intent 4 10042 1 0)       ;; invalid kind 4
+        bad-flags (sys/ams-pack-intent 1 10042 1 64)]    ;; reserved flag bit
+    (and ;; Positive paths
+         (= (sys/ams-admit-intent 10042 3 same-exp 1) 0)     ;; same-UID foreground explicit
+         (= (sys/ams-admit-intent 10042 3 same-imp 3) 0)     ;; same-UID resolved implicit
+         (= (sys/ams-admit-intent 10042 3 xuid-exp 9) 0)     ;; cross-UID exported + GRANT_CROSS_UID
+         (= (sys/ams-admit-intent 10042 3 xuid-fg 41) 0)     ;; cross-UID fg with RESUMED + FG_TAKEOVER
+         (= (sys/ams-admit-intent 10042 5 bg-flag 5) 0)      ;; BG launch with GRANT_BG_ACTIVITY_LAUNCH
+         (= (sys/ams-admit-intent 1000 5 xuid-priv 1) 0)     ;; SystemServer can reach private & BG
+         (= (sys/ams-admit-intent 1000 3 sys-bcast 17) 0)    ;; SystemServer system broadcast
+         ;; Negative fail-closed controls
+         (= (sys/ams-admit-intent -1 3 same-exp 1) -304)     ;; invalid caller UID
+         (= (sys/ams-admit-intent 10042 9 same-exp 1) -304)  ;; invalid caller state
+         (= (sys/ams-admit-intent 10042 3 bad-kind 1) -304)  ;; invalid intent kind
+         (= (sys/ams-admit-intent 10042 3 bad-flags 1) -304) ;; reserved intent flags
+         (= (sys/ams-admit-intent 10042 3 same-exp 0) -308)  ;; missing base GRANT_START_ACTIVITY
+         (= (sys/ams-admit-intent 10042 3 sys-bcast 31) -305) ;; app spoofing system broadcast
+         (= (sys/ams-admit-intent 1000 3 sys-bcast 1) -305)  ;; SystemServer without sys-bcast grant
+         (= (sys/ams-admit-intent 10042 3 xuid-priv 63) -306) ;; cross-UID private component
+         (= (sys/ams-admit-intent 10042 5 xuid-fg 41) -305)  ;; cross-UID fg hijack from STOPPED
+         (= (sys/ams-admit-intent 10042 3 xuid-fg 9) -305)   ;; cross-UID fg hijack without FG_TAKEOVER
+         (= (sys/ams-admit-intent 10042 3 xuid-exp 1) -305)  ;; cross-UID without CROSS_UID grant
+         (= (sys/ams-admit-intent 10042 5 same-exp 1) -307)  ;; BG launch from STOPPED without BAL grant
+         (= (sys/ams-admit-intent 10042 3 bg-flag 1) -307)   ;; explicit BG flag without BAL grant
+         (= (sys/ams-admit-intent 10042 3 unres-imp 3) -309) ;; unresolved implicit intent
+         (= (sys/ams-admit-intent 10042 3 same-imp 1) -309)))) ;; implicit without GRANT_IMPLICIT_RESOLVE
+
+;; ---------------------------------------------------------------------------
+;; Suite 4: L8 PMS Package capability / signature <-> kotoba.grant
+(defn test-pms-caps [] :bool
+  (let [plat-sig 42424
+        other-sig 13579
+        pkg-app (sys/pms-pack-pkg 12 other-sig 5 3 0)        ;; normal=5, dangerous=3, sig=0
+        pkg-plat (sys/pms-pack-pkg 7 plat-sig 15 7 3)        ;; platform-signed with sig=3
+        pkg-bad-sig (sys/pms-pack-pkg 8 other-sig 1 0 3)     ;; third-party asking sig=3
+        pkg-unsigned (sys/pms-pack-pkg 9 0 1 0 0)            ;; unsigned (sig=0)
+        pkg-zero-id (sys/pms-pack-pkg 0 plat-sig 1 0 0)      ;; pkg_id=0
+        ;; Expected effective words: eff_norm | (eff_dang * 256) | (eff_sig * 65536)
+        exp-app (bit-or 5 (* 3 256))
+        exp-plat (bit-or 15 (bit-or (* 7 256) (* 3 65536)))]
+    (and ;; Positive paths (strict kotoba.grant intersection)
+         (= (sys/pms-admit-caps pkg-app plat-sig 15 7 0) exp-app)
+         (= (sys/pms-admit-caps pkg-plat plat-sig 255 255 7) exp-plat)
+         ;; Negative fail-closed controls
+         (= (sys/pms-admit-caps pkg-unsigned plat-sig 255 255 255) -310) ;; unsigned refused
+         (= (sys/pms-admit-caps pkg-zero-id plat-sig 255 255 255) -311)  ;; pkg_id=0 refused
+         (= (sys/pms-admit-caps pkg-app 0 255 255 255) -311)             ;; invalid platform sig
+         (= (sys/pms-admit-caps pkg-app plat-sig 15 0 0) -312)           ;; default-deny dangerous
+         (= (sys/pms-admit-caps pkg-app plat-sig 15 1 0) -312)           ;; partial dangerous missing bit 2
+         (= (sys/pms-admit-caps pkg-bad-sig plat-sig 255 255 255) -313)  ;; signature mismatch
+         (= (sys/pms-admit-caps pkg-plat plat-sig 255 255 1) -314)       ;; missing sig grant bit 2
+         (= (sys/pms-admit-caps pkg-app plat-sig 1 7 0) -315))))         ;; missing normal grant bit 4
+
+;; ---------------------------------------------------------------------------
+;; Suite 5: L8 WMS Display/window focus, z-layer, safe-area & anti-tapjacking
+(defn test-wms-focus [] :bool
+  (let [disp (sys/wms-pack-rect 0 0 1920 1080)
+        safe (sys/wms-pack-rect 0 48 1920 984) ;; status bar 48px + nav bar 48px
+        app-rect (sys/wms-pack-rect 100 100 800 600)
+        bad-safe-rect (sys/wms-pack-rect 100 10 800 600) ;; intrudes into status bar
+        overflow-rect (sys/wms-pack-rect 1500 100 800 600) ;; exceeds 1920
+        sys-bar-rect (sys/wms-pack-rect 0 0 1920 48) ;; system overlay allowed outside safe area
+        ;; Windows: win_id, uid, z_layer, flags (1=VIS,2=FOC,4=TCH,8=TRUST,16=OBSC,128=GRANT_OVL), opacity
+        w-app (sys/wms-pack-win 10 10042 20 7 255)
+        w-ovl-ok (sys/wms-pack-win 11 10042 120 143 240) ;; VIS|FOC|TCH|TRUST|GRANT_OVL
+        w-crit-ok (sys/wms-pack-win 12 1000 220 15 255)  ;; SystemServer lockscreen
+        w-bad-z0 (sys/wms-pack-win 13 10042 0 7 255)
+        w-bad-z300 (sys/wms-pack-win 14 10042 300 7 255)
+        w-unpriv-ovl (sys/wms-pack-win 15 10042 120 7 255) ;; no TRUST/GRANT_OVL
+        w-unpriv-crit (sys/wms-pack-win 16 10042 210 143 255) ;; non-1000 critical
+        w-invis (sys/wms-pack-win 17 10042 20 6 255)      ;; VISIBLE=0
+        w-alpha0 (sys/wms-pack-win 18 10042 20 7 0)       ;; opacity=0
+        w-obscured (sys/wms-pack-win 19 10042 20 23 255)  ;; OBSCURED_BY_OVERLAY=16
+        w-transluc (sys/wms-pack-win 20 10042 20 7 64)    ;; translucent < 128 tapjacking
+        w-nofocus (sys/wms-pack-win 21 10042 20 5 255)    ;; VIS|TCH (no FOCUSABLE)
+        w-notouch (sys/wms-pack-win 22 10042 20 3 255)    ;; VIS|FOC (no TOUCHABLE)
+        ;; Input words: (wms-pack-rect pt_x pt_y input_kind focused_win)
+        in-focus (sys/wms-pack-rect 0 0 1 0)
+        in-touch-ok (sys/wms-pack-rect 250 250 2 10)
+        in-touch-sys (sys/wms-pack-rect 100 20 2 12)
+        in-touch-miss (sys/wms-pack-rect 50 50 2 10)
+        in-key-ok (sys/wms-pack-rect 0 0 3 10)
+        in-key-wrong (sys/wms-pack-rect 0 0 3 99)]
+    (and ;; Positive paths
+         (= (sys/wms-admit-focus w-app app-rect safe disp in-focus) 10)
+         (= (sys/wms-admit-focus w-app app-rect safe disp in-touch-ok) 10)
+         (= (sys/wms-admit-focus w-app app-rect safe disp in-key-ok) 10)
+         (= (sys/wms-admit-focus w-ovl-ok sys-bar-rect safe disp in-focus) 11)
+         (= (sys/wms-admit-focus w-crit-ok sys-bar-rect safe disp in-touch-sys) 12)
+         ;; Negative fail-closed controls
+         (= (sys/wms-admit-focus -1 app-rect safe disp in-focus) -320)
+         (= (sys/wms-admit-focus w-bad-z0 app-rect safe disp in-focus) -321)
+         (= (sys/wms-admit-focus w-bad-z300 app-rect safe disp in-focus) -321)
+         (= (sys/wms-admit-focus w-unpriv-ovl sys-bar-rect safe disp in-focus) -322)
+         (= (sys/wms-admit-focus w-unpriv-crit sys-bar-rect safe disp in-focus) -322)
+         (= (sys/wms-admit-focus w-app overflow-rect safe disp in-focus) -323)
+         (= (sys/wms-admit-focus w-app bad-safe-rect safe disp in-focus) -324)
+         (= (sys/wms-admit-focus w-invis app-rect safe disp in-touch-ok) -325)
+         (= (sys/wms-admit-focus w-alpha0 app-rect safe disp in-touch-ok) -325)
+         (= (sys/wms-admit-focus w-obscured app-rect safe disp in-touch-ok) -325)
+         (= (sys/wms-admit-focus w-transluc app-rect safe disp in-touch-ok) -325)
+         (= (sys/wms-admit-focus w-nofocus app-rect safe disp in-focus) -326)
+         (= (sys/wms-admit-focus w-nofocus app-rect safe disp in-key-ok) -326)
+         (= (sys/wms-admit-focus w-app app-rect safe disp in-key-wrong) -327)
+         (= (sys/wms-admit-focus w-notouch app-rect safe disp in-touch-ok) -328)
+         (= (sys/wms-admit-focus w-app app-rect safe disp in-touch-miss) -328))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 6: L8 SurfaceFlinger / HWC retained layer composition positive paths
+(defn test-sf-positive [] :bool
+  (let [layer (sfl/sf-pack-layer 1 100 100 400 300)        ;; [100..500, 100..400]
+        dmg-partial (sfl/sf-pack-layer 2 300 200 400 300)  ;; [300..700, 200..500] -> clip 200x200 = 40000
+        dmg-inside (sfl/sf-pack-layer 7 150 150 100 50)    ;; browser-frame + cap + sealed -> 5000
+        dmg-disjoint (sfl/sf-pack-layer 2 600 600 100 100) ;; outside layer -> 0 px clip
+        frame-rw (sfl/sf-pack-frame 1920 1080 3 42 101)    ;; R|W, handle 42, seq 101
+        frame-ro (sfl/sf-pack-frame 1920 1080 1 42 102)    ;; R-only, handle 42, seq 102
+        vs-60hz (pack-vsync 16667 16667 10)
+        vs-120hz (pack-vsync 8500 8333 10)]
+    (and (= (sfl/sf-compose-admit layer dmg-partial frame-rw 100 vs-60hz) 40000)
+         (= (sfl/sf-compose-admit layer dmg-inside frame-ro 101 vs-120hz) 5000)
+         (= (sfl/sf-compose-admit layer dmg-disjoint frame-rw 100 vs-60hz) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 7: L8 SurfaceFlinger / HWC negative fail-closed controls
+(defn test-sf-negative [] :bool
+  (let [layer (sfl/sf-pack-layer 1 100 100 400 300)
+        layer-oob (sfl/sf-pack-layer 1 1700 100 400 300)    ;; 1700+400 > 1920
+        layer-id0 (sfl/sf-pack-layer 0 100 100 400 300)
+        dmg-ok (sfl/sf-pack-layer 2 150 150 100 100)
+        dmg-nocap (sfl/sf-pack-layer 0 150 150 100 100)     ;; missing SF_FLAG_COMPOSITOR_CAP
+        dmg-unsealed (sfl/sf-pack-layer 3 150 150 100 100)  ;; browser-frame without SEALED
+        dmg-oob (sfl/sf-pack-layer 2 1850 150 100 100)      ;; damage exceeds fb_w
+        frame-ok (sfl/sf-pack-frame 1920 1080 3 42 101)
+        frame-h0 (sfl/sf-pack-frame 1920 1080 3 0 101)      ;; handle_id=0
+        frame-wx (sfl/sf-pack-frame 1920 1080 6 42 101)     ;; W|X forbidden
+        frame-rx (sfl/sf-pack-frame 1920 1080 5 42 101)     ;; R|X forbidden on fb
+        frame-p0 (sfl/sf-pack-frame 1920 1080 0 42 101)     ;; unreadable prot=0
+        frame-replay (sfl/sf-pack-frame 1920 1080 3 42 100) ;; seq == prev_seq
+        frame-skip (sfl/sf-pack-frame 1920 1080 3 42 103)   ;; seq skipped
+        vs-ok (pack-vsync 16667 16667 10)
+        vs-zero (pack-vsync 0 16667 10)
+        vs-fast (pack-vsync 10000 16667 10)                 ;; outside -10% cadence
+        vs-slow (pack-vsync 22000 16667 10)                 ;; outside +10% cadence
+        vs-bad-per (pack-vsync 16667 1000 10)]              ;; period < 4000
+    (and (= (sfl/sf-compose-admit layer-id0 dmg-ok frame-ok 100 vs-ok) -401)
+         (= (sfl/sf-compose-admit layer dmg-ok frame-ok 100 vs-bad-per) -401)
+         (= (sfl/sf-compose-admit layer dmg-ok frame-h0 100 vs-ok) -402)
+         (= (sfl/sf-compose-admit layer dmg-ok frame-wx 100 vs-ok) -403)
+         (= (sfl/sf-compose-admit layer dmg-ok frame-rx 100 vs-ok) -403)
+         (= (sfl/sf-compose-admit layer dmg-ok frame-p0 100 vs-ok) -403)
+         (= (sfl/sf-compose-admit layer dmg-nocap frame-ok 100 vs-ok) -404)
+         (= (sfl/sf-compose-admit layer dmg-unsealed frame-ok 100 vs-ok) -404)
+         (= (sfl/sf-compose-admit layer-oob dmg-ok frame-ok 100 vs-ok) -405)
+         (= (sfl/sf-compose-admit layer dmg-oob frame-ok 100 vs-ok) -405)
+         (= (sfl/sf-compose-admit layer dmg-ok frame-replay 100 vs-ok) -406)
+         (= (sfl/sf-compose-admit layer dmg-ok frame-skip 100 vs-ok) -406)
+         (= (sfl/sf-compose-admit layer dmg-ok frame-ok 100 vs-zero) -407)
+         (= (sfl/sf-compose-admit layer dmg-ok frame-ok 100 vs-fast) -407)
+         (= (sfl/sf-compose-admit layer dmg-ok frame-ok 100 vs-slow) -407))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 8: L8/L9 LineageOS 24.0 Trust security posture
+(defn test-lineage-trust [] :bool
+  (and ;; Positive posture scores
+       (= (sfl/lineage-trust-score 3 2 15 2 1) 100) ;; Green + Enforcing + <=30d + StrongBox + Locked
+       (= (sfl/lineage-trust-score 2 2 45 1 1) 70)  ;; Yellow + Enforcing + 45d + TEE + Locked
+       (= (sfl/lineage-trust-score 1 2 120 0 1) 35) ;; Orange + Enforcing + 120d + NoHW + Locked
+       ;; Negative fail-closed controls
+       (= (sfl/lineage-trust-score 4 2 10 2 1) -410)  ;; invalid avb
+       (= (sfl/lineage-trust-score 3 2 -1 2 1) -410)  ;; negative patch age
+       (= (sfl/lineage-trust-score 0 2 10 2 1) -411)  ;; AVB RED failed
+       (= (sfl/lineage-trust-score 3 2 10 2 0) -411)  ;; Green AVB spoof on unlocked bootloader
+       (= (sfl/lineage-trust-score 3 1 10 2 1) -412)  ;; SELinux permissive
+       (= (sfl/lineage-trust-score 3 0 10 2 1) -412)  ;; SELinux disabled
+       (= (sfl/lineage-trust-score 1 2 10 1 0) -413)  ;; unlocked bootloader
+       (= (sfl/lineage-trust-score 3 2 181 2 1) -414))) ;; stale patch > 180d
+
+;; ---------------------------------------------------------------------------
+;; Suite 9: L8/L9 LineageOS 24.0 PrivacyGuard override <-> kotoba.grant
+(defn test-lineage-privacy-guard [] :bool
+  (and ;; Positive stricter-intersection paths
+       ;; grant=0x3F (cam|mic|loc|clipR|clipW|net), pg-deny=0x03 (cam|mic) -> effective=0x3C (60)
+       (= (sfl/lineage-privacy-guard 63 3 8 0) 60)
+       ;; With global sensor kill-switch (blocks 0x47=71): grant=0x3F, deny=0x20 -> effective=0x18 (24)
+       (= (sfl/lineage-privacy-guard 63 32 8 1) 24)
+       ;; Negative fail-closed controls
+       (= (sfl/lineage-privacy-guard 256 0 1 0) -410) ;; out-of-range grant
+       (= (sfl/lineage-privacy-guard 63 0 0 0) -410)  ;; req_ops=0 invalid
+       (= (sfl/lineage-privacy-guard 8 0 1 0) -415)   ;; PrivacyGuard cannot widen missing kotoba.grant
+       (= (sfl/lineage-privacy-guard 255 0 1 1) -416) ;; camera blocked by global sensor kill-switch
+       (= (sfl/lineage-privacy-guard 255 0 64 1) -416) ;; body sensor blocked by kill-switch
+       (= (sfl/lineage-privacy-guard 63 32 32 0) -417) ;; network egress blocked by PrivacyGuard override
+       (= (sfl/lineage-privacy-guard 63 8 8 0) -417))) ;; clipboard read blocked by PrivacyGuard override
+
+;; ---------------------------------------------------------------------------
+;; Suite 10: L8/L9 LineageOS 24.0 Updater A/B slot transition admission
+(defn test-lineage-updater [] :bool
+  (let [ota-ok (pack-ota 2402 2401 2 7)       ;; seq 2401->2402, PQ-hybrid, PAYLOAD|BATT|PREP
+        ota-unsig (pack-ota 2402 2401 0 7)    ;; unsigned
+        ota-class (pack-ota 2402 2401 1 7)    ;; classical-only (PQ floor refused)
+        ota-rollb (pack-ota 2400 2401 2 7)    ;; rollback
+        ota-same (pack-ota 2401 2401 2 7)     ;; replay same build
+        ota-dwng (pack-ota 2402 2401 2 15)    ;; ALLOW_DOWNGRADE flag set
+        ota-nobatt (pack-ota 2402 2401 2 5)]  ;; missing BATTERY_OK
+    (and ;; Positive A->B and B->A transitions
+         (= (sfl/lineage-updater-admit 0 1 ota-ok 100) 1)
+         (= (sfl/lineage-updater-admit 1 0 ota-ok 70) 0)
+         ;; Negative fail-closed controls
+         (= (sfl/lineage-updater-admit 2 1 ota-ok 100) -410) ;; invalid slot
+         (= (sfl/lineage-updater-admit 0 0 ota-ok 100) -418) ;; cannot overwrite active slot A
+         (= (sfl/lineage-updater-admit 1 1 ota-ok 100) -418) ;; cannot overwrite active slot B
+         (= (sfl/lineage-updater-admit 0 1 ota-ok 69) -419)  ;; trust score < 70
+         (= (sfl/lineage-updater-admit 0 1 ota-unsig 100) -420) ;; unsigned OTA
+         (= (sfl/lineage-updater-admit 0 1 ota-class 100) -420) ;; classical-only downgrade
+         (= (sfl/lineage-updater-admit 0 1 ota-rollb 100) -421) ;; rollback build
+         (= (sfl/lineage-updater-admit 0 1 ota-same 100) -421)  ;; same build replay
+         (= (sfl/lineage-updater-admit 0 1 ota-dwng 100) -421)  ;; downgrade flag forbidden
+         (= (sfl/lineage-updater-admit 0 1 ota-nobatt 100) -421)))) ;; missing battery precond
+
+;; ---------------------------------------------------------------------------
+;; Suite 11: L9 Awai OS Meiji OSDK ConfirmationPolicy positive paths
+(defn test-meiji-positive [] :bool
+  (let [;; Awai Home: reversible, local-single, no egress, no cred -> tier 1 (1-click-apply)
+        home-t1 (sfl/meiji-pack-action 1 0 0 0 0)
+        ;; Awai FS: partial rev, workspace blast, no egress, no cred -> tier 2 (double-confirm)
+        fs-t2 (sfl/meiji-pack-action 4 1 1 0 0)
+        ;; Itonami Store: irreversible, workspace, no egress, no cred -> tier 3 (host-auth)
+        store-t3 (sfl/meiji-pack-action 2 2 1 0 0)
+        ;; Manimani Bots: reversible, local, reviewed external egress + opaque Cred Card -> tier 3
+        bots-t3 (sfl/meiji-pack-action 3 0 0 1 1)]
+    (and (= (sfl/meiji-osdk-route home-t1 1 1 0) 1)    ;; 1-click-apply satisfied by consent 1
+         (= (sfl/meiji-osdk-route home-t1 1 3 0) 1)    ;; higher consent still computes tier 1
+         (= (sfl/meiji-osdk-route fs-t2 8 2 0) 2)      ;; double-confirm satisfied by consent 2
+         (= (sfl/meiji-osdk-route store-t3 2 3 0) 3)   ;; host-auth satisfied by consent 3
+         (= (sfl/meiji-osdk-route bots-t3 52 3 1) 3)))) ;; grant=4(bots)|16(egress)|32(card)=52
+
+;; ---------------------------------------------------------------------------
+;; Suite 12: L9 Awai OS Meiji fail-closed Green-Cross & Credential-Card controls
+(defn test-meiji-negative [] :bool
+  (let [home-t1 (sfl/meiji-pack-action 1 0 0 0 0)
+        fs-t2 (sfl/meiji-pack-action 4 1 1 0 0)
+        store-t3 (sfl/meiji-pack-action 2 2 1 0 0)
+        bots-egress (sfl/meiji-pack-action 3 0 0 1 0)       ;; external egress
+        bots-card (sfl/meiji-pack-action 3 0 0 0 1)         ;; opaque card
+        bots-prompt-leak (sfl/meiji-pack-action 3 0 0 0 2)  ;; ADR-0093 forbidden prompt export
+        bots-raw-export (sfl/meiji-pack-action 3 0 0 0 4)   ;; ADR-0093 forbidden raw export
+        bots-research-img (sfl/meiji-pack-action 3 0 0 2 0) ;; AWAI-4100 research image model
+        bots-unrev-fb (sfl/meiji-pack-action 3 0 0 4 0)     ;; ADR-2608130100 unreviewed fallback
+        bad-app (sfl/meiji-pack-action 9 0 0 0 0)]          ;; unknown Meiji app
+    (and (= (sfl/meiji-osdk-route bad-app 255 3 1) -422)          ;; unknown app
+         (= (sfl/meiji-osdk-route home-t1 1 4 0) -422)            ;; invalid consent
+         (= (sfl/meiji-osdk-route bots-prompt-leak 255 3 1) -423) ;; ADR-0093 prompt leak refused
+         (= (sfl/meiji-osdk-route bots-raw-export 255 3 1) -423)  ;; ADR-0093 raw export refused
+         (= (sfl/meiji-osdk-route bots-unrev-fb 255 3 1) -425)    ;; Green-Cross unreviewed fallback
+         (= (sfl/meiji-osdk-route bots-research-img 255 3 1) -426) ;; AWAI-4100 research image model
+         (= (sfl/meiji-osdk-route bots-egress 20 3 0) -427)       ;; egress-off default (unreviewed)
+         (= (sfl/meiji-osdk-route bots-egress 4 3 1) -427)        ;; egress missing EGRESS grant bit 16
+         (= (sfl/meiji-osdk-route home-t1 2 1 0) -424)            ;; wrong app grant bit (Store vs Home)
+         (= (sfl/meiji-osdk-route bots-card 4 3 0) -424)          ;; opaque card missing CRED grant bit 32
+         (= (sfl/meiji-osdk-route home-t1 1 0 0) -428)            ;; consent 0 < tier 1
+         (= (sfl/meiji-osdk-route fs-t2 8 1 0) -428)              ;; consent 1 < tier 2
+         (= (sfl/meiji-osdk-route store-t3 2 2 0) -428)           ;; consent 2 < tier 3
+         (= (sfl/meiji-osdk-route bots-egress 20 2 1) -428))))    ;; egress escalates to tier 3; consent 2 fails
+
+;; ---------------------------------------------------------------------------
+;; Entrypoint: returns 0 on full pass, or 1..12 identifying first failing suite.
+(defn main [] :i64
+  (if (not (test-ams-fsm-positive)) 1
+    (if (not (test-ams-fsm-negative)) 2
+      (if (not (test-ams-intent)) 3
+        (if (not (test-pms-caps)) 4
+          (if (not (test-wms-focus)) 5
+            (if (not (test-sf-positive)) 6
+              (if (not (test-sf-negative)) 7
+                (if (not (test-lineage-trust)) 8
+                  (if (not (test-lineage-privacy-guard)) 9
+                    (if (not (test-lineage-updater)) 10
+                      (if (not (test-meiji-positive)) 11
+                        (if (not (test-meiji-negative)) 12 0)))))))))))))

@@ -1,0 +1,108 @@
+(ns aiueos.aarch64.a64-smp-barrier-probe
+  ;; KOTOBA-1048 (Track 2 — Wave 2D AArch64 Kernel Object: Hardware SMP Barriers
+  ;; & Bounded MMIO Window Probes for PL011 UART, GICv3 Distributor/Redistributor,
+  ;; SMP Mailbox, and Page-Table Update Ordering).
+  ;;
+  ;; Compiled directly via Track 1's `--target aarch64-aiueos-kernel-v1 --artifact object`
+  ;; emitter to produce ELF64 ET_REL (EM_AARCH64 = 183) with verified machine words:
+  ;;   - 0xD5033BBF : dmb ish  (kernel-dmb-ish)
+  ;;   - 0xD5033F9F : dsb sy   (kernel-dsb-sy)
+  ;;   - 0xD5033FDF : isb      (kernel-isb)
+  ;;   - 0xD4200000 : brk #0   (fail-closed bounded MMIO window & subregion guard)
+  ;;
+  ;; Constraints enforced:
+  ;;   - <= 8 exported symbols, <= 5 parameters per function (short 48-byte shims)
+  ;;   - zero internal calls to exported symbols (E7106)
+  ;;   - every window access rooted in an unmodified export base/length pair or
+  ;;     validated kernel-subregion result (E7106 / E7108)
+  ;;   - zero bit-shift-left
+  (:export [a64-barrier-dmb-ish
+            a64-barrier-dsb-sy
+            a64-barrier-isb
+            a64-pl011-tx-ordered
+            a64-gicd-config-4k
+            a64-gicr-subregion-16k
+            a64-smp-mailbox-u16-u64
+            a64-tlbi-fence-sequence]))
+
+;; ---------------------------------------------------------------------------
+;; 1-3. Standalone AArch64 Hardware Memory/Instruction Barriers
+(defn a64-barrier-dmb-ish [] :i64
+  (kernel-dmb-ish))
+
+(defn a64-barrier-dsb-sy [] :i64
+  (kernel-dsb-sy))
+
+(defn a64-barrier-isb [] :i64
+  (kernel-isb))
+
+;; ---------------------------------------------------------------------------
+;; 4. PL011 UART Bounded 512B MMIO Window (DR @ 0x00 u32, FR @ 0x18 u32, LCRH @ 0x2C u8)
+;;    Checks TXFF (bit 5 = 32); writes character byte to DR when ready, followed
+;;    by DSB SY to ensure device-register completion, then reads LCRH status.
+(defn a64-pl011-tx-ordered [mmio-base :i64 mmio-len :i64 ch :i64] :i64
+  (let [fr (kernel-load-u32 mmio-base mmio-len 24)]
+    (if (not (= (bit-and fr 32) 0))
+      -1
+      (let [w (kernel-store-u32 mmio-base mmio-len 0 (bit-and ch 255))
+            b (kernel-dsb-sy)
+            lcrh (kernel-load-u8 mmio-base mmio-len 44)]
+        (+ w (+ b lcrh))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. GICv3 Distributor Bounded 4KiB MMIO Window
+;;    GICD_ISENABLER0 @ 0x100 (256, u32), GICD_IPRIORITYR @ 0x400 (1024, u8),
+;;    GICD_IROUTER @ 0x800 (2048, u64), GICD_CTLR @ 0x00 (0, u32).
+;;    Enforces DMB ISH between distributor priority/enable writes and route write,
+;;    then DSB SY + ISB before reading back GICD_CTLR.
+(defn a64-gicd-config-4k [gicd-base :i64 gicd-len :i64 irq-mask :i64 prio-val :i64] :i64
+  (let [en (kernel-store-u32-4k gicd-base gicd-len 256 irq-mask)
+        pr (kernel-store-u8-4k gicd-base gicd-len 1024 (bit-and prio-val 255))
+        b1 (kernel-dmb-ish)
+        rt (kernel-store-u64-4k gicd-base gicd-len 2048 0)
+        b2 (kernel-dsb-sy)
+        b3 (kernel-isb)
+        ctlr (kernel-load-u32-4k gicd-base gicd-len 0)]
+    (+ en (+ pr (+ b1 (+ rt (+ b2 (+ b3 ctlr))))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. GICv3 Redistributor Bounded 16KiB MMIO Window + Subregion Narrowing
+;;    Reads/writes 16-bit status header in 16KiB window, narrows a 128-byte
+;;    GICR_WAKER register bank at offset 64 via kernel-subregion, updates WAKER
+;;    (offset 0 in subregion), and synchronizes with DSB SY + ISB.
+(defn a64-gicr-subregion-16k [gicr-base :i64 gicr-len :i64 wake-val :i64] :i64
+  (let [hdr (kernel-load-u16-16k gicr-base gicr-len 16)
+        ack (kernel-store-u16-16k gicr-base gicr-len 18 (bit-and hdr 65535))
+        sub (kernel-subregion gicr-base gicr-len 64 128)
+        old-waker (kernel-load-u32 sub 128 0)
+        new-waker (kernel-store-u32 sub 128 0 wake-val)
+        b1 (kernel-dsb-sy)
+        b2 (kernel-isb)]
+    (+ ack (+ old-waker (+ new-waker (+ b1 b2))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. SMP Mailbox / PSCI Doorbell Bounded 512B Window (u8 / u16 / u64)
+;;    Writes 64-bit payload @ 8, issues DMB ISH release barrier before ringing
+;;    16-bit tag @ 0 and 8-bit doorbell @ 2, issues DSB SY, then reads 16-bit
+;;    ack @ 4 and 64-bit reply @ 16.
+(defn a64-smp-mailbox-u16-u64 [mbox-base :i64 mbox-len :i64 tag :i64 payload :i64] :i64
+  (let [p (kernel-store-u64 mbox-base mbox-len 8 payload)
+        b1 (kernel-dmb-ish)
+        t (kernel-store-u16 mbox-base mbox-len 0 (bit-and tag 65535))
+        d (kernel-store-u8 mbox-base mbox-len 2 1)
+        b2 (kernel-dsb-sy)
+        ack (kernel-load-u16 mbox-base mbox-len 4)
+        rep (kernel-load-u64 mbox-base mbox-len 16)]
+    (+ p (+ b1 (+ t (+ d (+ b2 (+ ack rep))))))))
+
+;; ---------------------------------------------------------------------------
+;; 8. Page-Table Slot Update + DSB SY / DMB ISH / ISB Fence Sequence (4KiB)
+;;    Writes 64-bit PTE at offset 0 of a 4KiB page-table window, executes
+;;    DSB SY -> DMB ISH -> ISB, and reads back the committed 64-bit PTE.
+(defn a64-tlbi-fence-sequence [pt-base :i64 pt-len :i64 pte-val :i64] :i64
+  (let [w (kernel-store-u64-4k pt-base pt-len 0 pte-val)
+        b1 (kernel-dsb-sy)
+        b2 (kernel-dmb-ish)
+        b3 (kernel-isb)
+        r (kernel-load-u64-4k pt-base pt-len 0)]
+    (+ w (+ b1 (+ b2 (+ b3 r))))))

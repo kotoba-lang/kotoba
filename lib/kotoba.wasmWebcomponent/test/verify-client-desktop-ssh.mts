@@ -259,7 +259,7 @@ check(() => {
 });
 check(() => {
   const ledger: any = m.createClientDesktopApprovalLedger();
-  assert.deepEqual(Object.keys(ledger).sort(), ['consume', 'decide', 'end', 'open'], 'no export, list or restore');
+  assert.deepEqual(Object.keys(ledger).sort(), ['consume', 'decide', 'end', 'open', 'recordUpdateCheck'], 'no export, list or restore (recordUpdateCheck: JUN-1602)');
 });
 
 assert.equal(fetchCalls, 0);

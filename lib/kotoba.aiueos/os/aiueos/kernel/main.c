@@ -242,6 +242,7 @@ extern int64_t kotoba_aiueos_sha256_stream(int64_t mode, uint8_t *st,
                                            int64_t src_len);
 extern int64_t kotoba_aiueos_device_worker_digest(uint8_t *st, int64_t st_len,
                                                   const uint8_t *tok,
+                                                  int64_t tok_bytes,
                                                   int64_t tok_count);
 extern uint64_t kotoba_aiueos_sha256(const uint8_t *, uint64_t, uint8_t[32],
                                      uint8_t *, uint64_t);
@@ -361,7 +362,7 @@ static int aiueos_sha_stream_selftest(void) {
   sha_stream_be32(sha_stream_state + SHA_STREAM_MAX_TOKENS, 64U);
   if (kotoba_aiueos_device_worker_digest(sha_stream_state,
                                          SHA_STREAM_STATE_BYTES,
-                                         sha_stream_buffer, 4) != 24) return 7;
+                                         sha_stream_buffer, 4 * 4, 4) != 24) return 7;
   if (!sha_stream_is(out,
       "6d1f26aca9a65756235d79f4246587ffa5192cddab5fd1056d0eff3b5dd2b34a")) return 7;
 
@@ -373,7 +374,7 @@ static int aiueos_sha_stream_selftest(void) {
   sha_stream_be32(sha_stream_state + SHA_STREAM_MAX_TOKENS, 0U);
   if (kotoba_aiueos_device_worker_digest(sha_stream_state,
                                          SHA_STREAM_STATE_BYTES,
-                                         sha_stream_buffer, 3) != 16) return 8;
+                                         sha_stream_buffer, 3 * 4, 3) != 16) return 8;
   if (!sha_stream_is(out,
       "bfc850f9c5276dffd405b5f6413ec57703465265dc0747fa9fea07d2aee1b644")) return 8;
 
@@ -385,7 +386,7 @@ static int aiueos_sha_stream_selftest(void) {
   sha_stream_be32(sha_stream_state + SHA_STREAM_MAX_TOKENS, 4096U);
   if (kotoba_aiueos_device_worker_digest(sha_stream_state,
                                          SHA_STREAM_STATE_BYTES,
-                                         sha_stream_buffer, 32768) != 131080)
+                                         sha_stream_buffer, 32768 * 4, 32768) != 131080)
     return 9;
   if (!sha_stream_is(out,
       "c77159f6fffac7e2e21b6802cd1f0f0b5eb4adfba7cd060a8c44c01e038f22a8")) return 9;
@@ -401,7 +402,7 @@ static int aiueos_sha_stream_selftest(void) {
                                   sha_stream_buffer, 0) != 2) return 10;
   if (kotoba_aiueos_device_worker_digest(sha_stream_state,
                                          SHA_STREAM_STATE_BYTES,
-                                         sha_stream_buffer, 32769) != -2)
+                                         sha_stream_buffer, 32769 * 4, 32769) != -2)
     return 10;
   sha_stream_buffer[0] = 'a'; sha_stream_buffer[1] = 'b'; sha_stream_buffer[2] = 'c';
   if (kotoba_aiueos_sha256_region(sha_stream_state, SHA_STREAM_STATE_BYTES,

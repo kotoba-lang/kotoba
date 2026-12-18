@@ -1,143 +1,253 @@
-(ns aiueos.device-worker-digest
-  (:require [aiueos.lib.sha256-stream :as sha])
-  (:export [aiueos-device-worker-digest main]))
+;; KOTOBA-1047: built on amu's native object route (single-file source, C export name only, no test main, private
+;; helpers, aiueos/lib/sha256_stream.kotoba inlined since the single-file route has no :require). Because the native
+;; route roots a window only in a base paired with its byte length (E7106), the export takes `tok-bytes` right after
+;; `tok` (5 parameters: st st-len tok tok-bytes tok-count) and refuses any `tok-bytes != 4 * tok-count` with -4 before
+;; touching memory; `st` is narrowed to 512 bytes after the st-len and tok-count checks. Loops use loop/recur for
+;; O(1) stack. The canonical byte form, digest placement at st+424 and refusals -1..-3 are unchanged.
+(ns aiueos.device-worker-digest (:export [kotoba_aiueos_device_worker_digest]))
 
 ;; `input-sha256` and `output-sha256` of the Murakumo device-P256 worker
 ;; protocol 3, for the freestanding aiueos kernel.
 ;;
-;;   (aiueos-device-worker-digest st st-len tok tok-count)
-;;
-;; ---------------------------------------------------------------------------
-;; WHY THIS OBJECT EXISTS
-;; ---------------------------------------------------------------------------
-;; These two digests are what the device SIGNS about the work it did. The
-;; server refuses a result whose `output-sha256` does not hash the token array
-;; that came with it, and refuses a settle whose `input-sha256` does not name
-;; the job (`docs/device-worker-v3.md`, network-awai/cloud-murakumo-api). A
-;; device that got the byte form wrong would sign a claim about a different
-;; computation and be refused while the verifier named the wrong cause --
-;; the only thing a verifier can say about bytes it did not reconstruct is
-;; that the signature failed.
-;;
-;; Deciding what a device asserts about itself is not mechanism, and ADR-0015
-;; draws the C boundary at mechanism. `aiueos-device-worker-canonical`
-;; (ADR-0137) already owns the surrounding signed text; this owns the two
-;; fields inside it that are hashes rather than transcriptions, and it is the
-;; object that stream reserved and could not write, because every SHA-256 in
-;; this repository was capped far below 131,080 bytes.
-;;
-;; ---------------------------------------------------------------------------
-;; THE CANONICAL BYTE FORMS, VERBATIM FROM THE SERVER'S SPEC
-;; ---------------------------------------------------------------------------
-;;   input-canonical-bytes(tokens, max-tokens)
-;;     := be32(count) || be32(t_0) || ... || be32(t_{n-1}) || be32(max-tokens)
-;;   output-canonical-bytes(tokens)
-;;     := be32(count) || be32(t_0) || ... || be32(t_{m-1})
-;;
-;; `be32` is four bytes, unsigned, big-endian, no padding and no separators.
-;; The leading count is what makes the encoding prefix-free.
-;;
-;; ---------------------------------------------------------------------------
-;; NOT A BOOLEAN, AND ZERO IS NEVER RETURNED
-;; ---------------------------------------------------------------------------
-;; The `aiueos-device-worker-*` convention rather than the `aiueos-sha256-*`
-;; one, because this object joins that family and its useful answer is a
-;; NUMBER: how many canonical bytes it hashed. A length and a reason code
-;; cannot share a non-negative value space, so reasons are negative.
+;;   (kotoba_aiueos_device_worker_digest st st-len tok tok-bytes tok-count)
 ;;
 ;;     >0  the canonical byte count (4 .. 131,080); the 32 raw digest bytes
 ;;         are in `st` at offset 424
 ;;     -1  st-len below the 512 bytes the state region requires
 ;;     -2  tok-count outside 0..32768
 ;;     -3  the max-tokens word in `st` is above 4096
-;;
-;; The smallest possible answer is 4 (an empty output array), so zero is not
-;; in the value space at all.
-;;
-;; ---------------------------------------------------------------------------
-;; THE MODE IS `max-tokens`, AND IT IS READ FROM THE STATE REGION
-;; ---------------------------------------------------------------------------
-;; The ABI admits five arguments; this uses four, and the fifth would have been
-;; `max-tokens`. It lives in `st` at offset 460 instead, as a big-endian u32,
-;; and ZERO MEANS OUTPUT DIGEST -- not because zero is a convenient spare, but
-;; because the protocol's own bound is `1 <= max-tokens <= 4096`, so zero is
-;; not a value an input digest can legitimately carry. `tok-count` is copied
-;; into `st` at offset 456 by this object so that `cb` can read it without
-;; spending an argument.
-;;
-;; This leaves the fifth argument free. `device-worker-body` will need it.
-;;
-;; ---------------------------------------------------------------------------
-;; THE TOKEN REGION IS ALREADY be32
-;; ---------------------------------------------------------------------------
-;; `tok` is `4 * tok-count` bytes of big-endian u32 -- the middle of the
-;; canonical form, verbatim. The count prefix and the max-tokens suffix are
-;; SYNTHESISED, never read from the caller, so a device cannot sign a count
-;; that disagrees with the array it hashed.
-;;
-;; Every canonical byte therefore goes through `cb`, including the 4*n that
-;; could have been read straight out of `tok`. That costs about 190 fuel per
-;; block over the direct route (measured: 1,962 against 1,772 for
-;; `aiueos-sha256-region`) and it buys one thing -- the block assembly does not
-;; have to know that blocks 1..k happen to be a contiguous slice of `tok` at
-;; offset `64b-4` while block 0 and the last one are not. Narrowing those two
-;; cases into direct `kernel-subregion` reads is a measured optimisation, not
-;; done here, and named in the contract as not done.
+;;     -4  tok-bytes is not 4 * tok-count
 
-(defn be-byte [v i]
+;; Inlined from aiueos/lib/sha256_stream.kotoba.
+(defn- sl [st i] (kernel-load-u8 st 512 i))
+(defn- ss [st i v] (kernel-store-u8 st 512 i v))
+
+(defn- u32 [x] (bit-and x 4294967295))
+(defn- bxor3 [a b c] (bit-xor (bit-xor a b) c))
+(defn- rotr2 [x] (u32 (+ (quot x 4) (* (bit-and x 3) 1073741824))))
+(defn- rotr6 [x] (u32 (+ (quot x 64) (* (bit-and x 63) 67108864))))
+(defn- rotr7 [x] (u32 (+ (quot x 128) (* (bit-and x 127) 33554432))))
+(defn- rotr11 [x] (u32 (+ (quot x 2048) (* (bit-and x 2047) 2097152))))
+(defn- rotr13 [x] (u32 (+ (quot x 8192) (* (bit-and x 8191) 524288))))
+(defn- rotr17 [x] (u32 (+ (quot x 131072) (* (bit-and x 131071) 32768))))
+(defn- rotr18 [x] (u32 (+ (quot x 262144) (* (bit-and x 262143) 16384))))
+(defn- rotr19 [x] (u32 (+ (quot x 524288) (* (bit-and x 524287) 8192))))
+(defn- rotr22 [x] (u32 (+ (quot x 4194304) (* (bit-and x 4194303) 1024))))
+(defn- rotr25 [x] (u32 (+ (quot x 33554432) (* (bit-and x 33554431) 128))))
+(defn- shr3 [x] (quot x 8))
+(defn- shr10 [x] (quot x 1024))
+
+(defn- load32 [st w]
+  (let [o (* w 4)]
+    (+ (* (sl st o) 16777216)
+       (+ (* (sl st (+ o 1)) 65536)
+          (+ (* (sl st (+ o 2)) 256)
+             (sl st (+ o 3)))))))
+
+(defn- store32 [st w v]
+  (let [o (* w 4)
+        s0 (ss st o (bit-and (quot v 16777216) 255))
+        s1 (ss st (+ o 1) (bit-and (quot v 65536) 255))
+        s2 (ss st (+ o 2) (bit-and (quot v 256) 255))]
+    (+ (ss st (+ o 3) (bit-and v 255))
+       (* 0 (+ s0 (+ s1 s2))))))
+
+(defn- round-k [i]
+  (if (= i 0) 1116352408 (if (= i 1) 1899447441 (if (= i 2) 3049323471 (if (= i 3) 3921009573
+  (if (= i 4) 961987163 (if (= i 5) 1508970993 (if (= i 6) 2453635748 (if (= i 7) 2870763221
+  (if (= i 8) 3624381080 (if (= i 9) 310598401 (if (= i 10) 607225278 (if (= i 11) 1426881987
+  (if (= i 12) 1925078388 (if (= i 13) 2162078206 (if (= i 14) 2614888103 (if (= i 15) 3248222580
+  (if (= i 16) 3835390401 (if (= i 17) 4022224774 (if (= i 18) 264347078 (if (= i 19) 604807628
+  (if (= i 20) 770255983 (if (= i 21) 1249150122 (if (= i 22) 1555081692 (if (= i 23) 1996064986
+  (if (= i 24) 2554220882 (if (= i 25) 2821834349 (if (= i 26) 2952996808 (if (= i 27) 3210313671
+  (if (= i 28) 3336571891 (if (= i 29) 3584528711 (if (= i 30) 113926993 (if (= i 31) 338241895
+  (if (= i 32) 666307205 (if (= i 33) 773529912 (if (= i 34) 1294757372 (if (= i 35) 1396182291
+  (if (= i 36) 1695183700 (if (= i 37) 1986661051 (if (= i 38) 2177026350 (if (= i 39) 2456956037
+  (if (= i 40) 2730485921 (if (= i 41) 2820302411 (if (= i 42) 3259730800 (if (= i 43) 3345764771
+  (if (= i 44) 3516065817 (if (= i 45) 3600352804 (if (= i 46) 4094571909 (if (= i 47) 275423344
+  (if (= i 48) 430227734 (if (= i 49) 506948616 (if (= i 50) 659060556 (if (= i 51) 883997877
+  (if (= i 52) 958139571 (if (= i 53) 1322822218 (if (= i 54) 1537002063 (if (= i 55) 1747873779
+  (if (= i 56) 1955562222 (if (= i 57) 2024104815 (if (= i 58) 2227730452 (if (= i 59) 2361852424
+  (if (= i 60) 2428436474 (if (= i 61) 2756734187 (if (= i 62) 3204031479 3329325298
+  ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+(defn- bb [blk i] (kernel-load-u8 blk 64 i))
+
+(defn- prepare [st blk]
+  (loop [i 0]
+    (if (= i 16) 1
+      (let [j (* i 4)
+            s (store32 st i
+                       (+ (* (bb blk j) 16777216)
+                          (+ (* (bb blk (+ j 1)) 65536)
+                             (+ (* (bb blk (+ j 2)) 256)
+                                (bb blk (+ j 3))))))]
+        (recur (+ i 1 (* 0 s)))))))
+
+(defn- extend [st]
+  (loop [i 16]
+    (if (= i 64) 1
+      (let [x (load32 st (- i 15))
+            y (load32 st (- i 2))
+            s0 (bxor3 (rotr7 x) (rotr18 x) (shr3 x))
+            s1 (bxor3 (rotr17 y) (rotr19 y) (shr10 y))
+            s (store32 st i (u32 (+ (load32 st (- i 16))
+                                    (+ s0 (+ (load32 st (- i 7)) s1)))))]
+        (recur (+ i 1 (* 0 s)))))))
+
+(defn- copy-working [st]
+  (loop [i 0]
+    (if (= i 8) 1
+      (recur (+ i 1 (* 0 (store32 st (+ 72 i) (load32 st (+ 64 i)))))))))
+
+(defn- copy-round [st]
+  (loop [i 0]
+    (if (= i 8) 1
+      (recur (+ i 1 (* 0 (store32 st (+ 72 i) (load32 st (+ 80 i)))))))))
+
+(defn- round-step [st i]
+  (let [a (load32 st 72) b (load32 st 73)
+        c (load32 st 74) d (load32 st 75)
+        e (load32 st 76) f (load32 st 77)
+        g (load32 st 78) h (load32 st 79)
+        sum1 (bxor3 (rotr6 e) (rotr11 e) (rotr25 e))
+        choice (bit-xor (bit-and e f) (bit-and (bit-xor e 4294967295) g))
+        temp1 (u32 (+ h (+ sum1 (+ choice (+ (round-k i) (load32 st i))))))
+        sum0 (bxor3 (rotr2 a) (rotr13 a) (rotr22 a))
+        majority (bxor3 (bit-and a b) (bit-and a c) (bit-and b c))
+        temp2 (u32 (+ sum0 majority))
+        s7 (store32 st 87 g) s6 (store32 st 86 f)
+        s5 (store32 st 85 e) s4 (store32 st 84 (u32 (+ d temp1)))
+        s3 (store32 st 83 c) s2 (store32 st 82 b)
+        s1 (store32 st 81 a) s0 (store32 st 80 (u32 (+ temp1 temp2)))]
+    (+ 1 (* 0 (+ (copy-round st)
+                 (+ s7 (+ s6 (+ s5 (+ s4 (+ s3 (+ s2 (+ s1 s0))))))))))))
+
+(defn- round-block [st]
+  (loop [i 0]
+    (if (= i 64) 1
+      (recur (+ i 1 (* 0 (round-step st i)))))))
+
+(defn- add-state [st]
+  (loop [i 0]
+    (if (= i 8) 1
+      (recur (+ i 1 (* 0 (store32 st (+ 64 i)
+                                  (u32 (+ (load32 st (+ 64 i))
+                                          (load32 st (+ 72 i)))))))))))
+
+(defn- get-len [st] (+ (* (load32 st 88) 4294967296) (load32 st 89)))
+
+(defn- set-len [st n]
+  (+ 1 (* 0 (+ (store32 st 88 (quot n 4294967296))
+               (store32 st 89 (bit-and n 4294967295))))))
+
+(defn- sha-init [st]
+  (let [s0 (store32 st 64 1779033703) s1 (store32 st 65 3144134277)
+        s2 (store32 st 66 1013904242) s3 (store32 st 67 2773480762)
+        s4 (store32 st 68 1359893119) s5 (store32 st 69 2600822924)
+        s6 (store32 st 70 528734635) s7 (store32 st 71 1541459225)]
+    (+ 1 (* 0 (+ (set-len st 0)
+                 (+ s0 (+ s1 (+ s2 (+ s3 (+ s4 (+ s5 (+ s6 s7))))))))))))
+
+(defn- sha-block [st blk]
+  (+ 1 (* 0 (+ (prepare st blk)
+               (+ (extend st)
+                  (+ (copy-working st)
+                     (+ (round-block st)
+                        (add-state st))))))))
+
+(defn- sha-absorb [st blk]
+  (+ 1 (* 0 (+ (sha-block st blk)
+               (set-len st (+ (get-len st) 64))))))
+
+(defn- zero-from [st start]
+  (loop [i start]
+    (if (= i 64) 1
+      (recur (+ i 1 (* 0 (ss st (+ 360 i) 0)))))))
+
+(defn- length-byte [bits p]
+  (if (= p 0) (bit-and (quot bits 72057594037927936) 255)
+  (if (= p 1) (bit-and (quot bits 281474976710656) 255)
+  (if (= p 2) (bit-and (quot bits 1099511627776) 255)
+  (if (= p 3) (bit-and (quot bits 4294967296) 255)
+  (if (= p 4) (bit-and (quot bits 16777216) 255)
+  (if (= p 5) (bit-and (quot bits 65536) 255)
+  (if (= p 6) (bit-and (quot bits 256) 255)
+    (bit-and bits 255)))))))))
+
+(defn- put-len [st bits]
+  (loop [i 0]
+    (if (= i 8) 1
+      (recur (+ i 1 (* 0 (ss st (+ 416 i) (length-byte bits i))))))))
+
+(defn- final-short [st bits]
+  (+ 1 (* 0 (+ (put-len st bits)
+               (sha-block st (kernel-subregion st 512 360 64))))))
+
+(defn- final-long [st bits]
+  (let [b1 (sha-block st (kernel-subregion st 512 360 64))
+        z (zero-from st 0)
+        l (put-len st bits)]
+    (+ 1 (* 0 (+ b1 (+ z (+ l (sha-block st (kernel-subregion st 512 360 64)))))))))
+
+(defn- emit-digest [st]
+  (loop [i 0]
+    (if (= i 8) 1
+      (recur (+ i 1 (* 0 (store32 st (+ 106 i) (load32 st (+ 64 i)))))))))
+
+;; Tail bytes are already placed in st[360..360+rem) by fill-tail before sha-final-buf runs.
+(defn- sha-final-buf [st rem]
+  (let [bits (* (+ (get-len st) rem) 8)
+        z (zero-from st rem)
+        m (ss st (+ 360 rem) 128)
+        r (if (< rem 56) (final-short st bits) (final-long st bits))]
+    (+ 1 (* 0 (+ z (+ m (+ r (emit-digest st))))))))
+
+;; --- Canonical byte synthesis ---
+
+(defn- be-byte [v i]
   (if (= i 0) (bit-and (quot v 16777216) 255)
   (if (= i 1) (bit-and (quot v 65536) 255)
   (if (= i 2) (bit-and (quot v 256) 255)
     (bit-and v 255)))))
 
-;; The canonical byte at global index `g`. The token count is in `st` at word
-;; 114 and max-tokens at word 115; both are read here rather than passed.
-(defn cb [st tok g]
-  (let [n (sha/load32 st 114)
+(defn- cb [st tok tok-bytes g]
+  (let [n (load32 st 114)
         tb (* 4 n)]
     (if (< g 4) (be-byte n g)
       (if (< g (+ 4 tb))
-        (kernel-load-u8 (kernel-subregion tok tb (- g 4) 1) 1 0)
-        (be-byte (sha/load32 st 115) (- g (+ 4 tb)))))))
+        (kernel-load-u8 (kernel-subregion tok tok-bytes (- g 4) 1) 1 0)
+        (be-byte (load32 st 115) (- g (+ 4 tb)))))))
 
-;; A whole 64-byte block, and then a partial one, assembled into the state's
-;; own buffer at offset 360. Both loops are the baseline self-call shape, so
-;; both are jumps rather than frames.
-(defn fill [st tok base i]
-  (if (= i 64) 1
-    (fill st tok base
-          (+ i 1 (* 0 (sha/ss st (+ 360 i) (cb st tok (+ base i))))))))
+(defn- fill [st tok tok-bytes base]
+  (loop [i 0]
+    (if (= i 64) 1
+      (recur (+ i 1 (* 0 (ss st (+ 360 i) (cb st tok tok-bytes (+ base i)))))))))
 
-(defn fill-tail [st tok base i rem]
-  (if (= i rem) 1
-    (fill-tail st tok base
-               (+ i 1 (* 0 (sha/ss st (+ 360 i) (cb st tok (+ base i)))))
-               rem)))
+(defn- fill-tail [st tok tok-bytes base rem]
+  (loop [i 0]
+    (if (= i rem) 1
+      (recur (+ i 1 (* 0 (ss st (+ 360 i) (cb st tok tok-bytes (+ base i)))))))))
 
-;; `fill` is the LEFT operand of the `+` so that it is emitted, and therefore
-;; runs, before the compression that reads what it wrote.
-(defn digest-blocks [st tok i full]
-  (if (= i full) 1
-    (digest-blocks st tok
-                   (+ i 1 (* 0 (+ (fill st tok (* i 64) 0)
-                                  (sha/sha-absorb st (kernel-subregion st 512 360 64)))))
-                   full)))
+(defn- digest-blocks [st tok tok-bytes full]
+  (loop [i 0]
+    (if (= i full) 1
+      (recur (+ i 1 (* 0 (+ (fill st tok tok-bytes (* i 64))
+                            (sha-absorb st (kernel-subregion st 512 360 64)))))))))
 
-(defn aiueos-device-worker-digest [st st-len tok tok-count]
+(defn kotoba_aiueos_device_worker_digest [st st-len tok tok-bytes tok-count]
   (if (< st-len 512) -1
     (if (< tok-count 0) -2
       (if (> tok-count 32768) -2
-        (if (> (sha/load32 st 115) 4096) -3
-          (let [c (sha/store32 st 114 tok-count)
-                total (+ 4 (+ (* 4 tok-count)
-                              (if (= (sha/load32 st 115) 0) 0 4)))
-                full (quot total 64)
-                rem (- total (* full 64))
-                i (sha/sha-init st)
-                b (digest-blocks st tok 0 full)
-                t (fill-tail st tok (* full 64) 0 rem)]
-            (+ total (* 0 (+ c (+ i (+ b (+ t (sha/sha-final st
-                                                             (kernel-subregion st 512 360 rem)
-                                                             rem)))))))))))))
-
-(defn main [] 0)
+        (if (not= tok-bytes (* 4 tok-count)) -4
+          (let [s (kernel-subregion st st-len 0 512)]
+            (if (> (load32 s 115) 4096) -3
+              (let [c (store32 s 114 tok-count)
+                    total (+ 4 (+ (* 4 tok-count)
+                                  (if (= (load32 s 115) 0) 0 4)))
+                    full (quot total 64)
+                    rem (- total (* full 64))
+                    i (sha-init s)
+                    b (digest-blocks s tok tok-bytes full)
+                    t (fill-tail s tok tok-bytes (* full 64) rem)]
+                (+ total (* 0 (+ c (+ i (+ b (+ t (sha-final-buf s rem)))))))))))))))

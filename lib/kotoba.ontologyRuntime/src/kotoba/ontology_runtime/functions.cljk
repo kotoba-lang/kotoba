@@ -1,0 +1,205 @@
+(ns kotoba.ontology-runtime.functions
+  "Content-addressed, read-only published Query / Ontology SQL Functions for
+  `kotoba.ontologyRuntime` (KOTOBA-1035, ADR §5 & §7).
+
+  Functions are named by their deterministic DAG-CBOR Definition CID, listed
+  in `query-types`, gated by explicit capabilities, fuel/step-bounded, and
+  strictly read-only against one immutable commit snapshot."
+  (:require [datalog.core :as dl]
+            [ipld.core :as ipld]
+            [kotoba.lang.text :as str]
+            [kotoba.ontology-runtime.query :as oq]
+            [kotobase.pg.sql :as sql]
+            [multiformats.core :as mf]))
+
+(def ^:const default-fuel 10000)
+
+(defn- key-str [k]
+  (if (keyword? k) (name k) (str k)))
+
+(defn- canonical-data [x]
+  (cond
+    (nil? x) nil
+    (or (boolean? x) (integer? x) (number? x) (string? x)) x
+    (keyword? x) (key-str x)
+    (symbol? x) (str x)
+    (map? x) (into (sorted-map)
+                   (keep (fn [[k v]] (when-not (fn? v) [(key-str k) (canonical-data v)])))
+                   x)
+    (coll? x) (mapv canonical-data x)
+    :else (str x)))
+
+(defn- compute-definition-cid [spec]
+  (let [canonical {"format" "kotoba.ontology-runtime.function.v1"
+                   "apiName" (:api-name spec)
+                   "kind" (name (:kind spec))
+                   "parameters" (canonical-data (:parameters spec))
+                   "returnType" (canonical-data (:return-type spec))
+                   "sql" (:sql spec)
+                   "datalog" (canonical-data (:datalog spec))
+                   "formulaId" (:formula-id spec)
+                   "version" (or (:version spec) "1")}]
+    (mf/cidv1-dag-cbor (ipld/encode canonical))))
+
+(defn function-registry
+  "Create an empty pure Function Registry."
+  []
+  {:functions {} :by-cid {}})
+
+(defn register-function
+  "Register a read-only Ontology SQL, Datalog, or pure Kotoba function in
+  `registry`, assigning a deterministic DAG-CBOR `:definition-cid`.
+
+  `fn-spec` keys:
+  - `:api-name` (string, required)
+  - `:kind` (`:sql`, `:datalog`, or `:kotoba-fn`)
+  - `:parameters` (map of param-name -> type/descriptor)
+  - `:return-type` (string/keyword/map)
+  - `:sql` (SQL text for `:sql` functions — verified read-only at registration!)
+  - `:datalog` (Datalog map `{:find ... :where ... :in ...}` for `:datalog`)
+  - `:impl` (`(fn [read-ctx params] ...)` for `:kotoba-fn`)
+  - `:formula-id` / `:version` (optional identity metadata for `:kotoba-fn`)"
+  [registry fn-spec]
+  (let [api-name (or (:api-name fn-spec) (get fn-spec "apiName"))
+        kind (keyword (str/lower (key-str (or (:kind fn-spec) (if (:sql fn-spec) :sql :kotoba-fn)))))]
+    (when-not (and (string? api-name) (not (str/blank? api-name)))
+      (throw (ex-info "function requires non-empty string :api-name"
+                      {:type :ontology-runtime/invalid-function :spec fn-spec})))
+    ;; Fail-closed read-only parse check on registration for :sql functions!
+    (when (= :sql kind)
+      (when-not (string? (:sql fn-spec))
+        (throw (ex-info (str "SQL function " api-name " requires :sql string")
+                        {:type :ontology-runtime/invalid-function :api-name api-name})))
+      (sql/parse-ast (:sql fn-spec)))
+    (let [entry (merge {:api-name api-name
+                        :kind kind
+                        :parameters (or (:parameters fn-spec) {})
+                        :return-type (or (:return-type fn-spec) "any")
+                        :version (or (:version fn-spec) "1")
+                        :description (:description fn-spec)
+                        :sql (:sql fn-spec)
+                        :datalog (:datalog fn-spec)
+                        :impl (:impl fn-spec)
+                        :formula-id (:formula-id fn-spec)})
+          def-cid (or (:definition-cid fn-spec) (compute-definition-cid entry))
+          entry (assoc entry :definition-cid def-cid)]
+      (-> registry
+          (assoc-in [:functions api-name] entry)
+          (assoc-in [:by-cid def-cid] entry)))))
+
+(defn query-types
+  "Return the combined OSDK `queryTypes` map from both `snapshot`'s schema and
+  registered functions in `registry`."
+  [snapshot registry]
+  (let [schema-qts (get-in snapshot [:schema :query-types] {})
+        reg-qts (into {}
+                      (map (fn [[api f]]
+                             [api {:api-name api
+                                   :kind (:kind f)
+                                   :parameters (:parameters f)
+                                   :return-type (:return-type f)
+                                   :definition-cid (:definition-cid f)
+                                   :version (:version f)
+                                   :description (:description f)}]))
+                      (:functions registry))]
+    (merge schema-qts reg-qts)))
+
+(defn- capability-allows-fn? [capability fn-api-name]
+  (boolean
+   (and (map? capability)
+        (or (true? (:allow-all? capability))
+            (contains? (set (map key-str (:allow-functions capability)))
+                       (key-str fn-api-name))))))
+
+(defn call-function
+  "Execute a published read-only Query / Ontology SQL / Kotoba function
+  against immutable `snapshot`, gated by explicit `capability` and fuel ceiling.
+
+  Returns `{:ok? true :function api :definition-cid cid :commit-cid cid
+            :return-type ... :value ...}` or `{:ok? false :reason ...}` on
+  authorization refusal."
+  ([snapshot registry fn-api-name params capability]
+   (call-function snapshot registry fn-api-name params capability nil))
+  ([snapshot registry fn-api-name params capability
+    {:keys [visible? fuel object-sets]
+     :or {visible? (constantly true)
+          fuel default-fuel}}]
+   (let [aname (key-str fn-api-name)
+         fn-entry (or (get-in registry [:functions aname])
+                      (when-let [sq (get-in snapshot [:schema :query-types aname])]
+                        (assoc sq :definition-cid (or (:definition-cid sq)
+                                                      (compute-definition-cid sq)))))]
+     (cond
+       (not (capability-allows-fn? capability aname))
+       {:ok? false
+        :reason :unauthorized
+        :function aname
+        :message (str "capability does not allow function " aname)}
+
+       (nil? fn-entry)
+       {:ok? false
+        :reason :unknown-function
+        :function aname
+        :message (str "unknown query/function " aname)}
+
+       (not (and (integer? fuel) (pos? fuel)))
+       {:ok? false
+        :reason :invalid-fuel
+        :function aname
+        :message "fuel must be a positive integer"}
+
+       :else
+       (let [norm-params (into {} (map (fn [[k v]] [(key-str k) v])) (or params {}))
+             value
+             (case (:kind fn-entry)
+               :sql
+               (sql/execute nil (:sql fn-entry) visible?
+                            {:ontology snapshot
+                             :mode :palantir
+                             :params norm-params
+                             :object-sets object-sets
+                             :max-rows fuel})
+
+               :datalog
+               (let [dl-q (:datalog fn-entry)
+                     in-vars (:in dl-q)
+                     inputs (when (seq in-vars)
+                              (mapv (fn [v]
+                                      (let [s (name v)
+                                            k (if (str/starts-with? s "?") (subs s 1) s)]
+                                        (get norm-params k)))
+                                    in-vars))]
+                 (if inputs
+                   (dl/q (:db snapshot) dl-q visible? inputs)
+                   (dl/q (:db snapshot) dl-q visible?)))
+
+               :kotoba-fn
+               (let [steps (volatile! 0)
+                     read-ctx {:commit-cid (:commit-cid snapshot)
+                               :schema (:schema snapshot)
+                               :object-set (fn [t] (oq/object-set snapshot t))
+                               :interface-object-set (fn [i] (oq/interface-object-set snapshot i))
+                               :fetch (fn [os] (oq/fetch os {:visible? visible?}))
+                               :aggregate (fn [os spec] (oq/aggregate os spec {:visible? visible?}))
+                               :consume-fuel! (fn
+                                                ([] (let [n (vswap! steps inc)]
+                                                      (when (> n fuel)
+                                                        (throw (ex-info "function fuel exhausted"
+                                                                        {:type :ontology-runtime/fuel-exhausted
+                                                                         :function aname :fuel fuel})))))
+                                                ([k] (let [n (vswap! steps + k)]
+                                                       (when (> n fuel)
+                                                         (throw (ex-info "function fuel exhausted"
+                                                                         {:type :ontology-runtime/fuel-exhausted
+                                                                          :function aname :fuel fuel}))))))}]
+                 ((:impl fn-entry) read-ctx norm-params))
+
+               (throw (ex-info (str "unsupported function kind: " (:kind fn-entry))
+                               {:type :ontology-runtime/unsupported-function-kind
+                                :kind (:kind fn-entry)})))]
+         {:ok? true
+          :function aname
+          :definition-cid (:definition-cid fn-entry)
+          :commit-cid (:commit-cid snapshot)
+          :return-type (:return-type fn-entry)
+          :value value})))))

@@ -1,0 +1,259 @@
+(ns kotoba.sonzai-test
+  (:require [kotoba.sonzai :as sonzai]
+            [kotoba.sonzai.bridge :as bridge]
+            [kotoba.sonzai.compute :as compute]
+            [kotoba.sonzai.exec :as exec]
+            [kotoba.sonzai.sform :as sform]
+            [kotoba.test :refer [deftest is testing]]))
+
+(defn- sample-oac-form []
+  (list 'ontology 'kotoba.aiueos.demo
+        '(:version 1)
+        '(:schema-version "kotoba/oac/v1")
+        '(:status :active)
+        (list 'property :aiueos/name (list :range :kotoba/Str) (list :meaning "Module name"))
+        (list 'property :aiueos/exports (list :range :kotoba/I64) (list :meaning "Export count"))
+        (list 'class :aiueos/KernelModule
+              (list :primary-key :aiueos/name)
+              (list :required [:aiueos/name :aiueos/exports])
+              (list :meaning "Compiled pure-Kotoba kernel module"))
+        (list 'class :aiueos/VerificationGate
+              (list :primary-key :aiueos/name)
+              (list :required [:aiueos/name])
+              (list :meaning "Verification gate"))
+        (list 'relation :aiueos/verified-by
+              (list :domain :aiueos/KernelModule)
+              (list :range :aiueos/VerificationGate)
+              (list :cardinality :many-to-many)
+              (list :meaning "Module verification link"))
+        (list 'action :aiueos/admit-module
+              (list :params [[:module :kotoba/Str]])
+              (list :effect-row #{:graph/assert})
+              (list :capabilities #{:host/grant-admit})
+              (list :modes #{:validate-only :validate-and-execute})
+              (list :receipt-required true)
+              (list :authority-source :host-grant-intersection)
+              (list :meaning "Admit module via 5-way host grant"))))
+
+(defn- runtime-ir []
+  {"ontology" "sonzai-runtime-suite"
+   "version" "1.0.0"
+   "valueTypes"
+   [{"apiName" "GateStatus"
+     "baseType" "string"
+     "constraints" {"oneOf" ["planned" "verified" "blocked"]}}]
+   "objectTypes"
+   [{"apiName" "SubsystemLayer"
+     "primaryKey" "layer_id"
+     "titleProperty" "name"
+     "properties" {"layer_id" {"type" "string" "nullable" false}
+                   "name" {"type" "string" "nullable" false}}}
+    {"apiName" "KernelModule"
+     "primaryKey" "mod_id"
+     "titleProperty" "name"
+     "properties" {"mod_id" {"type" "string" "nullable" false}
+                   "name" {"type" "string" "nullable" false}
+                   "layer_id" {"type" "string"}
+                   "exports" {"type" "integer"}
+                   "text_bytes" {"type" "integer"}
+                   "status" {"type" "string" "valueType" "GateStatus"}}}]
+   "linkTypes"
+   [{"apiName" "modules"
+     "cardinality" "ONE_TO_MANY"
+     "sourceObjectType" "SubsystemLayer"
+     "targetObjectType" "KernelModule"
+     "foreignKeyProperty" "layer_id"
+     "reverseApiName" "layer"}]
+   "actionTypes"
+   [{"apiName" "markVerified"
+     "parameters" {"mod" {"type" "object" :object-type "KernelModule" "required" true}
+                   "nextStatus" {"type" "string" "required" true}}
+     "submissionCriteria"
+     [{"type" "transition"
+       "parameterId" "mod"
+       "property" "status"
+       "targetParameterId" "nextStatus"
+       "allowedTransitions" {"planned" ["verified"]}}]
+     "rules"
+     [{"type" "modifyObject"
+       "parameterId" "mod"
+       "properties" {"status" {"parameterId" "nextStatus"}}}]}]})
+
+(deftest sform-descriptors-purity-and-cid-separation-test
+  (testing "All 11 scalar types and 10 compound/effect forms are described"
+    (is (= 11 (count sonzai/scalar-types)))
+    (is (= 10 (count sonzai/compound-forms)))
+    (is (= 10 (count sonzai/cid-kinds)))
+    (is (= 15 (count sonzai/closed-l1-heads)))
+    (is (false? (:payload-v2-admitted? (sonzai/describe-type :f32))))
+    (is (false? (:payload-v2-admitted? (sonzai/describe-type :decimal128))))
+    (is (false? (:payload-v2-admitted? (sonzai/describe-type :vector))))
+    (is (true? (:capability-gated? (sonzai/describe-type :effect-row)))))
+
+  (testing "L0 lexical purity accepts pure S-forms & #{} sets, refuses reader macros"
+    (is (:ok? (sonzai/l0-scan-purity "(ontology foo (:version 1) (caps #{:a :b}) ; '@ok\n \"'@~\")")))
+    (is (= :oac/non-pure-form-syntax (:reason (sonzai/l0-scan-purity "(ontology foo ('bar))"))))
+    (is (= :oac/non-pure-form-syntax (:reason (sonzai/l0-scan-purity "(deref @atom)"))))
+    (is (= :oac/non-pure-form-syntax (:reason (sonzai/l0-scan-purity "#_discarded"))))
+    (is (= :oac/non-pure-form-syntax (:reason (sonzai/l0-scan-purity "\"unclosed")))))
+
+  (testing "Typed CID separation refuses kind conflation"
+    (let [ont-cid (sonzai/compute-ontology-cid (sample-oac-form))]
+      (is (:ok? (sonzai/validate-cid-slot :cid/ontology ont-cid)))
+      (is (= :oac/cid-kind-conflation
+             (:reason (sonzai/validate-cid-slot :cid/definition-v2 ont-cid))))
+      (is (= :oac/datatype-refused-in-payload-v2
+             (:reason (sonzai/validate-value :f32 1.5 {:payload-v2? true}))))
+      (is (:ok? (sonzai/validate-value :iso8601-date "2026-12-16T14:00:00Z")))
+      (is (:ok? (sonzai/validate-value :iri "https://kotoba-lang.org/ns/sonzai#v1")))))
+
+  (testing "L1 validation admits valid ontology and refuses authority/claim/dangling violations"
+    (is (:ok? (sonzai/validate-l1-ontology (sample-oac-form))))
+    (let [bad-action (list 'ontology 'bad.auth '(:version 1) '(:schema-version "kotoba/oac/v1")
+                           (list 'action :bad/mint
+                                 (list :effect-row #{:graph/assert})
+                                 (list :capabilities #{:host/write})
+                                 (list :modes #{:validate-only :validate-and-execute})
+                                 (list :receipt-required true)
+                                 (list :authority-source :cid-possession)))
+          bad-head (list 'ontology 'bad.head '(:version 1) '(:schema-version "kotoba/oac/v1")
+                         (list 'eval-now :nope))
+          bad-claim (list 'ontology 'bad.claim '(:version 1) '(:schema-version "kotoba/oac/v1")
+                          (list 'claim :c1 (list :meaning "Unhackable device")))]
+      (is (= :oac/authority-mint-from-cid (:reason (sonzai/validate-l1-ontology bad-action))))
+      (is (= :oac/unknown-declaration-head (:reason (sonzai/validate-l1-ontology bad-head))))
+      (is (= :oac/forbidden-absolute-claim (:reason (sonzai/validate-l1-ontology bad-claim)))))))
+
+(deftest compute-toc-dijkstra-k296-and-grant-test
+  (testing "TOC weighted gap, Dijkstra owner-gate isolation, KOTOBA-296 ceiling & 5-way grant"
+    (is (= 7000 (sonzai/weighted-bp [{:value-bp 8000 :weight-bp 5000}
+                                     {:value-bp 6000 :weight-bp 5000}])))
+    (let [gap (sonzai/toc-weighted-gap {:current-bp 6000 :target-bp 10000 :weight-bp 5000 :risk-bp 1000})]
+      (is (= 4000 (:gap-bp gap)))
+      (is (= 1800 (:net-impact-bp gap))))
+
+    (let [graph {:start [{:to :mid :cost 5 :requires-owner? false}
+                         {:to :goal :cost 2 :requires-owner? true}]
+                 :mid [{:to :goal :cost 4 :requires-owner? false}]}
+          agent-route (sonzai/dijkstra-shortest-path graph :start :goal)
+          owner-route (sonzai/dijkstra-shortest-path graph :start :goal {:include-owner-gates? true})]
+      (is (true? (:reachable? agent-route)))
+      (is (= 9 (:cost agent-route)))
+      (is (= [:start :mid :goal] (:path agent-route)))
+      (is (= 1 (count (:owner-gates agent-route))))
+      (is (= 2 (:cost owner-route))))
+
+    (is (:ok? (sonzai/check-kotoba-296-ceiling {:claimed-phys-pct 0 :hw-verified? false :owner-gate? false :qemu-only? true})))
+    (is (= :kotoba-296/hardware-score-inflation
+           (:reason (sonzai/check-kotoba-296-ceiling {:claimed-phys-pct 10 :hw-verified? true :owner-gate? true :qemu-only? true}))))
+
+    (let [grant-ok (sonzai/grant-intersect-5way
+                    {:subject #{:read :write :exec}
+                     :object #{:read :write}
+                     :action #{:read :write}
+                     :environment #{:read}
+                     :policy #{:read :write}})
+          grant-wc (sonzai/grant-intersect-5way
+                    {:subject #{:*}
+                     :object #{:read}
+                     :action #{:read}
+                     :environment #{:read}
+                     :policy #{:read}
+                     :prod-profile? true})]
+      (is (= #{:read} (:effective grant-ok)))
+      (is (= :grant/wildcard-forbidden-in-prod (:reason grant-wc))))))
+
+(deftest exec-overlay-car-and-action-gates-test
+  (let [sch (sonzai/load-ir (runtime-ir))
+        snap0 (-> (sonzai/empty-snapshot sch)
+                  (sonzai/put-objects "SubsystemLayer"
+                                      [{:layer_id "l1" :name "M2-7735HS"}])
+                  (sonzai/put-objects "KernelModule"
+                                      [{:mod_id "m1" :name "acpi_pcie_ecam" :layer_id "l1" :exports 8 :text_bytes 17134 :status "planned"}
+                                       {:mod_id "m2" :name "nvme_gpt14" :layer_id "l1" :exports 8 :text_bytes 19874 :status "verified"}]))
+        cap {:allow-actions ["markVerified"]}]
+    (testing "ObjectSet query, search-around, aggregate, functions, branches, scenario & CARv1 roundtrip"
+      (let [planned (sonzai/fetch (-> (sonzai/object-set snap0 "KernelModule")
+                                      (sonzai/where {"status" "planned"})))
+            via-link (sonzai/fetch (-> (sonzai/object-set snap0 "SubsystemLayer")
+                                       (sonzai/where {"layer_id" "l1"})
+                                       (sonzai/search-around "modules")
+                                       (sonzai/order-by :name :asc)))
+            agg (sonzai/aggregate (sonzai/object-set snap0 "KernelModule")
+                                  {:metrics {:cnt {:op :count}
+                                             :sum-exp {:op :sum :field :exports}}})
+            reg (-> (sonzai/function-registry)
+                    (sonzai/register-function
+                     {:api-name "totalExports"
+                      :kind :kotoba-fn
+                      :return-type :integer
+                      :impl (fn [ctx _]
+                              ((:consume-fuel! ctx))
+                              (:sum-exp ((:aggregate ctx) ((:object-set ctx) "KernelModule")
+                                         {:metrics {:sum-exp {:op :sum :field :exports}}})))}))
+            fn-res (sonzai/call-function snap0 reg "totalExports" {} {:allow-functions ["totalExports"]})
+            car-pack (sonzai/export-car-snapshot snap0)
+            reloaded (sonzai/load-from-car-snapshot sch (:car-bytes car-pack))
+            branched (-> (sonzai/create-branch snap0 "experiment")
+                         (sonzai/put-objects "KernelModule"
+                                             [{:mod_id "m3" :name "net_r8169_e1000e_tcp" :layer_id "l1" :exports 8 :text_bytes 22232 :status "verified"}]))
+            main-again (sonzai/checkout-branch branched "main")
+            scen (sonzai/with-scenario snap0 "what-if"
+                   [{:op :modify-object :object-type "KernelModule" :pk "m1" :props {:status "verified"}}])]
+        (is (= 1 (count planned)))
+        (is (= ["acpi_pcie_ecam" "nvme_gpt14"] (mapv #(get % "name") via-link)))
+        (is (= 2 (:cnt agg)))
+        (is (= 16 (:sum-exp agg)))
+        (is (true? (:ok? fn-res)))
+        (is (= 16 (:value fn-res)))
+        (is (nil? (sonzai/get-object main-again "KernelModule" "m3")))
+        (is (= "net_r8169_e1000e_tcp" (get (sonzai/get-object branched "KernelModule" "m3") "name")))
+        (is (= (:commit-cid snap0) (:commit-cid reloaded)))
+        (is (= "verified" (get (sonzai/get-object scen "KernelModule" "m1") "status")))
+        (is (= "planned" (get (sonzai/get-object snap0 "KernelModule" "m1") "status")))))
+
+    (testing "2-phase action validation, :validate-only?, execution receipt & fail-closed refusals"
+      (let [val-res (sonzai/validate-action snap0 "markVerified" {"mod" "m1" "nextStatus" "verified"} cap)
+            vo-res (sonzai/execute-action snap0 "markVerified" {"mod" "m1" "nextStatus" "verified"} cap
+                                          {:validate-only? true})
+            exec-res (sonzai/execute-action snap0 "markVerified" {"mod" "m1" "nextStatus" "verified"} cap
+                                            {:validation-ticket (:validation-ticket val-res)})
+            bad-auth (sonzai/execute-action snap0 "markVerified" {"mod" "m1" "nextStatus" "verified"} cap
+                                            {:authority-source :cid-possession})
+            bad-hw (sonzai/execute-action snap0 "markVerified" {"mod" "m1" "nextStatus" "verified"} cap
+                                          {:hw-claim {:claimed-phys-pct 50 :hw-verified? false :owner-gate? false :qemu-only? true}})]
+        (is (= :valid (:result val-res)))
+        (is (= :cid/admission (get-in val-res [:validation-ticket :cid/kind])))
+        (is (true? (:validate-only? vo-res)))
+        (is (= (:commit-cid snap0) (:commit vo-res)))
+        (is (= :cid/receipt (get-in vo-res [:receipt :cid/kind])))
+        (is (= :valid (:result exec-res)))
+        (is (false? (:validate-only? exec-res)))
+        (is (not= (:commit-cid snap0) (:commit exec-res)))
+        (is (= "verified" (get (sonzai/get-object (:snapshot exec-res) "KernelModule" "m1") "status")))
+        (is (= :invalid (:result bad-auth)))
+        (is (= :data-as-authority (get-in bad-auth [:failed-criteria 0 :kind])))
+        (is (= :invalid (:result bad-hw)))
+        (is (= :kotoba-296/hardware-score-inflation (get-in bad-hw [:failed-criteria 0 :kind])))))))
+
+(deftest bridge-oac-maker-and-legacy-provenance-test
+  (testing "Bidirectional OaC S-form <-> @osdk/maker IR & runtime load"
+    (let [ir (sonzai/oac-sform->maker-ir (sample-oac-form))
+          sch (sonzai/load-ir ir)
+          projected (sonzai/maker-ir->oac-sform sch)]
+      (is (some? (:schema-cid sch)))
+      (is (some? (sonzai/resolve-object-type sch "KernelModule")))
+      (is (some? (sonzai/resolve-link-type sch "verified-by")))
+      (is (:ok? (sonzai/validate-l1-ontology projected)))))
+
+  (testing "Legacy kotoba.ontology + connector provenance ingestion"
+    (let [ir (sonzai/legacy-ontology->maker-ir)
+          sch (sonzai/load-ir ir)
+          snap (-> (sonzai/empty-snapshot sch)
+                   (sonzai/ingest-tagged-fact :jp.kkj "t-100" {:status :open}))
+          fetched (sonzai/get-object snap "tender" "t-100")]
+      (is (= "open" (get fetched "status")))
+      (is (= "tender" (get fetched "ontology_type")))
+      (is (= "jp.kkj" (get fetched "ontology_source")))
+      (is (thrown? #?(:clj clojure.lang.ExceptionInfo :default :default)
+            (sonzai/ingest-tagged-fact snap :jp.kkj "t-bad" {}))))))
