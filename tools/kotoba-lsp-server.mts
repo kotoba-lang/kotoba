@@ -41,6 +41,14 @@ import {
   VSIX_LSP_VERSION,
   VSIX_INTEGRITY_SCHEMA,
 } from "./kotoba-vsix-package.mts";
+import {
+  formatHostDiagnostic,
+  hostDiagnosticHref,
+  HOST_CATALOG_AMU,
+  loadHostCatalog,
+  lookupCoreHead,
+  lookupHostDiagnostic,
+} from "./kotoba-host-diagnostic-catalog.mts";
 
 export {
   buildVsixManifestBundle,
@@ -81,6 +89,9 @@ export interface LspDiagnostic {
   code: string;
   source: string;
   message: string;
+  /** LSP 3.16 codeDescription: for an amu code, its source at the pinned revision (host catalog). */
+  codeDescription?: { href: string };
+  data?: { hostCatalog?: { id?: string; kind: string; amuRevision: string } };
 }
 
 export interface LspLocation {
@@ -547,12 +558,19 @@ export function parseAmuCheckOutput(output: string, doc: TextDocumentIndex): Lsp
       const byteOff = byteMatch[3] ? Number.parseInt(byteMatch[3], 10) : 0;
       const charOff = byteOffsetToCharOffset(doc.source, byteOff);
       const endOff = Math.min(doc.source.length, charOff + 1);
+      const entry = lookupHostDiagnostic(code);
       diagnostics.push({
         range: makeRange(doc, charOff, endOff),
         severity: SEVERITY_RANK.error,
         code,
         source: "amu-native",
         message,
+        ...(entry
+          ? {
+              codeDescription: { href: hostDiagnosticHref(entry) },
+              data: { hostCatalog: { ...(entry.id ? { id: entry.id } : {}), kind: entry.kind, amuRevision: HOST_CATALOG_AMU.revision } },
+            }
+          : {}),
       });
       continue;
     }
@@ -1114,6 +1132,8 @@ export interface SymbolDefinition {
   minArity?: number;
   maxArity?: number;
   returnType?: string;
+  /** How a local's type was obtained: "declared", "inferred", or a generic settlement note (KOTOBA-988). */
+  typeOrigin?: string;
   effectRow?: string[];
   isPrivate: boolean;
   sonzaiMeta?: SonzaiSymbolMeta;
@@ -1941,6 +1961,40 @@ function atomKeyword(node: SExprNode | undefined): string | null {
   return node.token.text;
 }
 
+// ---------------------------------------------------------------------------
+// Type forms (KOTOBA-988): `:i64`, `[:set :any]`, `[:map :keyword :i64]`,
+// `[:fn [[:i64] :bool]]`. A vector is a type form when its head is one of the
+// type heads below and every item is itself a keyword or a nested vector of
+// keywords; that keeps a body vector literal such as `[1 2]` out.
+// ---------------------------------------------------------------------------
+export const TYPE_FORM_HEADS: ReadonlySet<string> = new Set([
+  ":vector", ":set", ":list", ":map", ":fn", ":option", ":result", ":ref", ":tuple", ":record",
+]);
+
+function renderTypeItems(node: SExprNode): string | null {
+  const kw = atomKeyword(node);
+  if (kw) return kw;
+  if (node.kind !== "vector") return null;
+  const parts: string[] = [];
+  for (const item of node.items) {
+    const r = renderTypeItems(item);
+    if (r === null) return null;
+    parts.push(r);
+  }
+  return `[${parts.join(" ")}]`;
+}
+
+/** The canonical text of a type form, or null when the node is not one. */
+export function renderTypeForm(node: SExprNode | undefined): string | null {
+  if (!node) return null;
+  const kw = atomKeyword(node);
+  if (kw) return kw;
+  if (node.kind !== "vector" || node.items.length === 0) return null;
+  const head = atomKeyword(node.items[0]);
+  if (!head || !TYPE_FORM_HEADS.has(head)) return null;
+  return renderTypeItems(node);
+}
+
 function atomString(node: SExprNode | undefined): string | null {
   if (!node || node.kind !== "atom" || node.token.kind !== "string") return null;
   const raw = node.token.text;
@@ -2039,9 +2093,9 @@ function parseParamVector(vecNode: SExprNode): ParsedParams {
     if (sym) {
       let typeAnnotation: string | undefined;
       if (i + 1 < items.length) {
-        const nextKw = atomKeyword(items[i + 1]);
-        if (nextKw) {
-          typeAnnotation = nextKw;
+        const nextType = renderTypeForm(items[i + 1]);
+        if (nextType) {
+          typeAnnotation = nextType;
           i++;
         }
       }
@@ -2643,8 +2697,8 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
           const parsed = parseParamVector(clause.items[0]);
           let cIdx = 1;
           let retType: string | undefined;
-          if (cIdx < clause.items.length && atomKeyword(clause.items[cIdx]) !== null && cIdx + 1 < clause.items.length) {
-            retType = atomKeyword(clause.items[cIdx])!;
+          if (cIdx < clause.items.length && renderTypeForm(clause.items[cIdx]) !== null && cIdx + 1 < clause.items.length) {
+            retType = renderTypeForm(clause.items[cIdx])!;
             cIdx++;
           }
           const hasTypedParams = parsed.params.some((p) => p.type !== undefined);
@@ -2761,8 +2815,8 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
       const paramVec = form.items[idx];
       idx++;
       let returnType: string | undefined;
-      if (idx < form.items.length && atomKeyword(form.items[idx]) !== null && idx + 1 < form.items.length) {
-        returnType = atomKeyword(form.items[idx])!;
+      if (idx < form.items.length && renderTypeForm(form.items[idx]) !== null && idx + 1 < form.items.length) {
+        returnType = renderTypeForm(form.items[idx])!;
         idx++;
       }
       if (idx >= form.items.length) {
@@ -3306,7 +3360,7 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
           if (bindName) {
             defTokenStarts.add(bindings[b].start);
             nextLocals.add(bindName);
-            symbols.push({
+            const bindingSym: SymbolDefinition = {
               name: bindName,
               namespaceName,
               kind: "local",
@@ -3317,7 +3371,9 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
               selectionRange: makeRange(doc, bindings[b].start, bindings[b].end),
               scopeStart: node.start,
               scopeEnd: node.end,
-            });
+            };
+            LOCAL_BINDING_INIT.set(bindingSym, bindings[b + 1]);
+            symbols.push(bindingSym);
           }
         }
       }
@@ -3560,6 +3616,8 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     return a.range.start.character - b.range.start.character;
   });
 
+  inferLocalBindingTypes(symbols, documentTypeResolver(symbols));
+
   return {
     sha256,
     doc,
@@ -3580,6 +3638,213 @@ export function analyzeKotobaSource(source: string): DocumentAnalysis {
     declaredPureFns,
     macros,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Type hover inference (KOTOBA-988). A let / loop binding takes the type of its
+// init expression; a call to a generic settles its :any result per call the way
+// amu ADR 0417 / amu#1951 do: a scalar :any result is the element type of the
+// first :any collection argument, and an :any collection result is the type of
+// the first argument passed at the same collection shape. A binding whose type
+// cannot be derived this way says so in its hover instead of guessing.
+// ---------------------------------------------------------------------------
+
+/** Callee lookup: same document, or a workspace export for a qualified name at hover time. */
+export type CalleeTypeResolver = (name: string) => { params?: readonly ParamSpec[]; returnType?: string } | undefined;
+
+export interface InferredType {
+  readonly type: string;
+  /** Set when a generic :any result was settled at this call. */
+  readonly settledFrom?: string;
+}
+
+const LOCAL_BINDING_INIT = new WeakMap<SymbolDefinition, SExprNode>();
+
+const ANY_COLLECTIONS = ["[:vector :any]", "[:set :any]", "[:list :any]"] as const;
+
+/** `[:set :i64]` -> `:i64`; `[:map K V]` -> undefined (no single element). */
+export function elementTypeOf(t: string | undefined): string | undefined {
+  if (!t) return undefined;
+  const m = /^\[:(vector|set|list) (.+)\]$/.exec(t);
+  return m ? m[2] : undefined;
+}
+
+function collectionShape(t: string | undefined): string | undefined {
+  if (!t) return undefined;
+  const m = /^\[:(vector|set|list|map) /.exec(t);
+  return m ? m[1] : undefined;
+}
+
+export function isGenericSignature(params: readonly ParamSpec[] | undefined): boolean {
+  return (params ?? []).some((p) => p.type !== undefined && p.type.includes(":any"));
+}
+
+/**
+ * Result types of the core heads hover knows. Each entry maps the argument types
+ * (undefined where unknown) to a result type, or undefined when it depends on an
+ * argument that is not known.
+ */
+export const BUILTIN_TYPE_RULES: Readonly<Record<string, { signature: string; result: (args: readonly (string | undefined)[]) => string | undefined }>> = (() => {
+  const i64 = () => ":i64";
+  const bool = () => ":bool";
+  const str = () => ":string";
+  const first = (a: readonly (string | undefined)[]) => a[0];
+  const elem = (a: readonly (string | undefined)[]) => elementTypeOf(a[0]);
+  const rules: Record<string, { signature: string; result: (args: readonly (string | undefined)[]) => string | undefined }> = {};
+  for (const n of ["+", "-", "*", "quot", "rem", "mod", "inc", "dec", "abs", "min", "max", "bit-and", "bit-or", "bit-xor", "bit-not", "bit-shift-left", "bit-shift-right"]) {
+    rules[n] = { signature: `(${n} x :i64 ...) :i64`, result: i64 };
+  }
+  for (const n of ["=", "not=", "<", ">", "<=", ">=", "zero?", "pos?", "neg?", "even?", "odd?"]) {
+    rules[n] = { signature: `(${n} x ...) :bool`, result: bool };
+  }
+  for (const n of ["not", "and", "or"]) rules[n] = { signature: `(${n} x ...) :bool`, result: bool };
+  rules["contains?"] = { signature: "(contains? coll x) :bool", result: bool };
+  rules["empty?"] = { signature: "(empty? coll) :bool", result: bool };
+  rules["string=?"] = { signature: "(string=? a :string b :string) :bool", result: bool };
+  for (const n of ["count", "vector-count", "string-length", "document-count"]) {
+    rules[n] = { signature: `(${n} coll) :i64`, result: i64 };
+  }
+  rules["str"] = { signature: "(str x ...) :string", result: str };
+  rules["subs"] = { signature: "(subs s :string start :i64 end? :i64) :string", result: str };
+  for (const n of ["conj", "disj", "assoc", "dissoc", "into"]) {
+    rules[n] = { signature: `(${n} coll x ...) ; the type of coll`, result: first };
+  }
+  for (const n of ["nth", "first", "last"]) {
+    rules[n] = { signature: `(${n} coll ...) ; the element type of coll`, result: elem };
+  }
+  return rules;
+})();
+
+const TYPE_ARG_CONSTRUCTORS = new Set(["typed-set-new", "typed-map-new", "typed-vector-new"]);
+
+/** Settle a generic callee's declared result at one call (amu ADR 0417). */
+export function settleGenericResult(params: readonly ParamSpec[], returnType: string, argTypes: readonly (string | undefined)[]): string | undefined {
+  if (returnType === ":any") {
+    for (let i = 0; i < params.length; i++) {
+      if ((ANY_COLLECTIONS as readonly string[]).includes(params[i]!.type ?? "")) return elementTypeOf(argTypes[i]);
+    }
+    return undefined;
+  }
+  if (returnType.includes(":any")) {
+    const shape = collectionShape(returnType);
+    for (let i = 0; i < params.length; i++) {
+      if (params[i]!.type === returnType && collectionShape(argTypes[i]) === shape) return argTypes[i];
+    }
+    return undefined;
+  }
+  return returnType;
+}
+
+/** Infer the type of an expression; undefined when it is not derivable. */
+export function inferExprType(
+  node: SExprNode | undefined,
+  localType: (name: string, offset: number) => string | undefined,
+  resolveCallee: CalleeTypeResolver,
+  depth = 0,
+): InferredType | undefined {
+  if (!node || depth > 32) return undefined;
+  const plain = (t: string | undefined): InferredType | undefined => (t ? { type: t } : undefined);
+  if (node.kind === "atom") {
+    const t = node.token;
+    if (t.kind === "number") return { type: /[.eE]/.test(t.text) && !/^-?0x/i.test(t.text) ? ":f64" : ":i64" };
+    if (t.kind === "string") return { type: ":string" };
+    if (t.kind === "keyword") return { type: ":keyword" };
+    if (t.kind === "symbol") {
+      if (t.text === "true" || t.text === "false") return { type: ":bool" };
+      return plain(localType(t.text, node.start));
+    }
+    return undefined;
+  }
+  if (node.kind === "vector") {
+    const items = node.items.map((it) => inferExprType(it, localType, resolveCallee, depth + 1)?.type);
+    if (items.length > 0 && items.every((x) => x !== undefined && x === items[0])) return { type: `[:vector ${items[0]}]` };
+    return undefined;
+  }
+  if (node.kind !== "list" || node.items.length === 0) return undefined;
+  const head = atomSymbol(node.items[0]);
+  if (!head) return undefined;
+  const args = node.items.slice(1);
+  const sub = (n: SExprNode | undefined) => inferExprType(n, localType, resolveCallee, depth + 1);
+  if (TYPE_ARG_CONSTRUCTORS.has(head)) return plain(renderTypeForm(args[0]) ?? undefined);
+  if (head === "typed-set-nth") return plain(elementTypeOf(renderTypeForm(args[0]) ?? undefined));
+  if (head === "let" || head === "loop" || head === "do" || head === "when" || head === "when-not") {
+    return sub(args[args.length - 1]);
+  }
+  if (head === "if") {
+    const a = sub(args[1]);
+    const b = args.length > 2 ? sub(args[2]) : undefined;
+    return a && b && a.type === b.type ? { type: a.type } : undefined;
+  }
+  const callee = resolveCallee(head);
+  if (callee?.returnType) {
+    const argTypes = args.map((a) => sub(a)?.type);
+    if (isGenericSignature(callee.params) && callee.returnType.includes(":any")) {
+      const settled = settleGenericResult(callee.params ?? [], callee.returnType, argTypes);
+      return settled ? { type: settled, settledFrom: callee.returnType } : undefined;
+    }
+    return { type: callee.returnType };
+  }
+  const rule = BUILTIN_TYPE_RULES[head];
+  if (rule) return plain(rule.result(args.map((a) => sub(a)?.type)));
+  return undefined;
+}
+
+/** Same-document callee resolver: top-level functions only (locals shadow them). */
+export function documentTypeResolver(symbols: readonly SymbolDefinition[]): CalleeTypeResolver {
+  const fns = new Map<string, SymbolDefinition>();
+  for (const s of symbols) if (s.kind === "function" && !fns.has(s.name)) fns.set(s.name, s);
+  return (name) => fns.get(name);
+}
+
+function localTypeLookup(symbols: readonly SymbolDefinition[], resolveCallee: CalleeTypeResolver, memo: Map<SymbolDefinition, InferredType | null>, visiting: Set<SymbolDefinition>) {
+  const lookup = (name: string, offset: number): string | undefined => {
+    let best: SymbolDefinition | undefined;
+    let span = Number.POSITIVE_INFINITY;
+    for (const s of symbols) {
+      if (s.kind !== "local" || s.name !== name) continue;
+      if (offset < s.scopeStart || offset > s.scopeEnd) continue;
+      // a let / loop binding is visible only after its own init, so (let [x (+ x 1)] ..)
+      // reads the outer x and a later binding is not visible in an earlier init
+      const init = LOCAL_BINDING_INIT.get(s);
+      if (init && offset <= init.end) continue;
+      const w = s.scopeEnd - s.scopeStart;
+      if (w < span) { best = s; span = w; }
+    }
+    if (!best) return undefined;
+    return inferLocal(best)?.type;
+  };
+  const inferLocal = (sym: SymbolDefinition): InferredType | undefined => {
+    if (sym.returnType && !LOCAL_BINDING_INIT.has(sym)) return { type: sym.returnType };
+    if (memo.has(sym)) return memo.get(sym) ?? undefined;
+    const init = LOCAL_BINDING_INIT.get(sym);
+    if (!init || visiting.has(sym)) return undefined;
+    visiting.add(sym);
+    const r = inferExprType(init, lookup, resolveCallee);
+    visiting.delete(sym);
+    memo.set(sym, r ?? null);
+    return r;
+  };
+  return { lookup, inferLocal };
+}
+
+/** Fill returnType / typeOrigin / signature of every let / loop binding the document can type. */
+export function inferLocalBindingTypes(symbols: SymbolDefinition[], resolveCallee: CalleeTypeResolver): void {
+  const { inferLocal } = localTypeLookup(symbols, resolveCallee, new Map(), new Set());
+  for (const s of symbols) {
+    if (s.kind !== "local" || !LOCAL_BINDING_INIT.has(s)) continue;
+    const r = inferLocal(s);
+    if (!r) continue;
+    s.returnType = r.type;
+    s.typeOrigin = r.settledFrom ? `inferred; generic ${r.settledFrom} settled at this call` : "inferred";
+    s.signature = `${s.signature} ${r.type}`;
+  }
+}
+
+/** Re-infer an untyped binding at hover time with a workspace-backed resolver (qualified callees). */
+export function inferBindingWithResolver(def: SymbolDefinition, analysis: DocumentAnalysis, resolveCallee: CalleeTypeResolver): InferredType | undefined {
+  if (!LOCAL_BINDING_INIT.has(def)) return undefined;
+  const { inferLocal } = localTypeLookup(analysis.symbols, resolveCallee, new Map(), new Set());
+  return inferLocal(def);
 }
 
 // ---------------------------------------------------------------------------
@@ -3972,7 +4237,12 @@ function formatHoverMarkdown(def: SymbolDefinition, defAnalysis: DocumentAnalysi
     metaParts.push(`Arity: \`${formatArity(def.minArity, def.maxArity)}\``);
   }
   if (def.returnType) {
-    metaParts.push(`Type: \`${def.returnType}\``);
+    metaParts.push(def.typeOrigin ? `Type: \`${def.returnType}\` (${def.typeOrigin})` : `Type: \`${def.returnType}\``);
+  } else if (def.kind === "local" && LOCAL_BINDING_INIT.has(def)) {
+    metaParts.push("Type: not inferred (the init is not a literal, a typed call or a settled generic call)");
+  }
+  if (def.kind === "function" && isGenericSignature(def.params)) {
+    metaParts.push("Generic: `:any` parameters are specialized per call (amu ADR 0417)");
   }
   if (def.kind === "function" || def.kind === "namespace") {
     const effects =
@@ -4010,7 +4280,7 @@ function formatHoverMarkdown(def: SymbolDefinition, defAnalysis: DocumentAnalysi
 }
 
 // ---------------------------------------------------------------------------
-// LSP v2.2 Deterministic Macro Expansion Engine (bounded fuel & AST nodes)
+// LSP v2.3 Deterministic Macro Expansion Engine (bounded fuel & AST nodes)
 // ---------------------------------------------------------------------------
 
 export const MAX_MACRO_EXPANSION_DEPTH = 16;
@@ -4590,7 +4860,86 @@ function tryBuildMacroHoverPreview(
   }
 }
 
+function findCallWithHeadAt(nodes: readonly SExprNode[], start: number): Extract<SExprNode, { kind: "list" }> | null {
+  for (const n of nodes) {
+    if (n.kind === "atom") continue;
+    if (n.kind === "reader") {
+      if (n.target) {
+        const r = findCallWithHeadAt([n.target], start);
+        if (r) return r;
+      }
+      continue;
+    }
+    if (start < n.start || start > n.end) continue;
+    if (n.kind === "list" && n.items.length > 0 && n.items[0]!.start === start) return n as Extract<SExprNode, { kind: "list" }>;
+    const r = findCallWithHeadAt(n.items, start);
+    if (r) return r;
+  }
+  return null;
+}
+
+/** Callee resolver for hover: same document, then a qualified name through :require and the workspace. */
+function hoverTypeResolver(analysis: DocumentAnalysis, workspace?: WorkspaceIndex): CalleeTypeResolver {
+  const local = documentTypeResolver(analysis.symbols);
+  return (name) => {
+    const slash = name.indexOf("/");
+    if (slash <= 0 || !workspace) return local(name);
+    const qual = name.slice(0, slash);
+    const req = analysis.requires.find((r) => r.alias === qual || r.targetNs === qual);
+    return workspace.resolveExportedSymbol(req ? req.targetNs : qual, name.slice(slash + 1))?.definition;
+  };
+}
+
+/**
+ * Hover type additions (KOTOBA-988): a local binding re-inferred through the workspace
+ * (qualified callees), and the specialization of a generic at the call whose head is
+ * under the cursor.
+ */
+function hoverTypeAdditions(def: SymbolDefinition, analysis: DocumentAnalysis, tok: Token, workspace?: WorkspaceIndex): { def: SymbolDefinition; extra?: string } {
+  const resolver = hoverTypeResolver(analysis, workspace);
+  let shown = def;
+  if (def.kind === "local" && !def.returnType && workspace) {
+    const r = inferBindingWithResolver(def, analysis, resolver);
+    if (r) {
+      shown = { ...def, returnType: r.type, signature: `${def.signature} ${r.type}`, typeOrigin: r.settledFrom ? `inferred; generic ${r.settledFrom} settled at this call` : "inferred" };
+      LOCAL_BINDING_INIT.set(shown, LOCAL_BINDING_INIT.get(def)!);
+    }
+  }
+  if (def.kind !== "function" || !isGenericSignature(def.params) || !def.params) return { def: shown };
+  const call = findCallWithHeadAt(analysis.forms, tok.start);
+  if (!call) return { def: shown };
+  const { lookup } = localTypeLookup(analysis.symbols, resolver, new Map(), new Set());
+  const argTypes = call.items.slice(1).map((a) => inferExprType(a, lookup, resolver)?.type);
+  const settled = def.returnType ? settleGenericResult(def.params, def.returnType, argTypes) : undefined;
+  const argText = argTypes.map((t) => t ?? "?").join(" ");
+  return { def: shown, extra: `At this call: \`(${tok.text} ${argText})\` -> \`${settled ?? "not settled"}\`` };
+}
+
 export function computeHover(
+  analysis: DocumentAnalysis,
+  pos: LspPosition,
+  uri?: string,
+  workspace?: WorkspaceIndex,
+): LspHover | null {
+  const hostNotes = analysis.diagnostics
+    .filter((d) => d.source === "amu-native" && withinRange(d.range, pos))
+    .map((d) => lookupHostDiagnostic(d.code))
+    .filter((e): e is NonNullable<typeof e> => e !== undefined)
+    .map((e) => formatHostDiagnostic(e));
+  if (hostNotes.length > 0) {
+    const inner = computeHoverInner(analysis, pos, uri, workspace);
+    const note = hostNotes.join("\n\n");
+    if (inner) {
+      const value = typeof inner.contents === "string" ? inner.contents : (inner.contents as { value: string }).value;
+      return { contents: { kind: "markdown", value: `${value}\n\n${note}` }, range: inner.range };
+    }
+    const d = analysis.diagnostics.find((x) => x.source === "amu-native" && withinRange(x.range, pos))!;
+    return { contents: { kind: "markdown", value: note }, range: d.range };
+  }
+  return computeHoverInner(analysis, pos, uri, workspace);
+}
+
+function computeHoverInner(
   analysis: DocumentAnalysis,
   pos: LspPosition,
   uri?: string,
@@ -4658,7 +5007,10 @@ export function computeHover(
   if (workspace && uri) {
     const wsResolved = workspace.resolveSymbolInContext(uri, analysis, pos);
     if (wsResolved) {
-      let md = formatHoverMarkdown(wsResolved.definition, wsResolved.analysis);
+      const typed = hoverTypeAdditions(wsResolved.definition, wsResolved.isCrossFile ? wsResolved.analysis : analysis, tok, workspace);
+      const callTyped = wsResolved.isCrossFile ? hoverTypeAdditions(wsResolved.definition, analysis, tok, workspace) : typed;
+      let md = formatHoverMarkdown(typed.def, wsResolved.analysis);
+      if (callTyped.extra) md += `\n\n${callTyped.extra}`;
       if (previewMd) md += `\n\n${previewMd}`;
       return {
         contents: { kind: "markdown", value: md },
@@ -4668,7 +5020,9 @@ export function computeHover(
   } else {
     const resolved = resolveSymbolAtPosition(analysis, pos);
     if (resolved?.definition) {
-      let md = formatHoverMarkdown(resolved.definition, analysis);
+      const typed = hoverTypeAdditions(resolved.definition, analysis, tok);
+      let md = formatHoverMarkdown(typed.def, analysis);
+      if (typed.extra) md += `\n\n${typed.extra}`;
       if (previewMd) md += `\n\n${previewMd}`;
       return {
         contents: { kind: "markdown", value: md },
@@ -4677,10 +5031,17 @@ export function computeHover(
     }
   }
 
+  const typeRule = BUILTIN_TYPE_RULES[tok.text];
+  const coreHead = lookupCoreHead(tok.text);
   const docInfo =
-    SONZAI_FORM_DOCS[tok.text] ?? BUILTIN_DOCS[tok.text] ?? BUILTIN_MACRO_DOCS[tok.text];
+    SONZAI_FORM_DOCS[tok.text] ??
+    BUILTIN_DOCS[tok.text] ??
+    BUILTIN_MACRO_DOCS[tok.text] ??
+    (typeRule ? { signature: typeRule.signature, description: "Kotoba core head." } : undefined) ??
+    (coreHead ? { signature: `(${coreHead.head} ...)`, description: "Kotoba core head." } : undefined);
   if (docInfo) {
     let md = `\`\`\`kotoba\n${docInfo.signature}\n\`\`\`\n\n${docInfo.description}`;
+    if (coreHead) md += `\n\nChecker rule (amu seed/HEADS \`${coreHead.id}\` at ${HOST_CATALOG_AMU.revision.slice(0, 8)}): ${coreHead.doc}`;
     if (previewMd) md += `\n\n${previewMd}`;
     return {
       contents: {
@@ -6243,9 +6604,13 @@ export class KotobaLspServer {
               },
               experimental: {
                 kotoba: {
-                  version: "2.2",
+                  version: "2.3",
                   macroExpansionProvider: true,
                   sonzaiHoverProvider: true,
+                  typeHoverProvider: true,
+                  hostDiagnosticCatalog: loadHostCatalog()
+                    ? { amuRevision: HOST_CATALOG_AMU.revision, codes: loadHostCatalog()!.diagnostics.length, heads: loadHostCatalog()!.heads.length }
+                    : null,
                   lintRules: Object.keys(KTB_LINT_RULE_CATALOG),
                   workspaceExtensions: [".kotoba", ".cljk"],
                   vsixPackaging: true,
@@ -6254,7 +6619,7 @@ export class KotobaLspServer {
             },
             serverInfo: {
               name: "kotoba-lsp-server",
-              version: "0.2.2",
+              version: "0.2.3",
             },
           },
         });
@@ -6535,6 +6900,21 @@ export class KotobaLspServer {
       return;
     }
 
+    if (method === "kotoba/hostDiagnosticCatalog") {
+      // Custom request (KOTOBA-988): the amu diagnostic catalog at the pinned revision, or one code.
+      const catalog = loadHostCatalog();
+      const code = typeof params.code === "string" ? params.code : undefined;
+      if (id !== undefined) {
+        if (!catalog) {
+          this.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "host diagnostic catalog is missing or malformed" } });
+        } else {
+          const diagnostics = code ? catalog.diagnostics.filter((d) => d.code === code) : catalog.diagnostics;
+          this.send({ jsonrpc: "2.0", id, result: { schema: catalog.schema, amu: catalog.amu, diagnostics } });
+        }
+      }
+      return;
+    }
+
     if (method === "kotoba/expandMacro") {
       const td = params.textDocument as { uri?: string } | undefined;
       const pos = params.position as LspPosition | undefined;
@@ -6727,7 +7107,7 @@ export function startStdioServer(argv: string[] = process.argv.slice(2)): void {
   if (cli.help) {
     process.stdout.write(
       [
-        "kotoba-lsp-server v0.2.2 (Resident Incremental Kotoba LSP v2.2, stdio JSON-RPC 2.0)",
+        "kotoba-lsp-server v0.2.3 (Resident Incremental Kotoba LSP v2.3, stdio JSON-RPC 2.0)",
         "",
         "Usage:",
         "  node tools/kotoba-lsp-server.mts [--amu-bin <path>] [--source-path <dir>...] [--amu-on-change] [--no-amu-auto]",

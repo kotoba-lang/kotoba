@@ -667,7 +667,7 @@ test("LSP v2 stdio end-to-end: workspace index, cross-file def/refs, completion,
       serverInfo: { name: string; version: string };
     };
     assert.equal(initResult.serverInfo.name, "kotoba-lsp-server");
-    assert.equal(initResult.serverInfo.version, "0.2.2");
+    assert.equal(initResult.serverInfo.version, "0.2.3");
     assert.equal(initResult.capabilities.workspaceSymbolProvider, true);
     assert.equal(initResult.capabilities.referencesProvider, true);
     assert.deepEqual(initResult.capabilities.completionProvider.triggerCharacters, ["/", ":", "("]);
@@ -901,7 +901,7 @@ test("LSP v2.1 stdio end-to-end: pull diagnostics (textDocument/diagnostic), sem
       };
       serverInfo: { name: string; version: string };
     };
-    assert.equal(initResult.serverInfo.version, "0.2.2");
+    assert.equal(initResult.serverInfo.version, "0.2.3");
     assert.equal(initResult.capabilities.diagnosticProvider.identifier, "kotoba-lsp");
     assert.equal(initResult.capabilities.semanticTokensProvider.full, true);
     for (const expectedType of ["keyword", "function", "type", "capability", "string", "number", "comment"]) {
@@ -1086,8 +1086,8 @@ test("LSP v2.2 stdio: kotoba/expandMacro, hover preview, and fail-closed fuel/sy
       };
       serverInfo: { name: string; version: string };
     };
-    assert.equal(initResult.serverInfo.version, "0.2.2");
-    assert.equal(initResult.capabilities.experimental?.kotoba?.version, "2.2");
+    assert.equal(initResult.serverInfo.version, "0.2.3");
+    assert.equal(initResult.capabilities.experimental?.kotoba?.version, "2.3");
     assert.equal(initResult.capabilities.experimental?.kotoba?.macroExpansionProvider, true);
     assert.equal(initResult.capabilities.experimental?.kotoba?.sonzaiHoverProvider, true);
     assert.equal(initResult.capabilities.experimental?.kotoba?.vsixPackaging, true);
@@ -1478,15 +1478,15 @@ test("LSP v2.2 VSIX packaging: deterministic CLI round-trip, zero Hermes, and fa
       verifiedFiles: string[];
     };
     assert.equal(verifyJson.ok, true);
-    assert.equal(verifyJson.lspVersion, "0.2.2");
+    assert.equal(verifyJson.lspVersion, "0.2.3");
     assert.equal(verifyJson.sha256, packJsonA.sha256);
     assert.equal(verifyJson.entryCount, 6);
     assert.ok(verifyJson.verifiedFiles.includes("extension/package.json"));
 
-    // Doctor check reports v0.2.2 LSP
+    // Doctor check reports v0.2.3 LSP
     const docCli = executeNativeCli(["doctor", "--json"], { cwd: dir });
     assert.equal(docCli.exitCode, 0);
-    assert.equal(JSON.parse(docCli.stdout).lspServer.version, "0.2.2");
+    assert.equal(JSON.parse(docCli.stdout).lspServer.version, "0.2.3");
 
     const origBuf = readFileSync(vsixA);
     assert.equal(origBuf.toString("utf8").toLowerCase().includes("hermes"), false);
