@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Deterministic Node 26 Kotoba LSP v2.2 VSIX / Editor-Package Manifest Builder & Verifier
+ * Deterministic Node 26 Kotoba LSP v2.3 VSIX / Editor-Package Manifest Builder & Verifier
  * Scope: KOTOBA-988 / KOTOBA-987 / KOTOBA-1045 / KOTOBA-262 (Zero Hermes, Zero external npm)
  *
  * Produces bit-for-bit reproducible Open VSIX (.vsix / ZIP STORE) archives and performs
@@ -19,7 +19,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VSIX_LSP_VERSION = "0.2.2";
+export const VSIX_LSP_VERSION = "0.2.3";
 export const VSIX_INTEGRITY_SCHEMA = "kotoba.vsix-manifest.v1";
 
 export const VSIX_REQUIRED_ENTRIES = [
@@ -320,7 +320,7 @@ export function buildVsixManifestBundle(
   <Metadata>
     <Identity Language="en-US" Id="kotoba-lsp" Version="${version}" Publisher="kotoba-lang" />
     <DisplayName>Kotoba Language Server (Amu + Sonzai v1)</DisplayName>
-    <Description xml:space="preserve">Resident incremental LSP v2.2 for pure Kotoba (.kotoba) and portable ClojureK (.cljk) with macro expansion preview, kotoba.sonzai/v1 schema hover, KTB-L001..L008 diagnostics, and Amu-first zero-fallback execution.</Description>
+    <Description xml:space="preserve">Resident incremental LSP v2.3 for pure Kotoba (.kotoba) and portable ClojureK (.cljk) with macro expansion preview, kotoba.sonzai/v1 schema hover, KTB-L001..L008 diagnostics, and Amu-first zero-fallback execution.</Description>
     <Categories>Programming Languages,Linters</Categories>
     <Tags>kotoba,cljk,sonzai,amu,lsp</Tags>
   </Metadata>
@@ -364,7 +364,7 @@ export function buildVsixManifestBundle(
     {
       name: "kotoba-lsp",
       displayName: "Kotoba Language Server",
-      description: "Resident Kotoba LSP v2.2 (.kotoba / .cljk / kotoba.sonzai/v1) with native Amu check integration.",
+      description: "Resident Kotoba LSP v2.3 (.kotoba / .cljk / kotoba.sonzai/v1) with native Amu check integration.",
       version,
       publisher: "kotoba-lang",
       license: "Apache-2.0",
@@ -413,7 +413,7 @@ export function buildVsixManifestBundle(
             "kotoba.lsp.serverPath": {
               type: "string",
               default: "tools/kotoba-lsp-server.mts",
-              description: "Path to Node 26 Kotoba LSP v2.2 server entrypoint.",
+              description: "Path to Node 26 Kotoba LSP v2.3 server entrypoint.",
             },
             "kotoba.lsp.amuBin": {
               type: "string",
