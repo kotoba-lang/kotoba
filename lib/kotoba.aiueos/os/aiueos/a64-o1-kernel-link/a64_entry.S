@@ -7,11 +7,12 @@
  *   - stacks: core 0 at __stacks + 16 KiB, core n at __stacks + (n + 1) * 16 KiB;
  *   - zeroing .bss (which holds the stacks and the 12 KiB table / SMP window);
  *   - the entry of cores 1..3 started by PSCI CPU_ON (context id = core index);
- *   - a vector table whose every entry exits with code 86, so a fault (a window
- *     trap, a W^X instruction abort) ends the run instead of hanging it;
+ *   - a vector table whose every entry prints AIUEOS_A64_FAULT and powers off,
+ *     so a fault (a window trap, a W^X data abort) ends the run instead of hanging it;
  *   - three primitives: m3_com1_put (PL011 data register), a64_psci_cpu_on
- *     (HVC, PSCI 0.2 CPU_ON) and a64_exit (semihosting SYS_EXIT, so QEMU exits
- *     with the kernel's code: 85 pass, 87 fail).
+ *     (HVC, PSCI 0.2 CPU_ON) and a64_exit (HVC, PSCI SYSTEM_OFF). The kernel
+ *     prints its own exit line (AIUEOS_A64_EXIT code=85 or 87) before it; PSCI
+ *     works under TCG and HVF alike, semihosting does not run under HVF.
  */
         .text
         .global _start
@@ -74,18 +75,21 @@ a64_psci_cpu_on:                        /* (target mpidr, entry, context) -> PSC
         ret
 
         .global a64_exit
-a64_exit:                               /* (code): ADP_Stopped_ApplicationExit, subcode = code */
-        ldr     x9, =0x20026
-        sub     sp, sp, #16
-        stp     x9, x0, [sp]
-        mov     x1, sp
-        mov     w0, #0x18
-        hlt     #0xf000
-4:      b       4b
+a64_exit:                               /* (code): PSCI SYSTEM_OFF; the code is already on the UART */
+        ldr     x0, =0x84000008
+        hvc     #0
+4:      wfe
+        b       4b
 
-a64_fault:                              /* any exception: exit 86 */
-        mov     x0, #86
-        b       a64_exit
+a64_fault:                              /* any exception: AIUEOS_A64_FAULT, then power off */
+        adr     x1, a64_fault_msg
+        ldr     x9, =0x09000000
+5:      ldrb    w0, [x1], #1
+        cbz     w0, a64_exit
+        str     w0, [x9]
+        b       5b
+a64_fault_msg:
+        .asciz  "AIUEOS_A64_FAULT\n"
 
         .balign 2048
 a64_vectors:
