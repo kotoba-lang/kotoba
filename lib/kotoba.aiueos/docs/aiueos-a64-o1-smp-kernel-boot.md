@@ -3,7 +3,7 @@
 - **Linear**: `KOTOBA-1045`, gap node `os-aarch64-smp-kernel` (kotoba-lang `docs/stack-maturity-osdk/gap-toc.mts`)
 - **Scope**: `codex:KOTOBA-1045`
 - **Compiler**: Amu `9d1d20f7` (macOS root `ff9fab1b…`), `--target aarch64-aiueos-kernel-v1 --artifact object`
-- **Claim ceiling**: QEMU TCG only. No physical AArch64 device; `KOTOBA-296` stays `physicalScorePct=0`, `requiresOwner=true`.
+- **Claim ceiling**: QEMU TCG (gad, local) and QEMU HVF on a Lab LAN Mac mini. No bare-metal AArch64 boot; `KOTOBA-296` stays `physicalScorePct=0`, `requiresOwner=true`.
 
 ## What it is
 
@@ -31,51 +31,68 @@ The kernel module (`o1_a64_smp_kernel`) does the following:
 - the vector base;
 - stacks, and zeroing `.bss`;
 - the entry of cores 1..3 started by PSCI `CPU_ON`;
-- three primitives: a PL011 byte for the O1 stage's output, the PSCI `CPU_ON` call (HVC), and the semihosting exit that gives QEMU the kernel's exit code;
-- a vector table whose every entry exits with code 86.
+- three primitives: a PL011 byte for the O1 stage's output, the PSCI `CPU_ON` call (HVC), and the PSCI `SYSTEM_OFF` call (HVC `0x84000008`) that powers the guest off;
+- a vector table whose every entry prints `AIUEOS_A64_FAULT` and powers off.
+
+The kernel prints its own exit code, `AIUEOS_A64_EXIT code=85` (pass) or `code=87` (a check failed), and the verifier reads it from the serial. A fault line counts as code 86. The earlier semihosting exit does not run under HVF, so PSCI replaced it: PSCI works the same under TCG and HVF. PASS also needs QEMU to end on its own with status 0. A guest that never powers off is killed at the deadline and fails.
 
 ## Measured (2026-12-19)
 
-The image is linked once with `zig ld.lld`. The same bytes boot on gad and locally. gad is x86_64, so an aarch64 guest runs on TCG, not KVM.
+The image is linked once with `zig ld.lld`. The same bytes boot on three hosts:
+
+- gad: x86_64, so the aarch64 guest runs on TCG, not KVM;
+- local macOS: TCG;
+- jacob-lan, an inventoried Lab LAN Mac mini (Apple M4): HVF, hardware virtualization. Its 4 vCPUs run on real cores, so the SMP atomics and the lock run on real hardware cores.
 
 | | value |
 |---|---|
-| `KERNEL_A64_O1.ELF` | `87,544` bytes, sha256 `4908887d497d74c3b000913674c06174b7cb8ca2f371deabeb14dc558a7baaeb` |
-| PT_LOAD | `R-X` at `0x40200000` (76,920 B), `RW-` at `0x40400000` (81,920 B); no W+X segment |
-| `.text` | Kotoba `72,740 B`, entry `4,144 B`, most of it the 2 KiB-aligned vector table (`94.61%` Kotoba) |
+| `KERNEL_A64_O1.ELF` | `87,664` bytes, sha256 `e18ab2d887a605ff57e151a30e60f139855f7487fb0fb2890dffdfd2894b69bb` |
+| PT_LOAD | `R-X` at `0x40200000` (77,180 B), `RW-` at `0x40400000` (81,920 B); no W+X segment |
+| `.text` | Kotoba `73,000 B`, entry `4,144 B`, most of it the 2 KiB-aligned vector table (`94.63%` Kotoba) |
 
-Both boots ran with `qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 512M -semihosting-config enable=on,target=native -accel tcg,thread=multi`.
+Every boot ran `qemu-system-aarch64 -M virt -smp 4 -m 512M -kernel KERNEL_A64_O1.ELF`. TCG added `-cpu cortex-a72 -accel tcg,thread=multi`; HVF added `-cpu host -accel hvf`.
 
-| host | QEMU | exit | serial |
-|---|---|---|---|
-| gad | 8.2.2, TCG | `85` PASS | sha256 `58c4197b…` |
-| local macOS | 11.1.3, TCG | `85` PASS | the same bytes |
+| host | QEMU | exit line | QEMU status | wall |
+|---|---|---|---|---|
+| gad | 8.2.2, TCG | `85` PASS | `0` (PSCI off) | 0.29 s |
+| local macOS | 11.1.3, TCG | `85` PASS | `0` | 0.25 s |
+| jacob-lan (Apple M4) | 10.2.0, HVF | `85` PASS | `0` | 0.21 s |
+
+The serial is the same bytes on all three, sha256 `6e082d00fd1bc3cf31c6268ef0a7f48c1282adcf6897fc735a69605a58f1576e`:
 
 ```text
 AIUEOS_A64_KOTOBA_MMIO
 AIUEOS_M3_O1_BOUNDARY_OK exports=24
 AIUEOS_A64_SMP_OK counter=80000 plain=80000
 AIUEOS_A64_O1_PASS cores=4 checks=51
+AIUEOS_A64_EXIT code=85
 ```
 
-Mutants: each changes one source, and none reaches the PASS line. All four ran on gad.
+Before an HVF boot, the verifier reads `vm_stat` on the host. It refuses to boot when the free, inactive, speculative and purgeable pages come to less than 1.5 GiB: the 1.0 GiB Splash guard plus the 512 MiB guest. jacob-lan had about 8.2 GiB. The run used no GUI, Keychain or TCC. The remote directory is removed after each boot, and no QEMU process was left running.
 
-| mutant | change | result |
-|---|---|---|
-| `a64-wxn-off` | SCTLR without WXN | exit `87`, `AIUEOS_A64_MISMATCH id=2 got=4101 want=528389` |
-| `a64-text-writable` | the text block mapped writable | no exit. The CPU takes a Prefetch Abort on the first fetch after the MMU is on: ESR `0x8600000e`, EC `0x21`, level-2 permission fault. The vector table is in the same block, so it can no longer run. |
-| `a64-smp-unlocked` | the plain increment without the CAS lock | exit `87`, `AIUEOS_A64_MISMATCH id=7 got=63768 want=80000` |
-| `o1-pte-wx` | M3's O1 PTE W^X refusal weakened | exit `87`, `AIUEOS_M3_MISMATCH o1.pwx_deny got=0 want=-603` |
+Mutants: each changes one source, and none reaches the PASS line. All four ran on gad (TCG) and on jacob-lan (HVF).
+
+| mutant | change | gad TCG | jacob-lan HVF |
+|---|---|---|---|
+| `a64-wxn-off` | SCTLR without WXN | exit `87`, `AIUEOS_A64_MISMATCH id=2 got=4101 want=528389` | the same |
+| `a64-text-writable` | the text block mapped writable | no exit line; killed at the deadline | the same |
+| `a64-smp-unlocked` | the plain increment without the CAS lock | exit `87`, `id=7 got=64797 want=80000` | exit `87`, `id=7 got=79977 want=80000` |
+| `o1-pte-wx` | M3's O1 PTE W^X refusal weakened | exit `87`, `AIUEOS_M3_MISMATCH o1.pwx_deny got=0 want=-603` | the same |
+
+`a64-text-writable`: the CPU takes a Prefetch Abort on the first fetch after the MMU is on (seen under TCG: ESR `0x8600000e`, EC `0x21`, level-2 permission fault). The vector table is in the same block, so the fault handler cannot run either.
+
+`a64-smp-unlocked`: on real cores under HVF the unlocked increment lost only 23 of 80,000 updates in this run, against about 15,000 under TCG. A run that loses none would pass this mutant. The locked kernel's result does not depend on that timing.
 
 ```text
-node lib/kotoba.aiueos/os/aiueos/a64-o1-kernel-link/verify-a64-o1-smp-kernel.mts --verify-live --backend both --run-all-mutants --amu <amu 9d1d20f7 root>
+node lib/kotoba.aiueos/os/aiueos/a64-o1-kernel-link/verify-a64-o1-smp-kernel.mts --verify-live --backend gad --run-all-mutants --amu <amu 9d1d20f7 root>
+node lib/kotoba.aiueos/os/aiueos/a64-o1-kernel-link/verify-a64-o1-smp-kernel.mts --verify-live --backend hvf --hvf-host <Lab LAN host> --run-all-mutants --amu <amu 9d1d20f7 root>
 node --test lib/kotoba.aiueos/os/aiueos/a64-o1-kernel-link/verify-a64-o1-smp-kernel.test.mts
 ```
 
 ## What this does not show
 
-- **Physical hardware**: no AArch64 board or device; KOTOBA-296.
+- **Bare-metal boot**: HVF runs the guest on real Apple cores, but QEMU still provides the virt machine: PL011, PSCI and the memory map. No AArch64 board has booted this image on its own. That is a separate owner-gated part under KOTOBA-296.
 - **TLB maintenance**: the kernel turns the MMU on from reset without a `TLBI`, which the object route does not emit. QEMU starts with empty TLBs; a real core needs the invalidate.
 - **Caches**: the tables are written before the caches are on, and QEMU does not model caches.
-- **Exceptions, interrupts and EL0**: no handler beyond exit-86, no GIC, no timer interrupt, no EL0.
+- **Exceptions, interrupts and EL0**: no handler beyond the fault line and power-off, no GIC, no timer interrupt, no EL0.
 - **UEFI**: the existing UEFI loader and C kernel in `aarch64/` are unchanged and not used here.

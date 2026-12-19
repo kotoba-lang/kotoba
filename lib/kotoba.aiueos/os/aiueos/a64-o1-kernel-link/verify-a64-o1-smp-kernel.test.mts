@@ -1,5 +1,5 @@
 // KOTOBA-1045 os-aarch64-smp-kernel: static checks of the AArch64 O1 kernel sources and the verifier.
-// The live boot (gad and local QEMU TCG, mutants) is `verify-a64-o1-smp-kernel.mts --verify-live`.
+// The live boot (gad and local QEMU TCG, Lab LAN HVF, mutants) is `verify-a64-o1-smp-kernel.mts --verify-live`.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -20,6 +20,8 @@ import {
   generateA64AliasLd,
   generateA64HarnessSource,
   judgeSerial,
+  reclaimableFromVmStat,
+  serialExitCode,
   SCTLR_BITS,
   staleA64Files,
 } from "./verify-a64-o1-smp-kernel.mts";
@@ -83,6 +85,27 @@ test("judgeSerial accepts the PASS transcript and rejects its variants", () => {
   assert.equal(judgeSerial(good.replace("plain=80000", "plain=63768"), 85).ok, false);
   assert.equal(judgeSerial(good.replace("AIUEOS_A64_KOTOBA_MMIO\r\n", ""), 85).ok, false);
   assert.equal(judgeSerial(good + "AIUEOS_A64_MISMATCH id=2 got=4101 want=528389\n", 85).ok, false);
+  // The PASS line without a PSCI power-off (a hung or killed QEMU) does not pass.
+  assert.equal(judgeSerial(good, 85, -1).ok, false);
+});
+
+test("the exit code comes from the kernel's own serial line", () => {
+  assert.equal(serialExitCode("x\r\nAIUEOS_A64_EXIT code=85\r\n"), 85);
+  assert.equal(serialExitCode("AIUEOS_A64_EXIT code=87\n"), 87);
+  assert.equal(serialExitCode("AIUEOS_A64_KOTOBA_MMIO\nAIUEOS_A64_FAULT\n"), 86);
+  assert.equal(serialExitCode("AIUEOS_A64_O1_PASS cores=4 checks=51\n"), -1);
+  const h = generateA64HarnessSource();
+  assert.ok(h.includes("xc (emit-dec ex)") && /\n    ex\)\)\n/.test(h), "a64_kmain prints and returns its exit code");
+  const asm = readFileSync(join(DIR, A64_ENTRY_ASM), "utf8");
+  assert.ok(asm.includes("0x84000008"), "a64_exit is PSCI SYSTEM_OFF");
+  assert.ok(!/hlt\s+#0xf000/.test(asm), "no semihosting call: it does not run under HVF");
+  assert.ok(asm.includes('.asciz  "AIUEOS_A64_FAULT\\n"'));
+});
+
+test("the HVF RAM guard reads vm_stat", () => {
+  const vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:  10000.\nPages active:  99999.\nPages inactive:  20000.\nPages speculative:  1000.\nPages purgeable:  500.\n";
+  assert.equal(reclaimableFromVmStat(vm), 16384 * 31500);
+  assert.equal(reclaimableFromVmStat("garbage"), 0);
 });
 
 test("auditA64Elf refuses a writable and executable segment", () => {
