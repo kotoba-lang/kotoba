@@ -1003,6 +1003,31 @@ version, so a conversation grant issued on that card is bound to the account-ori
 **Not covered.** Importing anything but one transcript; merging transcripts; copying back to the original account;
 Windows and Linux hosts. The wording and bounds are drafts for the owner and Legal.
 
+## Launch delegation: new conversations from the host window (Bot item 1321)
+
+Owner decision 2026-12-18 (option B; network-awai-apex ADR-0030). The owner may delegate, once and with
+LocalAuthentication, the start of new agent conversations from the host's own window inside one exact scope, with no
+per-launch card. It is a second named grant kind, not a wider conversation grant: a conversation grant names the
+conversation it continues, and a new conversation has none, so `clientConsentGrantMatch` still refuses
+`agent-conversation-new` with `new-conversation` and every JUN-1611 vector is unchanged. Both kinds share the bounds
+(1 minute to 24 hours, 1 to 100 uses), the grantable categories, the `ui`-only requester and the escalation names.
+
+- `clientLaunchDelegationScope(plan, context)` is the conversation grant's scope without `conversation`;
+  `clientLaunchDelegationScopeDigest` digests it under `kotoba.desktop-consent.launch-delegation-scope.v1`.
+- The authority is a dango chain (`lib/kotoba.dango`, profile `dango.launch-delegation`). `clientLaunchDelegationDango`
+  describes its root block: kind `agent/conversation-new`, resource `kotoba://desktop/launch-delegation/<scope digest
+  hex>`, `before` = the expiry in epoch seconds rounded down, caveats `[[:= :req/holder "ui"] [:>= :req/now <issue
+  second>]]` (caveat-wire-v1) and their SHA-256. The host root key in the host keystore signs and seals that block; the
+  host verifies signature, CID and caveats against `clientLaunchDelegationRequest`'s facts on every launch.
+- `clientLaunchDelegationMatch(delegation, plan, context, at)` returns `{ ok, 'scope-digest', request }` or the first
+  reason of `CLIENT_LAUNCH_DELEGATION_ESCALATIONS`. A delegation whose `dango` description is not the one bound to its
+  scope digest and window is `grant-invalid`.
+- The use limit, revocation and receipts are the host ledger's, as for conversation grants.
+
+Vectors: `test/vectors/desktop-host-launch-delegation-v1.json` (`test/desktop-host-launch-delegation-vectors.mts`,
+checked by `test/verify-client-desktop-launch-delegation.mts` against the dango oracle's
+`launch-delegation-chain-v1.json`).
+
 ## Contract
 
 Owner decision 1 chose this route. The proposed contract wording that names host-executed desktop operations is a
