@@ -631,7 +631,7 @@ export function packWords(text: string): bigint[] {
 }
 
 /** `(+ a b ...)` over the emit-word calls of a text, or the one call alone. */
-function emitSum(text: string): string {
+export function emitSum(text: string): string {
   const calls = packWords(text).map((w) => `(emit-word ${w})`);
   return calls.length === 1 ? calls[0] : `(+ ${calls.join(" ")})`;
 }
@@ -640,13 +640,13 @@ function emitText(text: string, prefix: string): string[] {
   return packWords(text).map((w, i) => `${prefix}${i} (emit-word ${w})`);
 }
 
-const PUT_FN = `(defn- put [ch]
+export const PUT_FN = `(defn- put [ch]
   ;; COM1 byte, with the C harness's LF -> CR LF rendering.
   (if (= ch 10)
     (+ (extern-m3_com1_put 13) (extern-m3_com1_put 10))
     (extern-m3_com1_put ch)))`;
 
-const EMIT_FNS = `(defn- emit-word [w]
+export const EMIT_FNS = `(defn- emit-word [w]
   ;; Bytes of a packed little-endian text word, low byte first, up to a zero byte.
   (if (= w 0)
     0
