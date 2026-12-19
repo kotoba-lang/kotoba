@@ -1,0 +1,147 @@
+(ns aiueos.native.o1-a64-smp-kernel
+  ;; KOTOBA-1045 gap node os-aarch64-smp-kernel: the AArch64 EL1 kernel's own
+  ;; machine control in Kotoba, compiled with --target aarch64-aiueos-kernel-v1.
+  ;;
+  ;;   - MMU: a 39-bit identity map (4 KiB granule, level 1 start). 0..1 GiB is one
+  ;;     Device-nGnRnE block (PL011 and the rest of QEMU virt's MMIO), never executable.
+  ;;     1..2 GiB is RAM in 2 MiB Normal write-back blocks: the block holding the
+  ;;     kernel text is read-only and executable, every other block is writable and
+  ;;     never executable. SCTLR_EL1.WXN is set, so a writable block cannot execute.
+  ;;     MAIR / TCR / TTBR0 / SCTLR are written through kernel-sysreg-write (amu ADR 0416).
+  ;;   - SMP: a counter (kernel-atomic-fetch-add64) and a plain u64 incremented under a
+  ;;     kernel-atomic-cas64 spin lock released with kernel-atomic-store-rel; a done count
+  ;;     read with kernel-atomic-load-acq.
+  ;;   - System registers per core: MPIDR_EL1, TPIDR_EL1 (written 0xA0 + Aff0 and read
+  ;;     back), CNTVCT_EL0 (read twice, non-decreasing).
+  ;;   - PL011 MMIO: a banner written to the UART data register with kernel-store-u32
+  ;;     and kernel-dsb-sy after each byte.
+  ;;
+  ;; Window layout (kd, 12288 bytes, passed by the entry): [0, 4096) level 1 table,
+  ;; [4096, 8192) level 2 table for 1..2 GiB, [8192, 12288) the shared SMP block:
+  ;; counter @0, lock @64, plain @128, done @192, core records @256 + 32 * Aff0
+  ;; (mpidr, tpidr, cntvct monotonic, sctlr).
+  (:export [a64k_uart_banner a64k_mmu_build a64k_mmu_on a64k_core_rec
+            a64k_smp_work a64k_smp_join a64k_peek]))
+
+;; Descriptors (no shifts in the source; the values are the bit sums below).
+;;   Device L1 block:        valid | AF | PXN | UXN                           = 27021597764224001
+;;   RAM 2 MiB, RW, never X:  valid | Attr1 | SH inner | AF | PXN | UXN       = 27021597764224773
+;;   RAM 2 MiB, RO, EL1 X:    valid | Attr1 | AP RO | SH inner | AF | UXN     = 18014398509483909
+(defn- dev-block [] :i64 27021597764224001)
+(defn- ram-rw-xn [] :i64 27021597764224773)
+(defn- ram-ro-x [] :i64 18014398509483909)
+(defn- gib [] :i64 1073741824)
+(defn- two-mib [] :i64 2097152)
+
+(defn- fill-l2 [l2 :i64 l2n :i64 i :i64 text-pa :i64 rx :i64] :i64
+  ;; 512 entries for 1..2 GiB. Returns how many are executable.
+  (if (= i 512)
+    rx
+    (let [pa (+ (gib) (* i (two-mib)))
+          x (if (= pa text-pa) 1 0)
+          d (if (= x 1) (+ pa (ram-ro-x)) (+ pa (ram-rw-xn)))
+          o (* i 8)
+          s (kernel-store-u64-4k l2 l2n o d)
+          j (+ i 1)
+          n (+ rx x)]
+      (fill-l2 l2 l2n j text-pa n))))
+
+(defn- clear-l1 [l1 :i64 l1n :i64 i :i64] :i64
+  (if (= i 512)
+    0
+    (let [o (* i 8)
+          s (kernel-store-u64-4k l1 l1n o 0)
+          j (+ i 1)]
+      (clear-l1 l1 l1n j))))
+
+(defn a64k_mmu_build [kd :i64 kdn :i64 text-pa :i64] :i64
+  ;; Builds both tables in kd. Returns the number of executable RAM blocks (1), or
+  ;; -1401 when the text address is not a 2 MiB block inside 1..2 GiB.
+  (if (or (< text-pa (gib)) (>= text-pa (* 2 (gib))) (not (= (rem text-pa (two-mib)) 0)))
+    -1401
+    (let [l1 (kernel-subregion kd kdn 0 4096)
+          l2 (kernel-subregion kd kdn 4096 4096)
+          c (clear-l1 l1 4096 0)
+          d0 (kernel-store-u64-4k l1 4096 0 (dev-block))
+          t2 (+ kd 4099)
+          d1 (kernel-store-u64-4k l1 4096 8 t2)
+          rx (fill-l2 l2 4096 0 text-pa 0)
+          b (kernel-dsb-sy)]
+      rx)))
+
+(defn a64k_mmu_on [kd :i64] :i64
+  ;; MAIR: Attr0 Device-nGnRnE (0x00), Attr1 Normal WB RA WA (0xFF) = 0xFF00.
+  ;; TCR: T0SZ 25, IRGN0 / ORGN0 WB, SH0 inner, TG0 4 KiB, EPD1, IPS 36 bits = 4303369497.
+  ;; SCTLR |= M | C | I | WXN (528389). Returns SCTLR_EL1 read back.
+  (let [a (kernel-sysreg-write 1614336 65280)
+        b (kernel-sysreg-write 1581120 4303369497)
+        c (kernel-sysreg-write 1581056 kd)
+        d (kernel-dsb-sy)
+        e (kernel-isb)
+        s (kernel-sysreg-read 1576960)
+        f (kernel-sysreg-write 1576960 (bit-or s 528389))
+        g (kernel-isb)]
+    (kernel-sysreg-read 1576960)))
+
+(defn a64k_core_rec [sh :i64 shn :i64 sctlr :i64] :i64
+  ;; Records this core's MPIDR, TPIDR read-back, CNTVCT monotonic flag and SCTLR. Returns Aff0.
+  (let [m (kernel-sysreg-read 1573024)
+        a (bit-and m 255)
+        w (kernel-sysreg-write 1626240 (+ 160 a))
+        t (kernel-sysreg-read 1626240)
+        c0 (kernel-sysreg-read 1826880)
+        c1 (kernel-sysreg-read 1826880)
+        mono (if (>= c1 c0) 1 0)
+        o (+ 256 (* 32 a))
+        o1 (+ o 8)
+        o2 (+ o 16)
+        o3 (+ o 24)
+        s0 (kernel-store-u64-4k sh shn o m)
+        s1 (kernel-store-u64-4k sh shn o1 t)
+        s2 (kernel-store-u64-4k sh shn o2 mono)
+        s3 (kernel-store-u64-4k sh shn o3 sctlr)
+        z (kernel-dsb-sy)]
+    a))
+
+(defn- spin [l :i64] :i64
+  (if (= (kernel-atomic-cas64 l 0 1) 0) 0 (spin l)))
+
+(defn a64k_smp_work [sh :i64 shn :i64 k :i64] :i64
+  ;; k rounds: one atomic counter increment and one locked plain increment each; then done += 1.
+  (let [r (loop [i k]
+            (if (= i 0)
+              0
+              (let [x (kernel-atomic-fetch-add64 sh 1)
+                    y (spin (+ sh 64))
+                    v (kernel-load-u64-4k sh shn 128)
+                    z (kernel-store-u64-4k sh shn 128 (+ v 1))
+                    w (kernel-atomic-store-rel (+ sh 64) 0)]
+                (recur (- i 1)))))
+        d (kernel-atomic-fetch-add64 (+ sh 192) 1)]
+    r))
+
+(defn a64k_smp_join [sh :i64 shn :i64 n :i64] :i64
+  ;; Waits until n cores are done, at most 2^31 polls. Returns the atomic counter, or -1402 on timeout.
+  (let [ok (loop [i 2147483648]
+             (if (= i 0)
+               0
+               (if (= (kernel-atomic-load-acq (+ sh 192)) n) 1 (recur (- i 1)))))]
+    (if (= ok 1) (kernel-atomic-load-acq sh) -1402)))
+
+(defn a64k_peek [sh :i64 shn :i64 off :i64] :i64
+  (kernel-load-u64-4k sh shn off))
+
+(defn- uart-word [u :i64 un :i64 w :i64] :i64
+  ;; Bytes of a packed little-endian word, low byte first, up to a zero byte.
+  (if (= w 0)
+    0
+    (let [p (kernel-store-u32 u un 0 (bit-and w 255))
+          b (kernel-dsb-sy)]
+      (uart-word u un (quot w 256)))))
+
+(defn a64k_uart_banner [u :i64 un :i64] :i64
+  ;; "AIUEOS_A64_KOTOBA_MMIO\n" through the PL011 data register.
+  (let [a (uart-word u un 4710575335183567169)
+        b (uart-word u un 4778130429207065654)
+        c (uart-word u un 2901926015229761)]
+    0))
