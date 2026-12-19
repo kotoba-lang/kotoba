@@ -66,6 +66,36 @@ What this does not show: virtio (the kernel C path in `kernel/pci.c` still drive
 node lib/kotoba.aiueos/os/aiueos/m3-zygote-art-kernel-link/verify-m3-zygote-art-kernel-elf.mts --verify-live --backend both --run-all-mutants --amu <amu-full-root.macho>
 ```
 
+### 0.2 KOTOBA-1045 gap node `os-x86-kernel-codegen`: `:string` and `:f64` kernel code on the boot path (2026-12-19)
+
+`native/o1_kernel_codegen.kotoba` uses what Amu added to the `x86_64-aiueos-kernel-v1` object route for this node:
+
+- ADR 0421: `:string` literals passed through private functions and measured with `string-length`, `:f64` arithmetic, and an explicit `:f64` export (`o1_tsc_ns`);
+- ADR 0424: a call to an `extern-*` typed `:f64`, with the arguments in `xmm0`/`xmm1` and the result in `xmm0`.
+
+The kernel codegen stage (`harness/m3_harness_kcg_a.kotoba`, generated, stage bit 10, so the verdict now requires mask `2047`) calls the exports and prints `AIUEOS_M3_KERNEL_CODEGEN_OK` (`checks=163`). It runs 9 checks:
+
+- three identity string lengths, one of them UTF-8 (`7735HS/日本` is 13 bytes);
+- two refused selectors (`-1201`);
+- two TSC conversions through the integer export `o1_tsc_ns_bits`;
+- two TSC conversions that call the `:f64` export `o1_tsc_ns` from Kotoba through `(defn- extern-o1_tsc_ns [ticks :f64 khz :f64] :f64 0.0)`.
+
+That last call has no assembly: `m3_entry.S` is unchanged at `210` code lines. The owner chose this over about six lines of assembly on item 1172 (2026-12-19), after the design scores tied at 122.
+
+The compiler must be Amu `9d1d20f7` (root `ff9fab1b…`) or later. The previous root (`c8da87e3`) refuses the harness object with `E7102` (`x86 refused function extern-o1_tsc_ns … rt=10`).
+
+| Host | Accel | ELF bytes | Kernel SHA-256 | Exit | no-NIC control | Mutants |
+|---|---|---:|---|---|---|---|
+| `gad` | KVM (`-enable-kvm -cpu host`) | `523,272` | `51c22b97586e961e58a63e10e1a6bdbe2138f4509fc2f2a8c62068f293dbb5b5` | `85` PASS, `checks=163` | exit `87` | `11 / 11` trapped |
+| Local macOS | TCG | `523,416` | `0f9b9a357c48eb5e9a1463749437533c77475f66b448db732a94e23db2a93077` | `85` PASS, `checks=163` | exit `87` | `11 / 11` trapped |
+
+Negative controls on `gad` KVM, each with the source restored afterwards:
+
+- The identity literal changed to `AIUEOS-O1X` fails with `kcg.release got=10 want=9`.
+- `o1_tsc_ns` with its operands swapped fails only `kcg.f64x.order got=4778496747869868617 want=4615063718147915776`, which is 2e9/7 ns instead of 3.5 ns. Both runs print `AIUEOS_M3_KERNEL_CODEGEN_FAIL` and exit `87`.
+
+What this does not show: `:f32` externs, more than six integer arguments beside an `:f64` one, float externs on the aarch64 and `shared` routes (all still `E7102` in Amu), `:string` operations other than `string-length`, and physical hardware (`KOTOBA-296`, §7).
+
 ---
 
 ## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)

@@ -13,6 +13,7 @@ import {
   DRIVER_PEER_MAC,
   DRIVER_QEMU_ARGS,
   DRIVER_SOURCES,
+  KCG_AMU_PIN,
   KCG_CHECK_TAGS,
   KCG_STAGE,
   f64Bits,
@@ -353,4 +354,10 @@ test("KOTOBA-1045 os-x86-kernel-codegen: the kernel codegen stage checks :string
   assert.match(src, /\(defn o1_tsc_ns \[ticks :f64 khz :f64\] :f64/);
   assert.match(src, /\(:export \[o1_kcg_ident_len o1_tsc_ns_bits o1_tsc_ns\]\)/);
   assert.ok(DRIVER_SOURCES.some((d) => d.name === "o1_kernel_codegen"));
+  // The :f64 export is called from Kotoba as an :f64 extern (amu ADR 0424), not from assembly (owner decision B).
+  assert.match(kcg.source, /\(defn- extern-o1_tsc_ns \[ticks :f64 khz :f64\] :f64 0\.0\)/);
+  assert.match(kcg.source, /\(extern-o1_tsc_ns \(f64-from-bits t\) \(f64-from-bits k\)\)/);
+  assert.equal(KCG_CHECK_TAGS.filter((t) => t.startsWith("kcg.f64x.")).length, 2);
+  assert.ok(!readFileSync(join(linkDir, "m3_entry.S"), "utf8").includes("o1_tsc_ns"), "m3_entry.S must not call o1_tsc_ns");
+  assert.equal(KCG_AMU_PIN.revision, "9d1d20f7b7e8d30ffe292269bdb55ccf08569d9e");
 });
