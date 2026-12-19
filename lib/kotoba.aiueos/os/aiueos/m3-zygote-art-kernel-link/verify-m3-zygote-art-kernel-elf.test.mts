@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -13,6 +13,10 @@ import {
   DRIVER_PEER_MAC,
   DRIVER_QEMU_ARGS,
   DRIVER_SOURCES,
+  KCG_AMU_PIN,
+  KCG_CHECK_TAGS,
+  KCG_STAGE,
+  f64Bits,
   HARNESS_STAGES,
   MAX_EXTERNS_PER_OBJECT,
   countAsmCodeLines,
@@ -101,14 +105,14 @@ test("M3+O1 dry-run contract: 17 Kotoba modules, 133 exports, zero C, Kotoba har
   assert.equal(MAX_ALLOWED_C_LINES, 0);
   assert.equal(report.harnessCLines, 0);
   assert.deepEqual(report.nonKotobaSourcesFound, []);
-  assert.equal(report.harnessKotobaObjects, 16);
+  assert.equal(report.harnessKotobaObjects, 17);
   assert.ok(report.entryAsmCodeLines > 0 && report.entryAsmCodeLines <= report.maxEntryAsmCodeLines);
   assert.equal(report.mutantCount, 11);
   assert.deepEqual(report.forbiddenScriptsFound, []);
   assert.equal(M3_MODULES.length, 17);
   assert.equal(O1_MODULES.length, 3);
   assert.equal(ALL_MUTANT_NAMES.length, 11);
-  assert.equal(EXPECTED_SERIAL_MARKERS.length, 11);
+  assert.equal(EXPECTED_SERIAL_MARKERS.length, 12);
   assert.equal(M3_CLAIM_CEILING.physicalScorePct, 0);
   assert.equal(M3_CLAIM_CEILING.strictHardwareVerified, false);
   assert.equal(M3_CLAIM_CEILING.requiresOwnerPhysicalGate, true);
@@ -310,9 +314,9 @@ test("KOTOBA-1045 lever 1: the e1000e driver stage is generated, required by the
   assert.equal(macWord(DRIVER_NIC_MAC), 92699537462354n);
   assert.equal(macWord(DRIVER_PEER_MAC), 2207613867346n);
   assert.ok(DRIVER_QEMU_ARGS.includes("user,id=n0,restrict=on"), "the NIC must not reach the host network");
-  // The verdict requires all ten stage bits (0..9), so a missing driver stage fails the boot.
+  // The verdict requires all eleven stage bits (0..10), so a missing driver stage fails the boot.
   const main = gen.sources.find((s) => s.name === "m3_harness_main");
-  assert.ok(main?.source.includes(" sm 1023 fails "));
+  assert.ok(main?.source.includes(" sm 2047 fails "));
   assert.ok(ASM_PRIMITIVES.includes("m3_mmio_pd"));
   for (const d of DRIVER_SOURCES) {
     assert.ok(d.relPath.endsWith(".kotoba"));
@@ -330,4 +334,30 @@ test("KOTOBA-1045 lever 1: the e1000e driver stage is generated, required by the
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+test("KOTOBA-1045 os-x86-kernel-codegen: the kernel codegen stage checks :string and :f64 kernel code", () => {
+  const linkDir = discoverLinkDir();
+  const repoRoot = discoverRepoRoot(linkDir);
+  const gen = generateHarness({ repoRoot, linkDir, modules: M3_MODULES });
+  const kcg = gen.sources.find((s) => s.name === "m3_harness_kcg_a");
+  assert.ok(kcg, "kernel codegen stage not generated");
+  for (const tag of KCG_CHECK_TAGS) assert.ok(kcg.source.includes(packWords(tag)[0].toString()), `${tag} not checked`);
+  assert.equal(KCG_STAGE.bit, 10);
+  assert.ok(EXPECTED_SERIAL_MARKERS.includes("AIUEOS_M3_KERNEL_CODEGEN_OK"));
+  // f64 bit patterns the TSC checks expect.
+  assert.equal(f64Bits(1e6), 4696837146684686336n);
+  assert.equal(f64Bits(3.5), 4615063718147915776n);
+  const src = readFileSync(join(repoRoot, "lib/kotoba.aiueos/os/aiueos/native/o1_kernel_codegen.kotoba"), "utf8");
+  // :string values cross private functions only; the :f64 export is named explicitly.
+  assert.match(src, /\(defn- byte-len \[s :string\] :i64 \(string-length s\)\)/);
+  assert.match(src, /\(defn o1_tsc_ns \[ticks :f64 khz :f64\] :f64/);
+  assert.match(src, /\(:export \[o1_kcg_ident_len o1_tsc_ns_bits o1_tsc_ns\]\)/);
+  assert.ok(DRIVER_SOURCES.some((d) => d.name === "o1_kernel_codegen"));
+  // The :f64 export is called from Kotoba as an :f64 extern (amu ADR 0424), not from assembly (owner decision B).
+  assert.match(kcg.source, /\(defn- extern-o1_tsc_ns \[ticks :f64 khz :f64\] :f64 0\.0\)/);
+  assert.match(kcg.source, /\(extern-o1_tsc_ns \(f64-from-bits t\) \(f64-from-bits k\)\)/);
+  assert.equal(KCG_CHECK_TAGS.filter((t) => t.startsWith("kcg.f64x.")).length, 2);
+  assert.ok(!readFileSync(join(linkDir, "m3_entry.S"), "utf8").includes("o1_tsc_ns"), "m3_entry.S must not call o1_tsc_ns");
+  assert.equal(KCG_AMU_PIN.revision, "9d1d20f7b7e8d30ffe292269bdb55ccf08569d9e");
 });
