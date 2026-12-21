@@ -122,8 +122,8 @@
                                                         (:spender-did proposal))
                 forks (core/detect-fork spender-entities)
                 spender-entity-ids (set (map :db/id spender-entities))
-                live-warrants (filter (fn [w] (or (contains? spender-entity-ids (:engi/evidence-tx-a w))
-                                                   (contains? spender-entity-ids (:engi/evidence-tx-b w))))
+                live-warrants (filter (fn [w]
+                                        (boolean (some spender-entity-ids (core/warrant-ids w))))
                                        validator-warrants)
                 new-balance (- balance (:amount proposal))
                 result
@@ -302,6 +302,139 @@
                      (.then #(fold-with-pending own-entities credit-dids %))))))))
 
 ;; ── audit ──────────────────────────────────────────────────────────────────
+
+;; ── warrants: publish + gossip (AWAI-4496) ───────────────────────────────
+;;
+;; v1 was pull-only: a detector could write a warrant to its OWN graph and a
+;; receiver had to already know to pull it. This section is the push half.
+;; Delivery is the caller's transport: publish-warrant! writes to the
+;; detector's graph, and gossip-warrants! fans the same signed warrant
+;; entity out to every known validator graph by re-writing it through each
+;; validator's own client (kotobase.net has no cross-agent write, so a
+;; warrant only lands in a graph its owner writes). Each receiver verifies
+;; the signature before acting, so a warrant relayed by a third party is
+;; still the detector's charge and nothing more.
+
+(defn build-warrant
+  "Build (but do not sign or write) a warrant from evidence entries
+  `a` and `b` authored by `author-did`.
+
+  Returns the unsigned warrant entity, or nil when `a`/`b` are not a
+  genuine fork pair (a byte-identical resend never is). The caller owns
+  finding the pair: `detect-fork` on a fetched graph, or a pool's
+  `authored` entries. Signing and writing are `sign-warrant!` and
+  `publish-warrant!` below."
+  [author-did a b {:keys [detector ts source]}]
+  (when (and a b detector (core/justiciable?
+                           {:engi/kind "warrant" :engi/author author-did
+                            :engi/detector detector
+                            :engi/fork-seq (:engi/seq a)
+                            :engi/evidence-a a :engi/evidence-b b}))
+    (core/warrant {:author author-did :detector detector :ts ts
+                   :source (or source "detect-fork")
+                   :fork-seq (:engi/seq a)
+                   :evidence-a a :evidence-b b})))
+
+(defn warrants-from-entries
+  "Every warrant chargeable from one agent's `entities`, one per
+  detect-fork group, pairing the group's first two distinct entries in
+  :db/id order. A group of three or more identical-content entries is a
+  resend and yields no warrant; a group with three distinct conflicting
+  entries yields the first pair, which is enough to freeze the author."
+  [author-did entities {:keys [detector ts source]}]
+  (vec (keep (fn [fork]
+               (when-let [[a b] (warrant-charge-from-fork fork)]
+                 (build-warrant author-did a b
+                                {:detector detector :ts ts :source source})))
+             (core/detect-fork entities))))
+
+(defn- dedupe-by-content [entries]
+  (let [seen (atom #{})]
+    (vec (filter (fn [e]
+                   (let [c (dissoc e :db/id)]
+                     (if (contains? @seen c) false (do (swap! seen conj c) true))))
+                 entries))))
+
+(defn- warrant-charge-from-fork [fork]
+  "The first two distinct-content entries of a detect-fork group, in
+  :db/id order, or nil when the group is a resend. Shared by
+  warrants-from-entries so the pairing rule is stated once."
+  [fork]
+  (let [distinct-entries (->> (:entries fork)
+                              (dedupe-by-content)
+                              (sort-by :db/id))]
+    (when (>= (count distinct-entries) 2)
+      [(first distinct-entries) (second distinct-entries)])))
+
+(defn sign-warrant!
+  "Sign an unsigned warrant entity built by `build-warrant` with the
+  detector's secret key. Returns the signed entity."
+  [warrant-entity detector-secret-key]
+  (assoc warrant-entity :engi/detector-sig
+         (crypto/sign-warrant warrant-entity detector-secret-key)))
+
+(defn publish-warrant!
+  "Write a signed warrant to the detector's OWN graph (the only writable
+  graph). Returns a Promise of the warrant entity."
+  [detector-client signed-warrant]
+  (-> (store/write-warrant! detector-client signed-warrant)
+      (.then (fn [_] signed-warrant))))
+
+(defn gossip-warrants!
+  "Fan signed warrants out to every validator graph in `clients`.
+
+  `clients` is a seq of owner-clients, one per validator. Each warrant is
+  written through that validator's own client, so it lands in that
+  validator's graph. The warrant entity is unchanged by relaying: a
+  receiver verifies the detector's signature and needs no trust in the
+  relayer. Returns a Promise of `{:delivered n :warrants [entity ...]}`
+  where :delivered counts successful writes."
+  [clients warrants]
+  (let [writes (for [c clients w warrants] (store/write-warrant! c w))]
+    (-> (js/Promise.all (clj->js writes))
+        (.then (fn [_] {:delivered (count writes) :warrants (vec warrants)})))))
+
+(defn fetch-warrants!
+  "Fetch warrant entities from `clients`' graphs. Returns only warrants
+  that are justiciable AND whose detector
+  signature verifies. A legacy warrant (evidence ids only, no entries)
+  is also returned when its signature verifies, because
+  validate-proposal! can still act on it by id matching; it simply
+  cannot drive engi.pool refusal. Unverifiable warrants are dropped
+  here so no caller downstream has to remember to check."
+  [clients]
+  (-> (js/Promise.all (clj->js (map store/fetch-entities! clients)))
+      (.then (fn [^js results]
+               (vec (filter (fn [w] (and (core/warrant? w)
+                                         (crypto/verify-warrant w)
+                                         (or (core/justiciable? w)
+                                             (seq (core/warrant-ids w)))))
+                            (mapcat identity (map array-seq results))))))))
+
+(defn detect-and-publish-warrant!
+  "Audit `reader-client`'s graph for forks; when a fork is found, build,
+  sign and publish a warrant for each fork group to the detector's own
+  graph, then gossip the signed warrants to `validator-clients`.
+  Returns a Promise of `{:forks [...] :warrants [signed ...] :gossip
+  {:delivered n}}`. With no fork, publishes and gossips nothing."
+  [detector-client detector-secret-key author-did reader-client
+   {:keys [validator-clients ts]}]
+  (-> (store/fetch-entities! reader-client)
+      (.then (fn [entities]
+               (let [detector (:did detector-client)
+                     unsigned (warrants-from-entries
+                               author-did entities
+                               {:detector detector :ts (or ts (js/Date.now))})
+                     signed (mapv #(sign-warrant! % detector-secret-key) unsigned)]
+                 (-> (js/Promise.all (clj->js (map #(store/write-warrant! detector-client %) signed)))
+                     (.then (fn [_]
+                              (if (seq signed)
+                                (gossip-warrants! validator-clients signed)
+                                (js/Promise.resolve {:delivered 0})))
+                     (.then (fn [gossip]
+                              {:forks (core/detect-fork entities)
+                               :warrants signed
+                               :gossip gossip})))))))))
 
 (defn audit-agent!
   "Full-history audit of one agent's graph: fold (with prev-hash chain
