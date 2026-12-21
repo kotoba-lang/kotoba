@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chair } from "./chair.mts";
-import { compileScene, type Projection } from "./scene.mts";
+import { compileScene, verifySceneDigests, type Projection } from "./scene.mts";
 import { encode } from "./formats.mts";
 import { geometry, type Part } from "./geometry.mts";
+import { toRenderIr, toWebgpuMeshRegistrations, toWebgpuRenderIrEdn, resolveOntologyByNode, resolveOntologyByEntityId, verifyRenderIr } from "./render-ir.mts";
 
 function sample(w = 450) {
   const seat = chair({ id: "seat/1", widthMm: w, depthMm: 400, heightMm: 850, seatTopMm: 450 }, "room");
@@ -111,4 +112,59 @@ test("six primitive families produce finite, nonempty triangle lists", () => {
     else assert.deepEqual(a, b);
     assert.throws(() => geometry({ ...p, s: [1, 0, 1] }, 0));
   }
+});
+test("ontology embedding, reverse lookup, digests and render-ir adapter", () => {
+  const s = sample();
+  const seatOcc = s.objects.find((o) => o.id === "seat/1")!;
+  seatOcc.ontology = { objectType: "Chair", rid: "ri.test.chair", visibilityScope: "fixture", provenance: { source: "fixture", observedAt: "2026-12-21T00:00:00.000Z" } };
+  const ir = compileScene(s, "a");
+  const chairNode = ir.nodes.find((n) => n.id === "seat/1")!;
+  assert.equal(chairNode.ontology.objectType, "Chair");
+  assert.equal(chairNode.ontology.entityId, "seat/1");
+  assert.equal(chairNode.ontology.rid, "ri.test.chair");
+  assert.equal(chairNode.ontology.visibilityScope, "fixture");
+  const parts = ir.nodes.filter((n) => n.ontology.entityId === "seat/1" && n.mesh);
+  assert.equal(parts.length, 6);
+  assert.ok(parts.every((n) => n.ontology.partKey));
+  assert.deepEqual(ir.entityIdToNodeIndices["seat/1"], ir.nodes.map((n, i) => i).filter((i) => ir.nodes[i].ontology.entityId === "seat/1"));
+  assert.equal(ir.linksByKind["frames"].length, 2);
+  assert.equal(ir.digests.projectionSha256.length, 64);
+  assert.equal(ir.digests.sceneIrSha256.length, 64);
+  assert.equal(verifySceneDigests(s, "a", ir), true);
+  const renderIr = toRenderIr(ir);
+  assert.equal(renderIr.format, "kotoba.render-ir/v1");
+  assert.equal(renderIr.meshes.length, 6);
+  assert.ok(renderIr.meshes.every((m) => m.ontology.entityId === "seat/1" && m.indices.length === m.positions.length / 3 && m.triangleCount * 9 === m.positions.length && m.normals.length === m.positions.length));
+  assert.equal(verifyRenderIr(renderIr), true);
+  const regs = toWebgpuMeshRegistrations(renderIr);
+  assert.equal(regs.length, 6);
+  assert.ok(regs.every((r) => r.type === "mesh" && r.mesh.positions.every((v) => v.length === 3) && r.mesh.indices.every((ix) => ix < r.mesh.positions.length)));
+  const edn = toWebgpuRenderIrEdn(renderIr);
+  assert.match(edn, /:kotoba\/ontology/);
+  assert.match(edn, /:positions \[/);
+  assert.equal(resolveOntologyByNode(renderIr, parts[0].id === chairNode.id ? 0 : ir.nodes.indexOf(parts[0]))?.entityId, "seat/1");
+  assert.ok(resolveOntologyByEntityId(renderIr, "seat/1").length >= 6);
+  const tampered = { ...renderIr, meshes: renderIr.meshes.map((m, i) => i === 0 ? { ...m, material: "tampered" } : m) };
+  assert.equal(verifyRenderIr(tampered as typeof renderIr), false);
+});
+test("negative controls: hidden link, invalid ontology and duplicate entity rejected", () => {
+  const s = sample();
+  assert.throws(() => compileScene({ ...s, relations: [{ from: "cam", kind: "frames", to: "missing" }] }, "a"), /dangling link/);
+  const badType = structuredClone(s) as Projection;
+  (badType.objects[0] as { ontology?: unknown }).ontology = { objectType: "" };
+  assert.throws(() => compileScene(badType, "a"));
+  const dup = structuredClone(s) as Projection;
+  dup.cameras = [{ ...dup.cameras[0], id: dup.objects[0].id }];
+  assert.throws(() => compileScene(dup, "a"), /duplicate entityId/);
+  const mutated = structuredClone(s) as Projection;
+  const before = compileScene(mutated, "a").digests.projectionSha256;
+  (mutated.objects[0] as { ontology?: unknown }).ontology = { objectType: "Changed" };
+  assert.notEqual(compileScene(mutated, "a").digests.projectionSha256, before);
+});
+test("backwards compatibility: legacy chair without ontology still compiles and encodes", () => {
+  const legacy = compileScene(sample(), "a");
+  assert.ok(legacy.nodes.every((n) => n.ontology));
+  const { manifest } = encode(legacy);
+  assert.ok(manifest.ontology);
+  assert.equal(manifest.nodes.length, legacy.nodes.length);
 });

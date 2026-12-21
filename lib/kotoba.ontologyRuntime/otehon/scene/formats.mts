@@ -202,6 +202,12 @@ export function encode(scene: SceneIR) {
     commitCid: scene.commitCid,
     sha256: { usda: hash(usd), glb: hash(binary) },
     relations: scene.relations,
+    ontology: {
+      entityIdToNodeIndices: scene.entityIdToNodeIndices,
+      linksByKind: scene.linksByKind,
+      digests: scene.digests,
+      nodes: scene.nodes.map((n) => n.ontology),
+    },
     nodes: scene.nodes.map((n, index) => ({
       ...metadata(scene, n),
       path: n.path,
