@@ -1,0 +1,164 @@
+(ns kotoba.capability-kit-test
+  "KOTOBA-1034 Slices S-C & S-D conformance (lang/typed-mts-osdk.edn S1/S2/S6/S7).
+
+  S-C: compile-time classification lattice enforcement against the canonical
+  catalog authority (never caller-supplied). S-D: host revalidation of all
+  six axes with the named :capability/refused trap, attenuation-only dango
+  delegation, environmental outcomes kept separate, S7 owned-scope guard,
+  and ADR-0093 zero secret leakage in receipts."
+  (:require [kotoba.test :refer [deftest is testing]]
+            [kotoba.capability-kit :as kit]
+            [kotoba.host-revalidation :as host]))
+
+(def demo-catalog
+  "Minimal catalog in the lang/capability-catalog.edn shape."
+  {:capabilities {:hash/sha256 {:effect :hash/sha256 :kotoba.security/classification :public}
+                  :log/append {:effect :log/append :kotoba.security/classification :internal}
+                  :http/post {:effect :http/post :kotoba.security/classification :confidential}
+                  :secret/get {:effect :secret/get :kotoba.security/classification :restricted}}})
+
+(def valid-grant
+  {:targets ["kotoba-lang/kotoba"] :operations [:write :read]
+   :quota-max 10 :quota-used 0 :deadline-ms 10000 :revoked? false
+   :receipt-ok? true :secret-ref "keychain://kotoba/deploy"})
+
+(defn- caught-refusal [f]
+  (try (f) ::no-throw
+       (catch #?(:clj Exception :cljs :default) e e)))
+
+(defn- trap-of [e] (:kotoba.trap (ex-data e)))
+(defn- denied-of [e] (:capability/refused (ex-data e)))
+
+;; ── S-C: classification lattice ──────────────────────────────────────────
+
+(deftest s-c-positive-exact-declared-imports-admit
+  (testing "declared effect with catalog classification and exact imports admits"
+    (let [r (kit/verify-module demo-catalog {:ns 'demo/one :declared #{:hash/sha256}
+                                             :used #{:hash/sha256} :imports #{:hash/sha256}})]
+      (is (true? (:admitted? r)))
+      (is (= [] (:violations r)))
+      (is (= :public (get (:classifications r) :hash/sha256)))))
+  (testing "every lattice rank admits through its catalog descriptor"
+    (doseq [[effect label] [[:hash/sha256 :public] [:log/append :internal]
+                            [:http/post :confidential] [:secret/get :restricted]]]
+      (let [r (kit/verify-module demo-catalog {:ns 'demo/x :declared #{effect} :used #{effect}})]
+        (is (true? (:admitted? r)) (str effect))
+        (is (= label (get (:classifications r) effect)))))))
+
+(deftest s1-undeclared-capability-refuses
+  (testing "used without module declaration"
+    (let [r (kit/verify-module demo-catalog {:ns 'demo/x :declared #{} :used #{:http/post}})]
+      (is (false? (:admitted? r)))
+      (is (some #(= :undeclared-capability (:denied %)) (:violations r)))))
+  (testing "used with NO catalog descriptor at all"
+    (let [r (kit/verify-module demo-catalog {:ns 'demo/x :declared #{:unknown/op} :used #{:unknown/op}})]
+      (is (false? (:admitted? r)))
+      (is (some #(= :undeclared-capability (:denied %)) (:violations r)))))
+  (testing "extra undeclared import"
+    (let [r (kit/verify-module demo-catalog {:ns 'demo/x :declared #{:hash/sha256}
+                                             :used #{:hash/sha256} :imports #{:hash/sha256 :http/post}})]
+      (is (false? (:admitted? r)))
+      (is (some #(= :undeclared-import (:problem %)) (:violations r))))))
+
+(deftest s2-missing-or-unknown-classification-refuses-fail-closed
+  (testing "descriptor without :kotoba.security/classification"
+    (let [catalog {:capabilities {:http/post {:effect :http/post}}}
+          r (kit/verify-module catalog {:ns 'demo/x :declared #{:http/post} :used #{:http/post}})]
+      (is (false? (:admitted? r)))
+      (is (some #(= :classification-fail-closed (:denied %)) (:violations r)))))
+  (testing "descriptor with a label the lattice cannot rank"
+    (let [catalog {:capabilities {:http/post {:effect :http/post :kotoba.security/classification :topsecret}}}
+          r (kit/verify-module catalog {:ns 'demo/x :declared #{:http/post} :used #{:http/post}})]
+      (is (false? (:admitted? r)))
+      (is (some #(= :classification-fail-closed (:denied %)) (:violations r)))))
+  (testing "the :personal rank-2 alias is not a catalog label"
+    (let [catalog {:capabilities {:http/post {:effect :http/post :kotoba.security/classification :personal}}}
+          r (kit/verify-module catalog {:ns 'demo/x :declared #{:http/post} :used #{:http/post}})]
+      (is (false? (:admitted? r)))))
+  (testing "caller attempting to override the catalog classification"
+    (let [r (kit/verify-module demo-catalog {:ns 'demo/x :declared #{:secret/get} :used #{:secret/get}
+                                             :requests {:secret/get {:kotoba.security/classification :public}}})]
+      (is (false? (:admitted? r)))
+      (is (some #(= :classification-fail-closed (:denied %)) (:violations r)))))
+  (testing "catalog audit refuses a descriptor added without classification"
+    (let [r (kit/catalog-audit {:capabilities {:new/op {:effect :new/op}}})]
+      (is (false? (:admitted? r)))
+      (is (= :classification-fail-closed (:denied (first (:violations r))))))))
+
+;; ── S-D: host revalidation ───────────────────────────────────────────────
+
+(deftest s-d-positive-within-all-six-axes-admits-and-seals-receipt
+  (let [receipts (atom [])
+        r (host/admit valid-grant {:target "kotoba-lang/kotoba" :operation :write :effect :http/post}
+                      100 (fn [x] (swap! receipts conj x)))]
+    (is (true? (:admitted? r)))
+    (is (= 1 (count @receipts)))
+    (is (true? (:admitted? (first @receipts))))
+    (is (= host/axes (:axes (first @receipts))))))
+
+(deftest s6-host-refusal-is-a-named-trap-never-data
+  (doseq [[label grant request now] 
+          [["revoked" (assoc valid-grant :revoked? true) {:target "kotoba-lang/kotoba" :operation :write} 100]
+           ["quota" (assoc valid-grant :quota-used 10) {:target "kotoba-lang/kotoba" :operation :write} 100]
+           ["deadline" valid-grant {:target "kotoba-lang/kotoba" :operation :write} 10000]
+           ["wrong-target" valid-grant {:target "kotoba-lang/other" :operation :write} 100]
+           ["wrong-operation" valid-grant {:target "kotoba-lang/kotoba" :operation :delete} 100]
+           ["missing-receipt" (assoc valid-grant :receipt-ok? false) {:target "kotoba-lang/kotoba" :operation :write} 100]]]
+    (testing label
+      (let [receipts (atom [])
+            e (caught-refusal #(host/admit grant request now (fn [x] (swap! receipts conj x))))]
+        (is (not= ::no-throw e) "refusal throws; it is never returned as data")
+        (is (= :capability/refused (trap-of e)))
+        (is (= 1 (count @receipts)) "audit receipt emitted on refusal")
+        (is (false? (:admitted? (first @receipts))))
+        (is (= :capability/refused (:trap (first @receipts))))))))
+
+(deftest s6-environmental-outcomes-stay-separate-from-refusal
+  (is (host/environmental? :timeout))
+  (is (host/environmental? :unreachable))
+  (is (host/environmental? :reset))
+  (is (not (host/environmental? :capability/refused)))
+  (is (= {:environmental? true :outcome :timeout} (host/wrap-environmental (fn [] :timeout))))
+  (is (= {:environmental? false :value :payload} (host/wrap-environmental (fn [] :payload))))
+  (testing "a trap thrown inside the effect is not reclassified as environmental"
+    (let [e (caught-refusal #(host/wrap-environmental (fn [] (host/refuse! :revoked {}))))]
+      (is (= :capability/refused (trap-of e))))))
+
+(deftest s-d-attenuation-only-delegation
+  (testing "narrowing shape admits"
+    (let [r (host/attenuate valid-grant {:targets ["kotoba-lang/kotoba"] :quota-max 3 :deadline-ms 5000})]
+      (is (true? (:ok? r)))
+      (is (= 3 (get-in r [:grant :quota-max])))))
+  (testing "widening targets, operations, quota or deadline refuses"
+    (is (= :scope-widened (:denied (host/attenuate valid-grant {:targets ["evil/x"]}))))
+    (is (= :scope-widened (:denied (host/attenuate valid-grant {:operations [:delete]}))))
+    (is (= :scope-widened (:denied (host/attenuate valid-grant {:quota-max 99}))))
+    (is (= :scope-widened (:denied (host/attenuate valid-grant {:deadline-ms 99999})))))
+  (testing "a revoked parent can never attenuate"
+    (is (= :revoked (:denied (host/attenuate (assoc valid-grant :revoked? true) {}))))))
+
+(deftest s7-non-owned-write-refuses-with-trap
+  (doseq [target ["mithril-lang/anything" "Mithril-Lang/x" "gftd/x" "GFTD/x" "unknown-org/x"]]
+    (testing target
+      (let [grant (assoc valid-grant :targets [target])
+            e (caught-refusal #(host/admit grant {:target target :operation :write} 100 (fn [_])))]
+        (is (= :capability/refused (trap-of e)))
+        (is (= :non-owned-scope-write (denied-of e))))))
+  (testing "reads to a mithril target are not write attempts (still six-axis checked)"
+    (let [grant (assoc valid-grant :targets ["mithril-lang/x"] :operations [:read])
+          r (host/admit grant {:target "mithril-lang/x" :operation :read} 100 (fn [_]))]
+      (is (true? (:admitted? r))))))
+
+(deftest adr-0093-receipts-carry-no-secret-material
+  (testing "secret-bearing keys are stripped from emitted receipts"
+    (let [receipts (atom [])
+          _ (host/admit (assoc valid-grant :token "sk-live-123" :password "hunter2")
+                        {:target "kotoba-lang/kotoba" :operation :write} 100
+                        (fn [x] (swap! receipts conj x)))
+          sealed (first @receipts)]
+      (is (not (contains? sealed :token)))
+      (is (not (contains? sealed :password)))
+      (is (= "keychain://kotoba/deploy" (:secret-ref sealed)))))
+  (testing "seal-receipt drops every forbidden key and keeps the reference"
+    (let [sealed (host/seal-receipt {:secret "s" :value "v" :plaintext "p" :secret-ref "keychain://a/b"})]
+      (is (= {:secret-ref "keychain://a/b"} sealed)))))

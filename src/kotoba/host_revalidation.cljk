@@ -1,0 +1,161 @@
+(ns kotoba.host-revalidation
+  "Runtime host revalidation gate (KOTOBA-1034 Slice S-D).
+
+  The runtime boundary of the dual-boundary Capability Kit
+  (lang/typed-mts-osdk.edn, kotoba-lang/kotoba-lang#1025): the host
+  revalidates all six axes on every call -- :target :operation :quota
+  :deadline :revocation :receipt -- before any effect runs.
+
+  Refusals are the named trap :capability/refused, never ordinary data:
+  `refuse!` throws, and `admit` returning a refusal map is a programming
+  error the caller must not mistake for a value. Audit receipts are handed
+  to the injected record! callback on both admission and refusal and never
+  carry secret material (ADR-0093: keystore only, references named in
+  :secret-ref only). Environmental outcomes (:timeout :unreachable
+  :reset) are a separate channel (`environmental?`, `wrap-environmental`)
+  and are never conflated with :capability/refused.
+
+  Delegation is dango attenuation-only: `attenuate` can only narrow scope
+  (subset of targets/operations, quota and deadline can only shrink).
+  Any widening is a refusal, not a clamp."
+  (:require [kotoba.security.information-flow :as flow]))
+
+(def issue "KOTOBA-1034")
+(def axes [:target :operation :quota :deadline :revocation :receipt])
+(def trap :capability/refused)
+(def environmental-outcomes #{:timeout :unreachable :reset})
+(def refused-repo-prefixes ["mithril-lang" "gftd"])
+(def owned-orgs #{"kotoba-lang" "cloud-itonami" "network-awai" "com-junkawasaki"})
+
+(defn environmental?
+  "True for environmental outcomes. These are never :capability/refused."
+  [outcome]
+  (contains? environmental-outcomes outcome))
+
+(defn refuse!
+  "Throw the named :capability/refused trap. Refusals never return as data:
+  a caller that catches ordinary values must not receive one. RECEIPT is the
+  audit record; it carries no secret material by construction (see
+  `seal-receipt`)."
+  [reason receipt]
+  (throw (ex-info (str "capability refused: " (name reason))
+                  {:kotoba.trap trap :capability/refused reason :receipt receipt})))
+
+(defn seal-receipt
+  "Build an audit receipt from RECEIPT, dropping any secret-bearing key.
+  ADR-0093: only a keystore reference (:secret-ref) may appear; values under
+  :secret :token :password :private-key :plaintext :value are stripped."
+  [receipt]
+  (let [forbidden #{:secret :token :password :private-key :plaintext :value :secret-value :api-key}]
+    (into {} (remove (fn [[k _]] (contains? forbidden k))) receipt)))
+
+(defn- emit! [record! receipt]
+  (let [sealed (seal-receipt receipt)]
+    (when record! (record! sealed))
+    sealed))
+
+(defn owning?
+  "True when TARGET names an owned org/repo scope (owner/g... or g...).
+  mithril-lang and every gftd scope refuse on the prefix alone, in any
+  case, so a case variant cannot slip a forbidden scope past the gate."
+  [target]
+  (when (string? target)
+    (let [parts (vec (.split target "/"))
+          org (when (seq parts) (nth parts 0))
+          lowered (some-> org .toLowerCase)]
+      (boolean
+       (and lowered
+            (not-any? #(.startsWith lowered %) refused-repo-prefixes)
+            (contains? owned-orgs lowered))))))
+
+(defn target-owned?
+  "S7 scope guard: a WRITE whose target is not an owned scope refuses
+  fail-closed. Reads are not scope-guarded here (they are still subject to
+  the six-axis check); only :write operations are write attempts."
+  [target operation]
+  (or (not= :write operation) (boolean (owning? target))))
+
+(defn attenuate
+  "Dango attenuation of GRANT toward REQUEST shape. Returns the attenuated
+  grant when every narrowed field is a subset/shrink of the parent:
+  :targets and :operations only lose members, :quota-max and :deadline-ms
+  only decrease. Any widening returns {:denied :scope-widened} -- a refusal
+  signal the host turns into the :capability/refused trap, never a grant
+  wider than the parent. A :revoked parent can never attenuate."
+  [grant shape]
+  (let [targets (or (:targets shape) (:targets grant))
+        operations (or (:operations shape) (:operations grant))
+        quota (or (:quota-max shape) (:quota-max grant))
+        deadline (or (:deadline-ms shape) (:deadline-ms grant))]
+    (cond
+      (:revoked? grant) {:denied :revoked}
+      (not (every? #(contains? (set (:targets grant)) %) targets)) {:denied :scope-widened :axis :target}
+      (not (every? #(contains? (set (:operations grant)) %) operations)) {:denied :scope-widened :axis :operation}
+      (and (some? quota) (some? (:quota-max grant)) (> quota (:quota-max grant))) {:denied :scope-widened :axis :quota}
+      (and (some? deadline) (some? (:deadline-ms grant)) (> deadline (:deadline-ms grant))) {:denied :scope-widened :axis :deadline}
+      :else {:ok? true
+             :grant (assoc grant :targets (vec targets) :operations (vec operations)
+                           :quota-max quota :deadline-ms deadline)})))
+
+(defn- axis-violations
+  "Check all six axes of GRANT against REQUEST at NOW-MS. Returns a vector
+  of {:axis a :problem p} maps; empty means every axis passes. Each axis
+  fails closed on missing data: no grant, no target, no operation, no quota
+  budget, no deadline, or no receipt capability is a violation, not a pass."
+  [grant request now-ms]
+  (let [v (atom [])
+        add! (fn [axis problem] (swap! v conj {:axis axis :problem problem}))]
+    (when (nil? grant) (add! :target :missing-grant))
+    (when (nil? request) (add! :operation :missing-request))
+    (when (and grant request)
+      (let [target (:target request)
+            operation (:operation request)]
+        (when-not (and (string? target) (contains? (set (:targets grant)) target))
+          (add! :target :wrong-target))
+        (when-not (and (keyword? operation) (contains? (set (:operations grant)) operation))
+          (add! :operation :wrong-operation))
+        (when-not (target-owned? target operation)
+          (add! :target :non-owned-scope-write))
+        (let [used (:quota-used grant 0)
+              budget (:quota-max grant)]
+          (when-not (and (integer? budget) (integer? used) (<= used budget) (< used budget))
+            (add! :quota :quota-exceeded)))
+        (let [deadline (:deadline-ms grant)]
+          (when-not (and (integer? deadline) (integer? now-ms) (< now-ms deadline))
+            (add! :deadline :deadline-expired)))
+        (when (:revoked? grant)
+          (add! :revocation :revoked))
+        (when-not (true? (:receipt-ok? grant))
+          (add! :receipt :receipt-missing))))
+    @v))
+
+(defn admit
+  "Decide admission of REQUEST under GRANT at NOW-MS and emit an audit
+  receipt via RECORD! (both outcomes). Returns
+  {:admitted? true :receipt r} or throws the :capability/refused trap via
+  `refuse!` after emitting the refusal receipt. Never returns a refusal
+  as data. REQUEST keys: :target :operation :effect. GRANT keys:
+  :targets :operations :quota-max :quota-used :deadline-ms :revoked?
+  :receipt-ok? :secret-ref (optional keystore reference, never a value)."
+  [grant request now-ms record!]
+  (let [violations (axis-violations grant request now-ms)
+        base {:issue issue :target (:target request) :operation (:operation request)
+              :effect (:effect request) :secret-ref (:secret-ref grant)
+              :classification (some-> (:classification grant) flow/canonical)}]
+    (if (empty? violations)
+      (let [receipt (emit! record! (assoc base :admitted? true :axes axes))]
+        {:admitted? true :receipt receipt})
+      (let [receipt (emit! record! (assoc base :admitted? false :trap trap :violations violations))]
+        (refuse! (first (distinct (map :problem violations))) receipt)))))
+
+(defn wrap-environmental
+  "Classify an EFFECT outcome: a keyword in environmental-outcomes is kept
+  on the environmental channel; anything else is a value. Environmental
+  outcomes never become :capability/refused and refusals never become
+  environmental outcomes. F is a thunk so the classification runs around
+  the effect, not instead of it."
+  [f]
+  (let [outcome (f)]
+    (if (environmental? outcome)
+      {:environmental? true :outcome outcome}
+      {:environmental? false :value outcome})))
