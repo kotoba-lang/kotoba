@@ -1,0 +1,136 @@
+(ns kotoba.capability-kit
+  "Compile-time Capability Kit verification (KOTOBA-1034 Slice S-C).
+
+  Dual-boundary kit from lang/typed-mts-osdk.edn in kotoba-lang/kotoba-lang
+  (merged at kotoba-lang/kotoba-lang#1025). The compile-time boundary checks
+  that every effect a module uses is declared, present in the canonical
+  capability catalog, and classified on the one lattice
+  [:public :internal :confidential :restricted] (ADR-2607280100 D1/D5,
+  kotoba.security.information-flow/ranks). The catalog in
+  lang/capability-catalog.edn is the authority; a caller-supplied
+  classification is never the authority.
+
+  Fail-closed refusals:
+  * S1 :undeclared-capability -- an effect is invoked without a module
+    declaration, or without a catalog descriptor.
+  * S2 :classification-fail-closed -- the descriptor is missing
+    :kotoba.security/classification, carries a label the lattice cannot
+    rank, or the caller attempts to override the catalog classification.
+
+  This namespace is pure: it decides [admitted? violations] from data and
+  never executes an effect, never reads a secret, and never grants authority.
+  The runtime revalidation boundary lives in kotoba.host-revalidation (S-D)."
+  (:require [kotoba.security.information-flow :as flow]))
+
+(def issue "KOTOBA-1034")
+(def spec "lang/typed-mts-osdk.edn")
+(def catalog-authority "lang/capability-catalog.edn")
+(def classification-key :kotoba.security/classification)
+(def lattice
+  "The one classification lattice, lowest first. Canonical spellings only:
+  :personal is a rank-2 alias in information-flow, never a catalog label."
+  flow/canonical-by-rank)
+(def denied-undeclared :undeclared-capability)
+(def denied-classification :classification-fail-closed)
+
+(defn rankable?
+  "True when LABEL is a canonical lattice label. Unknown labels and the
+  :personal alias are not catalog labels and are not accepted here."
+  [label]
+  (boolean (some #(= label %) lattice)))
+
+(defn descriptor-classification
+  "The catalog classification of EFFECT from CATALOG (:capabilities map),
+  or nil when the effect has no descriptor or the descriptor declares no
+  classification. Caller-supplied maps never feed this function."
+  [catalog effect]
+  (get-in catalog [:capabilities effect classification-key]))
+
+(defn- descriptor-of [catalog effect]
+  (get-in catalog [:capabilities effect]))
+
+(defn- override-attempt?
+  "True when REQUEST carries a classification that disagrees with the
+  catalog descriptor for EFFECT. A caller may restate the catalog label
+  exactly; any other value is an override attempt (S2)."
+  [catalog effect request]
+  (let [asked (get request classification-key ::absent)
+        authoritative (descriptor-classification catalog effect)]
+    (and (not= ::absent asked)
+         (not= asked authoritative))))
+
+(defn classify-effect
+  "Plain-data verdict for one EFFECT against CATALOG.
+
+  Returns {:effect e :status :admitted :classification c} when the catalog
+  descriptor exists and declares a rankable classification, otherwise
+  {:effect e :status :refused :denied <reason>}. Missing descriptor is S1;
+  missing or unrankable classification is S2. REQUEST is optional caller
+  context; it can only trigger an S2 override refusal, never admit."
+  ([catalog effect] (classify-effect catalog effect {}))
+  ([catalog effect request]
+   (let [descriptor (descriptor-of catalog effect)]
+     (cond
+       (nil? descriptor)
+       {:effect effect :status :refused :denied denied-undeclared :boundary :compile-time}
+       (not (rankable? (get descriptor classification-key)))
+       {:effect effect :status :refused :denied denied-classification :boundary :compile-time :missing? (not (contains? descriptor classification-key))}
+       (override-attempt? catalog effect request)
+       {:effect effect :status :refused :denied denied-classification :boundary :compile-time :override-attempt? true}
+       :else
+       {:effect effect :status :admitted :classification (get descriptor classification-key)}))))
+
+(defn verify-module
+  "Verify a module's declared and used effects against CATALOG (S-C).
+
+  MODULE is {:ns name :declared #{effect ...} :used #{effect ...}
+  :imports #{...} :requests {effect request-map}} (all but :ns optional,
+  defaulting to empty). Admission requires every used effect to be declared,
+  present in the catalog with a rankable classification, and free of a
+  caller classification override. The result names every violation; an
+  empty violations vector with :admitted? true is the only success.
+
+  Exact-imports note: :imports must equal :declared when both are present.
+  Extra undeclared imports are S1; a declared effect missing from imports
+  is reported as :undeclared-capability as well because the module does
+  not actually import what it claims."
+  [catalog module]
+  (let [declared (set (or (:declared module) #{}))
+        used (set (or (:used module) #{}))
+        imports (when (contains? module :imports) (set (:imports module)))
+        requests (or (:requests module) {})
+        used-verdicts (mapv #(classify-effect catalog % (get requests % {})) (sort used))
+        undeclared (into [] (filter #(not (contains? declared %))) used)
+        import-violations (if (nil? imports)
+                            []
+                            (let [extra (remove declared imports)
+                                  missing (remove imports declared)]
+                              (concat (map (fn [e] {:effect e :denied denied-undeclared :problem :undeclared-import}) extra)
+                                      (map (fn [e] {:effect e :denied denied-undeclared :problem :declared-not-imported}) missing))))
+        refused (into [] (filter #(= :refused (:status %))) used-verdicts)
+        violations (vec (concat (map (fn [e] {:effect e :denied denied-undeclared :problem :not-declared}) undeclared)
+                                (map (fn [v] {:effect (:effect v) :denied (:denied v) :problem :catalog-or-classification}) refused)
+                                import-violations))]
+    {:issue issue :spec spec :catalog-authority catalog-authority
+     :ns (:ns module) :boundary :compile-time
+     :admitted? (empty? violations)
+     :violations violations
+     :classifications (into {} (map (juxt :effect :classification) (filter #(= :admitted (:status %)) used-verdicts)))
+     :lattice lattice}))
+
+(defn catalog-audit
+  "Audit CATALOG itself: every descriptor must declare a rankable
+  classification. Returns {:admitted? bool :violations [...]} listing
+  effects with a missing or unrankable label (S2 at the catalog boundary:
+  a capability added without a classification cannot be compiled)."
+  [catalog]
+  (let [caps (:capabilities catalog)
+        bad (into [] (filter (fn [[_effect descriptor]]
+                               (not (rankable? (get descriptor classification-key)))))
+                  (sort-by key caps))]
+    {:issue issue :catalog-authority catalog-authority
+     :admitted? (empty? bad)
+     :violations (mapv (fn [[effect descriptor]]
+                         {:effect effect :denied denied-classification
+                          :missing? (not (contains? descriptor classification-key))})
+                       bad)}))
