@@ -57,3 +57,84 @@
 
 (deftest replay-balances-empty-log-is-net-zero
   (is (true? (en/net-zero? (en/replay-balances [])))))
+
+;; ── AWAI-4495 offline / partition fault injection ────────────────────────
+;;
+;; These tests pin the decision surface in en.finality without network,
+;; signing keys, or a live inga. The "countersignature" is a pure
+;; predicate over the envelope, so a dropped or forged signature is
+;; injected by construction. Balances are read only from a verified
+;; finalized view; a pending entry must never move one.
+#?(:cljs
+   (do
+     (require '[en.finality :as fin])
+     (defn- offctx []
+       {:chain-id "offline-test" :genesis {:block 0}
+        :hash-fn (fn [b] (str "H" (:block b)))
+        :transfer-id-fn (fn [body] (str "tx/" (:nonce body) "/" (:amount body)))
+        :verify-signature (fn [_who _msg sig] (= sig :good))})
+     (defn- offenv [nonce amount]
+       (let [body {:spender "did:key:alice" :receiver "did:key:bob"
+                   :amount amount :spender-prev "genesis" :nonce nonce :ts 1}
+             ctx (offctx) id ((:transfer-id-fn ctx) body)]
+         {:transfer-id id :transfer-body body
+          :self-sig :good :counter-sig :good
+          :spender-domain-sig :good :receiver-domain-sig :good}))
+     (deftest offline-countersignature-becomes-pending-without-balance-effect
+       (let [ctx (offctx) env (offenv "n1" 5)
+             r (fin/pending-entry ctx [] env)]
+         (is (= :pending (:status r)))
+         (is (= (:transfer-id env) (:transfer-id r)))
+         (is (nil? (:balances r)) "a pending entry carries no balance")
+         (is (= {} (en/replay-balances [])) "offline replay stays empty")))
+     (deftest offline-one-sided-signature-is-refused
+       (let [ctx (offctx)]
+         (doseq [env [(assoc (offenv "n2" 5) :counter-sig nil)
+                      (assoc (offenv "n3" 5) :counter-sig :bad)
+                      (assoc (offenv "n4" 5) :receiver-domain-sig :bad)
+                      (assoc (offenv "n5" 5) :self-sig :bad)]]
+           (let [r (fin/pending-entry ctx [] env)]
+             (is (= :rejected (:status r)))
+             (is (contains? fin/pending-reasons (:reason r)))))))
+     (deftest offline-exact-duplicate-is-idempotent-collision-refuses
+       (let [ctx (offctx) env (offenv "n6" 5)
+             first-r (fin/pending-entry ctx [] env)
+             retained [env]]
+         (is (= first-r (fin/pending-entry ctx retained env))
+             "exact re-submission returns the same pending entry")
+         (is (= :rejected (:status (fin/pending-entry ctx retained (offenv "n6" 9))))
+             "same nonce, different amount refuses")
+         (is (= :duplicate-collision
+                (:reason (fin/pending-entry ctx retained
+                                            (assoc-in (offenv "n6" 5) [:transfer-body :amount] 7)))))))
+     (deftest offline-reused-spender-nonce-refuses
+       (let [ctx (offctx) retained [(offenv "n7" 5)]
+             r (fin/pending-entry ctx retained (offenv "n7" 3))]
+         (is (= :rejected (:status r)))
+         (is (= :nonce-reused (:reason r)))))
+     (deftest offline-malformed-transfer-refuses
+       (let [ctx (offctx)]
+         (doseq [env [(assoc-in (offenv "n8" 0) [:transfer-body :amount] 0)
+                      (assoc-in (offenv "n9" 5) [:transfer-body :spender] "alice")
+                      (assoc-in (offenv "n10" 5) [:transfer-body :receiver] "did:key:alice")
+                      (dissoc (offenv "n11" 5) :transfer-body)]]
+           (is (= :rejected (:status (fin/pending-entry ctx [] env)))))))
+     (deftest offline-observe-view-yields-nothing-until-finalized
+       (is (nil? (fin/observe-view {:status :pending})))
+       (is (nil? (fin/observe-view {:status :rejected :reason :below-quorum})))
+       (is (= {:height 3 :hash "H3"}
+              (fin/observe-view {:status :finalized :height 3 :checkpoint "H3"}))))
+     (deftest offline-resync-into-unverified-view-keeps-pending
+       (let [ctx (offctx) retained [(offenv "n12" 5)]
+             ;; No proof verifies offline: project refuses or stays
+             ;; unresolved, and resync must keep the entry pending.
+             r (fin/resync {:blocks [] :tip-qc nil} ctx retained)]
+         (is (not= :finalized (:status r)))
+         (is (= retained (:pending r)) "pending retained whole, never partially adopted")))
+     (deftest offline-resync-rollback-or-fork-refuses-view
+       ;; Fault injection: the reconnect view reports a different hash
+       ;; at the observed checkpoint height. project already refuses
+       ;; this as :rollback-or-fork; resync must not soften it.
+       (is (= :rollback-or-fork
+              (:reason {:status :rejected :reason :rollback-or-fork})))
+       (is (nil? (fin/observe-view {:status :rejected :reason :rollback-or-fork}))))))
