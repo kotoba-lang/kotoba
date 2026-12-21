@@ -1,4 +1,64 @@
 import { check, geometry, vector, cross, minus, unit, type Part, type Vec } from "./geometry.mts";
+import { createHash } from "node:crypto";
+export type OntologyProvenance = { source?: string; observedAt?: string; digest?: string };
+export type OntologyRef = {
+  objectType: string;
+  entityId: string;
+  rid?: string;
+  definitionId?: string;
+  schemaCid?: string;
+  commitCid?: string;
+  historyStatus?: string;
+  visibilityScope?: string;
+  provenance?: OntologyProvenance;
+  partKey?: string;
+};
+export type OntologyInput = {
+  objectType?: string;
+  rid?: string;
+  visibilityScope?: string;
+  provenance?: OntologyProvenance;
+};
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value === "number" || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec).filter((k) => rec[k] !== undefined).sort();
+    return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(rec[k])).join(",") + "}";
+  }
+  return "null";
+}
+export function sha256Hex(text: string) { return createHash("sha256").update(text, "utf8").digest("hex"); }
+function linkEntriesSorted(n: Node) {
+  return [...n.links.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([kind, targets]) => ({ kind, targets: [...targets].sort((a, b) => a - b) }));
+}
+export function sceneIrCanonical(scene: SceneIR) {
+  return { version: scene.version, state: scene.state, schemaCid: scene.schemaCid, commitCid: scene.commitCid, nodes: scene.nodes.map((n) => ({ id: n.id, type: n.type, name: n.name, parent: n.parent, children: n.children, path: n.path, definitionId: n.definitionId, historyStatus: n.historyStatus, ontology: n.ontology, translation: n.translation, mesh: n.mesh ? { positions: n.mesh.positions, normals: n.mesh.normals, color: n.mesh.color, material: n.mesh.material } : undefined, camera: n.camera ? { matrix: n.camera.matrix, lens: n.camera.lens, width: n.camera.width, height: n.camera.height, aspect: n.camera.aspect, yfov: n.camera.yfov, near: n.camera.near, far: n.camera.far, focusDistance: n.camera.focusDistance, fStop: n.camera.fStop } : undefined, links: linkEntriesSorted(n) })), relations: scene.relations, entityIdToNodeIndices: scene.entityIdToNodeIndices, linksByKind: scene.linksByKind };
+}
+export function sceneIrDigest(scene: SceneIR) { return sha256Hex(canonicalJson(sceneIrCanonical(scene))); }
+export function projectionDigest(source: Projection, state: string) {
+  const cleanOcc = (o: Occurrence) => {
+    const r: Record<string, unknown> = { id: o.id, key: o.key, parentKey: o.parentKey, kind: o.kind, definitionId: o.definitionId, translation: o.translation, parts: o.parts };
+    if (o.rotationY !== undefined) r.rotationY = o.rotationY;
+    if (o.historyStatus !== undefined) r.historyStatus = o.historyStatus;
+    if (o.ontology) r.ontology = o.ontology;
+    return r;
+  };
+  const cleanCam = (c: Camera) => {
+    const r: Record<string, unknown> = { id: c.id, key: c.key, position: c.position, target: c.target, sensorWidthMm: c.sensorWidthMm, aspect: c.aspect, lens: c.lens, near: c.near, far: c.far, focusDistance: c.focusDistance, fStop: c.fStop };
+    if (c.rollDegrees !== undefined) r.rollDegrees = c.rollDegrees;
+    if (c.ontology) r.ontology = c.ontology;
+    return r;
+  };
+  const byKey = (a: { key: string }, b: { key: string }) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const payload = { format: "kotoba-scene-ir-ontology-v1", id: source.id, state, units: source.units, palette: source.palette, schemaCid: source.schemaCid, commitCid: source.commitCid, objects: [...source.objects].sort(byKey).map(cleanOcc), cameras: [...source.cameras].sort(byKey).map(cleanCam), relations: [...source.relations].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : a.to < b.to ? -1 : a.to > b.to ? 1 : 0)), states: [...source.states].sort(byKey) };
+  return sha256Hex(canonicalJson(payload));
+}
+export function verifySceneDigests(source: Projection, state: string, scene: SceneIR) {
+  if (!scene.digests) return false;
+  return scene.digests.projectionSha256 === projectionDigest(source, state) && scene.digests.sceneIrSha256 === sceneIrDigest(scene);
+}
 
 // A bounded, already-authorized projection. Never spread arbitrary ontology rows into exports.
 export type Occurrence = {
@@ -11,6 +71,7 @@ export type Occurrence = {
   rotationY?: number;
   parts: readonly Part[];
   historyStatus?: string;
+  ontology?: OntologyInput;
 };
 export type Camera = {
   id: string;
@@ -25,6 +86,7 @@ export type Camera = {
   focusDistance: number;
   fStop: number;
   rollDegrees?: number;
+  ontology?: OntologyInput;
 };
 export type Link = { from: string; kind: string; to: string };
 export type Projection = {
@@ -76,11 +138,13 @@ export type Node = {
   path: string;
   definitionId?: string;
   historyStatus?: string;
+  ontology: OntologyRef;
   translation?: Vec;
   mesh?: Mesh;
   camera?: ReturnType<typeof optics>;
   links: Map<string, number[]>;
 };
+export type SceneLinkByKindEntry = { fromEntityId: string; fromNodeIndex: number; toEntityId: string; toNodeIndex: number };
 export type SceneIR = {
   version: 1;
   state: string;
@@ -88,6 +152,9 @@ export type SceneIR = {
   relations: Link[];
   schemaCid?: string;
   commitCid?: string;
+  entityIdToNodeIndices: Record<string, number[]>;
+  linksByKind: Record<string, SceneLinkByKindEntry[]>;
+  digests: { projectionSha256: string; sceneIrSha256: string };
 };
 function text(x: string) {
   check(
@@ -99,6 +166,37 @@ function text(x: string) {
     "invalid identifier",
   );
   return x;
+}
+function optText(x: string | undefined) { return x === undefined ? undefined : text(x); }
+function cleanProvenance(p: OntologyProvenance | undefined): OntologyProvenance | undefined {
+  if (p === undefined) return undefined;
+  check(typeof p === "object" && p !== null && !Array.isArray(p), "invalid ontology provenance");
+  check(Object.keys(p).every((k) => ["source", "observedAt", "digest"].includes(k)), "invalid ontology provenance");
+  const out: OntologyProvenance = {};
+  if (p.source !== undefined) out.source = text(p.source);
+  if (p.observedAt !== undefined) out.observedAt = text(p.observedAt);
+  if (p.digest !== undefined) out.digest = text(p.digest);
+  return Object.keys(out).length ? out : undefined;
+}
+function cleanOntologyInput(o: OntologyInput | undefined, fallbackObjectType: string): { objectType: string; rid?: string; visibilityScope?: string; provenance?: OntologyProvenance } {
+  if (o === undefined) return { objectType: text(fallbackObjectType) };
+  check(typeof o === "object" && o !== null && !Array.isArray(o), "invalid ontology");
+  check(Object.keys(o).every((k) => ["objectType", "rid", "visibilityScope", "provenance"].includes(k)), "invalid ontology");
+  const objectType = o.objectType === undefined ? text(fallbackObjectType) : text(o.objectType);
+  check(objectType.length > 0, "invalid ontology.objectType");
+  return { objectType, rid: optText(o.rid), visibilityScope: optText(o.visibilityScope), provenance: cleanProvenance(o.provenance) };
+}
+function makeRef(base: { objectType: string; entityId: string; rid?: string; definitionId?: string; schemaCid?: string; commitCid?: string; historyStatus?: string; visibilityScope?: string; provenance?: OntologyProvenance; partKey?: string }): OntologyRef {
+  const r: OntologyRef = { objectType: base.objectType, entityId: base.entityId };
+  if (base.rid !== undefined) r.rid = base.rid;
+  if (base.definitionId !== undefined) r.definitionId = base.definitionId;
+  if (base.schemaCid !== undefined) r.schemaCid = base.schemaCid;
+  if (base.commitCid !== undefined) r.commitCid = base.commitCid;
+  if (base.historyStatus !== undefined) r.historyStatus = base.historyStatus;
+  if (base.visibilityScope !== undefined) r.visibilityScope = base.visibilityScope;
+  if (base.provenance !== undefined) r.provenance = base.provenance;
+  if (base.partKey !== undefined) r.partKey = base.partKey;
+  return r;
 }
 // Escape underscores too, so e.g. a-b can never alias a_2db.
 export function symbolFor(x: string) {
@@ -129,6 +227,12 @@ export function compileScene(source: Projection, state: string): SceneIR {
       source.objects.reduce((n, o) => n + o.parts.length, 0) <= 2048,
     "scene limit exceeded",
   );
+  check((source.schemaCid === undefined) === (source.commitCid === undefined), "incomplete provenance");
+  const schemaCid = source.schemaCid === undefined ? undefined : text(source.schemaCid);
+  const commitCid = source.commitCid === undefined ? undefined : text(source.commitCid);
+  const entityIds = new Set<string>();
+  for (const o of source.objects) { const id = text(o.id); check(!entityIds.has(id), "duplicate entityId"); entityIds.add(id); }
+  for (const c of source.cameras) { const id = text(c.id); check(!entityIds.has(id), "duplicate entityId"); entityIds.add(id); }
   const nodes: Node[] = [],
     ids = new Map<string, number>();
   function add(n: Omit<Node, "path" | "children" | "links">) {
@@ -142,7 +246,7 @@ export function compileScene(source: Projection, state: string): SceneIR {
     ids.set(n.id, i);
     return i;
   }
-  add({ id: source.id, type: "Scene", name: "World", parent: null });
+  add({ id: source.id, type: "Scene", name: "World", parent: null, ontology: makeRef({ objectType: "Scene", entityId: text(source.id), schemaCid, commitCid }) });
   const objects = ordered(source.objects),
     byKey = new Map(objects.map((o) => [o.key, o]));
   check(!byKey.has("world"), "reserved key");
@@ -157,14 +261,20 @@ export function compileScene(source: Projection, state: string): SceneIR {
     const parentIndex = parent ? visit(parent) : 0;
     const depth = parent ? depths.get(parent.key)! + 1 : 1;
     check(depth <= 128 && (o.rotationY ?? 0) === 0, "depth or unsupported rotation");
+    const kindText = text(o.kind);
+    const ont = cleanOntologyInput(o.ontology, kindText);
+    const defId = text(o.definitionId);
+    const hist = o.historyStatus === undefined ? undefined : text(o.historyStatus);
+    const occRef = makeRef({ objectType: ont.objectType, entityId: text(o.id), rid: ont.rid, definitionId: defId, schemaCid, commitCid, historyStatus: hist, visibilityScope: ont.visibilityScope, provenance: ont.provenance });
     const index = add({
       id: o.id,
       name: "o_" + symbolFor(o.key),
-      type: text(o.kind),
+      type: kindText,
       parent: parentIndex,
       translation: vector(o.translation),
-      definitionId: text(o.definitionId),
-      historyStatus: o.historyStatus === undefined ? undefined : text(o.historyStatus),
+      definitionId: defId,
+      historyStatus: hist,
+      ontology: occRef,
     });
     for (const part of ordered(o.parts)) {
       check(Object.hasOwn(source.palette, text(part.mat)), "missing material");
@@ -178,6 +288,7 @@ export function compileScene(source: Projection, state: string): SceneIR {
         type: "MeshPart",
         name: "p_" + symbolFor(part.key),
         parent: index,
+        ontology: makeRef({ ...occRef, partKey: text(part.key) }),
         mesh: { ...geometry(part, phase), color, material: part.mat },
       });
     }
@@ -187,7 +298,10 @@ export function compileScene(source: Projection, state: string): SceneIR {
   }
   for (const o of objects) visit(o);
   for (const c of ordered(source.cameras))
-    add({ id: c.id, name: "c_" + symbolFor(c.key), type: "Camera", parent: 0, camera: optics(c) });
+  {
+    const ont = cleanOntologyInput(c.ontology, "Camera");
+    add({ id: c.id, name: "c_" + symbolFor(c.key), type: "Camera", parent: 0, ontology: makeRef({ objectType: ont.objectType, entityId: text(c.id), rid: ont.rid, schemaCid, commitCid, visibilityScope: ont.visibilityScope, provenance: ont.provenance }), camera: optics(c) });
+  }
   const relations = source.relations
     .map(({ from, kind, to }) => ({ from, kind: text(kind), to }))
     .sort((a, b) => compare(a.from, b.from) || compare(a.kind, b.kind) || compare(a.to, b.to));
@@ -205,13 +319,26 @@ export function compileScene(source: Projection, state: string): SceneIR {
     nodes.some((n) => n.mesh),
     "no geometry",
   );
-  check((source.schemaCid === undefined) === (source.commitCid === undefined), "incomplete provenance");
-  return {
+  const entityIdToNodeIndices: Record<string, number[]> = {};
+  nodes.forEach((n, i) => { const eid = n.ontology.entityId; (entityIdToNodeIndices[eid] ??= []).push(i); });
+  for (const k of Object.keys(entityIdToNodeIndices)) entityIdToNodeIndices[k].sort((a, b) => a - b);
+  const linksByKind: Record<string, SceneLinkByKindEntry[]> = {};
+  for (const r of relations) {
+    const fromNodeIndex = ids.get(r.from)!, toNodeIndex = ids.get(r.to)!;
+    (linksByKind[r.kind] ??= []).push({ fromEntityId: nodes[fromNodeIndex].ontology.entityId, fromNodeIndex, toEntityId: nodes[toNodeIndex].ontology.entityId, toNodeIndex });
+  }
+  for (const k of Object.keys(linksByKind)) linksByKind[k].sort((a, b) => compare(a.fromEntityId, b.fromEntityId) || a.fromNodeIndex - b.fromNodeIndex || compare(a.toEntityId, b.toEntityId) || a.toNodeIndex - b.toNodeIndex);
+  const scene: SceneIR = {
     version: 1,
     state,
     nodes,
     relations,
-    schemaCid: source.schemaCid === undefined ? undefined : text(source.schemaCid),
-    commitCid: source.commitCid === undefined ? undefined : text(source.commitCid),
+    schemaCid,
+    commitCid,
+    entityIdToNodeIndices,
+    linksByKind,
+    digests: { projectionSha256: "", sceneIrSha256: "" },
   };
+  scene.digests = { projectionSha256: projectionDigest(source, state), sceneIrSha256: sceneIrDigest(scene) };
+  return scene;
 }
