@@ -100,3 +100,24 @@ local changes, portable test inventory and reviewed default-source equivalence.
 blocked, including the 17,338-case bytes oracle. Public CLI tests exercise all
 catalog aliases and actual calls through both consolidation waves,
 asserting that each loaded source is inside its monorepo subtree.
+
+## Deleted standalone repositories and downstream pins
+
+Issue #1436 reports that the standalone `kotoba-lang/text` repository no
+longer exists and that a downstream standalone qualification still pinned
+`kotoba-lang/text@51f6ad401aa28a916e321c03c39bc25189af283c`. The successor
+path inside this repository is `lib/kotoba.text`. The migration inventory
+binds `kotoba-lang/text` to that destination at imported commit
+`bc551a3ecc68e551ba1dd2fcb22d5f1b8dd7805d`, with disposition
+`archive-after-main-verification`. The catalog keeps the old coordinate as
+an alias of `kotoba.text`, and the root, library, and nbb dependency files
+resolve the coordinate through `:local/root`. No executable dependency in
+this repository fetches `kotoba-lang/text` by git SHA. Remaining mentions
+of the old repository name are provenance records, review inventories, the
+historical README and install example inside `lib/kotoba.text`, and
+dependency exclusions. Downstream consumers that still pin the deleted
+repository by SHA need a coordinated pin change to this repository with
+`:deps/root "lib/kotoba.text"`, following the pattern already used by
+mithril-fund. Restoring the deleted standalone repository is not required
+for this repository, and the exact deleted commit is not claimed to be
+reachable here.
