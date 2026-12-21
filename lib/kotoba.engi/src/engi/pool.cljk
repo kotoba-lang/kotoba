@@ -119,7 +119,8 @@
   thing consensus is there to catch, and `inga.state` records the fork when
   the second one is ordered. `authored` is how a detector gets both at once
   for `engi.core/detect-fork`."
-  (:require [engi.chain :as chain]))
+(:require [engi.chain :as chain]
+           [engi.core :as engi-core]))
 
 (def refusal-reasons
   "The closed set `admit` may name, for the reason `inga.state` keeps its own
@@ -133,7 +134,7 @@
   #{:unknown-proposal :duplicate :replay :not-next :no-credit-line
     :unknown-kind :invalid-amount :credit-floor :unconfirmed-credit
     :bad-counter-signature :no-hold :escrow-closed :wrong-provider
-    :exceeds-hold})
+    :exceeds-hold :warranted-author})
 
 (defn pool
   "An empty pool.
@@ -146,16 +147,26 @@
 
   `counter-verify-fn` is `(fn [counterparty entry] -> truthy)`, the check of
   the countersignature on a debit. It is optional here because `admit` does
-  not need it; `admit-order` refuses every debit when it is missing."
-  [{:keys [verify-fn counter-verify-fn]}]
+  not need it; `admit-order` refuses every debit when it is missing.
+
+  `warrant-verify-fn` is `(fn [warrant] -> truthy)`, the check of a
+  detector signature on a warrant (AWAI-4496). It is optional here for
+  the same reason: `apply-warrants` on a pool without one applies
+  nothing, so a deployment that never wired warrant verification simply
+  never freezes an author."
+  [{:keys [verify-fn counter-verify-fn warrant-verify-fn]}]
   (when-not (ifn? verify-fn)
     (throw (ex-info "engi.pool/pool: verify-fn is not callable"
                     {:type :engi.pool/invalid-seam :seam :verify-fn})))
   (when (and (some? counter-verify-fn) (not (ifn? counter-verify-fn)))
     (throw (ex-info "engi.pool/pool: counter-verify-fn is not callable"
                     {:type :engi.pool/invalid-seam :seam :counter-verify-fn})))
+  (when (and (some? warrant-verify-fn) (not (ifn? warrant-verify-fn)))
+    (throw (ex-info "engi.pool/pool: warrant-verify-fn is not callable"
+                    {:type :engi.pool/invalid-seam :seam :warrant-verify-fn})))
   (cond-> {:verify-fn verify-fn :entries {}}
-    counter-verify-fn (assoc :counter-verify-fn counter-verify-fn)))
+    counter-verify-fn (assoc :counter-verify-fn counter-verify-fn)
+    warrant-verify-fn (assoc :warrant-verify-fn warrant-verify-fn)))
 
 (defn- refuse [reason] {:refused reason})
 
@@ -254,7 +265,16 @@
                                        :status :held|:settled|:refunded}}}
 
   A release is also recorded under `:debits`, as the payment to the provider
-  its credit is matched against."
+  its credit is matched against.
+
+  AWAI-4496 adds `:warranted #{author}` — the set of authors a verified
+  warrant charges (`engi.core/justiciable?` plus a signature check by the
+  deployment's `:warrant-verify-fn`). A ledger built by `ledger` starts
+  with an empty set; `apply-warrants` folds verified warrants into it.
+  `check` refuses every NEW advance authored by a warranted author with
+  `:warranted-author`. Entries already in the committed ledger are
+  untouched, and a warrant takes effect from the next order after it is
+  applied, never retroactively inside the order that committed it."
   [credit-limits]
   {:accounts (into {}
                    (map (fn [[author limit]]
@@ -263,7 +283,8 @@
    :entries #{}
    :debits {}
    :consumed #{}
-   :holds {}})
+   :holds {}
+   :warranted #{}})
 
 (defn account
   "`{:credit-limit :balance :seq :head}` for `author` in `led`, or nil."
@@ -287,6 +308,7 @@
     (cond
       (contains? (:entries led) id) :replay
       (nil? acct) :no-credit-line
+      (contains? (:warranted led #{}) author) :warranted-author
       (not (next-link? acct entry)) :not-next
       (not (amount-ok? amount)) :invalid-amount
       (= "debit" kind)
@@ -376,6 +398,40 @@
   a committed block never crosses a credit floor."
   [p led ids]
   (empty? (:refused (admit-order p led ids))))
+
+;; ── warrants: the consequence of a fork (AWAI-4496) ───────────────────────
+
+(defn apply-warrants
+  "Fold `warrants` into `led`, returning the ledger with each charged
+  author added to `:warranted`.
+
+  A warrant is applied only when it is justiciable
+  (`engi.core/justiciable?` — the pure shape/evidence predicate) AND the
+  pool's `:warrant-verify-fn` accepts it. A pool without a
+  `:warrant-verify-fn` applies nothing: an unverifiable warrant must not
+  be able to freeze an author, which is the auth boundary. `engi.pool`
+  stays portable by injecting the check, the same way `verify-fn` and
+  `counter-verify-fn` are injected; the cljs deployment passes
+  `engi.crypto/verify-warrant`.
+
+  Idempotent and order-free. Applying a warrant never changes balances,
+  heads or consumed debits, only the :warranted set."
+  [p led warrants]
+  (let [verify-fn (:warrant-verify-fn p)]
+    (if-not verify-fn
+      led
+      (update led :warranted
+              (fn [s]
+                (into (or s #{})
+                      (keep (fn [w]
+                              (when (and (engi-core/justiciable? w) (verify-fn w))
+                                (:engi/author w)))
+                            warrants)))))))
+
+(defn warranted?
+  "True when `led` carries a verified warrant against `author`."
+  [led author]
+  (boolean (contains? (:warranted led #{}) author)))
 
 (defn- canonical [p ids]
   (->> (distinct ids)

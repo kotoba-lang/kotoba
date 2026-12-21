@@ -341,3 +341,78 @@
                      (is (= (:counter-commits bob-f) (get emitted :counter-commits)))
                      (done))))
           (.catch (fn [e] (is false (str "unexpected rejection: " e)) (done)))))))
+
+;; ── warrants: publish + gossip + consequence (AWAI-4496) ─────────────────
+
+(defn- forked-agent! [fetch-fn credit-limit]
+  "An agent whose graph holds two conflicting debits from seq 0."
+  (-> (fresh-agent fetch-fn credit-limit)
+      (.then (fn [agent]
+               (let [e-a (core/next-entry {:seq -1} "genesis"
+                                          {:id "engi/tx/fork-a" :kind "debit" :counterparty "did:key:zPlaceholder1"
+                                           :amount 10 :transfer-id "t-a" :ts 1 :self-sig "sigA"})
+                     e-b (core/next-entry {:seq -1} "genesis"
+                                          {:id "engi/tx/fork-b" :kind "debit" :counterparty "did:key:zPlaceholder2"
+                                           :amount 999 :transfer-id "t-b" :ts 2 :self-sig "sigB"})]
+                 (-> (js/Promise.all #js [(store/write-entry! (:owner agent) e-a)
+                                          (store/write-entry! (:owner agent) e-b)])
+                     (.then (fn [_] agent))))))))
+
+(deftest detect-and-publish-then-gossip-delivers-verifiable-warrants
+  (async done
+    (let [fetch-fn (:fetch-fn (fake/make-fake-kotobase))
+          ctx (atom {})]
+      (-> (js/Promise.all #js [(forked-agent! fetch-fn -1000)
+                               (fresh-agent fetch-fn -1000)
+                               (fresh-agent fetch-fn -1000)])
+          (.then (fn [^js xs]
+                   (let [[alice validator receiver] (array-seq xs)
+                         detector-owner (:owner (last (array-seq xs)))]
+                     ;; detector is the receiver agent itself acting as detector
+                     (-> (protocol/detect-and-publish-warrant!
+                          (:owner receiver) (:secret-key (:identity receiver))
+                          (:did (:identity alice)) (:reader alice)
+                          {:validator-clients [(:owner validator)] :ts 5000})
+                         (.then (fn [result]
+                                  (swap! ctx assoc :result result :alice alice
+                                         :validator validator :receiver receiver)
+                                  result)))))
+          (.then (fn [_]
+                   (let [{:keys [alice validator receiver]} @ctx]
+                     (js/Promise.all #js [(protocol/fetch-warrants! [(:owner receiver)])
+                                          (protocol/fetch-warrants! [(:owner validator)])
+                                          (protocol/propose-transfer! (:owner alice) (:secret-key (:identity alice))
+                                                                     (:did (:identity receiver)) 5 {:now-ms 6000})]))))
+          (.then (fn [^js xs]
+                   (let [[detector-warrants validator-warrants proposal] (array-seq xs)
+                         {:keys [alice receiver validator]} @ctx]
+                     (is (= 1 (count detector-warrants)) "the detector graph holds the published warrant")
+                     (is (= 1 (count validator-warrants)) "the validator graph holds the gossiped warrant")
+                     (is (true? (crypto/verify-warrant (first validator-warrants)))
+                         "and it verifies on read-back -- fetch-warrants! already filtered, this pins why")
+                     (is (true? (core/justiciable? (first validator-warrants))))
+                     ;; consequence on the pull path: the warranted spender is refused.
+                     (-> (protocol/validate-proposal! (:reader alice) proposal
+                                                     {:known-validators [(:reader validator)]})
+                         (.then (fn [validation]
+                                  (is (false? (:valid? validation)))
+                                  (is (contains? #{:spender-under-warrant :spender-forked} (:reason validation))
+                                      (str "reason: " (:reason validation)))
+                                  (done))))))
+          (.catch (fn [e] (is false (str "unexpected rejection: " e)) (done)))))))
+
+(deftest a-clean-graph-publishes-no-warrant
+  (async done
+    (let [fetch-fn (:fetch-fn (fake/make-fake-kotobase))]
+      (-> (js/Promise.all #js [(fresh-agent fetch-fn -1000) (fresh-agent fetch-fn -1000)])
+          (.then (fn [^js agents]
+                   (let [[alice detector] (array-seq agents)]
+                     (protocol/detect-and-publish-warrant!
+                      (:owner detector) (:secret-key (:identity detector))
+                      (:did (:identity alice)) (:reader alice)
+                      {:validator-clients [] :ts 7000}))))
+          (.then (fn [result]
+                   (is (= [] (:warrants result)) "no fork, no warrant")
+                   (is (= 0 (:delivered (:gossip result))))
+                   (done)))
+          (.catch (fn [e] (is false (str "unexpected rejection: " e)) (done)))))))

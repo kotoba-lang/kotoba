@@ -40,12 +40,48 @@
   warrant (fork/violation evidence):
     {:db/id \"engi/warrant/<uuid>\" :engi/kind \"warrant\"
      :engi/evidence-tx-a <eid> :engi/evidence-tx-b <eid>
-     :engi/detector <did:key> :engi/detector-sig <Ed25519 sig> :engi/ts <ms>}
+     :engi/detector <did:key> :engi/detector-sig <Ed25519 sig> :engi/ts <ms>
+     :engi/author <did:key> :engi/fork-seq <int>
+     :engi/evidence-a <entry map> :engi/evidence-b <entry map>
+     :engi/source detect-fork}
 
   Graph naming: `kotobase/db/<did:key>/engi` (genko's
-  `kotobase/db/<did:key>/genko` convention, ADR-2607101100 \"Decision #1\").")
+  `kotobase/db/<did:key>/genko` convention, ADR-2607101100 \"Decision #1\").
+
+  AWAI-4496 warrant note: a warrant received from a peer names the forked agent (:engi/author) and the two conflicting ledger entries (:engi/evidence-a, :engi/evidence-b), so a receiver can refuse NEW advances from that agent (engi.pool :warranted-author) and validate-proposal! can refuse that spender proposals on the same evidence. A legacy warrant (pre-AWAI-4496) carries only evidence-tx-a/b and no author/evidence entries. Such a warrant is honoured by validate-proposal! when a fetched graph contains an evidence id, but it cannot drive engi.pool refusal on its own, because the pool has no entry bodies to check the charge against. justiciable? below is the one predicate both paths share, so the auth boundary is stated once.")
+
+;; Authoritative docstring for warrants (AWAI-4496): a warrant received from
+;; a peer names the forked agent (:engi/author) and the two conflicting
+;; ledger entries (:engi/evidence-a, :engi/evidence-b), so a receiver can
+;; refuse NEW advances from that agent (engi.pool :warranted-author) and
+;; validate-proposal! can refuse that spender's proposals on the same
+;; evidence. A legacy warrant (pre-AWAI-4496) carries only evidence-tx-a/b
+;; and no author/evidence entries. Such a warrant is honoured by
+;; validate-proposal! when a fetched graph contains an evidence id, but it
+;; cannot drive engi.pool refusal on its own, because the pool has no entry
+;; bodies to check the charge against. justiciable? below is the one
+;; predicate both paths share, so the auth boundary is stated once.
 
 ;; ── canonical serialization (for signing / CID — no crypto here) ─────────
+
+(declare canonical-entry)
+
+(defn canonical-warrant-body
+  "Deterministic string serialization of a warrant's charge, for the
+  detector's signature. Field-by-field like canonical-transfer-body.
+  Binds the two evidence entries by their canonical-entry forms, so a
+  signature copied onto different evidence does not verify. Missing
+  fields serialize as the literal string nil, keeping a legacy warrant's
+  canonical form distinct from any AWAI-4496 warrant."
+  [{:keys [author fork-seq evidence-a evidence-b detector ts source]}]
+  (str "engi/warrant-body\n"
+       "author=" author "\n"
+       "fork-seq=" fork-seq "\n"
+       "evidence-a=" (when evidence-a (canonical-entry evidence-a)) "\n"
+       "evidence-b=" (when evidence-b (canonical-entry evidence-b)) "\n"
+       "detector=" detector "\n"
+       "source=" source "\n"
+       "ts=" ts "\n"))
 
 (defn canonical-transfer-body
   "Deterministic string serialization of a TransferBody for signing and CID
@@ -152,14 +188,74 @@
    :engi/ts ts})
 
 (defn warrant
-  [{:keys [id evidence-tx-a evidence-tx-b detector detector-sig ts]}]
-  {:db/id (or id (str "engi/warrant/" (random-uuid)))
-   :engi/kind "warrant"
-   :engi/evidence-tx-a evidence-tx-a
-   :engi/evidence-tx-b evidence-tx-b
-   :engi/detector detector
-   :engi/detector-sig detector-sig
-   :engi/ts ts})
+  "Build a warrant entity. AWAI-4496 callers pass :author, :fork-seq,
+  :evidence-a, :evidence-b, :source and :detector-sig; evidence-tx-a/b
+  default to the evidence entries' :db/id values when not given. Legacy
+  callers passing only evidence-tx-a/b still get a valid legacy warrant."
+  [{:keys [id evidence-tx-a evidence-tx-b detector detector-sig ts
+           author fork-seq evidence-a evidence-b source]}]
+  (cond-> {:db/id (or id (str "engi/warrant/" (random-uuid)))
+           :engi/kind "warrant"
+           :engi/evidence-tx-a (or evidence-tx-a (:db/id evidence-a))
+           :engi/evidence-tx-b (or evidence-tx-b (:db/id evidence-b))
+           :engi/detector detector
+           :engi/detector-sig detector-sig
+           :engi/ts ts}
+    author (assoc :engi/author author)
+    (some? fork-seq) (assoc :engi/fork-seq fork-seq)
+    evidence-a (assoc :engi/evidence-a evidence-a)
+    evidence-b (assoc :engi/evidence-b evidence-b)
+    source (assoc :engi/source source)))
+
+(declare fork-content)
+
+(defn- fork-pair?
+  "Two entries are a genuine fork pair when both are chain entries with
+  different content (fork-content differs) claiming the same seq or the
+  same prev-hash. A byte-identical resend of one entry is not a fork."
+  [a b]
+  (and (tx-entry? a) (tx-entry? b)
+       (not= (fork-content a) (fork-content b))
+       (or (= (:engi/seq a) (:engi/seq b))
+           (= (:engi/prev-hash a) (:engi/prev-hash b)))))
+
+(defn justiciable?
+  "AWAI-4496 auth boundary. True when warrant `w` is a complete,
+  self-contained charge a receiver may act on without trusting the
+  detector: it names the forked author and carries two full conflicting
+  entries a receiver can re-check. The detector signature itself is
+  verified by engi.crypto/verify-warrant; this predicate checks only
+  shape and evidence, so it can also run on the JVM where crypto cannot.
+
+  A legacy warrant (no :engi/evidence-a/b) is not justiciable. It stays
+  usable by validate-proposal! (see there) but never by engi.pool."
+  [w]
+  (let [a (:engi/evidence-a w)
+        b (:engi/evidence-b w)]
+    (boolean
+     (and (warrant? w)
+          (string? (:engi/author w)) (not (empty? (:engi/author w)))
+          (string? (:engi/detector w)) (not (empty? (:engi/detector w)))
+          (map? a) (map? b)
+          (fork-pair? a b)
+          (= (:engi/fork-seq w) (:engi/seq a))
+          (= (:engi/fork-seq w) (:engi/seq b))))))
+
+(defn warrant-ids
+  "The set of evidence :db/id values a warrant cites, for matching a
+  warrant against a fetched graph (legacy warrants included)."
+  [w]
+  (into #{} (keep identity) [(:engi/evidence-tx-a w)
+                             (:engi/evidence-tx-b w)
+                             (:db/id (:engi/evidence-a w))
+                             (:db/id (:engi/evidence-b w))]))
+
+(defn warrants-for
+  "The subset of `warrants` (already signature-verified by the caller)
+  that charge `author`. Legacy warrants name no author and never match;
+  see validate-proposal! for the legacy id-matching path."
+  [warrants author]
+  (filter #(= author (:engi/author %)) warrants))
 
 ;; ── balance replay ─────────────────────────────────────────────────────────
 

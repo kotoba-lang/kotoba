@@ -398,6 +398,9 @@ rather than copied from Holochain.
 ;; actually gets written)
 {:db/id "engi/warrant/<uuid>" :engi/kind "warrant"
  :engi/evidence-tx-a "engi/tx/..." :engi/evidence-tx-b "engi/tx/..."
+ :engi/author "did:key:z..." :engi/fork-seq 1    ; AWAI-4496: who forked, at what seq
+ :engi/evidence-a {...} :engi/evidence-b {...}   ; the two conflicting entries, in full
+ :engi/source "detect-fork"                       ; or "inga-fork"
  :engi/detector "did:key:z..." :engi/detector-sig "..." :engi/ts 1720000002000}
 ```
 
@@ -450,7 +453,7 @@ matching debit actually lands on A's graph (bilateral confirmation, ADR §2
 step 5 — this is exactly Holochain's "countersigning session isn't valid
 until both parties commit").
 
-## Balance & fork detection (audit, no gossip in v1)
+## Balance & fork detection, warrants and gossip (AWAI-4496)
 
 Balance is a **projection**, never stored: `fold-balance` replays an agent's
 `:engi/seq`-ordered tx entries and checks the credit-limit invariant at
@@ -460,12 +463,56 @@ different content — the double-spend fingerprint — and returns every fork,
 not just the first. `audit-agent!` composes both against one agent's full,
 freshly-fetched graph.
 
-There is **no P2P warrant gossip** in this v1 (the ADR's explicit
-trade-off — kotobase.net's own "anyone can read a known graph CID" already
-gives pull-based deterrence; push-based propagation is deferred to
-[ADR-2607101200](https://github.com/com-junkawasaki/root/blob/main/90-docs/adr/2607101200-engi-mutual-credit-dht-substrate-revival.md)
-— the full `kotoba-dht` substrate revival, status "proposed, future path —
-not implemented until its trigger conditions are met").
+### A warrant gets a consequence
+
+`detect-and-publish-warrant!` audits a graph, and for each fork group
+builds a signed warrant (`build-warrant` -> `sign-warrant!` ->
+`publish-warrant!`) carrying both conflicting entries in full, the
+forked author and the fork seq, signed by the detector over
+`engi.core/canonical-warrant-body`. It then gossips the same signed
+entity to every validator graph (`gossip-warrants!`): each validator
+writes it through its own client, because kotobase.net has no
+cross-agent write. Relaying needs no trust: every receiver verifies
+the detector's signature (`engi.crypto/verify-warrant`, applied by
+`fetch-warrants!` before anything is acted on) and re-checks the
+evidence itself (`engi.core/justiciable?`, the pure predicate both
+paths share, so the auth boundary is stated once).
+
+The consequence is refusal of new advances, on both engi paths.
+
+Ordered admission: a deployment folds verified warrants into its
+committed ledger with `engi.pool/apply-warrants`, which needs the
+pool's `:warrant-verify-fn`. A pool without one applies nothing, so an
+unverifiable warrant can never freeze an author. From the next order
+on, `admit-order` refuses every new advance from the forked author with
+`:warranted-author`, and `valid-order?` is false for any block
+containing one. Entries already committed are untouched, so a warrant
+is never retroactive.
+
+Pull validation: `validate-proposal!` already refused a spender named
+by a live warrant. AWAI-4496 widened the match to every evidence id a
+warrant cites (`engi.core/warrant-ids`), including the full
+`:engi/evidence-a/b` entries, so a gossiped warrant refuses the spender
+even when the spender's own graph does not carry the cited ids.
+
+### Duplicates are not forks
+
+A retried write re-asserts the identical entry (same content, apart
+from `:db/id`). `detect-fork` already tolerated that, and
+`justiciable?` now states it as the boundary: two entries differing
+only in `:db/id` are a duplicate and cannot support a warrant, at
+either seq or prev-hash. At the inga layer the same distinction is
+positional: an attempt equal to the current head is counted as a
+duplicate and never recorded as a fork. A replay from further back is
+indistinguishable from a fork there, because that layer keeps the head
+and not the history. The engi layer resolves that case: it holds the
+full chain, compares content, and only warrants genuinely different
+entries. That residual limit is the documented boundary of AWAI-4496.
+
+The full DHT neighbourhood-validator mesh (K/2 eviction) remains future
+work (ADR-2607101200). What landed here is signed-warrant publication
+and gossip over the existing store, with the refusal consequence wired
+into ordered admission and pull validation.
 
 ## Transfer-loop instrumentation (`engi.metrics`)
 
@@ -549,9 +596,10 @@ spender `:finalizations 1`, persisted receiver `:counter-commits 1`).
 
 ## Deliberately NOT implemented (v1 scope, ADR §2 / Consequences)
 
-- **Push warrant gossip / neighborhood validators** — the original Rust
-  design's K/2-eviction gossip mesh. v1 is pull-only (`audit-agent!` on
-  demand). → ADR-2607101200.
+- **DHT neighbourhood-validator mesh** — the original Rust design's
+  K/2-eviction gossip substrate. Signed-warrant publication and gossip
+  over the existing store landed in AWAI-4496; the DHT mesh itself
+  remains future work. → ADR-2607101200.
 - **Non-EN chain-fork sync** — forks on a full generic `SourceChain` (not
   just EN transfers) need per-DID chain sync (bitswap `want_since`), which
   needs the DHT substrate. → ADR-2607101200.

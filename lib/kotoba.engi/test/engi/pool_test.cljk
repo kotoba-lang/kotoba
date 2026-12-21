@@ -500,3 +500,91 @@
     (is (apply = runs))
     (is (= [{:id (chain/entry-cid (nth as 2)) :reason :credit-floor}] (:refused (first runs)))
         "-6 after settlement, so a hold of 9 crosses -10")))
+
+;; ── warrants: refusing new advances from a forked author (AWAI-4496) ─────
+
+(defn- warrant-pool
+  "A pool whose warrant check accepts warrants signed \"detector-sig\".
+  Stands in for engi.crypto/verify-warrant the same way the other seams
+  stand in for crypto here: the signature itself is covered by
+  engi.crypto-test, what matters here is that apply-warrants gates on it."
+  []
+  (pool/pool {:verify-fn (fn [author _] (contains? #{alice bob carol} author))
+              :counter-verify-fn (fn [_ entry] (= "counter" (:engi/counter-sig entry)))
+              :warrant-verify-fn (fn [w] (= "detector-sig" (:engi/detector-sig w)))}))
+
+(defn- genuine-warrant [a b]
+  (engi/warrant {:author alice :detector "did:key:zDetector"
+                 :detector-sig "detector-sig" :ts 99 :source "detect-fork"
+                 :fork-seq (:engi/seq a) :evidence-a a :evidence-b b}))
+
+(deftest a-verified-warrant-refuses-new-advances-from-the-author
+  (let [[d0 d1] (chain-of [["debit" bob 2 "t0"] ["debit" bob 2 "t1"]])
+        fork (engi/next-entry {:seq 0} (chain/entry-cid d0)
+                              {:id "fork" :kind "debit" :counterparty carol :amount 1
+                               :transfer-id "t9" :ts 9 :self-sig "self"
+                               :counter-sig "counter"})
+        pl (-> (warrant-pool) (held alice [d0 d1 fork]))
+        led (pool/ledger limits)
+        warranted (pool/apply-warrants pl led [(genuine-warrant d1 fork)])]
+    (is (true? (pool/warranted? warranted alice)))
+    (is (false? (pool/warranted? warranted bob)) "only the forked author is charged")
+    (testing "new advances from alice are refused, and a replica does not vote for them"
+      (let [r (pool/admit-order pl warranted (ids [d0]))]
+        (is (= [{:id (chain/entry-cid d0) :reason :warranted-author}] (:refused r)))
+        (is (= warranted (:ledger r)) "a refused entry changes nothing")
+        (is (not (pool/valid-order? pl warranted (ids [d0]))))))
+    (testing "other authors still advance on the same ledger"
+      (let [[b0] (chain-of [["credit" alice 2 "t0"]])
+            pl2 (held pl bob [b0])
+            with-debit (pool/admit-order pl (pool/ledger limits) (ids [d0]))
+            led2 (pool/apply-warrants pl (:ledger with-debit) [(genuine-warrant d1 fork)])
+            r (pool/admit-order pl2 led2 (ids [b0]))]
+        (is (= [] (:refused r)) "bob's credit against alice's already-committed debit still lands")
+        (is (= (ids [b0]) (:admitted r)))))))
+
+(deftest a-warrant-is-never-retroactive
+  (testing "entries committed before the warrant was applied stay committed"
+    (let [[d0 d1] (chain-of [["debit" bob 2 "t0"] ["debit" bob 2 "t1"]])
+          fork (engi/next-entry {:seq 0} (chain/entry-cid d0)
+                                {:id "fork2" :kind "debit" :counterparty carol :amount 1
+                                 :transfer-id "t9" :ts 9 :self-sig "self"
+                                 :counter-sig "counter"})
+          pl (-> (warrant-pool) (held alice [d0 d1 fork]))
+          committed (:ledger (pool/admit-order pl (pool/ledger limits) (ids [d0])))
+          warranted (pool/apply-warrants pl committed [(genuine-warrant d1 fork)])]
+      (is (= -2 (:balance (pool/account warranted alice)))
+          "the committed debit stands")
+      (is (= (chain/entry-cid d0) (:head (pool/account warranted alice))))
+      (is (= [:warranted-author] (mapv :reason (:refused (pool/admit-order pl warranted (ids [d1])))))
+          "but the next advance is refused"))))
+
+(deftest an-unverified-warrant-freezes-nobody
+  (testing "the auth boundary: apply-warrants applies a warrant only when
+            the pool's warrant check accepts it, and a pool with no check
+            applies nothing at all"
+    (let [[d0 d1] (chain-of [["debit" bob 2 "t0"] ["debit" bob 2 "t1"]])
+          fork (engi/next-entry {:seq 0} (chain/entry-cid d0)
+                                {:id "fork3" :kind "debit" :counterparty carol :amount 1
+                                 :transfer-id "t9" :ts 9 :self-sig "self"
+                                 :counter-sig "counter"})
+          forged (assoc (genuine-warrant d1 fork) :engi/detector-sig "forged")
+          pl (warrant-pool)
+          led (pool/ledger limits)]
+      (is (false? (pool/warranted? (pool/apply-warrants pl led [forged]) alice))
+          "a warrant the check refuses changes nothing")
+      (is (= led (pool/apply-warrants (op) led [(genuine-warrant d1 fork)]))
+          "and a pool built without a warrant check applies nothing")
+      (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
+                   (pool/pool {:verify-fn (fn [_ _] true) :warrant-verify-fn "not-callable"}))))))
+
+(deftest a-duplicate-cannot-support-a-warrant
+  (testing "AWAI-4496's third bullet at the pool layer: resending the same
+            entry under a new id is a duplicate, so no warrant can be built
+            from it and apply-warrants has nothing to apply"
+    (let [[d0 d1] (chain-of [["debit" bob 2 "t0"] ["debit" bob 2 "t1"]])
+          resend (assoc d1 :db/id "tx-t1-resend")
+          dup-warrant (genuine-warrant d1 resend)
+          pl (warrant-pool)]
+      (is (false? (engi/justiciable? dup-warrant)))
+      (is (false? (pool/warranted? (pool/apply-warrants pl (pool/ledger limits) [dup-warrant]) alice))))))
