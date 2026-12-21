@@ -1,7 +1,47 @@
 (ns en.finality
   "Resolve a complete Inga finalized prefix to native EN balances.
   Context is pinned trusted host configuration, never request fields.
-  Does not approve grants, custody, topology or validator durability."
+  Does not approve grants, custody, topology or validator durability.
+
+  ## AWAI-4495 offline and partition behaviour under B inga ordering
+
+  B (ADR-2607993000 / ADR 0056 Q1 B'') requires a head advance to be
+  committed by inga consensus before any EN balance moves. While inga
+  is unreachable a transfer therefore never finalizes. The pure
+  decision surface below (`observe-view`, `pending-entry`, `resync`)
+  is the whole contract. Nothing here fetches, signs, or submits.
+
+  Accept while offline or partitioned:
+  - countersign locally. Both parties may sign the transfer body and
+    the domain payload offline; signatures bind content, not finality.
+  - retain the pending entry and show it as pending until final
+    (ADR 0036 D2). A pending entry carries no balance effect and is
+    never spendable. Local pending order is submission order only.
+  - re-observe the last finalized checkpoint on reconnect and resync.
+
+  Reject, fail-closed, with no partial adoption:
+  - moving a balance, spending a pending credit, or showing a pending
+    amount as settled while offline. Pending is display-only.
+  - a missing, malformed, or unverifiable countersignature. A
+    one-sided signature never becomes a pending entry.
+  - a resync segment that does not attach to the observed checkpoint,
+    or that would replace a committed block (`inga.sync` reasons).
+  - a duplicate transfer-id or spender nonce carrying different
+    content. Exact duplicates are idempotent; collisions refuse.
+  - a credit-limit breach at replay. The whole view refuses; the
+    pending entry stays pending and never finalizes by skipping.
+
+  Resync on reconnect:
+  - the observed checkpoint is the anchor. `resync` re-verifies the
+    full finalized prefix through `project` with `last-observed`
+    set to that checkpoint. Rollback or fork refuses the view.
+  - a pending transfer finalizes only when its transfer-id appears
+    in that verified view. Head movement meanwhile does not reorder
+    a pending entry
+  - an exact re-submission of an already pending or finalized
+    transfer is idempotent. A colliding submission refuses.
+  - if inga is still unreachable, or the view cannot be verified,
+    the entry stays pending. No timeout finalizes it."
   (:require [en.core :as en] [inga.prefix :as prefix]
             [kotoba.lang.text :as str]))
 (def body-keys #{:spender :receiver :amount :spender-prev :nonce :ts})
@@ -79,3 +119,114 @@
                  :transfer-ids (mapv :transfer-id ordered) :net-zero? true}))))))
     (catch #?(:clj Exception :cljs :default) _
       {:status :rejected :reason :invalid-committed-en-history})))
+
+;; ── offline / partition decision (AWAI-4495) ──────────────────────────────
+;;
+;; `project` above only ever answers from a verified finalized prefix.
+;; The functions below are the cell-facing contract for what happens
+;; before that prefix exists: countersigning, pending display, and
+;; resync on reconnect. They are pure data transitions over an
+;; envelope the caller already holds. Submission to inga, fetching
+;; blocks, and signature production stay with the trusted host.
+
+(def pending-reasons
+  "Closed set of reasons a pending entry is refused. A reason outside
+  this set is a caller-construction error, not a new policy."
+  #{:missing-countersignature
+    :malformed-transfer
+    :duplicate-collision
+    :nonce-reused
+    :invalid-en-context})
+
+(defn- envelope-valid?
+  "Structural and signature check for one offline envelope. Mirrors the
+  committed-path checks in `resolve-one` minus prefix membership:
+  both parties signed the transfer-id and the domain payload."
+  [context envelope]
+  (let [{:keys [transfer-body transfer-id self-sig counter-sig
+                spender-domain-sig receiver-domain-sig] :as env} envelope
+        {:keys [spender receiver amount spender-prev nonce ts]} transfer-body]
+    (and (map? env)
+         (= body-keys (set (keys transfer-body)))
+         (did? spender) (did? receiver) (not= spender receiver)
+         (integer? amount) (<= 1 amount 9007199254740991)
+         (text? spender-prev) (text? nonce)
+         (integer? ts) (<= 0 ts 9007199254740991)
+         (= transfer-id ((:transfer-id-fn context) transfer-body))
+         (true? (try (and ((:verify-signature context) spender transfer-id self-sig)
+                          ((:verify-signature context) receiver transfer-id counter-sig)
+                          ((:verify-signature context) spender (signing-payload context transfer-id) spender-domain-sig)
+                          ((:verify-signature context) receiver (signing-payload context transfer-id) receiver-domain-sig))
+                     (catch #?(:clj Exception :cljs :default) _ false))))))
+
+(defn observe-view
+  "The last finalized checkpoint a cell may anchor a resync on, or nil.
+  Only a `:finalized` projection yields a checkpoint. A rejected or
+  unresolved view yields nil, so there is nothing trusted to attach
+  a pending entry to."
+  [projection]
+  (when (= :finalized (:status projection))
+    {:height (:height projection) :hash (:checkpoint projection)}))
+
+(defn pending-entry
+  "Record `envelope` as pending for display until final (ADR 0036 D2).
+
+  Returns `{:status :pending :transfer-id id :envelope e}` when both
+  parties countersigned offline, or `{:status :rejected :reason r}`
+  fail-closed. `pending` is the caller's retained vector of entries.
+  An exact re-submission of an entry already pending returns that
+  entry unchanged (idempotent). A colliding transfer-id, or a
+  spender nonce already retained by a different transfer, refuses.
+  A pending entry moves no balance and is never spendable."
+  [context pending envelope]
+  (try
+    (cond
+      (not (and (map? context)
+                (every? fn? [(:transfer-id-fn context) (:verify-signature context)])
+                (string? (:chain-id context)) (fn? (:hash-fn context))))
+      {:status :rejected :reason :invalid-en-context}
+
+      (not (vector? pending))
+      {:status :rejected :reason :malformed-transfer}
+
+      :else (let [prior (first (filter #(= (:transfer-id envelope) (:transfer-id %)) pending))]
+              (cond
+                (and prior (= prior envelope)) {:status :pending :transfer-id (:transfer-id envelope) :envelope envelope}
+                prior {:status :rejected :reason :duplicate-collision}
+                :else (if-not (envelope-valid? context envelope)
+                        {:status :rejected :reason (if (or (nil? (:counter-sig envelope))
+                                                            (nil? (:receiver-domain-sig envelope)))
+                                                     :missing-countersignature :malformed-transfer)}
+                        (let [body (:transfer-body envelope)
+                              nonce-held? (boolean (some #(= (select-keys body [:spender :nonce])
+                                                             (select-keys (:transfer-body %) [:spender :nonce]))
+                                                         pending))]
+                          (if nonce-held?
+                            {:status :rejected :reason :nonce-reused}
+                            {:status :pending :transfer-id (:transfer-id envelope) :envelope envelope}))))))
+    (catch #?(:clj Exception :cljs :default) _
+      {:status :rejected :reason :malformed-transfer})))
+
+(defn resync
+  "Reconcile retained `pending` entries against a reconnect view.
+
+  `context` is the same pinned host context `project` takes. When
+  `last-observed` is present it must name the caller's checkpoint;
+  `project` then refuses rollback or fork. Returns:
+  - `:finalized` with the verified view when `proof` verifies and
+    every pending entry is accounted for: entries whose transfer-id
+    appears in the view are `:finalized-ids`, the rest stay
+    `:still-pending`. Head movement meanwhile never reorders or
+    skips a pending entry.
+  - the `:rejected` map from `project` unchanged when the view does
+    not verify. Pending entries stay pending. Nothing is adopted
+    partially and no pending entry finalizes by timeout."
+  [proof context pending]
+  (let [view (project proof context)]
+    (if-not (= :finalized (:status view))
+      (assoc view :pending (vec pending))
+      (let [ids (set (:transfer-ids view))]
+        {:status :finalized
+         :view view
+         :finalized-ids (vec (keep #(when (contains? ids (:transfer-id %)) (:transfer-id %)) pending))
+         :still-pending (vec (remove #(contains? ids (:transfer-id %)) pending))}))))
