@@ -96,6 +96,9 @@ export const NO_NIC_QEMU_ARGS: readonly string[] = ["-nic", "none"];
 /** KOTOBA-1045 lever 1: markers of the C-free driver stage (QEMU e1000e attached). */
 export const EXPECTED_DRIVER_MARKERS = ["AIUEOS_M3_E1000E_DRIVER_OK"] as const;
 
+/** os-cfree-pmm-vmm stage marker. */
+export const EXPECTED_PMW_MARKERS = ["AIUEOS_M3_PMM_VMM_CF_OK"] as const;
+
 export interface M3ModuleSpec {
   name: string;
   relPath: string;
@@ -354,7 +357,8 @@ export type M3MutationName =
   | "amdgpu-bar-wx"
   | "o1-pte-wx"
   | "o1-irq-spurious"
-  | "o1-binder-wildcard";
+  | "o1-binder-wildcard"
+  | "pmw-overlap-accept";
 
 export interface SourceMutationSpec {
   moduleName: string;
@@ -435,6 +439,13 @@ export const M3_SOURCE_MUTATIONS: Record<Exclude<M3MutationName, "none" | "elf-w
     expectedFailMarker: "AIUEOS_M3_O1_BOUNDARY_FAIL",
     description: "Weaken O1 Binder/kotoba.grant production wildcard refusal (-220) to admit wildcard",
   },
+  "pmw-overlap-accept": {
+    moduleName: "o1_pmm_vmm_cfree",
+    oldSnippet: "(if (or (and (< fs ghi) (< glo (+ fs fp))) (and (< fs (+ es ep)) (< es (+ fs fp)))) -705 fresh)",
+    newSnippet: "(if (or (and (< fs ghi) (< glo (+ fs fp))) (and (< fs (+ es ep)) (< es (+ fs fp)))) fresh fresh)",
+    expectedFailMarker: "AIUEOS_M3_PMM_VMM_CF_FAIL",
+    description: "Weaken PMW overlap refusal (-705) to admit a mapping over an existing VMA",
+  },
 };
 
 export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
@@ -449,6 +460,7 @@ export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
   "o1-pte-wx",
   "o1-irq-spurious",
   "o1-binder-wildcard",
+  "pmw-overlap-accept",
 ];
 
 export interface ElfSegmentInfo {
@@ -937,7 +949,7 @@ export function evaluateBootOutput(exitCode: number, serialText: string): { pass
       reason: `unexpected QEMU exit code ${exitCode} (expected 85 from isa-debug-exit 0x2a)`,
     };
   }
-  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS].filter((m) => !serialText.includes(m));
+  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS].filter((m) => !serialText.includes(m));
   if (missing.length > 0) {
     return {
       passed: false,
@@ -1097,6 +1109,7 @@ export function runDryCheck(linkDir: string = discoverLinkDir()): DryRunReport {
       continue;
     }
     const src = readFileSync(absPath, "utf8");
+    moduleSources.set(drv.name, src);
     for (const exp of drv.exports) {
       if (!new RegExp(`\\(defn ${exp} \\[`).test(src)) errors.push(`Driver ${drv.name} missing export '${exp}'`);
     }
@@ -1568,6 +1581,8 @@ export function compileHarnessObjects(opts: {
   linkDir: string;
   scopeDir: string;
   fuel: number;
+  mutateName?: string;
+  mutateSrc?: string;
 }): CompiledHarness {
   rmSync(opts.scopeDir, { recursive: true, force: true });
   mkdirSync(opts.scopeDir, { recursive: true });
@@ -1592,7 +1607,7 @@ export function compileHarnessObjects(opts: {
   }
   const driverObjects: CompiledObjectInfo[] = [];
   for (const drv of DRIVER_SOURCES) {
-    const src = readFileSync(join(opts.repoRoot, drv.relPath), "utf8");
+    const src = opts.mutateName === drv.name && opts.mutateSrc !== undefined ? opts.mutateSrc : readFileSync(join(opts.repoRoot, drv.relPath), "utf8");
     const compiled = compileKotobaObject(opts.amuBin, opts.scopeDir, drv.name, src, HARNESS_TARGET, DRIVER_FUEL);
     for (const exp of drv.exports) {
       if (!compiled.info.globalExports.includes(exp)) throw new Error(`driver object ${drv.name} does not export ${exp}`);
@@ -1663,7 +1678,7 @@ export function runConfiguration(opts: {
   harness?: CompiledHarness;
   nic?: boolean;
 }): { objects: CompiledObjectInfo[]; symbolAudit: ObjectSymbolAuditResult; runs: BootRunResult[] } {
-  const harness =
+  let harness =
     opts.harness ??
     compileHarnessObjects({
       amuBin: opts.amuBin,
@@ -1687,30 +1702,49 @@ export function runConfiguration(opts: {
   } else if (opts.baselineCache && opts.mutation !== "none" && opts.mutation !== "elf-wx-rwx") {
     const spec = M3_SOURCE_MUTATIONS[opts.mutation];
     const targetMod = M3_MODULES.find((m) => m.name === spec.moduleName);
-    if (!targetMod) throw new Error(`Unknown target module for mutant ${opts.mutation}`);
-    const origSrc = readFileSync(join(opts.repoRoot, targetMod.relPath), "utf8");
+    const targetDrv = DRIVER_SOURCES.find((m) => m.name === spec.moduleName);
+    const target = targetMod ?? targetDrv;
+    if (!target) throw new Error(`Unknown target module for mutant ${opts.mutation}`);
+    const origSrc = readFileSync(join(opts.repoRoot, target.relPath), "utf8");
     if (origSrc.split(spec.oldSnippet).length - 1 !== 1) {
-      throw new Error(`Mutation snippet not uniquely matched in ${targetMod.name}: ${spec.oldSnippet}`);
+      throw new Error(`Mutation snippet not uniquely matched in ${target.name}: ${spec.oldSnippet}`);
     }
     const mutSrc = origSrc.replace(spec.oldSnippet, spec.newSnippet);
     const compiledMut = compileKotobaObject(
       opts.amuBin,
       scopeDir,
-      targetMod.name,
+      target.name,
       mutSrc,
       "x86_64-aiueos-kernel-v1",
       opts.fuel,
     );
-
-    objects = opts.baselineCache.objects.map((o) => (o.name === targetMod.name ? compiledMut.info : o));
-    objPaths = M3_MODULES.map((m) =>
-      m.name === targetMod.name ? compiledMut.objPath : opts.baselineCache!.objPathsByName.get(m.name)!,
-    );
-    const inspections = objPaths.map((p, idx) => ({
-      name: M3_MODULES[idx].name,
-      inspection: inspectElf64ObjectBuffer(readFileSync(p)),
-    }));
-    symbolAudit = auditObjectSymbols(inspections, M3_MODULES);
+    if (targetDrv) {
+      // Driver objects ride the harness compile set (DRIVER_SOURCES), not the baseline cache:
+      // recompile the harness set with only this object mutated.
+      const mutHarness = compileHarnessObjects({
+        amuBin: opts.amuBin,
+        repoRoot: opts.repoRoot,
+        linkDir: opts.linkDir,
+        scopeDir: join(scopeDir, "harness-mut"),
+        fuel: opts.fuel,
+        mutateName: target.name,
+        mutateSrc: mutSrc,
+      });
+      harness = mutHarness;
+      objects = mutHarness.objects;
+      objPaths = M3_MODULES.map((m) => opts.baselineCache!.objPathsByName.get(m.name)!);
+      symbolAudit = opts.baselineCache.symbolAudit;
+    } else {
+      objects = opts.baselineCache.objects.map((o) => (o.name === target.name ? compiledMut.info : o));
+      objPaths = M3_MODULES.map((m) =>
+        m.name === target.name ? compiledMut.objPath : opts.baselineCache!.objPathsByName.get(m.name)!,
+      );
+      const inspections = objPaths.map((pp, idx) => ({
+        name: M3_MODULES[idx].name,
+        inspection: inspectElf64ObjectBuffer(readFileSync(pp)),
+      }));
+      symbolAudit = auditObjectSymbols(inspections, M3_MODULES);
+    }
   } else {
     const baseline = compileAllBaselineObjects({
       amuBin: opts.amuBin,

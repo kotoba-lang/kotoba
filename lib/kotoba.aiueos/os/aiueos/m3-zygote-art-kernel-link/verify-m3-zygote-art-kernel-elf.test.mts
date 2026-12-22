@@ -33,6 +33,7 @@ import {
   EM_X86_64,
   ET_REL,
   EXPECTED_DRIVER_MARKERS,
+  EXPECTED_PMW_MARKERS,
   EXPECTED_SERIAL_MARKERS,
   M3_CLAIM_CEILING,
   M3_MODULES,
@@ -96,7 +97,7 @@ function buildSyntheticValidElf64(): Buffer {
   return buf;
 }
 
-test("M3+O1 dry-run contract: 17 Kotoba modules, 133 exports, zero C, Kotoba harness, 11 mutants, zero legacy scripts", () => {
+test("M3+O1 dry-run contract: 17 Kotoba modules, 133 exports, zero C, Kotoba harness, 12 mutants, zero legacy scripts", () => {
   const report = runDryCheck(discoverLinkDir());
   assert.deepEqual(report.errors, []);
   assert.equal(report.ok, true);
@@ -105,14 +106,15 @@ test("M3+O1 dry-run contract: 17 Kotoba modules, 133 exports, zero C, Kotoba har
   assert.equal(MAX_ALLOWED_C_LINES, 0);
   assert.equal(report.harnessCLines, 0);
   assert.deepEqual(report.nonKotobaSourcesFound, []);
-  assert.equal(report.harnessKotobaObjects, 17);
+  assert.equal(report.harnessKotobaObjects, 19);
   assert.ok(report.entryAsmCodeLines > 0 && report.entryAsmCodeLines <= report.maxEntryAsmCodeLines);
-  assert.equal(report.mutantCount, 11);
+  assert.equal(report.mutantCount, 12);
   assert.deepEqual(report.forbiddenScriptsFound, []);
   assert.equal(M3_MODULES.length, 17);
   assert.equal(O1_MODULES.length, 3);
-  assert.equal(ALL_MUTANT_NAMES.length, 11);
+  assert.equal(ALL_MUTANT_NAMES.length, 12);
   assert.equal(EXPECTED_SERIAL_MARKERS.length, 12);
+  assert.equal(EXPECTED_PMW_MARKERS.length, 1);
   assert.equal(M3_CLAIM_CEILING.physicalScorePct, 0);
   assert.equal(M3_CLAIM_CEILING.strictHardwareVerified, false);
   assert.equal(M3_CLAIM_CEILING.requiresOwnerPhysicalGate, true);
@@ -145,8 +147,8 @@ test("M3 ELF64 W^X auditor and duplicate-symbol pre-check fail closed on violati
   assert.equal(symAuditBad.duplicateGlobals[0].symbol, "dup-sym");
 });
 
-test("M3+O1 boot evaluator enforces exit 85, all 11 serial markers plus the driver marker, and rejects FAIL/MISMATCH/EXCEPTION", () => {
-  const goodLog = `${[...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS].join("\n")}\n`;
+test("M3+O1 boot evaluator enforces exit 85, all 12 serial markers plus the driver and PMW markers, and rejects FAIL/MISMATCH/EXCEPTION", () => {
+  const goodLog = `${[...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS].join("\n")}\n`;
   assert.equal(evaluateBootOutput(85, goodLog).passed, true);
   // KOTOBA-1045 lever 1: a boot without the e1000e driver stage's OK line does not pass.
   assert.equal(evaluateBootOutput(85, `${EXPECTED_SERIAL_MARKERS.join("\n")}\n`).passed, false);
@@ -206,7 +208,7 @@ test("O1 dual-ISA pure-Kotoba boundary compiles to x86_64-aiueos-kernel-v1 and a
   }
 });
 
-test("M3+O1 live local build + QEMU boot + all 11 negative mutants when Amu, Zig, and QEMU are present", (t) => {
+test("M3+O1 live local build + QEMU boot + all 12 negative mutants when Amu, Zig, and QEMU are present", (t) => {
   const amuBin = discoverAmuCompiler();
   const hasZig = spawnSync("zig", ["version"], { encoding: "utf8" }).status === 0;
   const hasQemu =
@@ -243,8 +245,8 @@ test("M3+O1 live local build + QEMU boot + all 11 negative mutants when Amu, Zig
   assert.equal(report.claimCeiling.requiresOwnerPhysicalGate, true);
   assert.equal(report.noNicControl?.trapped, true, "boot without the e1000e passed the driver stage");
   assert.ok(report.positiveRuns[0].serialLog.includes("AIUEOS_M3_E1000E_DRIVER_OK mac=92699537462354 peer=2207613867346"));
-  assert.equal(report.trappedMutantCount, 11);
-  assert.equal(report.totalMutantCount, 11);
+  assert.equal(report.trappedMutantCount, 12);
+  assert.equal(report.totalMutantCount, 12);
   for (const name of ALL_MUTANT_NAMES) {
     assert.equal(report.mutants[name]?.trapped, true, `Mutant ${name} was not trapped`);
   }
@@ -278,8 +280,8 @@ test("KOTOBA-1045 Kotoba harness: every export driven, parts within the extern c
   const linkDir = discoverLinkDir();
   const repoRoot = discoverRepoRoot(linkDir);
   const gen = generateHarness({ repoRoot, linkDir, modules: M3_MODULES });
-  assert.equal(DRIVEN_EXPORTS.length, 133);
-  assert.equal(HARNESS_STAGES.reduce((n, st) => n + st.checks.length, 0), 145);
+  assert.equal(DRIVEN_EXPORTS.length, 147);
+  assert.equal(HARNESS_STAGES.reduce((n, st) => n + st.checks.length, 0), 145 + 19);
   for (const st of HARNESS_STAGES) {
     for (const part of splitStage(st)) {
       const externs = part.exports.length + 1 + (part.index > 0 ? 1 : 0);
@@ -314,9 +316,9 @@ test("KOTOBA-1045 lever 1: the e1000e driver stage is generated, required by the
   assert.equal(macWord(DRIVER_NIC_MAC), 92699537462354n);
   assert.equal(macWord(DRIVER_PEER_MAC), 2207613867346n);
   assert.ok(DRIVER_QEMU_ARGS.includes("user,id=n0,restrict=on"), "the NIC must not reach the host network");
-  // The verdict requires all eleven stage bits (0..10), so a missing driver stage fails the boot.
+  // The verdict requires all twelve stage bits (0..11), so a missing driver stage fails the boot.
   const main = gen.sources.find((s) => s.name === "m3_harness_main");
-  assert.ok(main?.source.includes(" sm 2047 fails "));
+  assert.ok(main?.source.includes(" sm 4095 fails "));
   assert.ok(ASM_PRIMITIVES.includes("m3_mmio_pd"));
   for (const d of DRIVER_SOURCES) {
     assert.ok(d.relPath.endsWith(".kotoba"));
