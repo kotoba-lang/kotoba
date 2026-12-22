@@ -1,0 +1,141 @@
+(ns aiueos.native.o1-pmm-vmm-cfree
+  ;; KOTOBA-1045 gap node os-cfree-pmm-vmm (surface l2-pmm-vmm-wx-paging):
+  ;; C-free PMM/VMM paging decision slice on the M3 boot path. Neighbours
+  ;; aosp_kernel_mm_sched and o1_pmm_vmm_pt_wx already decide frame states
+  ;; and PTE W^X; this object adds the VMA-tree rules they name but do not
+  ;; check on the boot path: no overlap with an existing mapping, a fault
+  ;; must land inside a mapped VMA with matching protection, guard and
+  ;; sealed VMAs refuse access/mprotect/unmap, and W->X upgrades refuse.
+  ;; Dual-ISA scalar shape like its neighbours: <= 8 exports, <= 5 :i64
+  ;; params per export, no heap, no bit-shift-left (multiplication packs).
+  ;;
+  ;; Packed VMA word (non-negative :i64), one VMA per word:
+  ;;   bits  0..23 : start page (va / 4096, up to 16M pages = 64 GiB VA)
+  ;;   bits 24..35 : page count - 1 (1..4096 pages, one VMA <= 16 MiB)
+  ;;   bits 36..38 : protection (R=1, W=2, X=4)
+  ;;   bit  39     : guard page below the VMA
+  ;;   bit  40     : sealed (immutable)
+  ;; flags input to o1_vma_pack: 1=guard-below, 8=sealed; other bits must
+  ;; stay within 0..15 and are otherwise ignored (private/shared/anon are
+  ;; caller policy, not paging facts).
+  ;; Errors: -701 bad isa, -702 bad VMA/args, -703 unaligned, -704
+  ;; null/kernel/OOB va, -705 overlap, -706 guard hit, -707 sealed,
+  ;; -708 unmapped or protection fault, -709 W^X / W->X upgrade.
+  (:export [o1_vma_pack o1_vma_admit_map o1_vma_admit_fault o1_vma_admit_mprotect o1_vma_admit_unmap o1_pmm_vmm_cfree_selftest]))
+
+(defn- va-limit [isa :i64] :i64
+  (cond (= isa 1) 549755809792 (= isa 2) 140737488351232 :else -701))
+
+(defn- p-start [vma :i64] :i64 (bit-and vma 16777215))
+(defn- p-pages [vma :i64] :i64 (+ 1 (bit-and (u64-shift-right vma 24) 4095)))
+(defn- p-prot [vma :i64] :i64 (bit-and (u64-shift-right vma 36) 7))
+(defn- p-guard [vma :i64] :i64 (bit-and (u64-shift-right vma 39) 1))
+(defn- p-sealed [vma :i64] :i64 (bit-and (u64-shift-right vma 40) 1))
+
+(defn- pack-core [isa :i64 va :i64 len :i64 prot :i64 flags :i64] :i64
+  (let [limit (va-limit isa)]
+    (cond
+      (< limit 0) limit
+      (or (< va 0) (<= len 0) (< prot 0) (> prot 7) (< flags 0) (> flags 15)) -702
+      (or (not (= (bit-and va 4095) 0)) (not (= (bit-and len 4095) 0))) -703
+      (or (< va 4096) (>= va limit) (> len (- limit va))) -704
+      (> len 16777216) -702
+      (> (u64-shift-right va 12) 16777215) -704
+      (= (bit-and prot 6) 6) -709
+      :else (bit-or (u64-shift-right va 12)
+              (bit-or (* (- (u64-shift-right len 12) 1) 16777216)
+                (bit-or (* prot 68719476736)
+                  (bit-or (* (bit-and flags 1) 549755813888)
+                          (* (bit-and flags 8) 137438953472))))))))
+
+(defn- map-core [isa :i64 existing :i64 va :i64 len :i64 prot :i64] :i64
+  (let [limit (va-limit isa) fresh (pack-core isa va len prot 0)]
+    (cond
+      (< limit 0) limit
+      (< fresh 0) fresh
+      (< existing 0) -702
+      :else (let [es (p-start existing) ep (p-pages existing) fs (p-start fresh) fp (p-pages fresh)
+                  glo (if (= (p-guard existing) 1) (- es 1) es) ghi (if (= (p-guard existing) 1) (+ es ep 1) (+ es ep))]
+              (if (or (and (< fs ghi) (< glo (+ fs fp))) (and (< fs (+ es ep)) (< es (+ fs fp)))) -705 fresh)))))
+
+(defn- fault-core [isa :i64 vma :i64 va :i64 access :i64 len :i64] :i64
+  (let [limit (va-limit isa)]
+    (cond
+      (< limit 0) limit
+      (< vma 0) -702
+      (or (< access 0) (> access 7) (<= len 0)) -702
+      (not (= (bit-and va 4095) 0)) -703
+      (or (< va 4096) (>= va limit)) -704
+      :else (let [st (p-start vma) pg (p-pages vma) fp (u64-shift-right va 12) span (u64-shift-right (+ len 4095) 12) prot (p-prot vma)]
+              (cond
+                (= (p-sealed vma) 1) -707
+                (and (= (p-guard vma) 1) (= fp (- st 1))) -706
+                (or (< fp st) (>= fp (+ st pg)) (< (+ st pg) (+ fp span))) -708
+                (and (not (= (bit-and access 2) 0)) (= (bit-and prot 2) 0)) -708
+                (and (not (= (bit-and access 4) 0)) (= (bit-and prot 4) 0)) -708
+                (= (bit-and prot 6) 6) -709
+                :else 0)))))
+
+(defn- mprotect-core [isa :i64 vma :i64 va :i64 len :i64 new-prot :i64] :i64
+  (let [limit (va-limit isa)]
+    (cond
+      (< limit 0) limit
+      (< vma 0) -702
+      (or (< new-prot 0) (> new-prot 7) (<= len 0)) -702
+      (or (not (= (bit-and va 4095) 0)) (not (= (bit-and len 4095) 0))) -703
+      (or (< va 4096) (>= va limit) (> len (- limit va))) -704
+      (= (p-sealed vma) 1) -707
+      (= (bit-and new-prot 6) 6) -709
+      (and (not (= (bit-and (p-prot vma) 2) 0)) (not (= (bit-and new-prot 4) 0))) -709
+      :else (bit-or (bit-and vma 68719476735) (* new-prot 68719476736)))))
+
+(defn- unmap-core [isa :i64 vma :i64 va :i64 len :i64 guard :i64] :i64
+  (let [limit (va-limit isa)]
+    (cond
+      (< limit 0) limit
+      (< vma 0) -702
+      (or (< guard 0) (> guard 1) (<= len 0)) -702
+      (or (not (= (bit-and va 4095) 0)) (not (= (bit-and len 4095) 0))) -703
+      (or (< va 4096) (>= va limit) (> len (- limit va))) -704
+      (= (p-sealed vma) 1) -707
+      (= guard 1) -706
+      :else (u64-shift-right len 12))))
+
+(defn o1_vma_pack [isa :i64 va :i64 len :i64 prot :i64 flags :i64] :i64
+  (pack-core isa va len prot flags))
+
+(defn o1_vma_admit_map [isa :i64 existing :i64 va :i64 len :i64 prot :i64] :i64
+  (map-core isa existing va len prot))
+
+(defn o1_vma_admit_fault [isa :i64 vma :i64 va :i64 access :i64 len :i64] :i64
+  (fault-core isa vma va access len))
+
+(defn o1_vma_admit_mprotect [isa :i64 vma :i64 va :i64 len :i64 new-prot :i64] :i64
+  (mprotect-core isa vma va len new-prot))
+
+(defn o1_vma_admit_unmap [isa :i64 vma :i64 va :i64 len :i64 guard :i64] :i64
+  (unmap-core isa vma va len guard))
+
+(defn o1_pmm_vmm_cfree_selftest [isa :i64 hw-ok :i64 inject :i64] :i64
+  (if (not (= inject 0))
+    -709
+    (let [base (pack-core isa 65536 16384 3 0)
+          guarded (pack-core isa 65536 16384 3 1)
+          sealed (pack-core isa 65536 16384 3 8)
+          overlap (map-core isa base 69632 4096 1)
+          mapped (fault-core isa guarded 65536 1 4096)
+          unmapped (fault-core isa base 1048576 1 4096)
+          wx (fault-core isa base 65536 4 4096)
+          guard-hit (fault-core isa guarded 61440 1 4096)
+          moved (mprotect-core isa base 65536 4096 4)
+          gone (unmap-core isa sealed 65536 4096 0)]
+      (cond
+        (< base 0) -702
+        (not (= overlap -705)) -705
+        (not (= mapped 0)) -708
+        (not (= unmapped -708)) -708
+        (not (= wx -708)) -708
+        (not (= guard-hit -706)) -706
+        (not (= moved -709)) -709
+        (not (= gone -707)) -707
+        :else 0))))
