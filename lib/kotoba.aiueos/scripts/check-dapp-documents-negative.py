@@ -4,7 +4,8 @@
 Copies the files the checks read into a temporary directory, applies one deliberate
 mutation at a time, and requires the named check to refuse it with the expected
 message. The unmutated copy must pass first. Nothing in the repository is changed.
-Host-side only: it runs check-dapp-records.py and `session-page.py check-table`.
+Host-side only: it runs check-dapp-records.py, `session-page.py check-table` and
+`gen-app-catalog.py check` (the native desktop's app catalog, AWAI-372).
 """
 import json
 import pathlib
@@ -16,6 +17,8 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RECORDS = ROOT / "scripts" / "check-dapp-records.py"
 TABLE = ROOT / "scripts" / "session-page.py"
+CATALOG = ROOT / "os/aiueos/scripts/gen-app-catalog.py"
+NATIVE_SESSION = "os/aiueos/aiueos/session"
 SESSION = "resources/aiueos/session"
 
 
@@ -27,6 +30,10 @@ def run(tree, script, *args):
 def copy_tree(dst):
     for rel in ("scripts", "distributions/awai", SESSION):
         shutil.copytree(ROOT / rel, dst / rel)
+    (dst / NATIVE_SESSION).mkdir(parents=True)
+    (dst / "os/aiueos/scripts").mkdir()
+    for path in (CATALOG, ROOT / NATIVE_SESSION / "app_catalog.json", ROOT / NATIVE_SESSION / "app_catalog.kotoba"):
+        shutil.copy(path, dst / path.relative_to(ROOT))
 
 
 def edit(path, old, new):
@@ -71,6 +78,16 @@ def c_unnamed_require(t): edit(t / SESSION / "index.kotoba", "[app-itonami :as a
 def c_require_dropped(t): edit(t / SESSION / "index.kotoba", " [app-itonami :as ai]", "")
 
 
+def c_catalog_row_missing(t):
+    p = t / NATIVE_SESSION / "app_catalog.json"
+    d = json.loads(p.read_text(encoding="utf-8"))
+    d["apps"].pop()
+    p.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+
+
+def c_catalog_stale(t): edit(t / NATIVE_SESSION / "app_catalog.kotoba", "(defn app-count [] :i64 ", "(defn app-count [] :i64 1")
+
+
 CONTROLS = [
     ("record names a document that does not exist", RECORDS, c_missing, "does not exist"),
     ("document id differs from the record's", RECORDS, c_id, "document-id is 'murakumx'"),
@@ -82,11 +99,15 @@ CONTROLS = [
     ("document lacks its title constant", RECORDS, c_const_gone, "found 0"),
     ("a local operation's consent is not each-operation", RECORDS, c_local_consent, "install-update consent must be each-operation"),
     ("index.kotoba requires a document no record names", TABLE, c_unnamed_require, "index.kotoba requires"),
+    ("a record has no native catalog row", CATALOG, c_catalog_row_missing, "catalog titles differ from dapp records"),
+    ("the native catalog is not what its generator writes", CATALOG, c_catalog_stale, "AIUEOS_APP_CATALOG_STALE"),
     ("index.kotoba drops a require the records name", TABLE, c_require_dropped, "index.kotoba requires"),
 ]
 
 
 def check_for(script):
+    if script == CATALOG:
+        return "../os/aiueos/scripts/gen-app-catalog.py", ("check",)
     return ("check-dapp-records.py", ()) if script == RECORDS else ("session-page.py", ("check-table",))
 
 
@@ -94,7 +115,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         base = pathlib.Path(tmp) / "base"
         copy_tree(base)
-        for script in (RECORDS, TABLE):
+        for script in (RECORDS, TABLE, CATALOG):
             name, args = check_for(script)
             code, out = run(base, name, *args)
             if code != 0:
