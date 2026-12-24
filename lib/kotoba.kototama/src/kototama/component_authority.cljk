@@ -8,7 +8,7 @@
             [kotoba.abi.component :as abi]))
 
 (defn initial-state []
-  {:epochs {} :sequences {}})
+  {:epochs {} :sequences {} :issuers {} :heard-at-ms {}})
 
 (defn- reject [reason message data]
   (throw (ex-info message (assoc data :kototama.component-authority/reason reason))))
@@ -18,8 +18,9 @@
   Sequence is tracked per issuer because one host can subscribe to independent
   control planes. Events may skip sequence numbers (unrelated Components), but
   may never repeat or move backwards. Revocation must strictly advance epoch;
-  placement can add a replica at the current epoch."
-  [state-atom issuer event]
+  placement can add a replica at the current epoch. HEARD-AT-MS is this host's
+  clock when the event arrived; `epoch-source` can bound silence with it."
+  [state-atom issuer heard-at-ms event]
   (let [cid (:murakumo.component/component-cid event)
         epoch (:murakumo.component/epoch event)
         sequence (:murakumo.component/sequence event)
@@ -38,6 +39,8 @@
                          {:epoch epoch :previous-epoch previous-epoch :event kind}))
                (-> state
                    (assoc-in [:sequences issuer] sequence)
+                   (assoc-in [:heard-at-ms issuer] heard-at-ms)
+                   (assoc-in [:issuers cid] issuer)
                    (assoc-in [:epochs cid] epoch)))))
     event))
 
@@ -84,18 +87,43 @@
                        (catch Exception _ false)))
         (reject :invalid-signature "Component authority signature is invalid"
                 {:key-id key-id})))
-    (apply-verified-event! state-atom issuer event)))
+    (apply-verified-event! state-atom issuer now event)))
 
 (defn epoch-source
-  "Return the live callable used by aiueos-adapter provider authorization."
-  [state-atom component-cid]
-  (fn []
-    (or (get-in @state-atom [:epochs component-cid])
-        (reject :missing-authority "Component has no authenticated authority epoch"
-                {:component-cid component-cid}))))
+  "Return the live callable used by aiueos-adapter provider authorization.
+
+  It throws, and so denies, when the Component has no authenticated epoch.
+  With `:max-silence-ms` and `:now-ms` it also denies once the control plane
+  that set the epoch has been silent for longer: a revocation this host never
+  received cannot be seen any other way. Any accepted event from that issuer
+  counts as hearing from it. There is no default bound, because Murakumo sends
+  events only when something changes; running Components are bounded by the
+  lease lifetime either way."
+  ([state-atom component-cid] (epoch-source state-atom component-cid {}))
+  ([state-atom component-cid {:keys [max-silence-ms now-ms] :as opts}]
+   (let [bounded? (contains? opts :max-silence-ms)]
+     (when (and bounded? (not (and (pos-int? max-silence-ms) (ifn? now-ms))))
+       (reject :invalid-silence-bound
+               "Component authority silence bound needs a positive limit and a clock"
+               {:max-silence-ms max-silence-ms}))
+     (fn []
+       (let [state @state-atom
+             epoch (get-in state [:epochs component-cid])]
+         (when-not epoch
+           (reject :missing-authority "Component has no authenticated authority epoch"
+                   {:component-cid component-cid}))
+         (when bounded?
+           (let [heard (get-in state [:heard-at-ms (get-in state [:issuers component-cid])])
+                 now (long (now-ms))]
+             (when-not (and heard (<= 0 (- now heard) max-silence-ms))
+               (reject :authority-silent "Component authority has not been heard from in time"
+                       {:component-cid component-cid :heard-at-ms heard :now-ms now}))))
+         epoch)))))
 
 (defn admission-options
   "Build the explicit options fragment for
-  `aiueos-adapter/admit-component-with-aiueos!`."
-  [state-atom component-cid]
-  {:lease-epoch-source (epoch-source state-atom component-cid)})
+  `aiueos-adapter/admit-component-with-aiueos!`. OPTS are those of
+  `epoch-source`."
+  ([state-atom component-cid] (admission-options state-atom component-cid {}))
+  ([state-atom component-cid opts]
+   {:lease-epoch-source (epoch-source state-atom component-cid opts)}))
