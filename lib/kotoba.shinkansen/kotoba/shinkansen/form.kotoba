@@ -1,0 +1,282 @@
+;; The form contract: a schema is data, and `validate` names every rule a field breaks.
+;; Grammar, fixtures and the differences from form.cljk: docs/FORM-CONTRACT.md.
+;; Pure: no capability, no clock, no locale. Maps in a result are in key order.
+(ns shinkansen.form
+  (:export [schema-problems validate event-valid? error-id field-attrs message lookup present?]))
+
+;; ---- documents -------------------------------------------------------------
+(defn- is? [d :document kind :keyword] :bool (= (document-kind d) kind))
+(defn- text [d :document] :string (option-value-of [:option :string] (document-string-value d) ""))
+(defn- integer [d :document] :i64 (option-value-of [:option :i64] (document-i64-value d) 0))
+(defn- word [s :string] :document (document-edn-read (string-concat ":" s)))
+
+;; The value under a key of any kind, or null.
+(defn lookup [m :document key :document] :document
+  (if (is? m :map)
+    (option-value-of [:option :document] (document-get m key) (document-null))
+    (document-null)))
+
+(defn- field [m :document key :keyword] :document (lookup m (document-keyword key)))
+
+;; True when the key is there, also when its value is nil.
+(defn present? [m :document key :document] :bool
+  (and (is? m :map)
+       (loop [i 0]
+         (cond (= i (document-count m)) false
+               (document-equal? (entry m i 0) key) true
+               :else (recur (+ i 1))))))
+
+(defn- entry [m :document i :i64 part :i64] :document
+  (option-value-of [:option :document]
+    (document-vector-at (option-value-of [:option :document] (document-map-entry-at m i) (document-vector)) part)
+    (document-null)))
+
+(defn- item [v :document i :i64] :document
+  (option-value-of [:option :document] (document-vector-at v i) (document-null)))
+
+(defn- member? [v :document x :document] :bool
+  (and (is? v :vector)
+       (loop [i 0]
+         (cond (= i (document-count v)) false
+               (document-equal? (item v i) x) true
+               :else (recur (+ i 1))))))
+
+(defn- true-at? [m :document key :keyword] :bool
+  (document-equal? (field m key) (document-bool true)))
+
+;; ---- text ------------------------------------------------------------------
+(defn- space? [c :i64] :bool (or (= c 32) (and (>= c 9) (<= c 13))))
+(defn- digit? [c :i64] :bool (and (>= c 48) (<= c 57)))
+(defn- width [c :i64] :i64 (cond (< c 128) 1 (< c 2048) 2 (< c 65536) 3 :else 4))
+
+;; string-code-point-at traps inside a character, so text is only walked forwards.
+(defn- trim [s :string] :string
+  (let [n (string-length s)
+        from (loop [i 0] (if (or (= i n) (not (space? (string-code-point-at s i)))) i (recur (+ i 1))))
+        to (loop [i from end from]
+             (if (= i n) end
+               (let [c (string-code-point-at s i) next (+ i (width c))]
+                 (recur next (if (space? c) end next)))))]
+    (string-substring s from to)))
+
+;; Length in code points. string-length counts UTF-8 bytes.
+(defn- characters [s :string] :i64
+  (loop [i 0 n 0]
+    (if (>= i (string-length s)) n
+      (recur (+ i (width (string-code-point-at s i))) (+ n 1)))))
+
+(defn- digits-until [s :string from :i64] :i64
+  (loop [i from]
+    (if (or (>= i (string-length s)) (not (digit? (string-code-point-at s i)))) i (recur (+ i 1)))))
+
+(defn- sign-width [s :string] :i64
+  (if (and (> (string-length s) 0) (= (string-code-point-at s 0) 45)) 1 0))
+
+;; -?digits, at most 18 of them, so that the value always fits 64 bits.
+(defn- int-text? [s :string] :bool
+  (let [from (sign-width s) end (digits-until s from)]
+    (and (> end from) (= end (string-length s)) (<= (- end from) 18))))
+
+;; -?digits.digits, at most 18 characters
+(defn- decimal-text? [s :string] :bool
+  (let [n (string-length s) dot (digits-until s (sign-width s))]
+    (and (<= n 18) (> dot (sign-width s)) (< dot n) (= (string-code-point-at s dot) 46)
+         (> (digits-until s (+ dot 1)) (+ dot 1)) (= (digits-until s (+ dot 1)) n))))
+
+(defn- parse-int [s :string] :i64
+  (let [from (sign-width s)
+        n (loop [i from acc 0]
+            (if (= i (string-length s)) acc
+              (recur (+ i 1) (+ (* acc 10) (- (string-code-point-at s i) 48)))))]
+    (if (= from 1) (- 0 n) n)))
+
+;; ---- patterns: a closed list of names, not regular expressions --------------
+(defn- email? [s :string] :bool
+  (let [n (string-length s)]
+    (loop [i 0 at -1]
+      (if (= i n) (and (> at 0) (< at (- n 1)))
+        (let [c (string-code-point-at s i)]
+          (cond (space? c) false
+                (and (= c 64) (>= at 0)) false
+                (= c 64) (recur (+ i 1) i)
+                :else (recur (+ i (width c)) at)))))))
+
+(defn- digits? [s :string] :bool
+  (and (> (string-length s) 0) (= (digits-until s 0) (string-length s))))
+
+(defn- slug? [s :string] :bool
+  (let [n (string-length s)]
+    (loop [i 0 dash true]
+      (if (= i n) (not dash)
+        (let [c (string-code-point-at s i)]
+          (cond (and (= c 45) (not dash)) (recur (+ i 1) true)
+                (or (digit? c) (and (>= c 97) (<= c 122))) (recur (+ i 1) false)
+                :else false))))))
+
+(defn- pattern-names [] :document (document-edn-read "[:email :digits :slug]"))
+
+(defn- matches? [pattern :document s :string] :bool
+  (cond (document-equal? pattern (document-keyword :email)) (email? s)
+        (document-equal? pattern (document-keyword :digits)) (digits? s)
+        (document-equal? pattern (document-keyword :slug)) (slug? s)
+        :else false))
+
+;; ---- the schema itself -----------------------------------------------------
+(defn- number? [d :document] :bool (or (is? d :i64) (is? d :f64)))
+(defn- problem [out :document where :document what :string] :document
+  (document-vector-conj out (document-vector where (word what))))
+
+(defn- unknown-keys [m :document allowed :document where :document out :document] :document
+  (loop [i 0 out out]
+    (if (= i (document-count m)) out
+      (recur (+ i 1) (if (member? allowed (entry m i 0)) out (problem out where "unknown-key"))))))
+
+(defn- strings? [v :document] :bool
+  (and (is? v :vector) (> (document-count v) 0)
+       (loop [i 0] (cond (= i (document-count v)) true (is? (item v i) :string) (recur (+ i 1)) :else false))))
+
+(defn- bound-ok? [spec :document key :keyword type :document] :bool
+  (let [b (field spec key)]
+    (cond (is? b :null) true
+          (document-equal? type (document-keyword :number)) (number? b)
+          (or (document-equal? type (document-keyword :int)) (document-equal? type (document-keyword :string))) (is? b :i64)
+          :else false)))
+
+(defn- type-of [spec :document] :document
+  (let [t (field spec :type)] (if (is? t :null) (document-keyword :string) t)))
+
+(defn- spec-problems [name :document spec :document out :document] :document
+  (if (not (is? spec :map)) (problem out name "field-not-a-map")
+    (let [type (type-of spec)
+          pattern (field spec :pattern)
+          a (unknown-keys spec (document-edn-read "[:type :required :min :max :pattern :in :message]") name out)
+          b (if (member? (document-edn-read "[:string :int :number :boolean :enum]") type) a (problem a name "unknown-type"))
+          c (if (and (bound-ok? spec :min type) (bound-ok? spec :max type)) b (problem b name "bad-bound"))
+          d (cond (is? pattern :null) c
+                  (not (member? (pattern-names) pattern)) (problem c name "unknown-pattern")
+                  (document-equal? type (document-keyword :string)) c
+                  :else (problem c name "pattern-needs-string"))
+          enum (document-equal? type (document-keyword :enum))
+          e (if (or (and enum (strings? (field spec :in))) (and (not enum) (is? (field spec :in) :null))) d
+              (problem d name "bad-choices"))
+          f (if (or (is? (field spec :required) :null) (is? (field spec :required) :bool)) e (problem e name "bad-required"))]
+      (if (or (is? (field spec :message) :null) (is? (field spec :message) :string)) f (problem f name "bad-message")))))
+
+;; Every way in which the schema breaks the grammar, as [field problem]. Empty when it is sound.
+(defn schema-problems [schema :document] :document
+  (let [fields (field schema :fields) top (document-keyword :schema)]
+    (if (or (not (is? schema :map)) (not (is? fields :map)) (= (document-count fields) 0))
+      (document-vector (document-vector top (word "no-fields")))
+      (let [messages (field schema :messages)
+            a (unknown-keys schema (document-edn-read "[:fields :messages]") top (document-vector))
+            b (if (or (is? messages :null) (is? messages :map)) a (problem a top "bad-message"))]
+        (loop [i 0 out b]
+          (if (= i (document-count fields)) out
+            (recur (+ i 1) (spec-problems (entry fields i 0) (entry fields i 1) out))))))))
+
+;; ---- one field ---------------------------------------------------------------
+(defn- blank? [v :document] :bool
+  (or (is? v :null) (and (is? v :string) (= (string-length (trim (text v))) 0))))
+
+;; The typed value, or null when the text does not have the type.
+(defn- coerce [type :document v :document] :document
+  (let [s (trim (text v))]
+    (cond (document-equal? type (document-keyword :string)) (if (is? v :string) v (document-null))
+          (document-equal? type (document-keyword :int))
+            (cond (is? v :i64) v (and (is? v :string) (int-text? s)) (document-i64 (parse-int s)) :else (document-null))
+          (document-equal? type (document-keyword :number))
+            (cond (number? v) v
+                  (not (is? v :string)) (document-null)
+                  (int-text? s) (document-i64 (parse-int s))
+                  (decimal-text? s) (document-edn-read s)
+                  :else (document-null))
+          (document-equal? type (document-keyword :boolean))
+            (cond (is? v :bool) v
+                  (not (is? v :string)) (document-null)
+                  (member? (document-edn-read "[\"true\" \"on\" \"1\" \"yes\"]") v) (document-bool true)
+                  (member? (document-edn-read "[\"false\" \"off\" \"0\" \"no\"]") v) (document-bool false)
+                  :else (document-null))
+          (document-equal? type (document-keyword :enum))
+            (cond (is? v :string) v
+                  (is? v :keyword) (let [t (document-edn-print v)] (document-string (string-substring t 1 (string-length t))))
+                  :else (document-null))
+          :else (document-null))))
+
+(defn- as-f64 [d :document] :f64
+  (if (is? d :i64) (i64-to-f64-rounded (integer d)) (option-value-of [:option :f64] (document-f64-value d) 0.0)))
+
+(defn- less? [a :document b :document] :bool
+  (if (and (is? a :i64) (is? b :i64)) (< (integer a) (integer b)) (f64-lt (as-f64 a) (as-f64 b))))
+
+(defn- rule [out :document broken :bool name :string] :document
+  (if broken (document-vector-conj out (word name)) out))
+
+;; Every rule the coerced value breaks, in the fixed order required, min, max, pattern, in.
+(defn- broken-rules [spec :document type :document v :document] :document
+  (let [size (if (is? v :string) (document-i64 (characters (text v))) v)
+        ranged (or (is? size :i64) (is? size :f64))
+        low (field spec :min) high (field spec :max) pattern (field spec :pattern) choices (field spec :in)
+        a (rule (document-vector) (and (true-at? spec :required) (document-equal? v (document-bool false))) "required")
+        b (rule a (and ranged (not (is? low :null)) (less? size low)) "min")
+        c (rule b (and ranged (not (is? high :null)) (less? high size)) "max")
+        d (rule c (and (not (is? pattern :null)) (not (matches? pattern (text v)))) "pattern")]
+    (rule d (and (not (is? choices :null)) (not (member? choices v))) "in")))
+
+(defn- default-message [name :document] :string
+  (cond (document-equal? name (document-keyword :required)) "必須です"
+        (document-equal? name (document-keyword :min)) "小さすぎます"
+        (document-equal? name (document-keyword :max)) "大きすぎます"
+        (document-equal? name (document-keyword :in)) "選択肢にありません"
+        :else "形式が違います"))
+
+(defn- message-for [schema :document spec :document first :document] :document
+  (let [own (field spec :message) shared (lookup (field schema :messages) first)]
+    (cond (is? own :string) own (is? shared :string) shared :else (document-string (default-message first)))))
+
+;; ---- the whole form ------------------------------------------------------------
+(defn- result [ok :bool values :document errors :document messages :document] :document
+  (if ok (document-map :ok (document-bool true) :values values)
+    (document-map :ok (document-bool false) :values values :errors errors :messages messages)))
+
+(defn- check-all [schema :document input :document] :document
+  (let [fields (field schema :fields)]
+    (loop [i 0 values (document-map) errors (document-map) messages (document-map)]
+      (if (= i (document-count fields)) (result (= (document-count errors) 0) values errors messages)
+        (let [key (entry fields i 0) spec (entry fields i 1) type (type-of spec) raw (lookup input key)
+              v (if (blank? raw) (document-null) (coerce type raw))
+              broken (cond (blank? raw) (rule (document-vector) (true-at? spec :required) "required")
+                           (is? v :null) (rule (document-vector) true "type")
+                           :else (broken-rules spec type v))]
+          (cond (> (document-count broken) 0)
+                  (recur (+ i 1) values (document-assoc errors key broken)
+                         (document-assoc messages key (message-for schema spec (item broken 0))))
+                (is? v :null) (recur (+ i 1) values errors messages)
+                :else (recur (+ i 1) (document-assoc values key v) errors messages)))))))
+
+;; {:ok true :values {..}}, or {:ok false :values {..} :errors {field [rule ..]} :messages {field text}}.
+;; Keys the schema does not name are dropped. A schema that breaks the grammar decides nothing:
+;; {:ok false :reason :invalid-schema :problems [[field problem] ..]}.
+(defn validate [schema :document input :document] :document
+  (let [problems (schema-problems schema)]
+    (if (> (document-count problems) 0)
+      (document-map :ok (document-bool false) :reason (document-keyword :invalid-schema) :problems problems)
+      (check-all schema input))))
+
+;; An event is [id values].
+(defn event-valid? [schema :document event :document] :bool
+  (true-at? (validate schema (if (is? event :vector) (item event 1) (document-null))) :ok))
+
+;; ---- the markup half -------------------------------------------------------------
+(defn error-id [control :string] :string (string-concat control "-error"))
+
+(defn message [result :document key :document] :document (lookup (field result :messages) key))
+
+;; The attributes a control carries. `describes` is an id it already points at, or "".
+(defn field-attrs [result :document key :document control :string describes :string] :document
+  (let [described (string-length (trim describes))
+        out (document-map)]
+    (if (present? (field result :errors) key)
+      (document-map :aria-invalid (document-string "true")
+        :aria-describedby (document-string (if (= described 0) (error-id control)
+                                             (string-concat describes (string-concat " " (error-id control))))))
+      (if (= described 0) out (document-map :aria-describedby (document-string describes))))))
