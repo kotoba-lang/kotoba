@@ -1,10 +1,25 @@
-import assert from "node:assert/strict";
+import strict from "node:assert/strict";
 import { createHash } from "node:crypto";
-import fs from "node:fs";
+import nodeFs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+// Every library is checked and every problem is printed: one gap must not hide
+// the state of the other libraries (KOTOBA-1090).
+const problems = [];
+const soft = check => (...args) => {
+  try { check(...args); } catch (error) { problems.push(error.message.split("\n").slice(0, 6).join("\n")); }
+};
+const assert = Object.fromEntries(["ok", "equal", "notEqual", "deepEqual", "match", "doesNotMatch", "throws"].map(name => [name, soft(strict[name])]));
+// A named file that is missing is one more problem, not the end of the run.
+const orProblem = (call, instead) => (...args) => {
+  try { return call(...args); } catch (error) { problems.push(error.message); return instead(...args); }
+};
+const fs = { ...nodeFs,
+  readFileSync: orProblem(nodeFs.readFileSync, (_file, encoding) => encoding ? "" : Buffer.alloc(0)),
+  lstatSync: orProblem(nodeFs.lstatSync, () => ({ isFile: () => false, isDirectory: () => false, mode: 0 })),
+  statSync: orProblem(nodeFs.statSync, () => ({ isFile: () => false, isDirectory: () => false, mode: 0 })) };
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const readJSON = file => JSON.parse(fs.readFileSync(file, "utf8"));
 const shaPattern = /^[0-9a-f]{64}$/;
@@ -69,7 +84,8 @@ for (const id of ids) {
   }
   // A deterministic source inventory digest, NOT a fabricated package CID or
   // DefCID. It covers implementation and dependency declarations, not repo HEAD.
-  const implementationFiles = ["deps.edn"];
+  // A library that is .kotoba only has no deps.edn.
+  const implementationFiles = ["deps.edn"].filter(file => fs.existsSync(path.join(root, file)));
   const collect = directory => {
     if (!fs.existsSync(path.join(root, directory))) return;
     for (const entry of fs.readdirSync(path.join(root, directory), { withFileTypes: true })) {
@@ -77,7 +93,9 @@ for (const id of ids) {
       if (entry.isDirectory()) collect(relative);
       else {
         assert.ok(entry.isFile(), `${id}/${relative}: non-regular source`);
-        assert.ok(!/\.(clj|cljs|cljc)$/.test(relative),
+        // A portable .cljc source may be written here (kotoba.ontologyViz); an
+        // imported one is renamed, so it needs its own addition record.
+        assert.ok(!/\.(clj|cljs|cljc)$/.test(relative) || (relative.endsWith(".cljc") && !seen.has(relative) && changes.added?.[relative]),
                   `${id}/${relative}: imported Clojure-family sources must use .cljk`);
         implementationFiles.push(relative);
         assert.ok(seen.has(relative) || changes.added?.[relative],
@@ -392,3 +410,8 @@ for (const adapter of adapterRecords.adapters) {
 }
 assert.ok(!catalogIDs.some(id => /hermes/i.test(id)), "a Hermes package is back in the catalog");
 console.log(`retired runtime adapters as OaC records: ${adapterRecords.adapters.length}`);
+if (problems.length) {
+  for (const problem of problems) console.error(problem);
+  console.error(`${problems.length} problem(s)`);
+  process.exit(1);
+}
