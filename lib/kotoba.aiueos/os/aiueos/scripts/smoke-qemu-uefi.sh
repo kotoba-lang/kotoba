@@ -541,6 +541,14 @@ if [ -f "$blk_image" ]; then
   pristine_blk="$blk_image.pristine"
   cp "$blk_image" "$pristine_blk"
 fi
+# The ESP too (aiueos#321). QEMU serves it as fat:rw, so the guest firmware can
+# write to the host files, and a killed attempt can leave them changed: a retry
+# then stopped at AIUEOS_LOADER_FAIL initramfs-sha256 on an image this run built
+# correctly. Copied after the deliberate-corruption blocks above, so a damaged
+# image stays damaged.
+pristine_esp="$out/esp.pristine"
+rm -rf "$pristine_esp"
+cp -R "$out/esp" "$pristine_esp"
 # Both transports, before every attempt, not once before the first. A retry
 # that inherits the previous attempt's debugcon log starts its clock about
 # fifty seconds early (the build is inside the gap) and reports the guest
@@ -551,6 +559,12 @@ attempt=1
 while :; do
   rm -f "$log" "$serial_log"
   [ -n "$pristine_blk" ] && cp "$pristine_blk" "$blk_image"
+  if [ "$attempt" -gt 1 ]; then
+    diff -rq "$pristine_esp" "$out/esp" >&2 ||
+      echo "warning: attempt $((attempt - 1)) changed the ESP; restoring it" >&2
+    rm -rf "$out/esp"
+    cp -R "$pristine_esp" "$out/esp"
+  fi
   inject_pid=
   if [ "${AIUEOS_GUEST_INPUT:-0}" = 1 ]; then
     rm -f "$qmp_path"
@@ -1552,6 +1566,7 @@ PY
   break
 done
 [ -n "$pristine_blk" ] && rm -f "$pristine_blk"
+rm -rf "$pristine_esp"
 if [ -n "$aiueos_dbus_pid" ]; then
   kill "$aiueos_dbus_pid" 2>/dev/null || true
 fi

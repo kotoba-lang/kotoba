@@ -477,6 +477,12 @@ fi
 if [ "${AIUEOS_FAULT_RECEIPT_SMOKE:-0}" = 1 ]; then
   input_smoke_cflags="$input_smoke_cflags -DAIUEOS_FAULT_RECEIPT_SMOKE=1"
 fi
+# aiueos#108 red/green. The ring-3 phase flushes object writes only with a timer
+# tick already pending, the interleaving a slow host hits by chance. Never set
+# in production.
+if [ "${AIUEOS_PENDING_TICK_SMOKE:-0}" = 1 ]; then
+  input_smoke_cflags="$input_smoke_cflags -DAIUEOS_PENDING_TICK_SMOKE=1"
+fi
 # ADR-0199 red/green.  1 raises a #UD at the earliest point the early fatal
 # IDT covers; 2 raises the same instruction with that table compiled out,
 # which is what every boot did before ADR-0199.  Never set in production.
