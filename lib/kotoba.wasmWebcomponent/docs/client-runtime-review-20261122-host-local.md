@@ -143,8 +143,8 @@ Residual risks and limits:
   WebKit) and a host that attests it with `uploadStreams`. Other hosts buffer up to 256 MiB, which holds the whole
   body in host memory after consent. A larger declared body needs a streaming host or a native request path
   (KOTOBA-971).
-- Follow-ups (Yataverse review, Low): the quota counts value bytes and names, not the 4 KiB padding or the meta
-  records actually stored; `handle.call` is meant only for the app's own last trusted-page release.
+- Follow-ups (Yataverse review, Low), closed 2026-12-25: the quota counts the stored size, padding and meta records
+  included (KOTOBA-969); `handle.call` is documented as only for the app's own last trusted-page release (KOTOBA-970).
 - The guest can use storage without consent, so the app's own descriptor and review decide what it keeps. The runtime
   limits where data goes, not what an app chooses to store.
 - `device.openLink` cannot see what the destination does with the URL. Legal (2026-11-22) accepts the origin plus the

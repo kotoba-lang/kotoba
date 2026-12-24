@@ -132,9 +132,11 @@ Details, threat model and verification: [client-runtime-review-20261122-host-loc
 - **Host-local.** A restricted-wasm-v1 descriptor may declare `host-local` (`kotoba.host-local.v1`: `app-id`,
   device-only encrypted erasable `storage` with quotas, `stores`, `calls`, optional `save` and `links`). The guest
   calls it over `kotoba.client.local.v1` (`storage.*`, `device.save`, and `device.openLink`, whose targets are fixed
-  URLs or templates with every path and query parameter constrained); a trusted-page-v1 app's
-  host-document code calls `handle.call(call, args)` (migration). Storage needs no consent
-  and never reaches the network. Save and link use the trusted host prompt, and a link is egress to declared https
+  URLs or templates with every path and query parameter constrained). Storage needs no consent
+  and never reaches the network. The quota counts what an entry takes at rest: the backend's optional
+  `storedBytes(key, bytes)` reports it, and the encrypted backend counts the 4 KiB padding, the meta record, the IVs
+  and the GCM tags. A backend without `storedBytes` is counted by name and value only. `storage.usage` reports the
+  same count, so the smallest entry of the encrypted backend uses about 4.4 KiB. Save and link use the trusted host prompt, and a link is egress to declared https
   origins only. The host creates `createClientHostLocal({ admitted, appId, storage, consentHost })` from an
   admitted descriptor, with its own app id (the partition), and passes it to `mountRestrictedClientApp` as
   `hostLocal`. A storage backend must declare Legal's MUSTs (no OS cloud backup, no logging, encrypted at rest,
@@ -143,6 +145,10 @@ Details, threat model and verification: [client-runtime-review-20261122-host-loc
   `verifyHostStorageConformance` and records it with the runtime digest it vendors. The IndexedDB backend is
   `createIndexedDbClientStorageBackend({ conformance, keyProvider })`. The host shell calls `clearClientAppData`
   when the user removes the app.
+- **`hostLocal.call` is for migration only.** `handle.call(call, args)` lets host-document code use host-local storage
+  directly. It exists so that the last trusted-page-v1 release of an app can copy its own IndexedDB data in before the
+  app moves to restricted-wasm-v1, and only the app's own code calls it. It is not a general host API and not a bridge
+  for other apps. A host removes its use of `call` once the app has moved.
 - **Bodies by reference.** `request-body: 'host-local'` sends stored values (`init.body: { 'host-local': { store,
   keys } }`). `response-body: 'host-local'` writes the response into storage (`store-response: { store, key }`):
   chunks, then a manifest. Both go up to 1 GiB, and the bytes never cross the guest bridge. Pass the app's

@@ -540,7 +540,14 @@ int aiueos_scheduler_restore_service_registry(uint64_t state0, uint64_t state1) 
 int aiueos_scheduler_persistent_restore_evidence_ready(void) {
   return (int)persistent_restore_evidence;
 }
+extern volatile uint32_t *aiueos_apic_mmio_base;
 uint64_t *aiueos_scheduler_on_timer(uint64_t *interrupted_stack) {
+  /* aiueos#108: blk_lock masks the timer with IF=0, but the mask does not
+     withdraw a tick already in IRR. That tick arrives at the lock holder's
+     first sti. Switching on it leaves the other task running with no timer to
+     switch back: the lock holder, which alone unmasks, never runs again.
+     While the timer is masked (LVT bit 16) the interrupted task keeps the CPU. */
+  if (aiueos_apic_mmio_base[0x320/4]&(1U<<16)) return interrupted_stack;
 #ifdef AIUEOS_PLC_RT_SMOKE
   if (rt_mode) return rt_on_timer(interrupted_stack);
 #endif

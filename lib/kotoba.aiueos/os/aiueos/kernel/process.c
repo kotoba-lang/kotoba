@@ -477,6 +477,13 @@ void aiueos_process_enter(void) {
            !aiueos_user_object_write_evidence_ready()) {
       int flushed;
       __asm__ volatile("cli");
+#ifdef AIUEOS_PENDING_TICK_SMOKE
+      /* Test-only (aiueos#108): hold IF=0 until a timer tick (vector 32) waits
+         in IRR, so the flush below always masks the timer with one pending. */
+      { extern volatile uint32_t *aiueos_apic_mmio_base;
+        for (uint32_t spin=0;spin<(1U<<28) && !(aiueos_apic_mmio_base[0x210/4]&1U);spin++)
+          __asm__ volatile("pause"); }
+#endif
       flushed = aiueos_user_object_flush_pending();
       wakes++;
       if (wakes <= 8 || (wakes & 31) == 0) {

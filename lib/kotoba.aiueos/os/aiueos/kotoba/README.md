@@ -71,9 +71,12 @@ SHA-256 is `1983e5fa9026b2a356a4c43f6fa84630f6261ebd50c9939c4d657a326659048b`.
 Not hosted JVM WM. Restore that always returns 2 is leftover
 `:always-front`.
 
-Run `scripts/reproduce-kotoba-kernel-object.sh /path/to/compiler` to compile the
-checked-in source with that west-pinned compiler checkout and compare both
-objects byte-for-byte. This pinned object is temporary cross-repository CI
+Run `python3 -I lib/kotoba.aiueos/scripts/check-kernel-objects-reproduce.py` from
+the kotoba root (after `scripts/fetch-native-amu.sh`) to compile the sources with
+the pinned native Amu and compare the objects byte-for-byte. CI runs it on every
+pull request; `native-reproduction.json` lists the fuel of each object and the
+reason for each one the pinned Amu does not reproduce. The older
+`scripts/reproduce-kotoba-kernel-object.sh` pins a retired compiler and is not run. This pinned object is temporary cross-repository CI
 input and may only be updated from a reviewed compiler artifact. The aiueos
 verifier validates every supplied object before link and forbids host imports
 or dynamic/runtime dependencies.
