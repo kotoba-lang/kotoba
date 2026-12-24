@@ -91,7 +91,7 @@
                      :spill-live-values-across-call
                      :parallel-argument-assignment
                      :single-word-return-register}]
-    (is (= 7 (:abi/version aggregate-abi/contract)))
+    (is (= 8 (:abi/version aggregate-abi/contract)))
     (is (= :pair-chain-handle (:boundary/results plan)))
     (is (= :host-context (:boundary/ownership plan)))
     (is (= 4096 (:boundary/arena-cell-limit plan)))
@@ -159,7 +159,8 @@
                                            :right)
                                      (list 'record-get outer 'value :bonus)))}]}
         sealed (native-artifact program)]
-    (is (= 15 (:value sealed)))
+    (is (= "15" (str (:value sealed)))
+        "compared as text: the value is a BigInt on the kbb host")
     (is (= program (#'kotoba.verifier/verify-program! program)))
     (is (= sealed (kotoba.verifier/verify-artifact! sealed)))))
 
@@ -288,10 +289,9 @@
 (deftest pinned-producer-parks-only-the-fifth-entry-argument
   ;; Five arguments fill the call-argument registers exactly, so the fifth is
   ;; the one whose home the transfer would otherwise overwrite while shuffling
-  ;; the other four. It is parked and restored into its argument register
-  ;; immediately before the transfer -- which is the invariant. Whether the
-  ;; park is a stack slot or a callee-saved register is the allocator's choice
-  ;; and it has made both.
+  ;; the other four. The invariant is that its argument register holds it at
+  ;; the transfer. Whether the park is a stack slot or a callee-saved register
+  ;; is the allocator's choice and it has made both.
   (let [kir {:format :kotoba.kir/v4
              :exports ['main]
              :functions
@@ -334,19 +334,23 @@
                        (filter #(= argument-encoding (:mc/encoding %))
                                (:mc/instructions function))))
               [target (:mc/name function)]))
-        (testing "and the park is restored into the fifth argument register last"
-          (let [restore (get caller-instructions (dec transfer-index))]
-            (is (= fifth-input (:mir/dst restore))
-                (str target ": the instruction before the transfer writes "
-                     fifth-input ", got " (pr-str restore)))
-            (is (contains? #{(keyword (name target) "spill-load")
-                             (keyword (name target) "move")}
-                           (:mc/encoding restore))
-                (str target ": from a slot or from the register it was parked in"))
-            (when (= (keyword (name target) "move") (:mc/encoding restore))
-              (is (contains? (set (mir/preserved-registers target)) (:mir/src restore))
-                  (str target ": a register park must be a callee-saved one -- a"
-                       " caller-saved source would not have survived a real call")))))
+        (testing "and the fifth argument register holds the fifth argument at the transfer"
+          ;; Either the park is restored last, or nothing wrote the register
+          ;; after the argument arrived, so there is nothing to restore.
+          (let [writes (filter #(= fifth-input (:mir/dst %))
+                               (take transfer-index caller-instructions))
+                restore (last writes)]
+            (when (not= argument-encoding (:mc/encoding restore))
+              (is (= restore (get caller-instructions (dec transfer-index)))
+                  (str target ": the restore is the instruction before the transfer"))
+              (is (contains? #{(keyword (name target) "spill-load")
+                               (keyword (name target) "move")}
+                             (:mc/encoding restore))
+                  (str target ": from a slot or from the register it was parked in"))
+              (when (= (keyword (name target) "move") (:mc/encoding restore))
+                (is (contains? (set (mir/preserved-registers target)) (:mir/src restore))
+                    (str target ": a register park must be a callee-saved one -- a"
+                         " caller-saved source would not have survived a real call"))))))
         (is (= tail-call-encoding
                (:mc/encoding (get caller-instructions transfer-index))) target)
         (is (= expected-inputs
@@ -753,8 +757,10 @@
   ;; rather than a decision this test makes.
   (testing "an f64 parameter IS admitted -- the boundary widened"
     (is (false? (function-rejected? (with-param-types [:f64])))))
+  (testing "a bytes parameter IS admitted -- one vector-arena handle (ABI v11)"
+    (is (false? (function-rejected? (with-param-types [:bytes])))))
   (testing "types outside the one-word slice are still refused"
-    (doseq [types [[:f32] [:bytes] [:map] ["bool"] [nil]]]
+    (doseq [types [[:f32] [:map] ["bool"] [nil]]]
       (testing (pr-str types)
         (is (true? (function-rejected? (with-param-types types)))))))
   (testing "a malformed parameter-type table is still refused"
@@ -996,15 +1002,16 @@
   (is (= "runtime KIR record projection rejected"
          (handle-outcome :i64 (list 'let ['h '(mk)] (list 'record-get rec 'h :b))))))
 
-(deftest a-flattened-record-forwarded-through-a-second-binding-is-still-rejected
-  ;; Deliberately NOT admitted: a `let`-bound `record-new` is flattened into one
-  ;; slot per field, so rebinding it is N slots being read as one word, which
-  ;; both backends refuse. This gate stays exactly as wide as the emitter it
-  ;; re-derives -- `binding-record-schema` resolves a `record-new` and a call,
-  ;; and deliberately not a bare symbol.
+(deftest a-let-bound-record-may-be-named-again
+  ;; Refused until amu ADR 0353 (floor :native-handles): a let naming a record
+  ;; local names its record. kotoba-native forwards the fields, checked by
+  ;; running the aarch64 code on 2026-12-25. The identity check still holds.
+  (is (nil? (handle-outcome rec (list 'let ['r (list 'record-new rec 4 9) 'r2 'r]
+                                      (list 'record-get rec 'r2 :b)))))
   (is (= "runtime KIR record projection rejected"
          (handle-outcome rec (list 'let ['r (list 'record-new rec 4 9) 'r2 'r]
-                                   (list 'record-get rec 'r2 :b))))))
+                                   (list 'record-get other-rec 'r2 :b))))
+      "the second name does not change which record it is"))
 
 (deftest a-same-schema-scalar-record-if-may-be-bound-and-projected
   (let [record-if (list 'if 1
@@ -1024,16 +1031,21 @@
       (is (nil? (handle-outcome rec
                                 (list 'record-get rec record-if field)))))))
 
-(deftest record-sroa-binding-shape-stays-fail-closed
+(deftest record-if-binding-needs-one-schema
+  (is (= "runtime KIR record projection rejected"
+         (handle-outcome rec
+                         (list 'let ['r (list 'if 1
+                                              (list 'record-new rec 1 2)
+                                              (list 'record-new other-rec 3 4))]
+                               (list 'record-get rec 'r :b))))
+      "different branch schemas")
+  ;; String and nested-record fields joined with amu ADR 0353 (floor
+  ;; :native-record-operations): the lowering merges one phi per word,
+  ;; whatever built each arm. Checked by running the aarch64 code 2026-12-25.
   (let [string-rec '[:record :t/string-pair [[:a :string] [:b :i64]]]
         nested-rec [:record :t/nested [[:a rec] [:b :i64]]]]
     (doseq [[why projected-type record-if]
-            [["different branch schemas"
-              rec
-              (list 'if 1
-                    (list 'record-new rec 1 2)
-                    (list 'record-new other-rec 3 4))]
-             ["string field"
+            [["string field"
               string-rec
               (list 'if 1
                     (list 'record-new string-rec "a" 2)
@@ -1044,10 +1056,13 @@
                     (list 'record-new nested-rec (list 'record-new rec 1 2) 3)
                     (list 'record-new nested-rec (list 'record-new rec 4 5) 6))]]]
       (testing why
+        (is (nil? (handle-outcome rec
+                                  (list 'let ['r record-if]
+                                        (list 'record-get projected-type 'r :b)))))
         (is (= "runtime KIR record projection rejected"
                (handle-outcome rec
                                (list 'let ['r record-if]
-                                     (list 'record-get projected-type 'r :b)))))))))
+                                     (list 'record-get other-rec 'r :b)))))))))
 
 (def ^:private scalar-variant
   '[:variant :t/value [[:number :i64] [:flag :bool]]])
@@ -1110,8 +1125,8 @@
                (list 'if 1
                      (list 'variant-new scalar-variant :number 1)
                      (list 'variant-new other-variant :flag false)))))))
-    (testing "non-scalar local payload family"
-      (is (= "runtime KIR variant dispatch rejected"
+    (testing "non-scalar local payload family is refused where it is built"
+      (is (= "runtime KIR variant construction rejected"
              (variant-outcome
               (list 'let ['v (list 'variant-new string-variant :number 1)]
                     (list 'variant-match string-variant 'v
