@@ -160,9 +160,9 @@ design-quality: **100.00**, no findings.
 
 ## Known couplings
 
-`config.cljk` duplicates the node's tick and lot scale so the terminal can
-format integer ticks into dollars. The node already exposes both on `/market`;
-taking them from there is the right fix and is not done yet.
+A market's tick, lot, leverage, fees and margin come from the node's `/market`.
+`:tick` is read as cents per price tick and `:lot` as thousandths of a unit per
+lot. Until the node has answered, prices and sizes read `—`.
 
 `appkit` is absent because it cannot be depended on: its production `:deps`
 names kotoba-ui as `{:local/root "../kotoba-ui"}`, so any consumer depending
