@@ -108,7 +108,8 @@
   iteration over an unordered collection. Every replica that holds the same
   committed ledger and the same bodies reaches the same verdicts.
   `valid-order?` is the vote-path form (vote only for an order with no
-  refusal). `propose` is the proposer form: it sorts the candidates
+  refusal), and `admit-block` is the same check for a deployment that also
+  orders fork evidence (`engi.ordered` puts it in front of inga's vote). `propose` is the proposer form: it sorts the candidates
   canonically and admits to a fixed point, so the block it builds does not
   depend on the order the candidates arrived in.
 
@@ -399,6 +400,77 @@
   [p led ids]
   (empty? (:refused (admit-order p led ids))))
 
+;; ── a block, which may carry fork evidence (AWAI-4494) ────────────────────
+
+(defn fork-evidence?
+  "Is `id` a second advance from a head `led` has already moved past?
+
+  True when the entry's parent is a committed entry of the same author (or the
+  start of the chain), a DIFFERENT committed entry already follows that parent,
+  and the two differ in content (`engi.core/fork-content`). So these are not
+  evidence: an entry that is itself committed (a resend), one whose parent this
+  ledger has never seen (a gap), and one that repeats a committed transfer with
+  only a new signature or timestamp.
+
+  This is the distinction `inga.state` cannot draw, because it keeps the head
+  and not the history. It needs the bodies of the author's committed entries,
+  which a replica already had to hold to apply them."
+  [p {:keys [entries] :as led} id]
+  (let [{:keys [author entry]} (lookup p id)
+        prev (:engi/prev-hash entry)
+        parent (lookup p prev)]
+    (boolean
+     (and entry
+          (account led author)
+          (not (contains? entries id))
+          (if (= chain/genesis-prev prev)
+            (= 0 (:engi/seq entry))
+            (and (contains? entries prev)
+                 (= author (:author parent))
+                 (= (:engi/seq entry) (inc (:engi/seq (:entry parent))))))
+          (some (fn [sibling]
+                  (and (= prev (:engi/prev-hash sibling))
+                       (contains? entries (chain/entry-cid sibling))
+                       (not= (engi-core/fork-content sibling)
+                             (engi-core/fork-content entry))))
+                (authored p author))))))
+
+(defn admit-block
+  "`admit-order` for the ids of one block, where a fork has somewhere to go.
+
+  `{:ledger led' :admitted [id …] :forks [id …] :refused [{:id :reason} …]}`.
+
+  `valid-order?` alone cannot be the vote rule of a deployment that wants its
+  forks on record. A second advance from one head is `:not-next`, so every
+  replica would refuse the block that carries it, it would never be ordered,
+  and `inga.state` would have nothing to record. Here such an advance is a
+  `:forks` id instead of a refusal: it is ordered, it changes no balance and no
+  head, and `inga.state` refuses it as `:forked` and writes the evidence into
+  the state root.
+
+  At most one per author, ever. The ledger remembers it under `:forked`, so an
+  author cannot fill blocks with evidence against itself; the next one is an
+  ordinary `:not-next`."
+  [p led ids]
+  (reduce (fn [{:keys [ledger] :as acc} id]
+            (let [{led' :ledger :keys [admitted refused]} (admit-order p ledger [id])
+                  {:keys [reason] :as refusal} (first refused)
+                  author (:author (lookup p id))]
+              (cond
+                (seq admitted)
+                (-> acc (assoc :ledger led') (update :admitted conj id))
+
+                (and (= :not-next reason)
+                     (not (contains? (:forked ledger) author))
+                     (fork-evidence? p ledger id))
+                (-> acc
+                    (assoc-in [:ledger :forked author] id)
+                    (update :forks conj id))
+
+                :else (update acc :refused conj refusal))))
+          {:ledger led :admitted [] :forks [] :refused []}
+          ids))
+
 ;; ── warrants: the consequence of a fork (AWAI-4496) ───────────────────────
 
 (defn apply-warrants
@@ -460,6 +532,25 @@
         {:order (into order admitted) :ledger ledger :refused refused}
         (let [left (set (map :id refused))]
           (recur ledger (into order admitted) (filterv left pending)))))))
+
+(defn select-block
+  "What a proposer puts in its next block, out of `candidates`.
+
+  `{:order [id …] :later [id …]}`: `propose`'s order, then the fork evidence
+  the candidates hold. `:later` is what may still become admissible (a credit
+  waiting for its debit, an entry past the next link, a body still on its way);
+  every other refused candidate is dropped."
+  [p led candidates]
+  (let [{:keys [order ledger refused]} (propose p led candidates)
+        {:keys [forks refused]} (admit-block p ledger (map :id refused))
+        ahead? (fn [id]
+                 (let [{:keys [author entry]} (lookup p id)]
+                   (> (:engi/seq entry) (inc (:seq (account ledger author))))))]
+    {:order (into order forks)
+     :later (vec (for [{:keys [id reason]} refused
+                       :when (or (contains? #{:unconfirmed-credit :unknown-proposal} reason)
+                                 (and (= :not-next reason) (ahead? id)))]
+                   id))}))
 
 ;; ── re-query after a timeout (ADR 0036 D2) ────────────────────────────────
 

@@ -1,0 +1,311 @@
+(ns engi.devnet.replica
+  "One replica of a loopback EN test deployment, as an operating system process.
+
+  Everything that decides something is the library: `inga.replica` runs
+  consensus, `inga.net.ws` and `inga.net.server` carry its messages,
+  `inga.state` computes the root, `engi.pool` and `engi.ordered` admit entries.
+  This file opens a port, holds the one atom, and answers questions over HTTP.
+
+  The process makes its own Ed25519 key, keeps it in memory and never prints
+  it. It binds 127.0.0.1 only, on a port the system picks. Nothing is stored on
+  disk: a replica that stops does not come back, and `inga.replica`'s rule that
+  a vote is durable before it is sent is NOT met here. Test use only."
+  (:require ["node:crypto" :as node-crypto]
+            ["node:http" :as http]
+            ["ws" :refer [WebSocketServer]]
+            [cljs.reader :as reader]
+            [engi.crypto :as crypto]
+            [engi.ordered :as ordered]
+            [engi.pool :as pool]
+            [inga.chain :as inga-chain]
+            [inga.consensus :as consensus]
+            [inga.net.server :as net-server]
+            [inga.net.ws :as net-ws]
+            [inga.replica :as replica]
+            [inga.state :as state]))
+
+(def tick-ms 40)
+;; A low cap on the backoff: a refused proposal costs a view, and with the
+;; default six doublings a few of those in a row add up to minutes.
+(def params {:block-interval 150 :base-timeout 500 :max-doublings 2})
+(def history-limit 2048)
+
+(defonce me (crypto/generate-identity))
+
+;; {:replica _ :pool _ :history {height machine-state} :refused-blocks [_]}
+(defonce node (atom {:refused-blocks [] :forced [] :history (sorted-map)}))
+
+(defn- now [] (js/Date.now))
+
+;; ── the state root's block store ───────────────────────────────────────────
+
+(defonce blocks (atom {}))
+
+(defn- inner-machine []
+  (state/machine
+   {:decode-block (inga-chain/decode-block (pool/resolver #(:pool @node)))
+    :put! (fn [cid bytes] (swap! blocks assoc cid bytes) cid)
+    :get-fn (fn [cid] (get @blocks cid))
+    ;; No confidentiality: a test deployment whose root anyone may read.
+    :blind-fn (fn [x] (js/Promise.resolve (pr-str x)))
+    :encrypt-fn (fn [b] (js/Promise.resolve b))
+    :authority {}
+    :height-fn :inga.block/height}))
+
+(defn- remembering
+  "`machine`, keeping its state after every committed height, so two replicas
+  can be asked about the SAME height while the chain keeps moving."
+  [machine]
+  (update machine :apply-fn
+          (fn [apply-fn]
+            (fn [s block]
+              (let [s' (apply-fn s block)]
+                (swap! node update :history
+                       (fn [h]
+                         (let [h (assoc h (:inga.block/height block) s')]
+                           (if (> (count h) history-limit) (dissoc h (ffirst h)) h))))
+                s')))))
+
+(defn- hash-block [b]
+  (-> (node-crypto/createHash "sha256") (.update (consensus/canonical-block b)) (.digest "hex")))
+
+;; ── messages in and out ────────────────────────────────────────────────────
+
+(defonce outbound (atom nil))
+
+(defn- send-out! [out]
+  (doseq [{:keys [to msg]} out]
+    (if (= :all to)
+      ((:broadcast! @outbound) msg)
+      ((:send! @outbound) to msg))))
+
+(defn- note-refusal! [{:keys [block]}]
+  (let [{:keys [outcome reason height]} (:last-proposal (:replica @node))]
+    (when (= :inadmissible outcome)
+      (swap! node update :refused-blocks conj
+             {:height height
+              :proposer (:inga.block/proposer block)
+              :refusal (if (map? reason) reason {:reason reason})}))))
+
+(defn- step! [f]
+  (let [[r out] (f (:replica @node))]
+    (swap! node assoc :replica r)
+    (send-out! out)))
+
+(defn- handle! [msg]
+  (step! #(replica/on-message % msg (now)))
+  (when (= :proposal (:type msg)) (note-refusal! msg)))
+
+(defn- take-entry!
+  "Admit an entry's body and queue its id. Returns `{:id}` or `{:refused}`."
+  [author entry]
+  (let [{p :pool :keys [refused]} (pool/admit (:pool @node) author entry)]
+    (if refused
+      {:refused refused}
+      (let [id (first (remove #(pool/known? (:pool @node) %) (keys (:entries p))))]
+        (swap! node assoc :pool p)
+        (when id (swap! node update :replica replica/submit id))
+        {:id id}))))
+
+(defn- peer-urls []
+  (for [{:keys [did url]} (:roster @node) :when (not= did (:did me))] url))
+
+(defn- fetch-entry! [id]
+  (js/Promise.all
+   (clj->js
+    (for [url (peer-urls)]
+      (-> (js/fetch (str url "/entry?id=" id))
+          (.then (fn [^js r] (if (.-ok r) (.text r) nil)))
+          (.then (fn [text] (when text
+                              (let [{:keys [author entry]} (reader/read-string text)]
+                                (take-entry! author entry)))))
+          (.catch (fn [_] nil)))))))
+
+(defn- missing-in [msg]
+  (pool/missing (:pool @node)
+                (mapcat :inga.block/proposals
+                        (case (:type msg)
+                          :proposal [(:block msg)]
+                          :sync-response (:blocks msg)
+                          []))))
+
+(defn- receive!
+  "A block may name an entry this replica has not been sent yet. Ask the peers
+  for it first. A proposal still unresolved is delivered anyway, and admission
+  refuses it; a synced segment is dropped, because applying it would halt."
+  [msg]
+  (let [absent (missing-in msg)]
+    (if (empty? absent)
+      (handle! msg)
+      (-> (js/Promise.all (clj->js (map fetch-entry! absent)))
+          (.then (fn [_]
+                   (when (or (= :proposal (:type msg)) (empty? (missing-in msg)))
+                     (handle! msg))))))))
+
+;; ── the faulty proposer ────────────────────────────────────────────────────
+
+(defn- with-forced
+  "`admission`, except that ids forced with POST /force go into this replica's
+  next block whatever admission says about them.
+
+  This is how the deployment gets a proposer that breaks the rules: its own
+  selection would never offer the entry, so without this the others' vote check
+  would never be asked."
+  [admission]
+  (update admission :select-fn
+          (fn [select]
+            (fn [context]
+              (let [forced (:forced @node)]
+                (swap! node assoc :forced [])
+                (update (select context) :proposals into forced))))))
+
+;; ── starting ───────────────────────────────────────────────────────────────
+
+(defn- start!
+  "`{:chain-id :roster [{:did :url}] :credit-limits {did n}}`, the same for
+  every replica."
+  [{:keys [chain-id roster credit-limits]}]
+  (let [dids (mapv :did roster)
+        pool-fn #(:pool @node)
+        url-of (into {} (map (juxt :did :url)) roster)]
+    (swap! node assoc
+           :roster roster
+           :pool (pool/pool {:verify-fn (partial crypto/verify-advance chain-id)
+                             :counter-verify-fn (fn [_ entry] (crypto/verify-counter-sig entry))
+                             :warrant-verify-fn crypto/verify-warrant}))
+    (swap! node assoc :replica
+           (replica/replica
+            {:witness (:did me)
+             :witnesses dids
+             :quorum (consensus/quorum-size (count dids))
+             :chain-id chain-id
+             :hash-fn (memoize hash-block)
+             :params params
+             :sign-fn #(crypto/sign-str % (:secret-key me))
+             :verify-fn (fn [witness payload sig] (and sig (crypto/verify-str-sig payload sig witness)))
+             :machine (remembering
+                       (ordered/machine {:machine (inner-machine)
+                                         :pool-fn pool-fn
+                                         :credit-limits credit-limits}))
+             :admission (with-forced (ordered/admission {:pool-fn pool-fn}))}))
+    (reset! outbound
+            (net-ws/make-node
+             {:peers (remove #{(:did me)} dids)
+              :url-of (fn [did] (.replace (url-of did) "http:" "ws:"))
+              :on-message (fn [_ msg] (receive! msg))}))
+    (let [started (atom false)]
+      (js/setInterval
+       (fn []
+         ((:tick! @outbound))
+         (if @started
+           (step! #(replica/on-tick % (now)))
+           ;; Nothing is retransmitted at height one, so begin with a full mesh.
+           (when (= (dec (count dids)) (count ((:live @outbound))))
+             (reset! started true)
+             (step! #(replica/start % (now))))))
+       tick-ms))))
+
+;; ── questions ──────────────────────────────────────────────────────────────
+
+(defn- status
+  "What this replica has committed, at `height` or at its newest one.
+
+  Heads and forks are read from a state hydrated from the root CID, not from
+  the running machine, so they show what the root commits to."
+  [height]
+  (let [{:keys [history refused-blocks] r :replica} @node
+        height (or height (first (last history)))
+        {:keys [ledger] :as s} (get history height)]
+    (if-not s
+      (js/Promise.resolve {:did (:did me) :pid (.-pid js/process) :height nil})
+      (let [machine (inner-machine)
+            hf (:hash-fn r)
+            committed (filter #(<= (:inga.block/height %) height) (:committed r))]
+        (-> ((:root-fn machine) (:agreed s))
+            (.then (fn [root]
+                     (-> ((:hydrate-fn machine) root (fn [b] (js/Promise.resolve b)))
+                         (.then (fn [hydrated] [root hydrated])))))
+            (.then
+             (fn [[root hydrated]]
+               (let [authors (sort (keys (:accounts ledger)))]
+                 {:did (:did me)
+                  :pid (.-pid js/process)
+                  :height height
+                  :blockHash (hf (last committed))
+                  :stateRoot root
+                  :heads (into {} (map (fn [a] [a (inga-chain/head (state/actors hydrated) a)])) authors)
+                  :forks (into {} (map (fn [a] [a (inga-chain/forks hydrated a)])) authors)
+                  :balances (into {} (map (fn [a] [a (:balance (pool/account ledger a))])) authors)
+                  :orderedBlocks (vec (for [b committed
+                                            :when (seq (:inga.block/proposals b))]
+                                        {:height (:inga.block/height b)
+                                         :blockHash (hf b)
+                                         :proposals (:inga.block/proposals b)
+                                         :certificateSignatures
+                                         (count (:inga.qc/sigs (get (:qcs r) (hf b))))}))
+                  :refusedBlocks refused-blocks
+                  :equivocations (count (:equivocations r))}))))))))
+
+;; ── the HTTP surface ───────────────────────────────────────────────────────
+
+(defn- read-body [^js req]
+  (js/Promise.
+   (fn [resolve reject]
+     (let [chunks #js []]
+       (.on req "data" #(.push chunks %))
+       (.on req "error" reject)
+       (.on req "end" #(resolve (.toString (js/Buffer.concat chunks) "utf8")))))))
+
+(defn- answer! [^js res code body]
+  (.writeHead res code #js {"content-type" "application/edn"})
+  (.end res (pr-str body)))
+
+(defn- route! [^js req res]
+  (let [url (js/URL. (.-url req) "http://127.0.0.1")
+        query #(.get (.-searchParams url) %)]
+    (case (str (.-method req) " " (.-pathname url))
+      "GET /identity" (answer! res 200 {:did (:did me) :pid (.-pid js/process)})
+      "GET /entry" (if-let [found (some-> (:pool @node) (pool/lookup (query "id")))]
+                     (answer! res 200 found)
+                     (answer! res 404 nil))
+      "GET /status" (-> (status (some-> (query "height") js/parseInt))
+                        (.then #(answer! res 200 %)))
+      "POST /start" (-> (read-body req)
+                        (.then (fn [text] (start! (reader/read-string text)) (answer! res 200 {:started true}))))
+      "POST /force" (-> (read-body req)
+                        (.then (fn [text]
+                                 (swap! node assoc :forced [(:id (reader/read-string text))])
+                                 (answer! res 200 {:forced true}))))
+      ;; A client's entry. The body goes to every peer; the order is consensus's.
+      "POST /entry" (-> (read-body req)
+                        (.then (fn [text]
+                                 (let [{:keys [author entry relayed?]} (reader/read-string text)
+                                       result (take-entry! author entry)]
+                                   (when (and (:id result) (not relayed?))
+                                     (doseq [peer (peer-urls)]
+                                       (-> (js/fetch (str peer "/entry")
+                                                     #js {:method "POST"
+                                                          :body (pr-str {:author author :entry entry :relayed? true})})
+                                           (.catch (fn [_] nil)))))
+                                   (answer! res 200 result)))))
+      (answer! res 404 nil))))
+
+(defn main []
+  (let [server (http/createServer
+                (fn [req res]
+                  (-> (js/Promise.resolve)
+                      (.then #(route! req res))
+                      (.catch (fn [e] (js/console.error e) (answer! res 500 {:error (str e)}))))))
+        sockets (WebSocketServer. #js {:server server})
+        inbound (atom {})
+        next-peer (atom 0)]
+    (.on sockets "connection"
+         (fn [sock]
+           (net-server/attach! inbound (str "inbound-" (swap! next-peer inc)) sock
+                               {:on-message (fn [_ msg] (receive! msg))})))
+    (.listen server 0 "127.0.0.1"
+             (fn []
+               ;; One line for the parent process: where this replica listens.
+               (println (js/JSON.stringify #js {:port (.-port (.address server))
+                                                :pid (.-pid js/process)
+                                                :did (:did me)}))))))

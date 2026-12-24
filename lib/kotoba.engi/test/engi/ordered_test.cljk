@@ -1,0 +1,206 @@
+(ns engi.ordered-test
+  "engi as the application of an inga replica: what a replica will not vote
+  for, what a fork costs, and that the ledger and the state root move together.
+
+  Everything here is in one process. The same code as separate processes is
+  `devnet/devnet.test.mts`."
+  (:require [kotoba.test :refer [deftest is testing]]
+            [engi.chain :as chain]
+            [engi.core :as engi]
+            [engi.ordered :as ordered]
+            [engi.pool :as pool]
+            [inga.chain :as inga-chain]
+            [inga.consensus :as consensus]
+            [inga.replica :as replica]
+            [inga.state :as state]))
+
+(def alice "did:key:zAlice")
+(def bob "did:key:zBob")
+(def limits {alice -100 bob -100})
+
+(defn- entry [kind sq prev other amount tid]
+  (engi/next-entry {:seq (dec sq)} prev
+                   {:id (str kind "-" tid) :kind kind :counterparty other :amount amount
+                    :transfer-id tid :ts sq :self-sig "s" :counter-sig "c"}))
+
+(def cid chain/entry-cid)
+
+(def a0 (entry "debit" 0 "genesis" bob 10 "t0"))
+(def b0 (entry "credit" 0 "genesis" alice 10 "t0"))
+(def a1 (entry "debit" 1 (cid a0) bob 30 "t1"))
+(def a1-fork (entry "debit" 1 (cid a0) bob 31 "t1-fork"))
+(def a1-fork-2 (entry "debit" 1 (cid a0) bob 32 "t1-fork-2"))
+(def a0-fork (entry "debit" 0 "genesis" bob 11 "t0-fork"))
+(def a1-resent (assoc a1 :engi/ts 99 :engi/self-sig "s2"))
+(def a2 (entry "debit" 2 (cid a1) bob 20 "t2"))
+(def a2-over (entry "debit" 2 (cid a1) bob 61 "t2-over"))
+(def a-gap (entry "debit" 5 (cid (entry "debit" 4 "nobody-has-this" bob 1 "x")) bob 1 "gap"))
+
+(def full-pool
+  (reduce (fn [p [author e]] (pool/admit! p author e))
+          (pool/pool {:verify-fn (constantly true) :counter-verify-fn (constantly true)})
+          [[alice a0] [bob b0] [alice a1] [alice a1-fork] [alice a1-fork-2] [alice a0-fork]
+           [alice a1-resent] [alice a2] [alice a2-over] [alice a-gap]]))
+
+(defn- ids [& entries] (mapv cid entries))
+(defn- after [& entries] (:ledger (pool/admit-block full-pool (pool/ledger limits) (apply ids entries))))
+
+;; ── fork evidence ──────────────────────────────────────────────────────────
+
+(deftest a-second-advance-from-a-spent-head-is-evidence-and-nothing-else-is
+  (let [led (after a0 b0 a1)]
+    (is (pool/fork-evidence? full-pool led (cid a1-fork)))
+    (is (pool/fork-evidence? full-pool led (cid a0-fork)) "also from the start of the chain")
+    (testing "a committed entry offered again is a duplicate, however old it is"
+      (is (not (pool/fork-evidence? full-pool led (cid a1))))
+      (is (not (pool/fork-evidence? full-pool led (cid a0)))))
+    (testing "so is the same transfer with a new signature or timestamp"
+      (is (not= (cid a1) (cid a1-resent)))
+      (is (not (pool/fork-evidence? full-pool led (cid a1-resent)))))
+    (testing "an entry whose parent this ledger never saw proves nothing"
+      (is (not (pool/fork-evidence? full-pool led (cid a-gap)))))
+    (testing "before the head is spent there is no fork, only a next link"
+      (is (not (pool/fork-evidence? full-pool (after a0 b0) (cid a1-fork)))))))
+
+(deftest a-block-may-carry-one-fork-per-author
+  (let [led (after a0 b0 a1)
+        first-fork (pool/admit-block full-pool led (ids a1-fork))]
+    (is (= {:admitted [] :forks (ids a1-fork) :refused []} (dissoc first-fork :ledger)))
+    (is (= (:accounts led) (:accounts (:ledger first-fork))) "no balance and no head moved")
+    (is (= [{:id (cid a1-fork-2) :reason :not-next}]
+           (:refused (pool/admit-block full-pool led (ids a1-fork a1-fork-2)))
+           (:refused (pool/admit-block full-pool (:ledger first-fork) (ids a1-fork-2))))
+        "in the same block or in a later one")
+    (is (false? (pool/valid-order? full-pool led (ids a1-fork)))
+        "valid-order? stays the strict question")))
+
+(deftest a-proposer-offers-what-is-admissible-and-keeps-what-may-become-so
+  (is (= {:order (ids a0 a1 b0) :later (ids a-gap)}
+         (pool/select-block full-pool (pool/ledger limits) (ids a-gap a1 b0 a0))))
+  (is (= {:order (ids a1-fork) :later []}
+         (pool/select-block full-pool (after a0 b0 a1) (ids a1 a1-fork a2-over)))
+      "a replay and an overspend are dropped, a fork is ordered"))
+
+;; ── the vote ───────────────────────────────────────────────────────────────
+
+(defn- block [height entries]
+  {:inga.block/height height :inga.block/proposals (apply ids entries)})
+
+(deftest admission-counts-the-blocks-that-are-not-committed-yet
+  (let [{:keys [admit-fn]} (ordered/admission {:pool-fn (constantly full-pool)})
+        ask (fn [committed uncommitted entries]
+              (admit-fn {:machine-state {:ledger (apply after committed)}
+                         :uncommitted (map-indexed (fn [i es] (block (inc i) es)) uncommitted)
+                         :block (block 9 entries)}))]
+    (is (nil? (ask [a0 b0] [[a1]] [a2])))
+    (is (= {:id (cid a2) :reason :not-next} (ask [a0 b0] [] [a2])))
+    (is (= {:id (cid a1) :reason :replay} (ask [a0 b0] [[a1]] [a1])))
+    (is (= {:id (cid a2-over) :reason :credit-floor} (ask [a0 b0] [[a1]] [a2-over])))
+    (is (nil? (ask [a0 b0] [[a1]] [a1-fork])) "a fork is voted for, so that it can be recorded")
+    (is (= {:id "nobody-has-this" :reason :unknown-proposal}
+           (admit-fn {:machine-state {:ledger (after)} :uncommitted []
+                      :block {:inga.block/proposals ["nobody-has-this"]}})))))
+
+(def witnesses ["w1" "w2" "w3" "w4"])
+(defn- hash-fn [b] (consensus/canonical-block b))
+
+(defn- a-replica [witness]
+  (replica/replica
+   {:witness witness :witnesses witnesses :quorum 3 :hash-fn hash-fn
+    :machine (ordered/machine {:machine {:init-fn (constantly []) :apply-fn conj}
+                               :pool-fn (constantly full-pool) :credit-limits limits})
+    :admission (ordered/admission {:pool-fn (constantly full-pool)})}))
+
+(deftest a-replica-votes-only-for-an-admissible-block
+  (let [leader (consensus/leader-for witnesses 1)
+        follower (first (remove #{leader} witnesses))
+        proposal (:msg (first (second (replica/start (a-replica leader) 1000))))
+        offer (fn [entries]
+                (let [[r out] (replica/on-message
+                               (a-replica follower)
+                               (assoc-in proposal [:block :inga.block/proposals] (apply ids entries))
+                               1001)]
+                  {:votes (count (filter #(= :vote (:type (:msg %))) out))
+                   :height (replica/height r)
+                   :outcome (select-keys (:last-proposal r) [:outcome :reason])}))]
+    (is (= {:votes 1 :height 1 :outcome {:outcome :voted}} (offer [a0 b0])))
+    (is (= {:votes 0 :height 0 :outcome {:outcome :inadmissible
+                                         :reason {:id (cid a2-over) :reason :credit-floor}}}
+           (offer [a0 b0 a1 a2-over]))
+        "no vote, and the block is not adopted either")))
+
+(deftest a-refused-block-leaves-nothing-to-get-stuck-on
+  (let [leader (consensus/leader-for witnesses 1)
+        follower (a-replica (first (remove #{leader} witnesses)))
+        proposal (:msg (first (second (replica/start (a-replica leader) 1000))))
+        with (fn [entries] (assoc-in proposal [:block :inga.block/proposals] (apply ids entries)))
+        synced (fn [entries]
+                 (replica/on-message follower {:type :sync-response :blocks [(:block (with entries))]} 1001))]
+    (testing "offered as a proposal: as if the message had been lost"
+      (let [[r _] (replica/on-message follower (with [a0 b0 a1 a2-over]) 1001)]
+        (is (= (dissoc follower :last-proposal) (dissoc r :last-proposal)))))
+    (testing "offered by a peer as history: not adopted as a tip nobody may vote for"
+      (let [[r out] (synced [a0 b0 a1 a2-over])]
+        (is (= [0 [] :inadmissible] [(replica/height r) out (:reason (:last-sync r))]))))
+    (testing "an admissible tip is still adopted from a peer"
+      (is (= 1 (replica/height (first (synced [a0 b0]))))))))
+
+(deftest a-replica-proposes-out-of-its-queue-only-what-it-would-vote-for
+  (let [leader (consensus/leader-for witnesses 1)
+        queued (reduce replica/submit (a-replica leader) (ids a2-over b0 a0 a-gap))
+        [r out] (replica/start queued 1000)]
+    (is (= (ids a0 b0) (get-in (first out) [:msg :block :inga.block/proposals])))
+    (is (= (ids a2-over a-gap) (:pending r)) "both are past the next link, for now")))
+
+;; ── the ledger and the root ────────────────────────────────────────────────
+
+(defn- real-machine []
+  (let [blocks (atom {})]
+    (ordered/machine
+     {:machine (state/machine
+                {:decode-block (inga-chain/decode-block (pool/resolver (constantly full-pool)))
+                 :put! (fn [c bytes] (swap! blocks assoc c bytes))
+                 :get-fn (fn [c] (get @blocks c))
+                 :blind-fn pr-str :encrypt-fn identity
+                 :authority {} :height-fn :inga.block/height})
+      :pool-fn (constantly full-pool)
+      :credit-limits limits})))
+
+(defn- run [& entry-groups]
+  (let [{:keys [init-fn apply-fn]} (real-machine)]
+    (reduce apply-fn (init-fn) (map-indexed (fn [i es] (block (inc i) es)) entry-groups))))
+
+(defn- heads [{:keys [agreed ledger]}]
+  [(:entry (inga-chain/head (state/actors agreed) alice))
+   (:head (pool/account ledger alice))])
+
+(deftest a-committed-transfer-and-then-the-fork-in-committed-state
+  (let [s (run [a0 b0] [a1] [a1-fork] [a2])]
+    (is (= [(cid a2) (cid a2)] (heads s)) "the chain goes on after the fork")
+    (is (= -60 (:balance (pool/account (:ledger s) alice))) "and the fork cost nothing")
+    (is (= [{:height 3 :head (cid a1) :claimed-prev (cid a0) :attempt (cid a1-fork) :seq 1}]
+           (inga-chain/forks (:agreed s) alice)))))
+
+(deftest a-refused-entry-in-a-committed-block-moves-neither-head
+  (testing "only a faulty quorum can commit one; honest replicas skip it alike"
+    (let [s (run [a0 b0 a1] [a2-over a2 a2])]
+      (is (= [(cid a2) (cid a2)] (heads s)))
+      (is (= -60 (:balance (pool/account (:ledger s) alice)))))))
+
+(deftest a-body-nobody-has-still-halts
+  (let [{:keys [init-fn apply-fn]} (real-machine)
+        thrown (try (apply-fn (init-fn) {:inga.block/height 1 :inga.block/proposals ["nobody-has-this"]})
+                    nil
+                    (catch :default e (ex-data e)))]
+    (is (= :inga.chain/unresolved-proposal (:type thrown)))))
+
+;; ── migration: an existing history is not replayed ─────────────────────────
+
+(deftest an-old-history-does-not-continue-on-the-ordered-chain
+  (testing "v1 linked entries by the hash of their canonical form, not by CID"
+    (let [old-next (entry "debit" 1 "hash-of-the-canonical-entry" bob 5 "old-1")
+          p (pool/admit! full-pool alice old-next)]
+      (is (= [{:id (cid old-next) :reason :not-next}]
+             (:refused (pool/admit-block p (after a0 b0) (ids old-next)))))))
+  (testing "and every account opens at zero, whatever the old balance was"
+    (is (= #{0} (set (map :balance (vals (:accounts (pool/ledger limits)))))))))
