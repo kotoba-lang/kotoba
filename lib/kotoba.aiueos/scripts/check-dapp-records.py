@@ -14,6 +14,9 @@ records name the same document, and no module in apps/ is named by no record.
 scripts/session-page.py check-table separately checks that index.kotoba requires them.
 scripts/check-dapp-documents-negative.py proves each of these checks refuses a mutation.
 
+Which apps exist is not listed here: a record dropped or added by mistake is refused by the two tables that must
+match the records, `session-page.py check-table` and `gen-app-catalog.py check` (AWAI-372).
+
 usage: check-dapp-records.py [ROOT]   ROOT defaults to the lib/kotoba.aiueos this script is in.
 """
 import json
@@ -26,10 +29,6 @@ DAPPS = ROOT / "distributions" / "awai" / "dapps"
 REQUIRED = ("id", "dock", "title", "install", "entry", "core", "localCore",
             "localState", "dns", "offline", "remoteOperations", "adr")
 OP_REQUIRED = ("operation", "service", "endpoint", "data", "consent", "state")
-WANT = {"murakumo", "itonami", "yataverse", "aozora", "browser", "yotei", "shakai",
-        "saifu", "bunsho", "hyokeisan", "zuhyo", "tokei", "wifi", "bluetooth",
-        "settei", "itonami-apps", "updates", "torihiki",
-        "sound", "display", "soshiki", "otent"}
 
 
 APPS = ROOT / "resources" / "aiueos" / "session" / "apps"
@@ -73,8 +72,6 @@ for path in sorted(DAPPS.glob("*.json")):
 docks = [r["dock"] for r in records.values()]
 if len(set(docks)) != len(docks):
     fail("duplicate dock id")
-if set(records) != WANT:
-    fail(f"app set differs: missing {sorted(WANT - set(records))} extra {sorted(set(records) - WANT)}")
 if sorted(docks) != list(range(1, len(docks) + 1)):
     fail("dock ids must be 1..N without gaps")
 

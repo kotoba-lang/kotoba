@@ -5,7 +5,8 @@ Copies the files the checks read into a temporary directory, applies one deliber
 mutation at a time, and requires the named check to refuse it with the expected
 message. The unmutated copy must pass first. Nothing in the repository is changed.
 Host-side only: it runs check-dapp-records.py, `session-page.py check-table` and
-`gen-app-catalog.py check` (the native desktop's app catalog, AWAI-372).
+`gen-app-catalog.py check` (the native desktop's app catalog, AWAI-372), and adds and
+removes an app with new-dapp.py.
 """
 import json
 import pathlib
@@ -88,7 +89,15 @@ def c_catalog_row_missing(t):
 def c_catalog_stale(t): edit(t / NATIVE_SESSION / "app_catalog.kotoba", "(defn app-count [] :i64 ", "(defn app-count [] :i64 1")
 
 
+def c_window_dropped(t): edit(t / SESSION / "index.kotoba", "    22 (a22/ui-document)\n", "")
+def c_window_wrong(t): edit(t / SESSION / "index.kotoba", "    22 (a22/ui-document)\n", "    22 (a21/ui-document)\n")
+def c_record_dropped(t): (t / "distributions/awai/dapps/otent.json").unlink()
+
+
 CONTROLS = [
+    ("a record's window row is missing", TABLE, c_window_dropped, "window row 22 does not show document otent"),
+    ("a window row shows another app's document", TABLE, c_window_wrong, "window row 22 does not show document otent"),
+    ("a record is dropped by mistake", CATALOG, c_record_dropped, "catalog titles differ from dapp records"),
     ("record names a document that does not exist", RECORDS, c_missing, "does not exist"),
     ("document id differs from the record's", RECORDS, c_id, "document-id is 'murakumx'"),
     ("document title differs from the record's", RECORDS, c_title, "document-title is 'Murakumo!'"),
@@ -111,6 +120,42 @@ def check_for(script):
     return ("check-dapp-records.py", ()) if script == RECORDS else ("session-page.py", ("check-table",))
 
 
+def files(tree):
+    return {p.relative_to(tree): p.read_bytes() for p in tree.rglob("*") if p.is_file()}
+
+
+def new_dapp_round_trip(tree):
+    """new-dapp.py (AWAI-372): add an app, remove it, and refuse the misuses without touching a file."""
+    before = files(tree)
+    add = ("add", "testapp", "Test App", "--icon", "T", "--label", "Test", "--text", 'Says "hello".')
+    steps = [
+        (add, 0, "AIUEOS_NEW_DAPP_ADDED id=testapp"),
+        (add, 1, "exists already"),
+        (("remove", "otent"), 1, "only the highest number can be removed"),
+        (("remove", "testapp"), 0, "AIUEOS_NEW_DAPP_REMOVED id=testapp"),
+        (("remove", "nosuch"), 1, "no record nosuch"),
+        (("add", "testapp", "T\u00e9st", *add[3:]), 1, "ASCII"),
+    ]
+    allowed = {pathlib.Path(x) for x in ("distributions/awai/dapps/testapp.json", SESSION + "/apps/testapp.kotoba",
+               SESSION + "/index.kotoba", NATIVE_SESSION + "/app_catalog.json", NATIVE_SESSION + "/app_catalog.kotoba")}
+    for args, want_code, want in steps:
+        state = files(tree)
+        code, out = run(tree, "new-dapp.py", *args)
+        now = files(tree)
+        changed = {p for p in set(state) | set(now) if state.get(p) != now.get(p)}
+        if code != want_code or want not in out or (changed != allowed if code == 0 else changed):
+            sys.exit("NEW_DAPP_FAIL %s: exit %d, changed %s: %s" % (args[:2], code, sorted(map(str, changed)), out))
+    if files(tree) != before:
+        sys.exit("NEW_DAPP_FAIL adding and removing an app does not give the same tree back")
+    # A gate that refuses must leave every file as it was.
+    edit(tree / "scripts/check-dapp-records.py", "docks = [", "fail('forced')\ndocks = [")
+    state = files(tree)
+    code, out = run(tree, "new-dapp.py", *add)
+    if code != 1 or "forced" not in out or files(tree) != state:
+        sys.exit("NEW_DAPP_FAIL a refusing gate did not restore the tree: " + out)
+    print("AIUEOS_NEW_DAPP_ROUND_TRIP_OK steps=%d" % (len(steps) + 1))
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         base = pathlib.Path(tmp) / "base"
@@ -120,6 +165,8 @@ def main():
             code, out = run(base, name, *args)
             if code != 0:
                 sys.exit("NEGATIVE_CONTROL_FAIL unmutated tree is refused by %s: %s" % (name, out))
+        shutil.copytree(base, pathlib.Path(tmp) / "new-dapp")
+        new_dapp_round_trip(pathlib.Path(tmp) / "new-dapp")
         bad = 0
         for i, (label, script, mutate, want) in enumerate(CONTROLS):
             tree = pathlib.Path(tmp) / ("c%d" % i)
