@@ -96,6 +96,15 @@ No fleet-wide `west update` or manifest regeneration is part of this migration.
 
 `node scripts/check-libraries.mjs` checks imported bytes, licenses, modes,
 local changes, portable test inventory and reviewed default-source equivalence.
+After a change under `lib/<id>`, run
+`node scripts/record-library-changes.mts --reason "<why>" <id>` and commit the
+updated `local-changes.json` with it.
+`node scripts/check-library-coordinates.mts --live` checks that every declared
+dependency exists: a bundled library is a `:local/root`, and an external
+repository is pinned once, in `vendor/<repository>/deps.edn`, and listed in
+`vendor/repositories.json`. Before a repository is deleted, remove it there;
+the check then names every place that still needs it. Both checks run in
+`.github/workflows/library-declarations.yml` and are not required checks.
 `node scripts/test-libraries.mjs` executes the portable suites with JVM bootstrap
 blocked, including the 17,338-case bytes oracle. Public CLI tests exercise all
 catalog aliases and actual calls through both consolidation waves,
