@@ -87,7 +87,8 @@ def check(objects, compiler, only=None):
                 return "%s: the pinned Amu refuses %s: %s" % (name, row["source"], message)
             return None if built == committed else "%s: %s compiles to other bytes than the committed object" % (name, row["source"])
         stem = name[:-2] + ".kotoba"
-        source = next((s for s in (objects / stem, objects / "aiueos" / stem) if s.is_file()), None)
+        names = (objects / stem, objects / "aiueos" / stem, objects / "aiueos" / stem.replace("-", "_"))
+        source = next((s for s in names if s.is_file()), None)
         for fuel in fuels if source else ():
             built, _ = compile_object(compiler, spec["target"], source, fuel)
             if built is None:
