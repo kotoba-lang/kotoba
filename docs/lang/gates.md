@@ -471,7 +471,6 @@ The CACAO grant side of the intersection can come from a REAL verified
 delegation chain instead of the policy EDN:
 
 ```sh
-bin/kotoba-clj run src/demo_i64_host.kotoba --cacao chain.edn --json
 bin/kotoba-clj run src/demo_i64_host.kotoba --cacao chain.edn --policy policy.edn --json
 ```
 
@@ -489,10 +488,8 @@ bin/kotoba-clj run src/demo_i64_host.kotoba --cacao chain.edn --policy policy.ed
   (`policy ∩ grants ∩ requested`, receipts in `:kotoba.host/receipts` with
   `"cacao:<root-iss>:<index>"` provenance). With `--policy`, the local policy
   narrows the chain's resource set exactly as it narrows policy grants.
-  Without `--policy`, the local policy is synthesized to allow whatever the
-  chain grants (`kotoba.host-providers/grants->policy`) — the policy remains
-  the narrowing side, and omitting it means "no extra narrowing", never "more
-  authority than the chain".
+  `--cacao` without `--policy` is refused with `:run/cacao-policy-required`:
+  the chain states what its issuer allows, the policy states what you allow.
 - An invalid, tampered, escalating, or expired chain aborts the run with
   `:run/cacao-invalid` (the chain problems ride in
   `:kotoba.cacao/problems`) BEFORE any execution; an unreadable chain file is
