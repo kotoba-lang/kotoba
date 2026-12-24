@@ -255,11 +255,18 @@
      ;; nil means "verify nothing", which is correct only for replaying an
      ;; already-agreed history. Live, it means every vote is believed.
      :verify-fn verify-fn
-     :pm (pm/initial witness)
+     ;; View 0 is genesis's: its certificate is the one of view 0 that every
+     ;; replica holds. So the first view anybody votes in is 1.
+     :pm (pm/enter-at-least (pm/initial witness) 1)
      :chain [g]
      :by-hash {(hash-fn g) g}
-     ;; votes seen, grouped by [view block-hash]; new-views by view
+     ;; The one block whose certificate nobody signed. See `certificate-refusal`.
+     :genesis-hash (hash-fn g)
+     ;; The latest vote seen per witness, by block hash. For resending and for
+     ;; reading; nothing is counted from it.
      :votes {}
+     ;; What certificates are counted from: votes by [height view block-hash].
+     :tally {}
      :new-views {}
      ;; the heights this replica has voted at — never two votes at one height
      :voted #{}
@@ -394,8 +401,12 @@
         ;; new-views for the round it skipped — see `can-justify-skip?` and
         ;; `two-chain-commits`. A deployment that ever relaxed that check must
         ;; move back, and the default is what it moves back to.
+        ;;
+        ;; Both ask for certificates of consecutive views. `:two-chain` may
+        ;; use the certificate this replica holds for its tip; the default
+        ;; waits for the block that carries it.
         all (if (= :two-chain (:commit-rule state))
-              (c/two-chain-commits (:hash-fn state) (:chain state) h)
+              (c/two-chain-commits (:hash-fn state) (:chain state) h (:qcs state))
               (c/three-chain-commits (:hash-fn state) (:chain state) h))]
     (vec (filter #(> (:inga.block/height %) h) all))))
 
@@ -409,8 +420,72 @@
   (let [new (commits state)
         apply-fn (:apply-fn (:machine state))]
     (cond-> (update state :committed into new)
+      (seq new)
+      (update :tally (fn [t]
+                       (let [h (:inga.block/height (peek new))]
+                         (into {} (remove (fn [[[height] _]] (<= height h))) t))))
       (and apply-fn (seq new))
       (update :machine-state #(reduce apply-fn % new)))))
+
+;; ── certificates ────────────────────────────────────────────────────────────
+
+(defn- certificate-refusal
+  "Why `qc` may not be believed, or nil if it may.
+
+  Every certificate that reaches this replica passes here before it moves a
+  lock, a view or a vote: inside a proposal, inside a new-view, or as the
+  target of a sync. It has to be a quorum of one view (`inga.attest`), in the
+  version this replica writes.
+
+  Genesis is the exception and it is a narrow one. Its certificate is made up
+  by `start` because every replica has the block by construction, so it is
+  accepted for THIS chain's genesis hash and for view 0. A made-up view is a
+  number `pm/safe-to-vote?` would compare against a lock."
+  [state qc]
+  (cond
+    (not (map? qc)) :no-certificate
+    (= 0 (:inga.qc/height qc))
+    (when-not (and (= (:genesis-hash state) (:inga.qc/block-hash qc))
+                   (= 0 (:inga.qc/view qc 0)))
+      :wrong-genesis-certificate)
+    (not= c/format-version (c/qc-version qc)) :old-format
+    (not (integer? (:inga.qc/view qc))) :mixed-views
+    ;; The very certificate this replica checked before. One with the same view
+    ;; and other signatures is checked again: the block that carries it is
+    ;; handed on in sync answers, where the signatures are all a peer has.
+    (= (dissoc qc :inga.qc/origin)
+       (dissoc (get-in state [:qcs (:inga.qc/block-hash qc)]) :inga.qc/origin)) nil
+    (nil? (:verify-fn state)) nil
+    :else (att/verify-certificate qc (:chain-id state) (:quorum state)
+                                  (:verify-fn state)
+                                  (wire/admits (:witnesses state)))))
+
+(defn- fold-certificate
+  "Take in a certificate `certificate-refusal` has passed: keep it, lock on it,
+  and leave its view.
+
+  A replica goes to the view after the certificate's. That number is safe to
+  follow now: a quorum signed votes for exactly that view, so honest replicas
+  were in it. (Version 1 took the highest view any single signer named, which
+  is why this used to follow only the replica's own spent view.)"
+  [state qc origin now]
+  (let [bh (:inga.qc/block-hash qc)
+        view (:inga.qc/view qc)
+        held (get-in state [:qcs bh])]
+    (cond
+      (= 0 (:inga.qc/height qc)) state
+      (and held (>= (pm/qc-view held) view)) state
+      :else
+      (cond-> (-> state
+                  (assoc-in [:qcs bh] (assoc qc :inga.qc/origin origin))
+                  (update :pm pm/on-qc qc))
+        ;; The certified block's round, not the QC's view — the counter is
+        ;; anchored to the chain (ADR-2608680000).
+        (not held) (update :pm pm/on-progress
+                           (:inga.block/round (get (:by-hash state) bh) 0)
+                           now (:params state))
+        true (update :pm pm/enter-at-least (inc view))
+        true absorb-commits))))
 
 ;; ── proposing ───────────────────────────────────────────────────────────────
 
@@ -448,23 +523,12 @@
         ((can-justify-skip? state round) r))))
 
 (defn- round-after
-  "The round a proposal extending `justify` is entitled to.
-
-  One past the round that certified the parent. This is the whole reason the
-  round can be checked at all: `justify` is a quorum certificate, so every
-  replica holding the block holds the same one and derives the same number —
-  **exactly agreed, not eventually agreed** (superproject ADR-2608680000).
-  The local view is not consulted and must not be.
-
-  Skipping further ahead is what a departed leader requires and needs a
-  timeout certificate to justify; it is refused until that is carried, so
-  **with no timeouts the round equals the height and leadership behaves
-  exactly as it did when it was keyed by height.** That is deliberate: this
-  step moves the key onto something carried and checkable without changing
-  what any healthy network does, and the fault-tolerance gap closes in the
-  step that adds the skip."
-  [parent]
-  (c/entitled-round parent))
+  "The round a block on `parent` is entitled to, by the certificate this
+  replica would put in it. The local view is not consulted and must not be:
+  the round is exactly agreed, the view only eventually (superproject
+  ADR-2608680000). Skipping further ahead takes evidence, see `may-skip-to?`."
+  [state parent]
+  (c/entitled-round parent (get-in state [:qcs ((:hash-fn state) parent)])))
 
 (defn- my-turn?
   "Whose turn it is, keyed by HEIGHT.
@@ -541,7 +605,7 @@
 (defn- proposable-round
   "The highest round this replica may claim over `parent`.
 
-  `parent.round + 1` always. Higher only when the pacemaker has moved past it
+  `round-after` always. Higher only when the pacemaker has moved past it
   AND this replica holds a quorum of new-views for the round below — which is
   the evidence that the intervening leaders did not produce a block.
 
@@ -550,7 +614,7 @@
   proposer ever claims one: leadership would still sit on the round a
   departed witness leads, which is the stall `departure-test` pins."
   [state parent]
-  (let [base (round-after parent)
+  (let [base (round-after state parent)
         reached (:view (:pm state) base)]
     (if (and (> reached base) ((can-justify-skip? state reached) reached))
       reached
@@ -749,90 +813,31 @@
         (assoc r :type :sync-request :witness (:witness state))))))
 
 (defn- handle-proposal
-  [state {:keys [block] :as msg} now]
-  (let [resent? (contains? (:by-hash state) ((:hash-fn state) block))
-        state (remember-block state block)
-        parent (get (:by-hash state) (:inga.block/parent-hash block))
-        ask (when parent (gap-sync-request state parent block))
-        [state' out] (handle-proposal* state (assoc msg ::resent? resent?) now)]
-    [state' (cond-> (vec out) ask (conj {:to :all :msg ask}))]))
-
-(defn- past-spent-view
-  "Leave the view this replica has already voted in, once it holds a
-  certificate that makes a new vote useful.
-
-  `pm/on-progress` anchors the view to the certified block's ROUND, which is
-  right while every block is certified in the view it was proposed in. It is
-  not right after one timeout. Then `vote-on-tip` re-votes for the tip in the
-  NEXT view, those votes certify it, and the counter lands on round + 1 — the
-  very view the replica just spent. The next proposal carries that round, the
-  replica answers `:already-voted-in-this-view`, and the only way on is another
-  timeout, which re-votes the tip in the next view again. One timeout puts the
-  chain in a loop of one base timeout per block that it never leaves.
-
-  Measured on torihiki-node's standalone validator, four processes on one
-  machine: p50 1,020 ms per block, every block certified by tip re-votes one
-  view late, every proposal refused `:already-voted-in-this-view`.
-
-  ## Why the target is local
-
-  HotStuff moves a replica to `qc-view + 1`, and the first version of this did
-  that. But a certificate's view is the MAX of its votes' views, and a vote's
-  view is whatever its signer chose: one Byzantine witness signing a vote at
-  view 2^53 pushed every honest replica there, where `inc` stops moving and
-  `voted-view` pins the replica forever. The only number that has to be
-  passed is this replica's own spent view, and it needs nobody's word for it."
-  [state]
-  (update state :pm pm/enter-at-least (inc (voted-view state))))
-
-(defn- absorb-justify
-  "Fold the certificate a proposal carries for its parent, before deciding
-  whether to vote for it.
-
-  A replica that did not fold the quorum itself — votes routed to the leader,
-  or one vote lost — learns the parent's certificate only from the next
-  proposal. Without this it stays in its spent view and refuses the proposal
-  that would have told it to move: the same one-timeout-per-block loop, for
-  that replica alone.
-
-  Verified exactly as a new-view's high QC is (admitted witnesses, a quorum of
-  verifying signatures). One that does not verify is ignored rather than
-  refused: every check below still runs, so this can only let a replica vote
-  sooner, never vote for something it would otherwise refuse."
-  [state parent block now]
-  (let [hf (:hash-fn state)
-        j (:inga.block/justify block)
-        parent-hash (hf parent)
-        verify (:verify-fn state)
-        held? (contains? (:qcs state) parent-hash)]
-    (cond
-      held? (past-spent-view state)
-
-      (and j (= parent-hash (:inga.qc/block-hash j))
-           (pos? (:inga.qc/height j 0))
-           (or (nil? verify)
-               (nil? (att/verify-certificate j (:chain-id state) (:quorum state) verify
-                                             (wire/admits (:witnesses state))))))
-      (-> state
-          (assoc-in [:qcs parent-hash] (assoc j :inga.qc/origin :justify))
-          (update :pm pm/on-qc j)
-          (update :pm pm/on-progress (:inga.block/round parent 0) now (:params state))
-          past-spent-view
-          absorb-commits)
-
-      :else state)))
+  [state {:keys [block]} now]
+  (if-let [refusal (certificate-refusal state (:inga.block/justify block))]
+    ;; Before the block is remembered: a block carrying a certificate that does
+    ;; not hold is not evidence of anything, and a later answer to a sync
+    ;; request would hand it on.
+    [(assoc-in (note-proposal state block :bad-certificate)
+               [:last-proposal :certificate] refusal)
+     []]
+    (let [state (remember-block state block)
+          parent (get (:by-hash state) (:inga.block/parent-hash block))
+          ask (when parent (gap-sync-request state parent block))
+          [state' out] (handle-proposal* state block now)]
+      [state' (cond-> (vec out) ask (conj {:to :all :msg ask}))])))
 
 (defn- handle-proposal*
-  [state {:keys [block] ::keys [resent?]} now]
-  (let [state (remember-block state block)
-        hf (:hash-fn state)
+  [state block now]
+  (let [hf (:hash-fn state)
         parent (get (:by-hash state) (:inga.block/parent-hash block))
-        ;; A block seen before has moved this replica's view already. Letting a
-        ;; resent one move it again makes replicas answer each other's resends
-        ;; with a new view and a new resend, hundreds of views a second.
+        ;; A replica that did not fold the quorum itself learns the parent's
+        ;; certificate from the next proposal, before it decides on its vote.
+        ;; Folding one it holds changes nothing, so a resent block cannot move
+        ;; a view again.
         state (cond-> state
-                (and parent (not resent?) (c/direct-extends? hf parent block))
-                (absorb-justify parent block now))
+                (and parent (c/direct-extends? hf parent block))
+                (fold-certificate (:inga.block/justify block) :justify now))
         h (:inga.block/height block)]
     (cond
       (conflicts-with-commit? state h (hf block))
@@ -969,27 +974,21 @@
 (defn- fold-vote
   "Collect a vote and, on quorum, form the certificate.
 
-  Votes are grouped by BLOCK HASH, and deliberately not by [view block-hash].
+  Votes are counted by [height view block-hash]: a certificate is a quorum of
+  ONE view.
 
-  Keying by view as well was the first thing this got wrong, and it does not
-  show up until the network is real. The worry it was written for — two views
-  certifying blocks at the same height — is answered by the hash itself: the
-  hash covers the height, parent, proposals, proposer and timestamp, so two
-  views cannot produce one hash, and every vote carrying a given hash is a
-  vote for the same decision by construction.
+  They were counted by block hash alone, because replicas whose views had
+  drifted apart by one never put three votes in the same bucket and the chain
+  stalled at height two. The votes are for the same block whichever view they
+  were cast in, but they are not evidence for the same thing. Locks are
+  compared by view, and \"a quorum was past view v\" is only true when a quorum
+  voted in one view past v. A sum over views says that on the word of whichever
+  signer named the highest number.
 
-  What keying by view actually did was split those votes by the VOTER's local
-  view. Replicas time out at slightly different moments, so their views drift
-  apart by one, and then three votes for the same block sit in three different
-  buckets and quorum is never reached by anyone. The chain stalled at height
-  two while every replica held enough votes to certify it.
-
-  Nothing in the deterministic test could see this: with no timeouts firing,
-  every replica stayed in view 0 and the two keyings are the same key.
-
-  The certificate takes the HIGHEST view among its votes, which is what the
-  pacemaker orders locks by — taking the lowest would let a certificate formed
-  late lose to one formed earlier for a block it supersedes.
+  The stall it was avoiding is answered where it belongs, by bringing the views
+  together: a certificate moves whoever sees it to the view after its own, a
+  timeout certificate does the same, `sync-view` follows f+1 replicas, and an
+  uncertified tip is voted for again in every new view.
 
   A replica folds its OWN vote through here too. Recording only what arrives
   over the network would mean every replica was one vote short of what it
@@ -1065,35 +1064,19 @@
           [{:to :all :msg {:type :evidence :evidence e}}]])
     (let [state (assoc-in state [:first-vote [witness height view]]
                           (or prior vote))
-          state (update-in state [:votes block-hash] (fnil assoc {}) witness
-                         vote)
-        votes (vals (get-in state [:votes block-hash]))
-        view (apply max (map #(:inga.vote/view % 0) votes))]
+          state (update-in state [:votes block-hash witness]
+                           (fn [seen]
+                             (if (> (:inga.vote/view seen -1) view) seen vote)))
+          state (assoc-in state [:tally [height view block-hash] witness] vote)
+        votes (vals (get-in state [:tally [height view block-hash]]))]
     (if (and (q/met? (:quorum state) (set (map :inga.vote/witness votes)))
-             (not (get-in state [:qcs block-hash])))
+             (< (:inga.qc/view (get-in state [:qcs block-hash]) -1) view))
       (let [cert (some-> (c/qc (vec votes) (count (:witnesses state)) view)
-                         (att/certify votes)
-                         ;; Where a certificate was made. Two paths put one
-                         ;; into `:qcs` and they are indistinguishable
-                         ;; afterwards, which is why a certificate arriving
-                         ;; without per-witness views could not be traced to
-                         ;; the place that built it. Not part of the
-                         ;; certificate proper — `inga.wire` does not carry
-                         ;; it, so it says where THIS replica got it, which
-                         ;; is the question being asked.
-                         (assoc :inga.qc/origin :fold-vote))]
+                         (att/certify votes))]
         (if cert
-          (let [state (-> state
-                          (assoc-in [:qcs block-hash] cert)
-                          (update :pm pm/on-qc cert)
-                          ;; The certified block's round, not the QC's view —
-                          ;; the counter is anchored to the chain (ADR-2608680000).
-                          (update :pm pm/on-progress
-                                  (:inga.block/round (get (:by-hash state) block-hash) 0)
-                                  now (:params state))
-                          past-spent-view
-                          absorb-commits)]
-            (propose state now))
+          ;; The origin says where THIS replica got the certificate.
+          ;; `inga.wire` does not carry it.
+          (propose (fold-certificate state cert :fold-vote now) now)
           [state []]))
       [state []])))))))
 
@@ -1134,10 +1117,10 @@
   measurement is worth being able to repeat: the balance could turn at a
   larger validator set, and the way to find out is to run it rather than to
   reason about message counts."
-  [state block]
+  [state _block]
   (if (= :leader (:vote-routing state))
-    (c/leader-for (:witnesses state)
-                  (inc (:inga.block/round block (:inga.block/height block 0))))
+    ;; Votes cast in this view make a certificate that entitles the next.
+    (c/leader-for (:witnesses state) (inc (:view (:pm state))))
     :all))
 
 (defn- cast-vote
@@ -1153,6 +1136,14 @@
     [state []]
   (let [hf (:hash-fn state)
         view (:view (:pm state))
+        ;; Vote only while locked on what the block builds on. The block's hash
+        ;; covers the view of its certificate, so a quorum of votes for it says
+        ;; that a quorum holds this lock, and that is what makes the parent
+        ;; final once the block is certified. A block adopted through sync has
+        ;; not been through `fold-certificate`.
+        state (cond-> state
+                (map? (:inga.block/justify block))
+                (update :pm pm/on-qc (:inga.block/justify block)))
         bh (hf block)
         ht (:inga.block/height block)
         sig (when-let [f (:sign-fn state)]
@@ -1284,20 +1275,8 @@
       ;; message asserting an unverified certificate moves the forgery one
       ;; level in, it does not stop it.
       ;;
-      ;; ...except at genesis. `start` fabricates a certificate for the
-      ;; genesis block so the first proposal has something to justify, and
-      ;; nobody signed it because nobody voted: genesis is the one block every
-      ;; replica has by construction. Requiring signatures on it refused every
-      ;; new-view whose high QC was still the bootstrap one, so replicas that
-      ;; had not yet certified anything could not tell each other they had
-      ;; timed out. Their views drifted apart, no two new-views shared a view,
-      ;; no timeout certificate could form, and four validators sat exchanging
-      ;; new-views forever at views 5, 6, 6, 6.
-      (and (some? high-qc)
-           (not (zero? (:inga.qc/height high-qc -1)))
-           (some? (att/verify-certificate high-qc (:chain-id state)
-                                          (:quorum state) verify
-                                          (wire/admits (:witnesses state)))))
+      ;; ...except at genesis, which `certificate-refusal` knows about.
+      (and (some? high-qc) (some? (certificate-refusal state high-qc)))
       :bad-certificate
 
       :else nil)))
@@ -1373,11 +1352,8 @@
             ;; the height stops moving and no other replica may take it. Every
             ;; stall measured — deployed at 225 and here at 28 — is a replica
             ;; that was evicted while leading the next height.
-            state (if (and high-qc
-                           (not (get-in state [:qcs (:inga.qc/block-hash high-qc)])))
-                    (assoc-in state [:qcs (:inga.qc/block-hash high-qc)]
-                              (assoc high-qc :inga.qc/origin :new-view))
-                    state)
+            state (cond-> state
+                    high-qc (fold-certificate high-qc :new-view now))
             msgs (vals (get-in state [:new-views view]))
             ;; A new-view carries the sender's highest certificate, so it says
             ;; how far ahead that replica is. A replica behind it asks for what
@@ -1534,10 +1510,7 @@
                            (not= (:inga.qc/height target-qc)
                                  (:inga.block/height (peek segment)))
                            :missing-target-certificate
-                           (some? (att/verify-certificate
-                                   target-qc (:chain-id state) (:quorum state)
-                                   (:verify-fn state)
-                                   (wire/admits (:witnesses state))))
+                           (some? (certificate-refusal state target-qc))
                            :invalid-target-certificate))
         {:keys [chain adopted reason]}
         (if target-refusal
@@ -1614,12 +1587,13 @@
           ;; sync-step verified the adopted blocks and their parent QCs. Keep
           ;; those QCs before committing: the durable sink needs the record
           ;; block's QC to write its proof sidecar after an offline catch-up.
+          ;; The views they carry also bring a replica that was away back to
+          ;; where the others are.
           (as-> s (reduce (fn [s block]
-                           (if-let [qc (:inga.block/justify block)]
-                             (update-in s [:qcs (:inga.qc/block-hash qc)]
-                                        pm/higher-qc qc)
-                             s))
-                         s (take-last adopted chain)))
+                            (if-let [qc (:inga.block/justify block)]
+                              (fold-certificate s qc :sync now)
+                              s))
+                          s (take-last adopted chain)))
           absorb-commits
           (vote-on-tip now))
       [state []])))
@@ -1962,6 +1936,10 @@
     equivocation — the one crime this system slashes for, committed by
     accident, against itself."
   [state blocks]
+  (when-let [old (first (remove #(= c/format-version (c/block-version %)) blocks))]
+    (throw (ex-info "inga.replica: this log was written under another format version"
+                    {:height (:inga.block/height old)
+                     :found (c/block-version old) :expected c/format-version})))
   (catch-up-view
    (reduce (fn [s b]
             (let [s (-> s (remember-block b) (extend-chain b))
@@ -1969,7 +1947,9 @@
               (cond-> (update s :voted conj (:inga.block/height b))
                 j (-> (assoc-in [:qcs (:inga.qc/block-hash j)]
                                 (assoc j :inga.qc/origin :replay))
-                      (update :pm pm/on-qc j)))))
+                      (update :pm pm/on-qc j)
+                      (cond-> (pos? (:inga.qc/height j 0))
+                        (update :pm pm/enter-at-least (inc (pm/qc-view j))))))))
           state
           (sort-by :inga.block/height blocks))))
 
@@ -1982,7 +1962,10 @@
   `resume` exists is that O(chain) is what took the deployment down."
   8)
 
-(def ^:const snapshot-version 1)
+(def ^:const snapshot-version
+  "2 since `inga.consensus/format-version` 2. A snapshot of version 1 holds
+  certificates this replica may not use, so `resume` refuses it."
+  2)
 
 (defn snapshot
   "The replica as plain data, bounded, for storage.
