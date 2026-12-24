@@ -210,11 +210,18 @@ Two layers sit beside this path and are not part of it yet:
   root. Chain ID 260425 (`cloud-itonami/chain-contracts`) is decommissioned and
   is not live.
 
-Quick use (this repo; commands as documented below in [Install](#install) and [Quick start](#quick-start)):
+To write and run programs, install `amu`, the maintained entry (see [Install](#install)), or
+[try it in the browser](https://kotoba-lang.org/play/):
 
 ```sh
-brew tap kotoba-lang/kotoba && brew trust kotoba-lang/kotoba && brew install kotoba
-kotoba -e '(+ 1 2)'
+brew install kotoba-lang/kotoba/amu
+amu run hello.kotoba
+```
+
+The identity and package commands of this repository belong to the older `kotoba`
+command, from a source checkout ([Quick start](#quick-start)):
+
+```sh
 kotoba id new          # opens a browser; approve with Passkey; saves the public principal projection locally
 kotoba id show
 kotoba check --kind cli-contract --json   # validate the CLI/package/lock contract
@@ -390,29 +397,38 @@ See [**Documentation**](#documentation) below for the full ADR / design index.
 
 ## Install
 
-### Homebrew (macOS / Linux)
+### Homebrew (Apple Silicon macOS, x86_64 Linux)
+
+The maintained entry is `amu`:
 
 ```bash
-# Tap the kotoba formula
-brew tap kotoba-lang/kotoba        # one-time
-brew trust kotoba-lang/kotoba      # Homebrew 6 will not load an untrusted tap
-brew install kotoba                # installs the native `kotoba` executable
+brew install kotoba-lang/kotoba/amu
 ```
 
-To track the upstream `main` branch instead of the latest tagged release,
-add `--HEAD`:
+Homebrew 6 loads the tap only after you trust it:
 
 ```bash
-brew install --HEAD kotoba
+brew tap kotoba-lang/kotoba
+brew trust kotoba-lang/kotoba
+brew install kotoba-lang/kotoba/amu
 ```
 
-Or, install the formula directly from this repo without tapping:
+Then check and run a program:
 
 ```bash
-brew install --build-from-source ./Formula/kotoba.rb
+printf '(ns hello (:export [main]))\n(defn main [] :i64 (+ 40 2))\n' > hello.kotoba
+amu check hello.kotoba
+amu run hello.kotoba               # prints 42 (macOS)
 ```
 
-### From source (any platform)
+On Linux, follow the [Amu README](https://github.com/kotoba-lang/amu#readme) for the run step.
+There is no `amu` for Intel Macs or for Linux on ARM64. On those, use the
+[browser](https://kotoba-lang.org/play/).
+
+### Older `kotoba` command, from source
+
+This command is not the entry for new programs. The identity and package commands
+described below still use it.
 
 ```bash
 git clone https://github.com/kotoba-lang/kotoba.git
@@ -420,7 +436,9 @@ cd kotoba
 bin/kotoba check --kind cli-contract --json
 ```
 
-### Shell installer (macOS / Linux)
+### Shell installer of the older `kotoba` command
+
+For existing users of that command. For new programs, install `amu` as shown above.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/kotoba-lang/kotoba/main/install.sh | sh
@@ -451,8 +469,8 @@ and active external signer. Publication must stop if any binding fails.
 
 ### npm / npx
 
-An npm compatibility launcher is planned but is not published. Native Homebrew
-and shell installs above are the authoritative JVM-free distribution paths; do
+An npm compatibility launcher is planned but is not published. The Homebrew
+install of `amu` above is the maintained way; do
 not rely on an `@kotoba-lang/kotoba` package until this section names a released
 version and registry digest.
 
