@@ -50,6 +50,22 @@ job must not mark these acceptance criteria Done. Legacy JVM/JS lint, Q9,
 runtime-values, SDK packaging, library and package admission jobs no longer
 run in CI; preserve their fixtures while porting their checks to native code.
 
+### What runs where (AWAI-4687)
+
+The organisation shares 20 hosted slots, 5 of them macOS, and GitHub often has
+no macOS arm64 machine at all (it cancels the job after 15 minutes to two
+hours). Therefore:
+
+- A pull request runs only the jobs whose inputs it changes. The list is
+  `scripts/ci-scope.json`, read by `scripts/ci-scope.py`. When a gate reads a
+  new file or library, add it there. The seven required contexts are reported
+  on every pull request by short Linux jobs.
+- The merge queue runs all jobs. The macOS gates run only there, as one job
+  (`macOS gates (merge queue)`), which is asked for again when no machine took
+  it. Add a macOS check as a step of that job, not as a new job. All native
+  steps block the merge; the hosted device-app clients at its end do not.
+- `ci.yml` does not run on push to main: the merge queue ran it on that commit.
+
 ## Local reference oracle (owner decisions 2026-10-29 to 2026-11-07, JUN-579 / JUN-588)
 
 The CDCI rule above is unchanged for prerequisites and fallbacks. A reference
