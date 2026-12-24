@@ -81,15 +81,15 @@
   witnesses."
   [nval n]
   (let [witnesses (map #(str "w" %) (range 1 (inc nval)))
-        genesis {:inga.block/height 0 :inga.block/parent-hash "genesis"
-                 :inga.block/proposals [] :inga.block/proposer (first witnesses)
-                 :inga.block/ts 0 :inga.block/justify nil}]
+        genesis (consensus/make-block {:height 0 :proposals []
+                                       :proposer (first witnesses) :ts 0})]
     (reduce
      (fn [chain height]
        (let [parent (peek chain)
              parent-hash (hash-fn parent)
              votes (map #(consensus/make-vote % parent-hash (:inga.block/height parent)) witnesses)
-             justify (consensus/qc votes nval)
+             ;; every block certified in the view after its parent's
+             justify (consensus/qc votes nval (:inga.block/height parent))
              block (consensus/make-block {:height height :parent-hash parent-hash
                                            :proposals [] :proposer (nth witnesses (mod height nval))
                                            :ts height :justify justify})]
@@ -210,17 +210,104 @@
   [nval n]
   (vec (map-indexed (fn [i b] (assoc b :inga.block/round i)) (linked-chain nval n))))
 
+(defn- in-version-1 [chain]
+  (mapv (fn [b] (cond-> (dissoc b :inga.block/version)
+                  (:inga.block/justify b)
+                  (update :inga.block/justify dissoc :inga.qc/version)))
+        chain))
+
 (deftest two-chain-commits-on-one-link
-  (let [chain (rounded-chain 4 2)]
+  (let [chain (in-version-1 (rounded-chain 4 2))]
     (is (= 1 (count (consensus/two-chain-commits hash-fn chain)))
         "one direct extension at the next round did not commit the parent")
     (is (empty? (consensus/three-chain-commits hash-fn chain))
         "the three-chain rule must still want a second link, or this proves nothing")))
 
 (deftest two-chain-lags-the-tip-by-one-and-three-chain-by-two
-  (let [chain (rounded-chain 4 6)]
+  (let [chain (in-version-1 (rounded-chain 4 6))]
     (is (= (- (count chain) 1) (count (consensus/two-chain-commits hash-fn chain))))
     (is (= (- (count chain) 2) (count (consensus/three-chain-commits hash-fn chain))))))
+
+;; ── version 2 ───────────────────────────────────────────────────────────────
+
+(defn- certified-in
+  "A chain above genesis whose block at height h is certified in (nth views
+  (dec h)), and the certificate of its last block."
+  [views]
+  (let [hf consensus/canonical-block
+        ws ["w1" "w2" "w3"]
+        cert (fn [b view] (consensus/qc (mapv #(consensus/make-vote % (hf b) (:inga.block/height b)) ws)
+                                        4 view))
+        genesis (consensus/make-block {:height 0 :proposals [] :proposer "w1" :ts 0})]
+    (loop [chain [genesis] justify (cert genesis 0) [v & more] views]
+      (let [b (consensus/make-block {:height (count chain) :parent-hash (hf (peek chain))
+                                     :proposals [] :proposer "w1" :ts (count chain)
+                                     :justify justify})
+            chain (conj chain b)]
+        (if (seq more) (recur chain (cert b v) more) [chain (cert b v)])))))
+
+(defn- heights [blocks] (mapv :inga.block/height blocks))
+
+(deftest a-block-is-final-only-when-its-child-is-certified-in-the-next-view
+  (let [hf consensus/canonical-block
+        final (fn [views] (heights (consensus/three-chain-commits hf (first (certified-in views)))))]
+    (is (= [0 1 2] (final [1 2 3 4])))
+    (testing "a gap finalises nothing, and the next pair takes along what waited"
+      (is (= [] (final [1 3 5])))
+      (is (= [] (final [1 3 5 7])))
+      (is (= [0 1 2] (final [1 3 4 6]))))))
+
+(deftest the-certificate-held-for-the-tip-saves-one-link
+  (let [hf consensus/canonical-block
+        [chain tip-cert] (certified-in [1 2])
+        held (fn [q] {(hf (peek chain)) q})]
+    (is (= [] (heights (consensus/two-chain-commits hf chain))))
+    (is (= [0 1] (heights (consensus/two-chain-commits hf chain nil (held tip-cert)))))
+    (testing "not one from a later view, and not one of the old version"
+      (is (= [] (heights (consensus/two-chain-commits
+                          hf chain nil (held (assoc tip-cert :inga.qc/view 3))))))
+      (is (= [] (heights (consensus/two-chain-commits
+                          hf chain nil (held (dissoc tip-cert :inga.qc/version)))))))))
+
+(deftest a-reader-that-streams-the-chain-gets-the-same-answer
+  (doseq [views [[1 2 3 4 5] [1 3 4 6 7 9] [2 4 6 8]]]
+    (let [hf consensus/canonical-block
+          [chain _] (certified-in views)
+          [final _] (reduce (fn [[final pending] b]
+                              (let [[f p] (consensus/fold-final hf pending b)]
+                                [(into final f) p]))
+                            [[] []] chain)]
+      (is (= (consensus/three-chain-commits hf chain) final) (str views)))))
+
+(deftest a-block-hash-covers-the-view-of-the-certificate-it-carries
+  (let [[[_ b1 b2] _] (certified-in [1 2])
+        later (assoc-in b2 [:inga.block/justify :inga.qc/view] 7)]
+    (is (not= (consensus/canonical-block b2) (consensus/canonical-block later)))
+    (is (= (consensus/canonical-block b2)
+           (consensus/canonical-block
+            (assoc-in b2 [:inga.block/justify :inga.qc/witnesses] #{"w2" "w3" "w4"})))
+        "who signed is not part of it: any quorum of that view says the same")
+    (testing "and a version 1 block hashes to what it always did"
+      (is (= "engi/block\nheight=1\nparent-hash=p\nproposals=a\nproposer=w1\nts=5\nround=3\n"
+             (consensus/canonical-block
+              (consensus/make-block {:version 1 :height 1 :parent-hash "p" :proposals ["a"]
+                                     :proposer "w1" :ts 5 :round 3
+                                     :justify {:inga.qc/view 9}})))))))
+
+(deftest a-chain-keeps-the-version-it-started-in
+  (let [hf consensus/canonical-block
+        [[g b1 b2] _] (certified-in [1 2])]
+    (is (consensus/direct-extends? hf b1 b2))
+    (is (not (consensus/direct-extends? hf b1 (dissoc b2 :inga.block/version))))
+    (is (not (consensus/direct-extends? hf b1 (update b2 :inga.block/justify dissoc :inga.qc/version))))
+    (testing "the genesis certificate has view 0, nobody having voted for it"
+      (is (not (consensus/direct-extends? hf g (assoc-in b1 [:inga.block/justify :inga.qc/view] 5)))))))
+
+(deftest votes-of-different-views-are-not-a-certificate
+  (let [votes (mapv (fn [w v] (assoc (consensus/make-vote w "b" 3) :inga.vote/view v))
+                    ["w1" "w2" "w3"] [4 4 5])]
+    (is (thrown? #?(:clj Exception :cljs :default) (consensus/qc votes 4 5)))
+    (is (= 4 (:inga.qc/view (consensus/qc (mapv #(assoc % :inga.vote/view 4) votes) 4 4))))))
 
 (deftest a-skipped-round-does-not-commit-on-one-link
   ;; The case the extra link existed to exclude: a leader that skipped rounds
