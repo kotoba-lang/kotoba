@@ -49,18 +49,28 @@ call in the receipt.
 ## The `.kotoba` cores here are not delegated, and will not be
 
 ADR-2608120200 asks every repository holding `.kotoba` to state whether those
-cores are running. The honest answer today is: **not at the moment.**
+cores are running. The answer today is: **one of eleven.**
 
-They are the qualification fixtures for the capability-gated host, compiled to
-Component Model binaries and executed by the engines above — Chromium via
-`jco`, and `workerd`. That happens in the `browser-component` and
-`workerd-component` jobs of `.github/workflows/ci.yml`, and GitHub Actions is
-disabled for this repository, as it is workspace-wide since ADR-2607300900
-moved CI to the murakumo fleet. The last run was 2026-08-04, and the fleet has
-no gate for this repository yet. So the fixtures are intact and correct, and
-nothing is currently running them. Porting those qualification jobs to
-`scripts/fleet-ci/gates.edn` is what would change that answer; until then the
-`kbb -M:test` suite below is the only thing this repository executes.
+They are the qualification fixtures for the capability-gated host, meant to be
+compiled to Component Model binaries and executed by the engines above.
+
+`browser-component.kotoba` runs again since 2026-12-25 (kotoba#931): the workflow
+`.github/workflows/browser-component.yml` compiles it with the hosted compiler
+and runs it in Wasmtime, Node and Chromium through
+`scripts/check-browser-component.mts`. All three must answer 42. A program that
+returns 43, a damaged module and a capability without a policy are the controls.
+
+The ten `workerd-*` fixtures do not run. All ten were compiled with their own
+policy on 2026-12-25 on Node (Amu `06fad55a`), and all were refused:
+
+- For `wasm-component-kotoba-v2`: "typed v0.3 lowering currently requires one
+  implemented vertical slice". On Node the capability number arrives as a BigInt
+  (`6n`), and `compile-component` in Amu's `core.cljk` looks for it in a set of
+  ordinary numbers, so no capability is ever found.
+- For `wasm-component-kotoba-v1`: the lowering does not support capability imports.
+
+So epoch revocation, one-shot exhaustion and crash recovery, which need a
+component with a capability, are not checked by any job.
 
 Nothing executes the cores in-process, and that part is not a gap.
 
