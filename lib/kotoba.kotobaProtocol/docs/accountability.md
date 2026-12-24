@@ -78,25 +78,32 @@ receive tokens, the **issuer** blind-signs and never sees the token, the
 **origin** redeems and never sees the attestation. Token types are named after
 RFC 9578 (`:blind-rsa`, `:voprf`).
 
-This ns does not blind, sign or verify: `verify-fn` is injected, and a missing
-one is `:verifier-required`, a deny.
+This ns does not blind, sign, verify or hash: `verify-fn` and `digest-fn` are
+injected, and a missing one is a deny (`:verifier-required`, `:digest-required`).
+No RFC 9578 implementation ships here, so a gateway without one admits no token.
 
 - **Challenge and token shape.** A challenge names issuer, origin, epoch, the
   required token `:type`, and a non-empty `:scope {:operations …}`. The
   challenge digest binds the type and scope, so a token cannot substitute a
-  different verification scheme or be spent outside its scope.
+  different verification scheme or be spent outside its scope. A challenge whose
+  issuer is its origin is refused.
 - **Separation.** `separation-errors` rejects an origin that is the issuer or the
   attester, by key or by organisation. An origin that is also the issuer sees
-  both ends and the token no longer unlinks.
+  both ends and the token no longer unlinks. A missing or blank organisation is
+  an error, and blanks and letter case do not make two organisations out of one.
 - **Budget.** `may-issue` grants up to the remaining budget for an
   attester-supplied epoch pseudonym. It is not counted per identity.
-- **Redemption.** `redeem` checks shape, token type against the challenge,
-  challenge digest, validated epoch window (grace 1), the spent set, and the
-  injected verifier, in that order. A denial never records the nonce. `prune`
-  forgets expired epochs while retaining spent entries from future epochs.
+- **Redemption.** `redeem` takes the challenge itself and the parties, not a
+  digest from the caller. It checks shape, separation, token type, the pinned
+  issuer key ids, the validated epoch window (grace 1), the recomputed challenge
+  digest, the spent set and its limit, and the injected verifier, in that order.
+  A denial never records the nonce. `prune` forgets expired epochs while
+  retaining spent entries from future epochs. A full spent set refuses new
+  tokens; it never drops a nonce to make room.
 - **Unlinkability audit.** `linkage-errors` rejects an issuance record and a
-  redemption record that share any field except the epoch and the key id.
-  Logging the nonce at issuance would let the issuer follow the token.
+  redemption record that share any field except the epoch and the key id, at any
+  depth, by name or by value. Logging the nonce at issuance would let the issuer
+  follow the token. A value that was hashed or cut on one side is not recognised.
 
 Gateway and XRPC integration, and the actual blind-RSA / VOPRF implementation,
 are separate work in the consuming repositories.
