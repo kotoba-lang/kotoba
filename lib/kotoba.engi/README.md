@@ -487,7 +487,9 @@ only the transfer-id, so an edited seq or parent would pass it. One of these
 must hold for both entries:
 
 - each carries the author's `:engi/advance-sig` for the chain-id the receiver
-  asks about. It covers the entry's CID, and so every field of it;
+  asks about. It covers the entry's CID, and so every field of it. A signed
+  advance is therefore a commitment: after a dropped proposal, send the same
+  signed entry again, never another one for the same head;
 - the author's own graph, read by the receiver, holds each under the same CID.
 
 The two do not combine: an agent that moved to an ordered chain has a first
