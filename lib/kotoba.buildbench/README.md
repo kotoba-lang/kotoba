@@ -181,7 +181,7 @@ would have been wrong in both cases.
 The first run also showed Kotoba "failing" at exactly `K=512`, and it would
 have been easy, and wrong, to publish that next to the paragraph above.
 
-A Kotoba module carries a **declared call-fuel budget**, and the compiler
+With the Kotoba CLI, a module carries a **declared call-fuel budget**, and the
 default is 512 calls. The workload's entry point calls `K` leaves, so at
 `K=512` the module runs out of the fuel its author declared and traps. That is
 not a compiler defect; it is the language refusing to run a module longer than
@@ -189,12 +189,15 @@ it was authorised to run. Raise the bound and it builds and answers correctly:
 
 ```sh
 echo '{:budgets {:fuel 1048576}}' > fuel.edn
-amu compile main.kotoba --target wasm32 --policy fuel.edn --output m.wasm
+kotoba compile main.kotoba --target wasm --policy fuel.edn --output m.wasm
 # main() = 512
 ```
 
 So the harness declares the budget explicitly and records it in the report
-(`method.declaredKotobaFuel`). C, Rust and Java have no equivalent bound to
+(`method.declaredKotobaFuel`). The two Amu lanes run without a budget: `amu`
+has no `--policy` and no other option for it, and the report says so for each
+lane (`lanes.<id>.fuelPolicy`). With amu v0.1.0-preview.2 and preview.3, a
+program that makes 600 calls runs to the end without one. C, Rust and Java have no equivalent bound to
 raise, which is itself worth stating rather than quietly equalising away.
 
 **The function-count admission limit.** Past `max-functions` (1,024) the
