@@ -31,6 +31,7 @@ def remove_ns(text):
 
 
 def main():
+    raise SystemExit('AWAI-4687: deliberate failure of a macOS gate; this change must never reach main')
     parser = argparse.ArgumentParser()
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--compiler-sha256', required=True)
