@@ -5,6 +5,7 @@
   session-page.py build          embed, then run index.kotoba with Amu and write index.html
   session-page.py check          refuse if index.html is not what index.kotoba prints
                                  (needs Amu), and if the app table differs from the records
+  session-page.py sync-table     rewrite index.kotoba's app table, requires and window rows from the records (no Amu)
   session-page.py check-table    the table-versus-records check and the js-3 embed check (no Amu)
 
 index.kotoba is the source of the page; index.html is its generated output and is
@@ -136,23 +137,63 @@ def check_embed():
         fail("js-3 in index.kotoba differs from assets/torihiki.js: run `session-page.py embed`")
 
 
+# The columns of index.kotoba's app table that come straight from the records.
+COLUMNS = {
+    "rec-id": lambda r: r["id"],
+    "rec-title": lambda r: r["title"],
+    "rec-cat": lambda r: r.get("category", ""),
+    "rec-ops": lambda r: ", ".join(o["operation"] for o in r["remoteOperations"]),
+}
+FIRST_WINDOW = 5  # docks 1..4 are the fixed first-party tiles and have no window row
+WINDOWS = re.compile(r"(\(defn window \[d :i64\] :string\n  \(case d\n)(.*?)(    \"\"\)\)\n)", re.S)
+
+
+def records_by_dock():
+    return {r["dock"]: r for r in (json.loads(p.read_text(encoding="utf-8")) for p in sorted(DAPPS.glob("*.json")))}
+
+
+def window_rows(text):
+    m = WINDOWS.search(text)
+    if not m:
+        fail("function window not found")
+    return {int(d): line for line, d in re.findall(r"(    (\d+) \(.*\)\n)", m.group(2))}
+
+
+def sync_table():
+    """Rewrite what the records decide; a window row that passes arguments is kept as it is."""
+    text = SRC.read_text(encoding="utf-8")
+    recs = records_by_dock()
+    icons = table_rows(text, "ui-icon")
+    icons = {d: r.get("icon", icons.get(d, "")) for d, r in recs.items()}
+    columns = {name: {d: get(r) for d, r in recs.items()} for name, get in COLUMNS.items()}
+    for name, rows in {**columns, "ui-icon": icons}.items():
+        line = "(defn %s [d :i64] :string (case d %s \"\"))\n" % (name, " ".join("%d %s" % (d, klit(rows[d])) for d in sorted(rows)))
+        text = re.sub(r"\(defn %s \[d :i64\] :string \(case d .*\n" % re.escape(name), lambda m: line, text, count=1)
+    text = re.sub(r"\(defn app-count \[\] :i64 \d+\)", "(defn app-count [] :i64 %d)" % len(recs), text, count=1)
+    text = re.sub(r"^;; Apps %d\.\.\d+ have" % FIRST_WINDOW, ";; Apps %d..%d have" % (FIRST_WINDOW, len(recs)), text, count=1, flags=re.M)
+    head, body = re.match(r"(\(ns index \(:require .*?)(\)\)\n.*)", text, re.S).groups()
+    want = {"app-" + r["ui"]["document"]: d for d, r in recs.items() if "ui" in r}
+    for name in re.findall(r"\[(app-[a-z0-9-]+) :as [a-z0-9]+\]", head):
+        if name not in want:
+            head = re.sub(r"\s*\[%s :as [a-z0-9]+\]" % re.escape(name), "", head, count=1)
+    for name, d in sorted(want.items(), key=lambda x: x[1]):
+        if "[%s :as " % name not in head:
+            head += " [%s :as a%d]" % (name, d)
+    text = head + body
+    rows = window_rows(text)
+    rows = {d: rows.get(d, "    %d (a%d/ui-document)\n" % (d, d)) for d, r in sorted(recs.items()) if d >= FIRST_WINDOW and "ui" in r}
+    text = WINDOWS.sub(lambda m: m.group(1) + "".join(rows.values()) + m.group(3), text, count=1)
+    SRC.write_text(text, encoding="utf-8")
+
+
 def check_table():
     check_embed()
     text = SRC.read_text(encoding="utf-8")
     count = int(re.search(r"\(defn app-count \[\] :i64 (\d+)\)", text).group(1))
-    recs = {}
-    for p in sorted(DAPPS.glob("*.json")):
-        r = json.loads(p.read_text(encoding="utf-8"))
-        recs[r["dock"]] = r
+    recs = records_by_dock()
     if count != len(recs) or sorted(recs) != list(range(1, count + 1)):
         fail("app-count %d differs from %d records with docks 1..N" % (count, len(recs)))
-    want = {
-        "rec-id": lambda r: r["id"],
-        "rec-title": lambda r: r["title"],
-        "rec-cat": lambda r: r.get("category", ""),
-        "rec-ops": lambda r: ", ".join(o["operation"] for o in r["remoteOperations"]),
-    }
-    for fn, get in want.items():
+    for fn, get in COLUMNS.items():
         rows = table_rows(text, fn)
         for dock, r in recs.items():
             if rows.get(dock) != get(r):
@@ -166,6 +207,20 @@ def check_table():
     got_req = sorted(re.findall(r"\[(app-[a-z0-9-]+) :as [a-z0-9]+\]", ns.group(1)))
     if got_req != want_req:
         fail("index.kotoba requires %s, the records' ui.document name %s" % (got_req, want_req))
+    alias = dict((a, n) for n, a in re.findall(r"\[(app-[a-z0-9-]+) :as ([a-z0-9]+)\]", ns.group(1)))
+    icons, rows = table_rows(text, "ui-icon"), window_rows(text)
+    for dock, r in recs.items():
+        if "icon" in r and icons.get(dock) != r["icon"]:
+            fail("ui-icon row %d is %r, record %s says %r" % (dock, icons.get(dock), r["id"], r["icon"]))
+        if dock < FIRST_WINDOW or "ui" not in r:
+            continue
+        call = re.match(r"    \d+ \(([a-z0-9]+)/ui-document[ )]", rows.get(dock, ""))
+        if not call or alias.get(call.group(1)) != "app-" + r["ui"]["document"]:
+            fail("window row %d does not show document %s of record %s" % (dock, r["ui"]["document"], r["id"]))
+        if not icons.get(dock):
+            fail("record %s has no icon, so the page would not show it" % r["id"])
+    if set(rows) - set(recs):
+        fail("window rows %s have no record" % sorted(set(rows) - set(recs)))
     print("AIUEOS_SESSION_TABLE_OK apps=%d documents=%d" % (count, len(want_req)))
 
 
@@ -178,6 +233,9 @@ def main(mode):
         check_table()
         PAGE.write_bytes(render())
         print("AIUEOS_SESSION_PAGE_BUILT bytes=%d" % PAGE.stat().st_size)
+    elif mode == "sync-table":
+        sync_table()
+        print("AIUEOS_SESSION_TABLE_SYNCED")
     elif mode == "check-table":
         check_table()
     elif mode == "check":
