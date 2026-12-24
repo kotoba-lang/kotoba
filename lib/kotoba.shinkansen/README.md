@@ -67,6 +67,7 @@ and cannot claim a CID.
 
     docs/SPEC.md                   仕様（設計原理・モジュール契約・検証・次の一段）
     docs/HOST-BINDING.md           kotoba.cloud Worker/host cheat sheet (locale / theme / audit / invoke / receipts)
+    docs/FORM-CONTRACT.md          form schema and event declaration: grammar, results, differences from the .cljk versions
     docs/SHELL-BINDING.md          kotoba-shell iOS/Android cheat sheet (carried bundle / locale variants / invoke / deny-all bridge)
     src/shinkansen/publish.cljk    view/document → CID (both planes), fail-closed
     src/shinkansen/state.cljk      db value → CID chain (Unison-style content addressing)
@@ -79,7 +80,7 @@ and cannot claim a CID.
     src/shinkansen/viewport.cljk   multi-screen-size contract (viewport meta + phone band)
     src/shinkansen/audit.cljk      UI/UX document contract as a deterministic fitness function (21 axes)
     src/shinkansen/coscientist.cljk Generate→Reflect→Rank(Elo)→Evolve→Meta kaizen loop, judge = audit
-    kotoba/                        .kotoba guests (bridge modules, compiled by amu)
+    kotoba/                        .kotoba guests (bridge modules, compiled by amu); shinkansen/form + actions = native form and event checks
     test/                          kbb -M:test
 
 ## Run the reference host
