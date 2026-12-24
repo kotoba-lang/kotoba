@@ -1,0 +1,295 @@
+(ns inga.agreement-test
+  "No two honest replicas finalise different blocks at one height.
+
+  A whole validator set runs in memory on a clock that is a number and a random
+  source that is a seed, so every run can be repeated. Up to the fault bound
+  (one of four, two of seven) the replicas are not replicas at all but this
+  file: they hold real keys, see every message, vote as often as they like in
+  whatever view they name, propose rivals, and build certificates out of any
+  votes they have seen. Until `heal-at` the network also loses and delays
+  messages; after it every message between honest replicas arrives.
+
+  Two things are asked of each run. Agreement: every pair of honest replicas
+  has finalised the same blocks as far as both go. Progress: after the network
+  heals, the honest replicas finalise more."
+  (:require [kotoba.test :refer [deftest is testing]]
+            [inga.attest :as att]
+            [inga.consensus :as c]
+            [inga.replica :as r]))
+
+;; ── a random source both runtimes agree on ──────────────────────────────────
+
+(defn- rng [seed] (atom (inc (mod (* 7919 (inc seed)) 2147483646))))
+(defn- draw [g n] (mod (swap! g #(mod (* 48271 %) 2147483647)) n))
+(defn- chance? [g percent] (< (draw g 100) percent))
+(defn- pick [g xs] (when (seq xs) (nth (vec xs) (draw g (count xs)))))
+(defn- some-of [g xs percent] (vec (filter (fn [_] (chance? g percent)) xs)))
+
+;; ── the set ─────────────────────────────────────────────────────────────────
+
+(def ^:private chain-id "agreement")
+(defn- hash-fn [block] (str "h" (hash (c/canonical-block block))))
+(defn- sign [w payload] (str w "|" (hash payload)))
+(defn- options [ws w]
+  {:witness w :witnesses ws :quorum (c/quorum-size (count ws)) :chain-id chain-id
+   :hash-fn hash-fn :sign-fn #(sign w %)
+   :verify-fn (fn [w payload sig] (= sig (sign w payload)))
+   :params {:block-interval 4 :base-timeout 60 :max-doublings 2}})
+
+(defn- finalised [state] (mapv hash-fn (:committed state)))
+
+(defn- agree?
+  "Do all of `states` name the same block at every height two of them have?"
+  [states]
+  (let [at (for [s states b (:committed s)] [(:inga.block/height b) (hash-fn b)])]
+    (every? #(= 1 (count (set (map second %)))) (vals (group-by first at)))))
+
+;; ── what the faulty ones do ─────────────────────────────────────────────────
+
+(defn- certificates
+  "Every certificate that can be claimed for `block` from `votes` ({[height view
+  hash] {witness sig}}): one per view that has a quorum, and one that adds up
+  the votes of all views and names the highest."
+  [ws votes block]
+  (let [bh (hash-fn block)
+        h (:inga.block/height block)
+        quorum (c/quorum-size (count ws))
+        mine (for [[[height view hash] by] votes
+                   :when (and (= h height) (= bh hash))
+                   [w sig] by]
+               [view w sig])
+        claim (fn [view rows]
+                {:inga.qc/block-hash bh :inga.qc/height h :inga.qc/view view
+                 :inga.qc/witnesses (set (map second rows))
+                 :inga.qc/vote-count (count (set (map second rows)))
+                 :inga.qc/sigs (into {} (map (fn [[_ w sig]] [w sig])) rows)})
+        real (for [[view rows] (group-by first mine)
+                   :when (<= quorum (count (set (map second rows))))]
+               (assoc (claim view rows) :inga.qc/version 2))
+        ;; the last vote seen of each witness, whatever its view
+        latest (vals (into {} (map (juxt second identity)) (sort-by first mine)))
+        summed (when (<= quorum (count latest))
+                 (let [q (claim (apply max (map first latest)) latest)]
+                   [(assoc q :inga.qc/views
+                           (into {} (map (fn [[v w _]] [w v])) latest))
+                    (assoc q :inga.qc/version 2)]))]
+    (vec (concat real summed))))
+
+(defn- misbehave
+  "What faulty witness `w` puts on the wire at this step: [recipients msg]s."
+  [g ws honest w {:keys [blocks votes view]}]
+  (let [top (apply max 0 (map :inga.block/height (vals blocks)))
+        recent (filterv #(<= (- top 3) (:inga.block/height %)) (vals blocks))
+        near (fn [b] (pick g [view (inc view) (+ 2 view) (max 0 (dec view))
+                              (:inga.block/round b) (inc (:inga.block/round b))
+                              (+ view 1000)]))
+        certs (delay (vec (mapcat #(certificates ws votes %) recent)))
+        half (fn [] (some-of g honest 50))]
+    (concat
+     (when-let [b (and (chance? g 60)
+                       (pick g (remove #(zero? (:inga.block/height %)) recent)))]
+       (let [bh (hash-fn b) h (:inga.block/height b) v (near b)]
+         [[(half) {:type :vote :witness w :block-hash bh :height h :view v
+                   :sig (sign w (att/vote-payload chain-id v h bh w))}]]))
+     (when (chance? g 25)
+       (when-let [q (pick g @certs)]
+         (let [parent (get blocks (:inga.qc/block-hash q))
+               rounds (filter #(= w (c/leader-for ws %))
+                              (range (inc (:inga.block/round parent 0))
+                                     (+ 3 (max view (:inga.block/round parent 0)))))]
+           (when-let [round (pick g rounds)]
+             (for [side [:a :b]]
+               [(half)
+                {:type :proposal
+                 :block (c/make-block {:height (inc (:inga.block/height parent))
+                                       :parent-hash (hash-fn parent)
+                                       :proposals [(str w round (name side))]
+                                       :proposer w :round round :justify q
+                                       :ts (+ 4 (:inga.block/ts parent))})}])))))
+     (when (chance? g 25)
+       (when-let [q (pick g @certs)]
+         (let [v (pick g [view (inc view) (:inga.qc/view q)])]
+           [[(half) {:type :new-view :witness w :view v :high-qc q
+                     :sig (sign w (att/new-view-payload chain-id v w q))}]]))))))
+
+;; ── the network ─────────────────────────────────────────────────────────────
+
+(defn run
+  "`{:at-heal states :at-end states}` of the honest replicas."
+  [{:keys [n faulty seed heal-at until]}]
+  (let [g (rng seed)
+        ws (mapv #(str "w" (inc %)) (range n))
+        bad (loop [bad #{}] (if (= faulty (count bad)) bad (recur (conj bad (pick g ws)))))
+        honest (vec (remove bad ws))
+        states (atom (into {} (for [w honest] [w (r/replica (options ws w))])))
+        genesis (first (:chain (get @states (first honest))))
+        seen (atom {:blocks {(hash-fn genesis) genesis} :votes {} :view 0})
+        queue (atom {})
+        note (fn [msg]
+               (when-let [b (:block msg)]
+                 (swap! seen assoc-in [:blocks (hash-fn b)] b))
+               (when (= :vote (:type msg))
+                 (swap! seen assoc-in [:votes [(:height msg) (:view msg) (:block-hash msg)]
+                                       (:witness msg)] (:sig msg))))
+        post (fn [now t msg]
+               (let [healed? (>= now heal-at)]
+                 (when (or healed? (not (chance? g 25)))
+                   (swap! queue update (+ now 1 (draw g (if healed? 3 30)))
+                          (fnil conj []) [t msg]))))
+        ship (fn [now from out]
+               (doseq [{:keys [to msg]} out]
+                 (note msg)
+                 (doseq [t (cond (or (nil? to) (= :all to)) (remove #{from} honest)
+                                 (coll? to) (filter (set honest) to)
+                                 :else (filter #{to} honest))]
+                   (post now t msg))))
+        step (fn [now w f]
+               (let [[s out] (f (get @states w))]
+                 (swap! states assoc w s)
+                 (ship now w out)))
+        at-heal (atom nil)]
+    (doseq [w honest] (step 0 w #(r/start % 0)))
+    ;; Genesis has one possible proposer. When that is a faulty witness the
+    ;; chain needs it to have proposed at least once.
+    (let [lead (c/leader-for ws 1)]
+      (when (bad lead)
+        (let [[_ out] (r/start (r/replica (options ws lead)) 0)]
+          (doseq [{:keys [msg]} out :when (= :proposal (:type msg))]
+            (note msg)
+            (doseq [t honest] (swap! queue update 1 (fnil conj []) [t msg]))))))
+    (doseq [now (range 1 until)]
+      (when (= now heal-at) (reset! at-heal @states))
+      (let [due (get @queue now)]
+        (swap! queue dissoc now)
+        (doseq [[t msg] due] (step now t #(r/on-message % msg now))))
+      (when (zero? (mod now 4))
+        (doseq [w honest] (step now w #(r/on-tick % now)))
+        (swap! seen assoc :view (apply max (map #(get-in % [:pm :view]) (vals @states))))
+        (doseq [w bad
+                [to msg] (misbehave g ws honest w @seen)]
+          (note msg)
+          (doseq [t to] (post now t msg)))))
+    {:at-heal (vals @at-heal) :at-end (vals @states)}))
+
+(defn survey
+  "Runs `seeds` and says which broke agreement and which made no progress."
+  [opts seeds]
+  (reduce (fn [acc seed]
+            (let [{:keys [at-heal at-end]} (run (assoc opts :seed seed))
+                  low #(apply min (map r/committed-height %))]
+              (cond-> (update acc :height + (low at-end))
+                (not (agree? at-end)) (update :split conj seed)
+                (<= (low at-end) (max 0 (low at-heal))) (update :stuck conj seed))))
+          {:split [] :stuck [] :height 0}
+          seeds))
+
+(def ^:private four {:n 4 :faulty 1 :heal-at 600 :until 1400})
+(def ^:private seven {:n 7 :faulty 2 :heal-at 600 :until 1400})
+
+(deftest one-faulty-of-four-cannot-split-the-chain
+  (let [{:keys [split stuck]} (survey four (range 6))]
+    (is (= [] split))
+    (is (= [] stuck))))
+
+(deftest two-faulty-of-seven-cannot-split-the-chain
+  (let [{:keys [split stuck]} (survey seven (range 100 103))]
+    (is (= [] split))
+    (is (= [] stuck))))
+
+;; ── each rule by itself, at one replica ─────────────────────────────────────
+
+(def ^:private ws4 ["w1" "w2" "w3" "w4"])
+(defn- replica [w] (r/replica (options ws4 w)))
+(defn- vote-for [block w view]
+  (let [bh (hash-fn block) h (:inga.block/height block)]
+    {:type :vote :witness w :block-hash bh :height h :view view
+     :sig (sign w (att/vote-payload chain-id view h bh w))}))
+(defn- certificate
+  "What `ws` signed for `block` in `view`, put together without `c/qc`."
+  [block ws view]
+  {:inga.qc/version 2 :inga.qc/view view
+   :inga.qc/block-hash (hash-fn block) :inga.qc/height (:inga.block/height block)
+   :inga.qc/witnesses (set ws) :inga.qc/vote-count (count ws)
+   :inga.qc/sigs (into {} (map (juxt identity #(:sig (vote-for block % view)))) ws)})
+(defn- child [parent justify content]
+  (let [round (inc (:inga.qc/view justify))]
+    (c/make-block {:height (inc (:inga.block/height parent)) :parent-hash (hash-fn parent)
+                   :proposals [content] :proposer (c/leader-for ws4 round) :round round
+                   :ts (+ 4 (:inga.block/ts parent)) :justify justify})))
+(defn- genesis-of [state] (first (:chain state)))
+(defn- first-block [content]
+  (let [g (genesis-of (replica "w1"))]
+    (child g {:inga.qc/version 2 :inga.qc/view 0 :inga.qc/height 0
+              :inga.qc/block-hash (hash-fn g) :inga.qc/witnesses #{"w2"}} content)))
+(defn- tell [state & msgs]
+  (reduce (fn [s msg] (first (r/on-message s msg 10))) state msgs))
+(defn- voted-for? [state block]
+  (boolean (get-in state [:votes (hash-fn block) (:witness state)])))
+
+(deftest votes-of-different-views-do-not-add-up
+  (let [b (first-block "a")
+        s (tell (replica "w1") (vote-for b "w2" 1) (vote-for b "w3" 1) (vote-for b "w4" 9))]
+    (is (nil? (get-in s [:qcs (hash-fn b)])) "three witnesses, no view with three votes")
+    (is (= 1 (get-in s [:pm :view])) "and nobody is taken to view 10 on one vote")
+    (let [s (tell s (vote-for b "w4" 1))]
+      (is (= 1 (get-in s [:qcs (hash-fn b) :inga.qc/view])))
+      (is (= 2 (get-in s [:pm :view]))))))
+
+(deftest a-vote-naming-the-wrong-height-is-nobodys-problem
+  (let [b (first-block "a")
+        bh (hash-fn b)
+        wrong {:type :vote :witness "w4" :block-hash bh :height 5 :view 1
+               :sig (sign "w4" (att/vote-payload chain-id 1 5 bh "w4"))}
+        s (tell (replica "w1") wrong (vote-for b "w2" 1) (vote-for b "w3" 1))]
+    (is (nil? (get-in s [:qcs bh])))))
+
+(deftest a-proposal-is-as-good-as-the-certificate-in-it
+  (let [b (first-block "a")
+        good (child b (certificate b ["w2" "w3" "w4"] 1) "next")
+        s (tell (replica "w1") {:type :proposal :block b})]
+    (is (voted-for? (tell s {:type :proposal :block good}) good))
+    (doseq [[why q] {"a view nobody voted in" (assoc (certificate b ["w2" "w3" "w4"] 1)
+                                                     :inga.qc/view 7)
+                     "two votes" (certificate b ["w2" "w3"] 1)
+                     "a witness from outside" (certificate b ["w2" "w3" "x9"] 1)
+                     "votes of two views" (assoc-in (certificate b ["w2" "w3" "w4"] 1)
+                                                    [:inga.qc/sigs "w4"]
+                                                    (:sig (vote-for b "w4" 6)))
+                     "the old version" (dissoc (certificate b ["w2" "w3" "w4"] 1)
+                                               :inga.qc/version)}]
+      (let [bad (child b q "next")
+            after (tell s {:type :proposal :block bad})]
+        (is (= :bad-certificate (get-in after [:last-proposal :outcome])) why)
+        (is (not (voted-for? after bad)) why)
+        (is (not (contains? (:by-hash after) (hash-fn bad))) why)
+        (is (= (:pm s) (:pm after)) why)))))
+
+(deftest the-genesis-certificate-says-view-zero-of-this-genesis
+  (let [s (replica "w1")
+        b (first-block "a")]
+    (doseq [q [(assoc (:inga.block/justify b) :inga.qc/view 50)
+               (assoc (:inga.block/justify b) :inga.qc/block-hash "h-other")]]
+      (is (= :bad-certificate
+             (get-in (tell s {:type :proposal :block (assoc b :inga.block/justify q)})
+                     [:last-proposal :outcome])))
+      (is (= :bad-certificate
+             (:outcome (:last-new-view
+                        (tell s {:type :new-view :witness "w2" :view 3 :high-qc q
+                                 :sig (sign "w2" (att/new-view-payload chain-id 3 "w2" q))}))))))))
+
+(deftest whoever-votes-for-a-block-is-locked-on-its-parent
+  ;; Through sync too, where no proposal was handled.
+  (let [b1 (first-block "a")
+        b2 (child b1 (certificate b1 ["w2" "w3" "w4"] 1) "b")
+        s (tell (replica "w1") {:type :sync-response :blocks [b1 b2]})]
+    (is (= 2 (r/height s)))
+    (is (voted-for? s b2))
+    (is (= (hash-fn b1) (get-in s [:pm :locked-qc :inga.qc/block-hash])))
+    (is (= 2 (r/voted-view s)) "in the view after the certificate's")))
+
+(deftest a-log-of-the-old-version-is-not-replayed
+  (let [b (dissoc (first-block "a") :inga.block/version)]
+    (is (thrown? #?(:clj Exception :cljs :default) (r/replay (replica "w1") [b])))
+    (is (thrown? #?(:clj Exception :cljs :default)
+                 (r/resume (options ws4 "w1")
+                           (assoc (r/snapshot (replica "w1")) :inga.snapshot/version 1))))))

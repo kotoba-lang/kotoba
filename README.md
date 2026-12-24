@@ -418,10 +418,9 @@ Then check and run a program:
 ```bash
 printf '(ns hello (:export [main]))\n(defn main [] :i64 (+ 40 2))\n' > hello.kotoba
 amu check hello.kotoba
-amu run hello.kotoba               # prints 42 (macOS)
+amu run hello.kotoba               # prints 42
 ```
 
-On Linux, follow the [Amu README](https://github.com/kotoba-lang/amu#readme) for the run step.
 There is no `amu` for Intel Macs or for Linux on ARM64. On those, use the
 [browser](https://kotoba-lang.org/play/).
 
