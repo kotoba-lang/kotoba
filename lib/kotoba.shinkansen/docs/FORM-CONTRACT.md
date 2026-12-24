@@ -80,4 +80,4 @@ This checks the shape of an event. It does not decide who may send it: that is `
 amu run test/native/form_test.kotoba --source-path test/native --source-path kotoba   # 0
 ```
 
-It needs only the [Amu macOS ARM64 preview](https://github.com/kotoba-lang/amu/releases/tag/v0.1.0-preview.1). The workflow `shinkansen-form-native.yml` runs it when these files change.
+It needs only the [Amu macOS ARM64 preview](https://github.com/kotoba-lang/amu/releases/tag/v0.1.0-preview.2). The workflow `shinkansen-form-native.yml` runs it when these files change.
