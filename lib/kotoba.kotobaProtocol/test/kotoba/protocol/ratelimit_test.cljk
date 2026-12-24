@@ -11,16 +11,26 @@
   {:issuer issuer :origin origin :epoch 10 :context "gateway" :type :blind-rsa
    :scope {:operations #{"content.get"}}})
 
+;; A stand-in for SHA-256: 64 hex digits that depend on every character. The
+;; real digest is injected by the gateway, as the verifier is.
+(defn- digest [s]
+  (let [codes (map #?(:clj int :cljs #(.charCodeAt % 0)) s)
+        lane (fn [seed] (reduce (fn [h c] (mod (+ (* h 31) c seed) 65521)) seed codes))
+        hex4 (fn [n] (apply str (map #(nth "0123456789abcdef" (mod (quot n %) 16)) [4096 256 16 1])))]
+    (apply str (map #(hex4 (lane %)) (range 1 17)))))
+
+(def ^:private parties {:issuer {:did issuer :org "a"} :origin {:did origin :org "b"}})
+
 (defn- token [& {:as over}]
-  (merge {:type :blind-rsa :nonce hex64 :challenge-digest hex64b
+  (merge {:type :blind-rsa :nonce hex64 :challenge-digest (digest (rl/challenge-preimage challenge))
           :key-id hex64 :authenticator "c2ln"}
          over))
 
 (def ^:private ok-verify (constantly true))
 
 (defn- ctx [& {:as over}]
-  (merge {:challenge-digest hex64b :challenge-type :blind-rsa
-          :challenge-epoch 10 :epoch 10 :verify-fn ok-verify}
+  (merge {:challenge challenge :parties parties :key-ids #{hex64}
+          :digest-fn digest :epoch 10 :verify-fn ok-verify}
          over))
 
 ;; ── shapes ──────────────────────────────────────────────────────────────────
@@ -78,14 +88,17 @@
 
 (deftest the-same-nonce-under-another-key-id-is-a-different-token
   (let [r1 (rl/redeem (rl/spent-set) (token) (ctx))
-        r2 (rl/redeem (:spent r1) (token :key-id hex64b) (ctx))]
+        r2 (rl/redeem (:spent r1) (token :key-id hex64b) (ctx :key-ids #{hex64 hex64b}))]
     (is (true? (:allow r2)))))
 
 (deftest redemption-fails-closed
   (let [s (rl/spent-set)
         deny (fn [t c] (:deny (rl/redeem s t c)))]
     (is (= :malformed (deny (token :nonce "x") (ctx))))
-    (is (= :malformed (deny (token) (ctx :challenge-digest nil))))
+    (is (= :malformed (deny (token) (ctx :challenge nil))))
+    (is (= :malformed (deny (token) (ctx :max-spent 0))))
+    (is (= :malformed (deny (token) (ctx :digest-fn (constantly nil)))))
+    (is (= :digest-required (deny (token) (ctx :digest-fn nil))))
     (is (= :challenge-mismatch (deny (token :challenge-digest hex64) (ctx))))
     (is (= :epoch-out-of-window (deny (token) (ctx :epoch 12))) "two epochs late, grace is 1")
     (is (= :epoch-out-of-window (deny (token) (ctx :epoch 9))) "a future challenge")
@@ -108,7 +121,84 @@
 
 (deftest issuance-and-redemption-logs-share-only-epoch-and-key-id
   (is (= [] (rl/linkage-errors {:attester-epoch-id "p1" :epoch 10 :key-id hex64 :count 5}
-                               {:nonce hex64 :epoch 10 :key-id hex64})))
+                               {:nonce hex64b :epoch 10 :key-id hex64})))
   (is (= [{:error :linkable :fields [:nonce]}]
          (rl/linkage-errors {:nonce hex64 :epoch 10} {:nonce hex64 :epoch 10}))
       "logging the nonce at issuance would let the issuer follow the token"))
+
+;; ── KOTOBA-997: the negatives the audit asked for ───────────────────────────
+
+(deftest r3-n1-a-challenge-whose-issuer-is-its-origin-is-refused
+  (let [c (assoc challenge :origin issuer)]
+    (is (= [{:error :issuer-origin-not-separated}] (rl/challenge-errors c)))
+    (is (nil? (rl/challenge-preimage c)))
+    (is (= :issuer-origin-not-separated
+           (:deny (rl/redeem (rl/spent-set) (token) (ctx :challenge c)))))))
+
+(deftest r3-n2-separation-that-cannot-be-shown-is-an-error
+  (let [errors (fn [issuer-org origin-org]
+                 (set (map :error (rl/separation-errors {:issuer {:did issuer :org issuer-org}
+                                                         :origin {:did origin :org origin-org}}))))]
+    (doseq [org [nil "" "  " :a 7]]
+      (is (contains? (errors org "b") :org-required) (pr-str org))
+      (is (contains? (errors "a" org) :org-required) (pr-str org)))
+    (is (contains? (errors "Example Org" " example org ") :issuer-origin-not-separated)))
+  (testing "a named attester needs an organisation too"
+    (is (= [{:error :org-required :role :attester}]
+           (rl/separation-errors (assoc parties :attester {:did issuer})))))
+  (testing "redeem asks, so a gateway cannot skip the check"
+    (let [deny (fn [p] (:deny (rl/redeem (rl/spent-set) (token) (ctx :parties p))))]
+      (is (= :issuer-origin-not-separated (deny nil)))
+      (is (= :issuer-origin-not-separated (deny (assoc-in parties [:origin :org] "A"))))
+      (is (= :challenge-mismatch (deny (assoc-in parties [:issuer :did] (str issuer "x"))))
+          "the parties checked are the ones the challenge names"))))
+
+(deftest r3-n3-only-a-pinned-key-id-redeems
+  (let [deny (fn [c] (:deny (rl/redeem (rl/spent-set) (token) c)))]
+    (is (= :key-not-pinned (deny (ctx :key-ids #{hex64b}))))
+    (doseq [pins [nil #{} [hex64] #{"short"}]]
+      (is (= :malformed (deny (ctx :key-ids pins))) (pr-str pins)))))
+
+(deftest r3-n4-the-digest-is-recomputed-from-the-challenge
+  (let [verified (atom 0)
+        count-verify (fn [_] (swap! verified inc) true)]
+    (doseq [c [(assoc challenge :epoch 9)
+               (assoc challenge :context "other")
+               (assoc-in challenge [:scope :operations] #{"content.get" "content.put"})]]
+      (is (= :challenge-mismatch
+             (:deny (rl/redeem (rl/spent-set) (token)
+                               (ctx :challenge c :verify-fn count-verify
+                                    ;; what an older caller would have passed
+                                    :challenge-digest (:challenge-digest (token))))))))
+    (is (= 0 @verified)))
+  (testing "one preimage per challenge, whatever order it was built in"
+    (is (= (rl/challenge-preimage challenge)
+           (rl/challenge-preimage (into {} (reverse (seq challenge))))))
+    (is (not= (rl/challenge-preimage (assoc challenge :context "ab"))
+              (rl/challenge-preimage (assoc challenge :context "a"))))
+    (is (nil? (rl/challenge-preimage (assoc challenge :context (fn []))))
+        "a value with no canonical form has no digest")))
+
+(deftest r3-n5-a-full-spent-set-refuses-and-forgets-nothing
+  (let [other (token :nonce hex64b)
+        full (:spent (rl/redeem (rl/spent-set) (token) (ctx :max-spent 1)))
+        r (rl/redeem full other (ctx :max-spent 1))]
+    (is (= 1 (rl/spent-count full)))
+    (is (= :spent-set-full (:deny r)))
+    (is (= full (:spent r)))
+    (is (= :double-spend (:deny (rl/redeem full (token) (ctx :max-spent 1)))))
+    (testing "room comes back only when an epoch can no longer redeem"
+      (let [c (assoc challenge :epoch 12)
+            t (token :nonce hex64b :challenge-digest (digest (rl/challenge-preimage c)))]
+        (is (true? (:allow (rl/redeem full t (ctx :challenge c :epoch 12 :max-spent 1)))))))))
+
+(deftest r3-n6-renamed-and-nested-fields-are-still-linkable
+  (let [bad (fn [a b] (:fields (first (rl/linkage-errors a b))))]
+    (is (= [:nonce] (bad {:log {:nonce hex64b}} {:token {:nonce "other"}})) "nested, same name")
+    (is (= [:clientId] (bad {:clientId "c-1"} {:log/client-id "c-2"})) "same name, other spelling")
+    (is (= [:ticket] (bad {:ticket hex64b} {:spent [{:nonce hex64b}]})) "renamed and nested")
+    (is (= [:at] (bad {:at 1785000000000} {:seen 1785000000000})) "a shared timestamp")
+    (is (= [:epoch] (bad {:epoch "client-1"} {:epoch "client-1"})) "an id inside an allowed field")
+    (is (= [:key-id] (bad {:key-id hex64} {:client hex64})) "an allowed value under another name")
+    (is (nil? (bad {:epoch 10 :count 5 :ok true} {:epoch 10 :size 5 :fresh true}))
+        "small counts and flags do not join records")))

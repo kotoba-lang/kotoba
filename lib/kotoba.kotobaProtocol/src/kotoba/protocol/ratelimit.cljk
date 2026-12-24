@@ -14,16 +14,20 @@
     2. an issuance record and a redemption record share no field except
        the epoch and the key id
 
-  This ns does not blind, sign or verify. Cryptography is injected as
-  `verify-fn`; a nil `verify-fn` is a deny, not an allow. Token types
-  are named after RFC 9578 (type 1 VOPRF P-384, type 2 blind RSA).
+  This ns does not blind, sign, verify or hash. Cryptography is injected as
+  `verify-fn` and `digest-fn`; a missing one is a deny, not an allow. No
+  RFC 9578 implementation ships here (type 1 VOPRF P-384, type 2 blind RSA),
+  so a gateway without one admits no token at all.
 
   Fails closed:
 
     malformed token / challenge        → :malformed
-    challenge digest differs           → :challenge-mismatch
+    no digest-fn                       → :digest-required
+    digest of the challenge differs    → :challenge-mismatch
+    token key not in the pinned set    → :key-not-pinned
     epoch outside the window           → :epoch-out-of-window
     nonce already seen this window     → :double-spend
+    spent set at its limit             → :spent-set-full
     verify-fn nil                      → :verifier-required
     verify-fn false                    → :bad-authenticator
     issuer and origin are one party    → :issuer-origin-not-separated"
@@ -45,6 +49,30 @@
 
 (defn- non-blank? [s] (and (string? s) (not (str/blank? s))))
 
+(defn- canonical
+  "One string per value, whatever order a map or set was built in. Strings are
+  length-prefixed and every kind has its own tag, so two different challenges
+  never share a preimage. nil for a value that has no canonical form here."
+  [x]
+  (let [text (fn [tag s] (str tag (count s) ":" s))
+        join (fn [tag parts]
+               (when (every? some? parts)
+                 (str tag (count parts) "[" (apply str parts) "]")))]
+    (cond
+      (nil? x) "n"
+      (true? x) "t"
+      (false? x) "f"
+      (string? x) (text "s" x)
+      (keyword? x) (text "k" (subs (str x) 1))
+      (int? x) (str "i" x ";")
+      (map? x) (join "m" (sort (map (fn [[k v]]
+                                      (let [ck (canonical k) cv (canonical v)]
+                                        (when (and ck cv) (str ck cv))))
+                                    x)))
+      (set? x) (join "e" (sort (map canonical x)))
+      (sequential? x) (join "v" (map canonical x))
+      :else nil)))
+
 ;; ── challenge and token ─────────────────────────────────────────────────────
 
 (def challenge-keys #{:issuer :origin :context :epoch :type :scope})
@@ -62,11 +90,22 @@
                 {:error :malformed :keys (vec extra)})
               (when-not (vocab/did-key? (:issuer c)) {:error :not-a-key :key :issuer})
               (when-not (vocab/did-key? (:origin c)) {:error :not-a-key :key :origin})
+              (when (and (some? (:issuer c)) (= (:issuer c) (:origin c)))
+                {:error :issuer-origin-not-separated})
               (when-not (nat-int? (:epoch c)) {:error :malformed :key :epoch})
               (when-not (contains? token-types (:type c))
                 {:error :unknown-token-type :value (:type c)})
               (when-not (and (map? (:scope c)) (seq (:operations (:scope c))))
                 {:error :scope-required})]))))
+
+(defn challenge-preimage
+  "The exact string a challenge digest is taken over, or nil when the challenge
+  is not valid. Issuer, origin, context, epoch, type and scope are all in it, so
+  changing any of them changes the digest."
+  [c]
+  (when (empty? (challenge-errors c))
+    (when-let [body (canonical c)]
+      (str "kotoba.protocol.ratelimit/challenge/v" version "\n" body))))
 
 (defn token-errors
   [t]
@@ -83,11 +122,18 @@
 
 ;; ── role separation ─────────────────────────────────────────────────────────
 
+(defn- org-id
+  "An organisation name as compared: outer blanks and letter case do not make
+  two parties out of one. nil when the name is missing or blank."
+  [p]
+  (when (non-blank? (:org p)) (str/lower (str/trim (:org p)))))
+
 (defn separation-errors
-  "Parties are {:did :org}. A supplied attester must have a valid DID. The
-  origin must be neither the issuer nor the attester; an origin that is also
-  the issuer sees both ends and the token no longer unlinks. The issuer and
-  the attester may be one party."
+  "Parties are {:did :org}. Every party named must have a valid DID and an
+  organisation: a missing or blank `:org` is an error, because separation that
+  cannot be checked has not been shown. The origin must be neither the issuer
+  nor the attester; an origin that is also the issuer sees both ends and the
+  token no longer unlinks. The issuer and the attester may be one party."
   [{:keys [attester issuer origin]}]
   (vec
    (remove nil?
@@ -95,12 +141,15 @@
             (for [[role p] [[:issuer issuer] [:attester attester]]
                   :when p]
               (when (or (= (:did p) (:did origin))
-                        (and (:org p) (= (:org p) (:org origin))))
+                        (and (org-id p) (= (org-id p) (org-id origin))))
                 {:error :issuer-origin-not-separated :role role}))
             [(when-not (and (vocab/did-key? (:did origin)) (vocab/did-key? (:did issuer)))
                {:error :not-a-key})
              (when (and attester (not (vocab/did-key? (:did attester))))
-               {:error :not-a-key :key :attester})]))))
+               {:error :not-a-key :key :attester})]
+            (for [[role p] [[:issuer issuer] [:origin origin] [:attester attester]]
+                  :when (or p (not= role :attester))]
+              (when-not (org-id p) {:error :org-required :role role}))))))
 
 ;; ── issuance budget ─────────────────────────────────────────────────────────
 
@@ -121,7 +170,14 @@
   "Epochs behind the current one in which a token is still accepted."
   1)
 
+(def default-max-spent
+  "Nonces kept at once. At the limit a new token is refused; an old nonce is
+  never dropped to make room, because that would let it be spent again."
+  100000)
+
 (defn spent-set [] {:epochs {}})
+
+(defn spent-count [spent] (reduce + 0 (map count (vals (:epochs spent)))))
 
 (defn- in-window? [epoch current grace]
   (and (nat-int? epoch) (nat-int? current)
@@ -143,32 +199,56 @@
                             m))))))
 
 (defn redeem
-  "Admit one token. The caller computed the challenge it issued and
-  passes `:challenge-digest`, `:challenge-type`, and `:challenge-epoch`;
-  `:epoch` is the current epoch. The type must match the token, and the
-  digest must bind that type. `verify-fn` takes the token and returns true
-  only for a valid authenticator. On success the nonce joins the spent set
-  for the challenge epoch. → {:allow true :spent s'} | {:deny …, :spent s}.
-  A denial never records the nonce."
+  "Admit one token. The context holds what the origin itself knows:
+
+    :challenge  the challenge it issued; type, epoch and digest come from it
+    :parties    {:issuer {:did :org} :origin {:did :org} :attester …}, checked
+                with `separation-errors` and matched to the challenge
+    :key-ids    the issuer key ids it pins, a non-empty set
+    :digest-fn  string → lower-case hex SHA-256 of its UTF-8 bytes
+    :verify-fn  token → true only for a valid authenticator
+    :epoch      the current epoch; `:grace` and `:max-spent` are optional
+
+  The digest is recomputed from the challenge, never taken from the caller. On
+  success the nonce joins the spent set for the challenge epoch.
+  → {:allow true :spent s'} | {:deny …, :spent s}. A denial never records the
+  nonce."
   [spent token context]
-  (let [{:keys [challenge-digest challenge-type challenge-epoch epoch grace verify-fn]} context
-        grace (if (contains? context :grace) grace default-grace)
+  (let [{:keys [challenge parties key-ids digest-fn epoch verify-fn]} context
+        grace (if (contains? context :grace) (:grace context) default-grace)
+        max-spent (if (contains? context :max-spent) (:max-spent context) default-max-spent)
         deny (fn [reason] {:deny reason :spent spent})
+        challenge-epoch (:epoch challenge)
         nonce-key [(:key-id token) (:nonce token)]]
     (cond
       (seq (token-errors token)) (deny :malformed)
-      (not (contains? token-types challenge-type)) (deny :malformed)
-      (not= challenge-type (:type token)) (deny :challenge-mismatch)
-      (not (hex? challenge-digest digest-length-hex)) (deny :malformed)
-      (not= challenge-digest (:challenge-digest token)) (deny :challenge-mismatch)
-      (not (nat-int? grace)) (deny :malformed)
+      (some #(= :issuer-origin-not-separated (:error %)) (challenge-errors challenge))
+      (deny :issuer-origin-not-separated)
+      (seq (challenge-errors challenge)) (deny :malformed)
+      (seq (separation-errors parties)) (deny :issuer-origin-not-separated)
+      (not (and (= (:issuer challenge) (get-in parties [:issuer :did]))
+                (= (:origin challenge) (get-in parties [:origin :did]))))
+      (deny :challenge-mismatch)
+      (not= (:type challenge) (:type token)) (deny :challenge-mismatch)
+      (not (and (set? key-ids) (seq key-ids) (every? #(hex? % key-id-length-hex) key-ids)))
+      (deny :malformed)
+      (not (contains? key-ids (:key-id token))) (deny :key-not-pinned)
+      (not (and (nat-int? grace) (pos-int? max-spent))) (deny :malformed)
       (not (in-window? challenge-epoch epoch grace)) (deny :epoch-out-of-window)
-      (contains? (get-in spent [:epochs challenge-epoch] #{}) nonce-key) (deny :double-spend)
-      (not (ifn? verify-fn)) (deny :verifier-required)
-      (not (true? (verify-fn token))) (deny :bad-authenticator)
-      :else {:allow true
-             :spent (update-in (prune spent epoch grace)
-                               [:epochs challenge-epoch] (fnil conj #{}) nonce-key)})))
+      (not (ifn? digest-fn)) (deny :digest-required)
+      :else
+      (let [preimage (challenge-preimage challenge)
+            digest (when preimage (digest-fn preimage))
+            kept (prune spent epoch grace)]
+        (cond
+          (not (hex? digest digest-length-hex)) (deny :malformed)
+          (not= digest (:challenge-digest token)) (deny :challenge-mismatch)
+          (contains? (get-in spent [:epochs challenge-epoch] #{}) nonce-key) (deny :double-spend)
+          (>= (spent-count kept) max-spent) (deny :spent-set-full)
+          (not (ifn? verify-fn)) (deny :verifier-required)
+          (not (true? (verify-fn token))) (deny :bad-authenticator)
+          :else {:allow true
+                 :spent (update-in kept [:epochs challenge-epoch] (fnil conj #{}) nonce-key)})))))
 
 ;; ── unlinkability audit ─────────────────────────────────────────────────────
 
@@ -176,13 +256,64 @@
   "The only fields an issuance record and a redemption record may share."
   #{:epoch :key-id})
 
+(defn- leaves
+  "Every [key value] in a record at any depth. The key is the nearest map key;
+  a value inside a list or set keeps the key the list is under."
+  [k x]
+  (cond
+    (map? x) (mapcat (fn [[ck cv]] (cons [ck ::branch] (leaves ck cv))) x)
+    (coll? x) (mapcat #(leaves k %) x)
+    :else [[k x]]))
+
+(defn- same-key
+  "Key names as compared: `:client-id`, `:clientId`, \"client_id\" and
+  `:log/client-id` are one name."
+  [k]
+  (let [s (if (keyword? k) (name k) (str k))]
+    (str/lower (apply str (remove #{\- \_ \. \space} s)))))
+
+(def ^:private allowed-names (set (map same-key linkable-fields-allowed)))
+
+(defn- identifying?
+  "Can this value join two records on its own? A blank string, a flag or a small
+  count cannot; any other string or keyword, or a number as large as a
+  timestamp, is taken as able to."
+  [v]
+  (cond
+    (string? v) (non-blank? v)
+    (keyword? v) true
+    (number? v) (or (>= v 1000000) (<= v -1000000))
+    :else false))
+
+(defn- allowed-leaf? [[k v]]
+  (or (= v ::branch)
+      (and (= "epoch" (same-key k)) (nat-int? v))
+      (and (= "keyid" (same-key k)) (hex? v key-id-length-hex))))
+
 (defn linkage-errors
   "[] when the two log records cannot be joined on anything but the epoch
   and the key id. A shared nonce, token, attestation or client field
-  lets whoever holds both logs link issuance to redemption."
+  lets whoever holds both logs link issuance to redemption.
+
+  Fields are compared at every depth, by name and by value, so nesting a field
+  or renaming it on one side does not hide it. `:epoch` and `:key-id` are only
+  allowed as an epoch number and a 64-digit hex key id. A value that was
+  hashed, cut or joined to another on one side is not recognised."
   [issuance-record redemption-record]
-  (let [redeemed (set (keys redemption-record))
-        shared (filter redeemed (keys issuance-record))
-        bad (remove linkable-fields-allowed shared)]
+  (let [issued (leaves nil issuance-record)
+        redeemed (leaves nil redemption-record)
+        names (set (map (comp same-key first) redeemed))
+        suspect (fn [ls] (remove allowed-leaf? ls))
+        values (fn [ls] (set (filter identifying? (map second ls))))
+        redeemed-values (values (suspect redeemed))
+        all-redeemed-values (values (remove #(= ::branch (second %)) redeemed))
+        bad (for [[k v :as leaf] issued
+                  :let [n (same-key k)]
+                  :when (or (and (contains? names n) (not (contains? allowed-names n)))
+                            (and (not (allowed-leaf? leaf)) (identifying? v)
+                                 (contains? all-redeemed-values v))
+                            (and (allowed-leaf? leaf) (not= v ::branch) (identifying? v)
+                                 (contains? redeemed-values v)))]
+              k)]
     (vec (when (seq bad)
-           [{:error :linkable :fields (vec (sort bad))}]))))
+           [{:error :linkable :fields (vec (sort-by str (distinct bad)))}]))))
