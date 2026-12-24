@@ -344,19 +344,29 @@
 
 ;; ── warrants: publish + gossip + consequence (AWAI-4496) ─────────────────
 
+(defn- signed-debit
+  "A debit as `identity`'s own graph holds it: signed, for no ordered chain."
+  [identity id sq prev amount]
+  (let [{:keys [transfer-id sig]} (crypto/sign-transfer
+                                   {:spender (:did identity) :receiver "did:key:zB" :amount amount
+                                    :spender-prev prev :nonce id :ts 1} (:secret-key identity))]
+    (core/next-entry {:seq (dec sq)} prev
+                     {:id (str "engi/tx/" id) :kind "debit" :counterparty "did:key:zB"
+                      :amount amount :transfer-id transfer-id :ts 1 :memo "two words" :self-sig sig})))
+
 (defn- forked-agent! [fetch-fn credit-limit]
   "An agent whose graph holds two conflicting debits from seq 0."
   (-> (fresh-agent fetch-fn credit-limit)
       (.then (fn [agent]
-               (let [e-a (core/next-entry {:seq -1} "genesis"
-                                          {:id "engi/tx/fork-a" :kind "debit" :counterparty "did:key:zPlaceholder1"
-                                           :amount 10 :transfer-id "t-a" :ts 1 :self-sig "sigA"})
-                     e-b (core/next-entry {:seq -1} "genesis"
-                                          {:id "engi/tx/fork-b" :kind "debit" :counterparty "did:key:zPlaceholder2"
-                                           :amount 999 :transfer-id "t-b" :ts 2 :self-sig "sigB"})]
+               (let [e-a (signed-debit (:identity agent) "fork-a" 0 "genesis" 10)
+                     e-b (signed-debit (:identity agent) "fork-b" 0 "genesis" 999)]
                  (-> (js/Promise.all #js [(store/write-entry! (:owner agent) e-a)
                                           (store/write-entry! (:owner agent) e-b)])
                      (.then (fn [_] agent))))))))
+
+(defn- fetch-against-own-graph! [client accused]
+  (-> (store/fetch-entities! (:reader accused))
+      (.then #(protocol/fetch-warrants! [client] (:did (:identity accused)) {:author-entities %}))))
 
 (deftest detect-and-publish-then-gossip-delivers-verifiable-warrants
   (async done
@@ -376,20 +386,23 @@
                          (.then (fn [result]
                                   (swap! ctx assoc :result result :alice alice
                                          :validator validator :receiver receiver)
-                                  result)))))
+                                  result))))))
           (.then (fn [_]
                    (let [{:keys [alice validator receiver]} @ctx]
-                     (js/Promise.all #js [(protocol/fetch-warrants! [(:owner receiver)])
-                                          (protocol/fetch-warrants! [(:owner validator)])
+                     (js/Promise.all #js [(fetch-against-own-graph! (:owner receiver) alice)
+                                          (fetch-against-own-graph! (:owner validator) alice)
+                                          (protocol/fetch-warrants! [(:owner validator)] (:did (:identity alice)))
                                           (protocol/propose-transfer! (:owner alice) (:secret-key (:identity alice))
                                                                      (:did (:identity receiver)) 5 {:now-ms 6000})]))))
           (.then (fn [^js xs]
-                   (let [[detector-warrants validator-warrants proposal] (array-seq xs)
+                   (let [[{detector-warrants :proven} {validator-warrants :proven} unread proposal] (array-seq xs)
                          {:keys [alice receiver validator]} @ctx]
                      (is (= 1 (count detector-warrants)) "the detector graph holds the published warrant")
                      (is (= 1 (count validator-warrants)) "the validator graph holds the gossiped warrant")
-                     (is (true? (crypto/verify-warrant (first validator-warrants)))
-                         "and it verifies on read-back -- fetch-warrants! already filtered, this pins why")
+                     (is (true? (crypto/verify-detector-sig (first validator-warrants)))
+                         "and the detector's signature survives the store")
+                     (is (= [0 1] (map count [(:proven unread) (:reports unread)]))
+                         "whoever has not read alice's graph holds a report, not a proof")
                      (is (true? (core/justiciable? (first validator-warrants))))
                      ;; consequence on the pull path: the warranted spender is refused.
                      (-> (protocol/validate-proposal! (:reader alice) proposal
@@ -398,7 +411,7 @@
                                   (is (false? (:valid? validation)))
                                   (is (contains? #{:spender-under-warrant :spender-forked} (:reason validation))
                                       (str "reason: " (:reason validation)))
-                                  (done))))))
+                                  (done)))))))
           (.catch (fn [e] (is false (str "unexpected rejection: " e)) (done)))))))
 
 (deftest a-clean-graph-publishes-no-warrant
@@ -414,5 +427,89 @@
           (.then (fn [result]
                    (is (= [] (:warrants result)) "no fork, no warrant")
                    (is (= 0 (:delivered (:gossip result))))
+                   (done)))
+          (.catch (fn [e] (is false (str "unexpected rejection: " e)) (done)))))))
+
+(deftest a-warrant-freezes-its-author-only-when-it-proves-a-fork
+  (async done
+    (let [fetch-fn (:fetch-fn (fake/make-fake-kotobase))
+          mallory (crypto/generate-identity)
+          charge (fn [did a b]
+                   (let [w (core/warrant {:author did :detector (:did mallory) :ts 1 :source "detect-fork"
+                                          :fork-seq (:engi/seq a) :evidence-a a :evidence-b b})]
+                     (protocol/sign-warrant! w (:secret-key mallory))))]
+      (-> (fresh-agent fetch-fn -1000)
+          (.then
+           (fn [alice]
+             (let [{:keys [did secret-key] :as id} (:identity alice)
+                   advance (fn [& args]
+                             (let [e (apply signed-debit id args)]
+                               (crypto/sign-advance
+                                "chain-a" did
+                                (assoc e :engi/transfer-body
+                                       {:spender did :receiver "did:key:zB" :amount (:engi/amount e)
+                                        :spender-prev (:engi/prev-hash e)
+                                        :nonce (first args) :ts 1})
+                                secret-key)))
+                   h0 (signed-debit id "h0" 0 "genesis" 1)
+                   h1 (signed-debit id "h1" 1 (crypto/entry-hash h0) 2)
+                   c0 (advance "c0" 0 "genesis" 1)
+                   c0-fork (advance "c0-fork" 0 "genesis" 2)
+                   c1 (advance "c1" 1 "head-0" 3)
+                   invented #(signed-debit mallory % 6 "head-6" %2)
+                   ;; what a receiver who asks one validator says to alice
+                   verdict (fn [warrant opts]
+                             (-> (fresh-agent fetch-fn -1000)
+                                 (.then (fn [validator]
+                                          (-> (store/write-warrant! (:owner validator) warrant)
+                                              (.then #(protocol/propose-transfer!
+                                                       (:owner alice) secret-key "did:key:zB" 5 {:now-ms 2}))
+                                              (.then #(protocol/validate-proposal!
+                                                       (:reader alice) %
+                                                       (merge {:known-validators [(:reader validator)]} opts))))))
+                                 (.then (fn [v] [(:reason v) (count (:warrant-reports v))]))))
+                   on-chain {:chain-id "chain-a"}
+                   cases [["entries alice never signed"
+                           (charge did (invented "i-a" 1) (invented "i-b" 2)) on-chain [nil 1]]
+                          ["her entry with an edited seq" (charge did c0 (assoc c1 :engi/seq 0)) on-chain [nil 1]]
+                          ["her entry with an edited parent"
+                           (charge did c1 (assoc c0 :engi/seq 1 :engi/prev-hash "head-0")) on-chain [nil 1]]
+                          ["her stored entry with an edited seq" (charge did h0 (assoc h1 :engi/seq 0)) {} [nil 1]]
+                          ["two ids out of her honest graph"
+                           (protocol/sign-warrant!
+                            (core/warrant {:evidence-tx-a (:db/id h0) :evidence-tx-b (:db/id h1)
+                                           :detector (:did mallory) :ts 1})
+                            (:secret-key mallory)) {} [nil 1]]
+                          ["a genuine fork, from someone who cannot check that chain"
+                           (charge did c0 c0-fork) {} [nil 1]]
+                          ["a genuine fork nobody signed for as detector"
+                           (assoc (charge did c0 c0-fork) :engi/detector-sig "x") on-chain [nil 0]]
+                          ["a genuine fork her own graph does not show"
+                           (charge did c0 c0-fork) on-chain [:spender-under-warrant 0]]]]
+               (-> (store/write-entry! (:owner alice) h0)
+                   (.then #(store/write-entry! (:owner alice) h1))
+                   (.then (fn []
+                            (reduce (fn [p [what warrant opts expected]]
+                                      (-> p
+                                          (.then #(verdict warrant opts))
+                                          (.then #(is (= expected %) what))))
+                                    (js/Promise.resolve nil) cases)))))))
+          (.then (fn [_] (done)))
+          (.catch (fn [e] (is false (str "unexpected rejection: " e)) (done)))))))
+
+(deftest an-id-only-warrant-counts-when-the-spenders-graph-shows-the-fork
+  (async done
+    (let [fetch-fn (:fetch-fn (fake/make-fake-kotobase))]
+      (-> (js/Promise.all #js [(forked-agent! fetch-fn -1000) (fresh-agent fetch-fn -1000)])
+          (.then (fn [^js agents]
+                   (let [[alice detector] (array-seq agents)
+                         w (protocol/sign-warrant!
+                            (core/warrant {:evidence-tx-a "engi/tx/fork-a" :evidence-tx-b "engi/tx/fork-b"
+                                           :detector (:did (:identity detector)) :ts 1})
+                            (:secret-key (:identity detector)))]
+                     (-> (store/write-warrant! (:owner detector) w)
+                         (.then #(fetch-against-own-graph! (:owner detector) alice))))))
+          (.then (fn [{:keys [proven reports]}]
+                   (is (= [1 0] [(count proven) (count reports)]))
                    (done)))
           (.catch (fn [e] (is false (str "unexpected rejection: " e)) (done)))))))

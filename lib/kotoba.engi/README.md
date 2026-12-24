@@ -15,8 +15,9 @@
 > **engi does not depend on inga.** The remaining namespaces — `core`,
 > `crypto`, `store`, `protocol`, `metrics` — required nothing from the
 > consensus set, which is why the cut was clean. ENGI/EN is a mutual-credit
-> ledger over kotobase.net graphs; running it *on* inga is future work, not
-> something this repo does today.
+> ledger over kotobase.net graphs. Running it *on* inga exists as a loopback
+> test deployment only (see "Ordered on inga"); the sources under `src/` still
+> require nothing from inga.
 
 **ENGI/EN mutual-credit ledger over kotobase.net, now with an L1** —
 implements
@@ -472,28 +473,64 @@ forked author and the fork seq, signed by the detector over
 `engi.core/canonical-warrant-body`. It then gossips the same signed
 entity to every validator graph (`gossip-warrants!`): each validator
 writes it through its own client, because kotobase.net has no
-cross-agent write. Relaying needs no trust: every receiver verifies
-the detector's signature (`engi.crypto/verify-warrant`, applied by
-`fetch-warrants!` before anything is acted on) and re-checks the
-evidence itself (`engi.core/justiciable?`, the pure predicate both
-paths share, so the auth boundary is stated once).
+cross-agent write.
 
-The consequence is refusal of new advances, on both engi paths.
+**What a warrant proves.** By itself, nothing: it is a claim, and the
+detector's signature says only who makes it. Anyone with a key can write two
+entries, put somebody's name on them and sign. `engi.core/justiciable?` checks
+that the charge is complete and `engi.crypto/verify-detector-sig` checks who
+made it. Neither may have a consequence.
 
-Ordered admission: a deployment folds verified warrants into its
-committed ledger with `engi.pool/apply-warrants`, which needs the
-pool's `:warrant-verify-fn`. A pool without one applies nothing, so an
-unverifiable warrant can never freeze an author. From the next order
-on, `admit-order` refuses every new advance from the forked author with
-`:warranted-author`, and `valid-order?` is false for any block
-containing one. Entries already committed are untouched, so a warrant
-is never retroactive.
+`engi.crypto/proven-warrant?` decides that. The two entries must be the
+author's own, at the seq and parent the warrant shows. `:engi/self-sig` covers
+only the transfer-id, so an edited seq or parent would pass it. One of these
+must hold for both entries:
 
-Pull validation: `validate-proposal!` already refused a spender named
-by a live warrant. AWAI-4496 widened the match to every evidence id a
-warrant cites (`engi.core/warrant-ids`), including the full
-`:engi/evidence-a/b` entries, so a gossiped warrant refuses the spender
-even when the spender's own graph does not carry the cited ids.
+- each carries the author's `:engi/advance-sig` for the chain-id the receiver
+  asks about. It covers the entry's CID, and so every field of it. A signed
+  advance is therefore a commitment: after a dropped proposal, send the same
+  signed entry again, never another one for the same head;
+- the author's own graph, read by the receiver, holds each under the same CID.
+
+The two do not combine: an agent that moved to an ordered chain has a first
+entry on both histories and forked neither. A legacy warrant with entry ids
+only is proven when the author's own graph shows those two entries in conflict.
+
+A debit's `:engi/transfer-body` is not accepted as proof, although it binds the
+parent. An honest spender can sign two bodies from one head, because
+`finalize!` refuses the stale one and the spender proposes again. The receiver
+of the abandoned proposal could otherwise freeze the spender with it.
+
+Everything else is a report. `fetch-warrants!` returns `{:proven :reports}`, and
+`validate-proposal!` returns reports under `:warrant-reports`. A v1 entry has no
+advance signature, so a warrant about a v1 history tells a receiver to read the
+author's graph and proves nothing to one who cannot.
+
+The consequence of a proven warrant is refusal of new advances, on both
+engi paths.
+
+Ordered admission: a deployment folds warrants into its committed ledger with
+`engi.pool/apply-warrants`. It applies one only when the pool's own
+`:verify-fn` accepts both evidence entries as the author's and the injected
+`:warrant-verify-fn` accepts the warrant. A pool without that check applies
+nothing. From the next order on, `admit-order` refuses every new advance from
+the forked author with `:warranted-author`, and `valid-order?` is false for any
+block containing one. Entries already committed are untouched, so a warrant
+is never retroactive. The loopback deployment builds its pool with
+`proven-warrant?` but has no route that takes warrants in, so none is applied
+there.
+
+Pull validation: `validate-proposal!` refuses a spender with a proven warrant as
+`:spender-under-warrant`. When the spender's own graph shows the fork, that is
+found first, as `:spender-forked`. So a warrant adds something here only for an
+ordered chain, and the caller has to pass its `:chain-id`.
+
+Until AWAI-4494 none of this had run. `engi.protocol-test` did not parse
+and `engi.protocol` did not load, and once they did, gossiped evidence
+came back from the store as a string and never verified. Entities came back
+without their `:db/id`, so a warrant that cites ids never matched either. Run
+`npm run test:node` after a change here; it fails when a namespace runs
+no test.
 
 ### Duplicates are not forks
 
@@ -507,12 +544,99 @@ duplicate and never recorded as a fork. A replay from further back is
 indistinguishable from a fork there, because that layer keeps the head
 and not the history. The engi layer resolves that case: it holds the
 full chain, compares content, and only warrants genuinely different
-entries. That residual limit is the documented boundary of AWAI-4496.
+entries. An ordered deployment asks it before the vote
+(`engi.pool/fork-evidence?`), so an old entry offered again is refused as
+a replay and is never recorded as a fork. A deployment that uses
+`inga.state` without that admission still has the limit.
+
+No function turns a fork record in inga's state root into a warrant.
+`build-warrant` accepts the source `"inga-fork"`, but the caller has to
+supply both signed entries; the path that is wired and tested is
+`detect-fork`.
 
 The full DHT neighbourhood-validator mesh (K/2 eviction) remains future
 work (ADR-2607101200). What landed here is signed-warrant publication
 and gossip over the existing store, with the refusal consequence wired
 into ordered admission and pull validation.
+
+## Ordered on inga: the test deployment (AWAI-4494)
+
+`engi.ordered` puts the ledger behind an `inga.replica`: `machine` folds it
+from committed blocks next to the state root, `admission` asks
+`engi.pool/admit-block` about a block BEFORE the replica votes for it.
+
+```bash
+npm ci
+npm run devnet          # prints the evidence JSON
+npm run test:devnet     # a live run, the recorded run, and broken copies of it
+```
+
+Both need the kbb engine, `kotoba-lang/org-babashka-nbb`, checked out next to
+this repository or named by `KBB_ENGINE`.
+
+It starts four replica processes and one client process on 127.0.0.1. Keys are
+generated in the processes and never written. `docs/evidence/ordered-devnet-run.json`
+is a recorded run:
+
+1. alice pays bob 10, then 30. Both transfers commit as signed debit and credit.
+2. alice signs a second advance from the head the 30 already spent, to carol. It
+   is ordered, refused, and recorded as a fork in the state root. No balance or
+   head moves.
+3. One replica is made to propose a debit past alice's credit floor
+   (`POST /force`). The other three refuse the block before voting, with
+   `credit-floor`, and it is never ordered.
+4. All four replicas give the same block hash and state root at one height.
+
+### Why the vote rule is `admit-block` and not `valid-order?`
+
+`valid-order?` is false for a second advance from a spent head. As the vote rule
+it would keep the fork out of every block, and then nothing would record it. So
+`admit-block` admits what `admit-order` admits, plus fork evidence: a properly
+signed entry that conflicts with a committed one, at most once per author.
+Everything else refuses the block.
+
+### What it is not
+
+- One machine and one operator. It shows separate processes agreeing, not
+  independent operators, and no partition or restart was tested.
+- Nothing is durable. A replica that restarts has forgotten its votes.
+- The state root commits to heads and forks. Balances are derived from them and
+  are compared, but they are not in the root.
+- The faulty proposer is simulated through `/force`. A replica that signs two
+  votes in one view was not tested.
+- With 10% of proposals dropped at random and no admission, 2 of 14 runs on the
+  unchanged `inga.replica` stopped making progress. That liveness limit is
+  inga's and is not fixed here.
+
+## Migration: what happens to an existing history (AWAI-4494)
+
+The rule for moving an EN circle from the pull protocol (v1) to an ordered chain:
+
+1. **The old history stays where it is.** It is not rewritten, re-signed or
+   replayed. It becomes read-only at an announced cut-off, and remains the
+   evidence for everything before it.
+2. **Every account opens at zero** on the ordered chain, with the credit limits
+   in its genesis. An old balance is not an opening balance, and an old fork or
+   warrant is a reason to set a limit of zero, not something genesis imports.
+3. **Old debt is not converted.** It remains an EN obligation between the same
+   two parties. It is not turned 1:1 into the AWAI coin or into any other token,
+   and the coin does not settle it by a fixed rate (ADR 0038 in
+   `network-awai/network-awai-apex`, "採用・検証・移行の順序", step 4).
+4. **A debt moves only when both parties sign again.** The debtor pays with an
+   ordinary countersigned transfer on the new chain, inside its credit floor.
+   The two parties then record on their side that the old amount is settled.
+5. **An amount is settled once.** After the cut-off no transfer is finalized on
+   the old history, and an amount moved under rule 4 may not be claimed there.
+
+Enforced by code: rule 2 (`engi.pool/ledger` takes limits, not balances), the
+credit floor and countersignature in rule 4, and that an old entry cannot
+continue on the new chain. v1 links entries by the hash of their canonical form
+and signs only the transfer id; the ordered chain links by entry CID and needs
+an author signature bound to the chain id (`engi.crypto/verify-advance`). See
+`an-old-history-does-not-continue-on-the-ordered-chain` in `engi.ordered-test`.
+
+Only a rule, with no code behind it: the cut-off, the read-only state of the old
+history, and rule 5. No existing history has been migrated.
 
 ## Transfer-loop instrumentation (`engi.metrics`)
 
@@ -842,7 +966,9 @@ live-test/engi/live_test.cljk LIVE integration test against PRODUCTION
 kbb -M:test        # the .cljc namespaces on the JVM (core, metrics, chain, pool)
 kbb -M:lint         # clj-kondo, src+test+live-test
 
-npm install
+npm ci
+npm run test:node       # every engi namespace on Node through kbb, crypto and
+                         # protocol included; `-- --inga` adds the inga suites
 npm run test:cljs       # the same .cljc ones on ClojureScript, plus crypto /
                          # protocol / store (fake in-memory kotobase client, no
                          # network)

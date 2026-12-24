@@ -1,0 +1,96 @@
+(ns engi.ordered
+  "engi as the application of an inga replica (AWAI-4494).
+
+  `engi.pool` can say whether an order of head advances is admissible, and
+  `inga.replica` can agree on an order. This is what a deployment puts between
+  them, and it is two values:
+
+  - `machine` wraps an `inga.state` machine so that the engi ledger is folded
+    from the same committed blocks as the state root.
+  - `admission` is the replica's `:admission` (`inga.replica`'s section on
+    admitting a block before voting for it): it refuses a vote for a block whose
+    order `engi.pool/admit-block` refuses, and builds this replica's own blocks
+    from what that function admits.
+
+  ## The two views of a head cannot disagree
+
+  The ledger and the actor tree each keep an author's head. They are fed the
+  same ids: `machine` hands the inner machine only the proposals the ledger
+  admitted, plus fork evidence, which moves neither head. So a committed block
+  that a faulty quorum pushed through does not advance a head the ledger
+  refused, and every honest replica skips the same ids, because `admit-block`
+  is a function of the ledger, the bodies and the ids.
+
+  An id nobody can resolve is the exception: it is passed through, and
+  `inga.chain/decode-block` stops the replica, which is the halt that namespace
+  argues for.
+
+  ## The state root covers the ledger
+
+  The root is the inner machine's. It is not extended with the ledger, because
+  the ledger is derived from what the root already commits to: every head is an
+  entry CID, every entry links to the one before it, and the credit lines are
+  genesis. Fork evidence is in the root as `inga.state` writes it.
+
+  engi does not depend on inga here either: the inner machine is a parameter
+  and both returned values are plain maps of functions."
+  (:require [engi.pool :as pool]))
+
+(defn- require-pool-fn! [pool-fn]
+  (when-not (ifn? pool-fn)
+    (throw (ex-info "engi.ordered: pool-fn is not callable"
+                    {:type :engi.ordered/invalid-seam :seam :pool-fn}))))
+
+(defn- order-block
+  "`engi.pool/admit-block` over one block's proposals."
+  [p led block]
+  (pool/admit-block p led (:inga.block/proposals block)))
+
+(defn- admitted-block
+  "`block` with only the proposals the ledger took, each once, in the block's
+  order: the admitted, the fork evidence, and the unresolvable (see the ns
+  docstring for why those are passed through)."
+  [block {:keys [admitted forks refused]}]
+  (let [taken (-> (set admitted)
+                  (into forks)
+                  (into (comp (filter #(= :unknown-proposal (:reason %))) (map :id)) refused))]
+    (update block :inga.block/proposals #(vec (distinct (filter taken %))))))
+
+(defn machine
+  "An `inga.replica` machine: the inner `:machine` (built by
+  `inga.state/machine` over `inga.chain/decode-block` and `engi.pool/resolver`)
+  and the engi ledger, folded together.
+
+  Its state is `{:agreed <inner state> :ledger <engi.pool ledger>}`.
+  `credit-limits` is genesis and must be the same on every replica; an author
+  that is not in it has no credit line and every entry it authors is refused."
+  [{:keys [machine pool-fn credit-limits]}]
+  (require-pool-fn! pool-fn)
+  {:init-fn (fn [] {:agreed ((:init-fn machine)) :ledger (pool/ledger credit-limits)})
+   :apply-fn (fn [{:keys [agreed ledger]} block]
+               (let [ordered (order-block (pool-fn) ledger block)]
+                 {:agreed ((:apply-fn machine) agreed (admitted-block block ordered))
+                  :ledger (:ledger ordered)}))
+   :root-fn (fn [state] ((:root-fn machine) (:agreed state)))})
+
+(defn- ledger-at
+  "The ledger after `uncommitted` blocks, for a check on the block above them."
+  [p machine-state uncommitted]
+  (reduce (fn [led block] (:ledger (order-block p led block)))
+          (:ledger machine-state) uncommitted))
+
+(defn admission
+  "The replica's `:admission`. `:admit-fn` answers with the first refusal,
+  `{:id proposal-id :reason keyword}`, or nil."
+  [{:keys [pool-fn]}]
+  (require-pool-fn! pool-fn)
+  {:admit-fn
+   (fn [{:keys [machine-state uncommitted block]}]
+     (let [p (pool-fn)]
+       (first (:refused (order-block p (ledger-at p machine-state uncommitted) block)))))
+   :select-fn
+   (fn [{:keys [machine-state uncommitted pending]}]
+     (let [p (pool-fn)
+           {:keys [order later]} (pool/select-block
+                                  p (ledger-at p machine-state uncommitted) pending)]
+       {:proposals order :pending later}))})

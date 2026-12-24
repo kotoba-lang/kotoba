@@ -4,7 +4,9 @@
   (:require [kotoba.lang.text :as str]
             [cljs.test :refer-macros [deftest is testing]]
             [engi.core :as engi.core]
-            [engi.crypto :as crypto]))
+            [engi.chain :as chain]
+            [engi.crypto :as crypto]
+            [engi.pool :as pool]))
 
 (defn- flip-first-char
   "Corrupts a base64url string by changing its FIRST character (which always
@@ -93,10 +95,111 @@
                 :detector (:did detector) :ts 99 :source "detect-fork"}
         sig (crypto/sign-warrant charge (:secret-key detector))
         w (engi.core/warrant (assoc charge :detector-sig sig :evidence-tx-a nil :evidence-tx-b nil))]
-    (is (true? (crypto/verify-warrant w)) "a genuine warrant verifies")
+    (is (true? (crypto/verify-detector-sig w)) "the detector made this charge; whether it is true is proven-warrant?")
     (testing "evidence altered after signing does not verify"
-      (is (false? (crypto/verify-warrant (assoc w :engi/evidence-b (assoc b :engi/amount 1))))))
+      (is (false? (crypto/verify-detector-sig (assoc w :engi/evidence-b (assoc b :engi/amount 1))))))
     (testing "a signature copied onto a different charge does not verify"
-      (is (false? (crypto/verify-warrant (assoc w :engi/author "did:key:zMallory")))))
+      (is (false? (crypto/verify-detector-sig (assoc w :engi/author "did:key:zMallory")))))
     (testing "a missing signature never verifies, and never throws"
-      (is (false? (crypto/verify-warrant (dissoc w :engi/detector-sig)))))))
+      (is (false? (crypto/verify-detector-sig (dissoc w :engi/detector-sig)))))))
+
+;; ── an advance signed for one ordered chain (AWAI-4494) ──────────────────
+
+(deftest an-advance-verifies-for-its-author-its-chain-and-its-content-only
+  (let [alice (crypto/generate-identity)
+        bob (crypto/generate-identity)
+        body {:spender (:did alice) :receiver (:did bob) :amount 7
+              :spender-prev "genesis" :nonce "n" :ts 1}
+        {:keys [transfer-id sig]} (crypto/sign-transfer body (:secret-key alice))
+        entry (assoc (engi.core/next-entry
+                      {:seq -1} "genesis"
+                      {:kind "debit" :counterparty (:did bob) :amount 7 :transfer-id transfer-id
+                       :ts 1 :self-sig sig
+                       :counter-sig (crypto/sign-transfer-id transfer-id (:secret-key bob))})
+                     :engi/transfer-body body)
+        sign #(crypto/sign-advance "chain-a" (:did alice) % (:secret-key alice))
+        ok? #(crypto/verify-advance "chain-a" (:did alice) %)]
+    (is (true? (ok? (sign entry))))
+    (testing "another chain, another author, no advance signature"
+      (is (false? (crypto/verify-advance "chain-b" (:did alice) (sign entry))))
+      (is (false? (crypto/verify-advance "chain-a" (:did bob) (sign entry))))
+      (is (false? (ok? entry)) "an entry of an unordered v1 history"))
+    (testing "a stranger gives a signed entry another amount"
+      (is (true? (crypto/verify-self-sig (assoc entry :engi/amount 700) (:did alice)))
+          "the transfer-id signature alone does not notice")
+      (is (false? (ok? (assoc (sign entry) :engi/amount 700)))))
+    (testing "the spender signs an amount the receiver never countersigned"
+      (is (false? (ok? (sign (assoc entry :engi/amount 1)))))
+      (is (false? (ok? (sign (dissoc entry :engi/transfer-body))))))))
+
+;; ── what a warrant proves ────────────────────────────────────────────────
+
+(defn- signed-debit
+  "A debit signed by `alice` for \"chain-a\" at `sq` on `prev`."
+  [alice bob sq prev amount]
+  (let [body {:spender (:did alice) :receiver (:did bob) :amount amount
+              :spender-prev prev :nonce (str sq "-" amount) :ts 1}
+        {:keys [transfer-id sig]} (crypto/sign-transfer body (:secret-key alice))]
+    (crypto/sign-advance
+     "chain-a" (:did alice)
+     (assoc (engi.core/next-entry
+             {:seq (dec sq)} prev
+             {:id (str "engi/tx/" sq "-" amount) :kind "debit" :counterparty (:did bob)
+              :amount amount :transfer-id transfer-id :ts 1 :self-sig sig
+              :counter-sig (crypto/sign-transfer-id transfer-id (:secret-key bob))})
+            :engi/transfer-body body)
+     (:secret-key alice))))
+
+(defn- charge
+  "A warrant with a valid signature of `detector`, whatever the evidence."
+  [detector author a b]
+  (let [w (engi.core/warrant {:author author :detector (:did detector) :ts 9 :source "detect-fork"
+                              :fork-seq (:engi/seq a) :evidence-a a :evidence-b b})]
+    (assoc w :engi/detector-sig (crypto/sign-warrant w (:secret-key detector)))))
+
+(deftest only-what-the-author-signed-can-freeze-the-author
+  (let [[alice bob mallory] (repeatedly 3 crypto/generate-identity)
+        did (:did alice)
+        a0 (signed-debit alice bob 0 "genesis" 5)
+        a0-fork (signed-debit alice bob 0 "genesis" 6)
+        a1 (signed-debit alice bob 1 (chain/entry-cid a0) 7)
+        invented #(assoc (signed-debit mallory bob 0 "genesis" %) :db/id (str "invented-" %))
+        ;; the pool an ordered deployment builds (devnet/engi/devnet/replica.cljk)
+        deployment (pool/pool {:verify-fn (partial crypto/verify-advance "chain-a")
+                               :counter-verify-fn (fn [_ e] (crypto/verify-counter-sig e))
+                               :warrant-verify-fn
+                               #(crypto/proven-warrant? % (:engi/author %) {:chain-id "chain-a"})})
+        frozen? (fn [a b]
+                  (let [w (charge mallory did a b)
+                        led (pool/apply-warrants deployment (pool/ledger {did -100}) [w])
+                        proven (crypto/proven-warrant? w did {:chain-id "chain-a"})]
+                    (is (true? (engi.core/justiciable? w)) "the shape is right every time")
+                    (is (true? (crypto/verify-detector-sig w)) "and so is the detector's signature")
+                    (is (= proven (pool/warranted? led did)) "both checks agree")
+                    proven))]
+    (is (true? (frozen? a0 a0-fork)) "a genuine fork")
+    (is (false? (frozen? (invented 1) (invented 2))) "entries alice never saw")
+    (is (false? (frozen? a0 (invented 2))) "one of hers and one invented")
+    (is (false? (frozen? a0 (assoc a1 :engi/seq 0))) "her next entry moved to the same seq")
+    (is (false? (frozen? (assoc a0 :engi/seq 1) a1)))
+    (is (false? (frozen? (assoc a0 :engi/seq 1 :engi/prev-hash (:engi/prev-hash a1)) a1))
+        "or to the same parent")
+    (testing "an unsigned key beside one signed entry does not make two of it"
+      (is (false? (engi.core/justiciable? (charge mallory did a0 (assoc a0 :engi/extra 1))))))
+    (testing "signatures for one chain prove nothing on another, or without a chain"
+      (let [w (charge mallory did a0 a0-fork)]
+        (is (false? (crypto/proven-warrant? w did {:chain-id "chain-b"})))
+        (is (false? (crypto/proven-warrant? w did {})))
+        (is (false? (crypto/proven-warrant? w (:did bob) {:chain-id "chain-a"})) "or against bob")))
+    (testing "two bodies signed from one head are two proposals, not a fork"
+      (let [proposal #(dissoc % :engi/advance-sig)]
+        (is (false? (frozen? (proposal a0) (proposal a0-fork))))))
+    (testing "the author's own graph proves it by content, and the two rules do not mix"
+      (let [bare #(dissoc % :engi/advance-sig :engi/transfer-body)
+            own (fn [w entities] (crypto/proven-warrant? w did {:chain-id "chain-a" :author-entities entities}))
+            w (charge mallory did (bare a0) (bare a0-fork))]
+        (is (true? (own w [(bare a0) (bare a0-fork)])))
+        (is (false? (own w [(bare a0)])))
+        (is (false? (own (charge mallory did (bare a0) (assoc (bare a1) :engi/seq 0)) [(bare a0) (bare a1)])))
+        (is (false? (own (charge mallory did (bare a0) a0-fork) [(bare a0)]))
+            "an old history and an ordered chain each have a first entry")))))
