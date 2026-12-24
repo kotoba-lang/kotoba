@@ -81,6 +81,19 @@
 
 ;; ── 2. validate (receiver side) — reads only ──────────────────────────────
 
+(defn- sort-warrants
+  "Split what peers' graphs say about `author` into `:proven` warrants, which
+  may have a consequence, and `:reports`, which may not
+  (`engi.crypto/proven-warrant?`). An entity whose detector signature does not
+  verify is neither, and a warrant that names another author is left out."
+  [entities author proof-opts]
+  (let [signed (filter #(and (core/warrant? %)
+                             (contains? #{nil author} (:engi/author %))
+                             (crypto/verify-detector-sig %))
+                       entities)
+        {proven true reports false} (group-by #(crypto/proven-warrant? % author proof-opts) signed)]
+    {:proven (vec proven) :reports (vec reports)}))
+
 (defn validate-proposal!
   "Receiver re-derives the spender's current state from the spender's OWN
   graph (never trusts the proposal's claims) and checks every invariant.
@@ -89,6 +102,11 @@
   optional seq of reader-clients whose graphs may carry already-filed
   warrant entities naming this spender (opt-in registry check on top of the
   direct, always-on fork re-check — see ns docstring / README).
+
+  A warrant refuses the spender only when it proves a fork: from the spender's
+  own graph, or, with `:chain-id`, from the spender's signatures for that
+  ordered chain. Any other warrant is returned under `:warrant-reports` and
+  changes nothing.
 
   ── real limitation, live-probed 2026-07-09 (see README \"Known
   limitations\") ── against PRODUCTION kotobase.net, `store/reader-client`
@@ -106,14 +124,13 @@
 
   → Promise<{:valid? bool :reason (when invalid) ...diagnostics}>."
   ([spender-reader-client proposal] (validate-proposal! spender-reader-client proposal {}))
-  ([spender-reader-client proposal {:keys [known-validators on-event] :or {known-validators []}}]
+  ([spender-reader-client proposal {:keys [known-validators on-event chain-id] :or {known-validators []}}]
    (-> (js/Promise.all
         (clj->js (cons (store/fetch-entities! spender-reader-client)
                        (map store/fetch-entities! known-validators))))
        (.then
         (fn [^js results]
           (let [[spender-entities & validator-entity-sets] (array-seq results)
-                validator-warrants (mapcat #(filter core/warrant? %) validator-entity-sets)
                 {:keys [balance credit-limit violations]} (core/fold-balance spender-entities)
                 {:keys [last-entry]} (core/current-head spender-entities)
                 actual-prev (if last-entry (crypto/entry-hash last-entry) "genesis")
@@ -121,18 +138,9 @@
                 sig-ok? (crypto/verify-transfer-id-sig (:transfer-id proposal) (:self-sig proposal)
                                                         (:spender-did proposal))
                 forks (core/detect-fork spender-entities)
-                spender-entity-ids (set (map :db/id spender-entities))
-                ;; A validator's graph is a peer's data: a warrant counts only
-                ;; when the detector's signature verifies, the rule
-                ;; `fetch-warrants!` applies. It names the spender either by
-                ;; author, with evidence that re-checks, or by citing an entry
-                ;; id found in the spender's own graph.
-                live-warrants (filter (fn [w]
-                                        (and (crypto/verify-warrant w)
-                                             (or (and (core/justiciable? w)
-                                                      (= (:spender-did proposal) (:engi/author w)))
-                                                 (boolean (some spender-entity-ids (core/warrant-ids w))))))
-                                       validator-warrants)
+                {live-warrants :proven reports :reports}
+                (sort-warrants (mapcat identity validator-entity-sets) (:spender-did proposal)
+                               {:chain-id chain-id :author-entities spender-entities})
                 new-balance (- balance (:amount proposal))
                 result
                 (cond
@@ -162,7 +170,8 @@
                    :balance balance :new-balance new-balance :credit-limit credit-limit}
 
                   :else
-                  {:valid? true :balance balance :new-balance new-balance :credit-limit credit-limit})]
+                  {:valid? true :balance balance :new-balance new-balance :credit-limit credit-limit})
+                result (cond-> result (seq reports) (assoc :warrant-reports reports))]
             ;; :reason rides on the rejection event on purpose -- an aggregate
             ;; rejection count says the loop is leaking, the reason
             ;; DISTRIBUTION says which invariant is doing the leaking, and
@@ -322,9 +331,8 @@
 ;; detector's graph, and gossip-warrants! fans the same signed warrant
 ;; entity out to every known validator graph by re-writing it through each
 ;; validator's own client (kotobase.net has no cross-agent write, so a
-;; warrant only lands in a graph its owner writes). Each receiver verifies
-;; the signature before acting, so a warrant relayed by a third party is
-;; still the detector's charge and nothing more.
+;; warrant only lands in a graph its owner writes). A warrant is a claim:
+;; each receiver proves it from what the accused author signed before acting.
 
 (defn build-warrant
   "Build (but do not sign or write) a warrant from evidence entries
@@ -392,9 +400,8 @@
 
   `clients` is a seq of owner-clients, one per validator. Each warrant is
   written through that validator's own client, so it lands in that
-  validator's graph. The warrant entity is unchanged by relaying: a
-  receiver verifies the detector's signature and needs no trust in the
-  relayer. Returns a Promise of `{:delivered n :warrants [entity ...]}`
+  validator's graph. The warrant entity is unchanged by relaying, and a
+  receiver trusts neither the relayer nor the detector. Returns a Promise of `{:delivered n :warrants [entity ...]}`
   where :delivered counts successful writes."
   [clients warrants]
   (let [writes (for [c clients w warrants] (store/write-warrant! c w))]
@@ -402,21 +409,17 @@
         (.then (fn [_] {:delivered (count writes) :warrants (vec warrants)})))))
 
 (defn fetch-warrants!
-  "Fetch warrant entities from `clients`' graphs. Returns only warrants
-  that are justiciable AND whose detector
-  signature verifies. A legacy warrant (evidence ids only, no entries)
-  is also returned when its signature verifies, because
-  validate-proposal! can still act on it by id matching; it simply
-  cannot drive engi.pool refusal. Unverifiable warrants are dropped
-  here so no caller downstream has to remember to check."
-  [clients]
-  (-> (js/Promise.all (clj->js (map store/fetch-entities! clients)))
-      (.then (fn [^js results]
-               (vec (filter (fn [w] (and (core/warrant? w)
-                                         (crypto/verify-warrant w)
-                                         (or (core/justiciable? w)
-                                             (seq (core/warrant-ids w)))))
-                            (mapcat identity (array-seq results))))))))
+  "What `clients`' graphs say about `author`: `{:proven [...] :reports [...]}`.
+
+  Only `:proven` may have a consequence. `proof-opts` is what a proof is checked
+  against (`engi.crypto/proven-warrant?`): `:author-entities`, read by the
+  caller from the author's own graph, and `:chain-id`. With neither, every
+  warrant is a report."
+  ([clients author] (fetch-warrants! clients author {}))
+  ([clients author proof-opts]
+   (-> (js/Promise.all (clj->js (map store/fetch-entities! clients)))
+       (.then (fn [^js results]
+                (sort-warrants (mapcat identity (array-seq results)) author proof-opts))))))
 
 (defn detect-and-publish-warrant!
   "Audit `reader-client`'s graph for forks; when a fork is found, build,

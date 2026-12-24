@@ -473,33 +473,60 @@ forked author and the fork seq, signed by the detector over
 `engi.core/canonical-warrant-body`. It then gossips the same signed
 entity to every validator graph (`gossip-warrants!`): each validator
 writes it through its own client, because kotobase.net has no
-cross-agent write. Relaying needs no trust: every receiver verifies
-the detector's signature (`engi.crypto/verify-warrant`, applied by
-`fetch-warrants!` before anything is acted on) and re-checks the
-evidence itself (`engi.core/justiciable?`, the pure predicate both
-paths share, so the auth boundary is stated once).
+cross-agent write.
 
-The consequence is refusal of new advances, on both engi paths.
+**What a warrant proves.** By itself, nothing: it is a claim, and the
+detector's signature says only who makes it. Anyone with a key can write two
+entries, put somebody's name on them and sign. `engi.core/justiciable?` checks
+that the charge is complete and `engi.crypto/verify-detector-sig` checks who
+made it. Neither may have a consequence.
 
-Ordered admission: a deployment folds verified warrants into its
-committed ledger with `engi.pool/apply-warrants`, which needs the
-pool's `:warrant-verify-fn`. A pool without one applies nothing, so an
-unverifiable warrant can never freeze an author. From the next order
-on, `admit-order` refuses every new advance from the forked author with
-`:warranted-author`, and `valid-order?` is false for any block
-containing one. Entries already committed are untouched, so a warrant
-is never retroactive.
+`engi.crypto/proven-warrant?` decides that. The two entries must be the
+author's own, at the seq and parent the warrant shows. `:engi/self-sig` covers
+only the transfer-id, so an edited seq or parent would pass it. One of these
+must hold for both entries:
 
-Pull validation: `validate-proposal!` refuses a spender with a live
-warrant, by the author the evidence itself names or by a cited entry id
-(`engi.core/warrant-ids`), so a gossiped warrant refuses the spender
-even when the spender's own graph does not carry the cited ids. Only a
-warrant that passes `engi.crypto/verify-warrant` counts: anyone may
-write an entity that says "warrant".
+- each carries the author's `:engi/advance-sig` for the chain-id the receiver
+  asks about. It covers the entry's CID, and so every field of it;
+- the author's own graph, read by the receiver, holds each under the same CID.
+
+The two do not combine: an agent that moved to an ordered chain has a first
+entry on both histories and forked neither. A legacy warrant with entry ids
+only is proven when the author's own graph shows those two entries in conflict.
+
+A debit's `:engi/transfer-body` is not accepted as proof, although it binds the
+parent. An honest spender can sign two bodies from one head, because
+`finalize!` refuses the stale one and the spender proposes again. The receiver
+of the abandoned proposal could otherwise freeze the spender with it.
+
+Everything else is a report. `fetch-warrants!` returns `{:proven :reports}`, and
+`validate-proposal!` returns reports under `:warrant-reports`. A v1 entry has no
+advance signature, so a warrant about a v1 history tells a receiver to read the
+author's graph and proves nothing to one who cannot.
+
+The consequence of a proven warrant is refusal of new advances, on both
+engi paths.
+
+Ordered admission: a deployment folds warrants into its committed ledger with
+`engi.pool/apply-warrants`. It applies one only when the pool's own
+`:verify-fn` accepts both evidence entries as the author's and the injected
+`:warrant-verify-fn` accepts the warrant. A pool without that check applies
+nothing. From the next order on, `admit-order` refuses every new advance from
+the forked author with `:warranted-author`, and `valid-order?` is false for any
+block containing one. Entries already committed are untouched, so a warrant
+is never retroactive. The loopback deployment builds its pool with
+`proven-warrant?` but has no route that takes warrants in, so none is applied
+there.
+
+Pull validation: `validate-proposal!` refuses a spender with a proven warrant as
+`:spender-under-warrant`. When the spender's own graph shows the fork, that is
+found first, as `:spender-forked`. So a warrant adds something here only for an
+ordered chain, and the caller has to pass its `:chain-id`.
 
 Until AWAI-4494 none of this had run. `engi.protocol-test` did not parse
 and `engi.protocol` did not load, and once they did, gossiped evidence
-came back from the store as a string and never verified. Run
+came back from the store as a string and never verified. Entities came back
+without their `:db/id`, so a warrant that cites ids never matched either. Run
 `npm run test:node` after a change here; it fails when a namespace runs
 no test.
 
