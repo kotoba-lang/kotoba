@@ -499,6 +499,22 @@
     (boolean (pm/timeout-certificate (vec (vals (get-in state [:new-views (dec round)])))
                                      (:quorum state)))))
 
+(defn- may-skip-to?
+  "Whether to accept a block that skipped to `round`.
+
+  Either this replica holds the quorum of new-views, or it has already left
+  round `(dec round)` itself. New-views are sent once. A replica that lost
+  them refused the block for ever, also when it was sent again, which kept a
+  split tip split (inga#29). A replica in view `round` or later has given up
+  on the skipped leaders, and that is all the evidence is for.
+
+  For accepting only. Claiming a skipped round still needs the quorum; see
+  `proposable-round`."
+  [state round]
+  (fn [r]
+    (or (>= (:view (:pm state) 0) round)
+        ((can-justify-skip? state round) r))))
+
 (defn- round-after
   "The round a proposal extending `justify` is entitled to.
 
@@ -683,6 +699,59 @@
     (-> state (update :chain conj b) absorb-commits)
     state))
 
+(defn- outranks?
+  "Whether block `a` should replace its uncertified sibling `b` as the tip.
+
+  The later round wins. An honest leader proposes once per round, so equal
+  rounds mean an equivocating leader; the smaller hash wins there, because
+  improving on it costs the equivocator exponentially more work each time.
+  Every replica that holds both blocks gets the same answer."
+  [hf a b]
+  (let [ra (:inga.block/round a 0)
+        rb (:inga.block/round b 0)]
+    (or (> ra rb)
+        (and (= ra rb) (neg? (compare (hf a) (hf b)))))))
+
+(defn- uncertified-sibling?
+  "Whether `block` competes with this replica's tip and the tip has no
+  certificate yet."
+  [state block]
+  (let [hf (:hash-fn state)
+        t (tip state)]
+    (and (pos? (:inga.block/height t))
+         (= (:inga.block/height block) (:inga.block/height t))
+         (= (:inga.block/parent-hash block) (:inga.block/parent-hash t))
+         (not= (hf block) (hf t))
+         (not (contains? (:qcs state) (hf t))))))
+
+(defn- preferred-to-tip?
+  "Whether a competing sibling is the one to hold: it is certified, or it
+  outranks the tip."
+  [state block]
+  (let [hf (:hash-fn state)]
+    (or (contains? (:qcs state) (hf block))
+        (outranks? hf block (tip state)))))
+
+(defn- settle-rival
+  "Move an uncertified tip to a sibling every replica will also choose.
+
+  Two leaders can each get a block out on the same certified parent when a
+  view times out: some replicas hold one as their tip and the rest the other.
+  Each then re-voted its OWN tip in every later view. With the votes split
+  two and two no certificate forms, `propose` needs one, and the chain stops
+  for good although every message now arrives (inga#29; seed 101 in
+  `inga.split-tip-test`).
+
+  Only the tip moves, only sideways, and only while it has no certificate, so
+  nothing committed or certified is touched. What may be voted for does not
+  change: one vote per view, and only for a block `pm/safe-to-vote?` allows."
+  [state block]
+  (if (and (uncertified-sibling? state block)
+           (preferred-to-tip? state block)
+           (pm/safe-to-vote? (:pm state) block #(ancestor? state %1 %2)))
+    (update state :chain #(conj (pop %) block))
+    state))
+
 (defn- note-proposal
   "What happened to the last proposal, and why.
 
@@ -750,10 +819,11 @@
 
 (defn- handle-proposal
   [received {:keys [block] :as msg} now]
-  (let [state (remember-block received block)
+  (let [resent? (contains? (:by-hash received) ((:hash-fn received) block))
+        state (remember-block received block)
         parent (get (:by-hash state) (:inga.block/parent-hash block))
         ask (when parent (gap-sync-request state parent block))
-        [state' out] (handle-proposal* state msg now)
+        [state' out] (handle-proposal* state (assoc msg ::resent? resent?) now)
         ;; A block the application refused leaves nothing behind but the record
         ;; of its refusal, exactly as if the message had been lost. Keeping the
         ;; block, and adopting it later from a peer's sync answer, stopped the
@@ -832,12 +902,15 @@
       :else state)))
 
 (defn- handle-proposal*
-  [state {:keys [block]} now]
+  [state {:keys [block] ::keys [resent?]} now]
   (let [state (remember-block state block)
         hf (:hash-fn state)
         parent (get (:by-hash state) (:inga.block/parent-hash block))
+        ;; A block seen before has moved this replica's view already. Letting a
+        ;; resent one move it again makes replicas answer each other's resends
+        ;; with a new view and a new resend, hundreds of views a second.
         state (cond-> state
-                (and parent (c/direct-extends? hf parent block))
+                (and parent (not resent?) (c/direct-extends? hf parent block))
                 (absorb-justify parent block now))
         refusal (delay (inadmissible state block))
         h (:inga.block/height block)]
@@ -877,7 +950,7 @@
       ;; than against this replica's view is what makes the answer the same
       ;; everywhere (ADR-2608680000 D1).
       (not (c/proposed-by-its-leader? (:witnesses state) parent block
-                                      (can-justify-skip? state (:inga.block/round block))))
+                                      (may-skip-to? state (:inga.block/round block))))
       [(note-proposal state block :not-the-leader) []]
 
       ;; Refused by the application, and NOT adopted, for the reason given at
@@ -921,7 +994,7 @@
       ;; vote, a different one gets nothing. The view only increases, so `<=`
       ;; covers this view and every view already left.
       (<= (:view (:pm state)) (voted-view state))
-      (let [state (note-proposal (extend-chain state block) block
+      (let [state (note-proposal (settle-rival (extend-chain state block) block) block
                                  :already-voted-in-this-view)
             mine (get-in state [:votes (hf block) (:witness state)])]
         (cond
@@ -955,8 +1028,15 @@
       (not (pm/safe-to-vote? (:pm state) block #(ancestor? state %1 %2)))
       [(note-proposal state block :locked-elsewhere) []]
 
+      ;; This replica's tip is a sibling from a later round, and that is the
+      ;; one every replica settles on. A vote here could only certify both.
+      (and (uncertified-sibling? state block)
+           (not (preferred-to-tip? state block))
+           (< (:inga.block/round block 0) (:inga.block/round (tip state) 0)))
+      [(note-proposal state block :outranked-by-the-tip) []]
+
       :else
-      (cast-vote (note-proposal (extend-chain state block) block :voted)
+      (cast-vote (note-proposal (settle-rival (extend-chain state block) block) block :voted)
                  block now))))
 
 (defn- known-evidence?
@@ -1631,6 +1711,9 @@
       (-> state
           (assoc :chain chain)
           (as-> s (reduce remember-block s segment))
+          ;; A peer answers with its own tip, which may be the sibling this
+          ;; replica has already moved off.
+          (settle-rival (tip state))
           ;; sync-step verified the adopted blocks and their parent QCs. Keep
           ;; those QCs before committing: the durable sink needs the record
           ;; block's QC to write its proof sidecar after an offline catch-up.
@@ -1877,8 +1960,14 @@
         (if (or certified? (zero? (:inga.block/height t)) asked?)
           (propose state now)
           (let [[state' out] (vote-on-tip (assoc state :last-tip-vote stamp) now)
-                [state'' out'] (propose state' now)]
-            [state'' (into (vec out) out')])))))))
+                [state'' out'] (propose state' now)
+                ;; The view moved past the round that proposed this tip, so
+                ;; some replica may not hold it, or may hold a rival. Send the
+                ;; block with the vote: once per view, and never while the
+                ;; chain is moving. See `settle-rival`.
+                resend (when (> (:view (:pm state)) (:inga.block/round t 0))
+                         [{:to :all :msg {:type :proposal :block t}}])]
+            [state'' (-> (vec resend) (into out) (into out'))])))))))
 
 (defn start
   "The first proposal.

@@ -1,0 +1,87 @@
+(ns inga.split-tip-test
+  "Two uncertified siblings, two replicas on each, must not stop the chain.
+
+  Four replicas over an in-process network whose clock is a number, so every
+  run is the same run. Two leaders in a row each get a height-4 block to only
+  half of the network, then the network heals completely. Before
+  `settle-rival` each replica re-voted its own tip in every later view: two
+  votes against two, no certificate, nobody may propose, and the chain stayed
+  at that height for good (inga#29)."
+  (:require [kotoba.test :refer [deftest is testing]]
+            [inga.consensus :as c]
+            [inga.replica :as r]))
+
+(def ^:private witnesses ["w1" "w2" "w3" "w4"])
+(def ^:private heal-at 9000)
+
+(defn- hash-fn [block] (str "h:" (hash block)))
+(defn- signer [w] (fn [payload] (str w "|" (hash payload))))
+(defn- options [w]
+  {:witness w :witnesses witnesses :quorum 3 :chain-id "split-tip"
+   :hash-fn hash-fn :sign-fn (signer w)
+   :verify-fn (fn [w payload sig] (= sig ((signer w) payload)))})
+
+(defn- half-for
+  "Which replicas a height-4 block reaches before the network heals. The first
+  one reaches its proposer and the leader three rounds on. The next leader
+  never sees it, so it proposes a rival, which reaches the other half."
+  [first-round block]
+  (let [half (set (map #(c/leader-for witnesses (+ first-round %)) [0 3]))]
+    (if (= first-round (:inga.block/round block))
+      half
+      (set (remove half witnesses)))))
+
+(defn- run
+  "Replica states at `until`. Messages take 2 ms. Until `heal-at`, votes for a
+  height-4 block and catch-up answers are lost, and its proposals reach one
+  half only."
+  [until]
+  (let [states (atom (into {} (for [w witnesses] [w (r/replica (options w))])))
+        queue (atom [])
+        first-round (atom nil)
+        ship (fn [now from out]
+               (doseq [{:keys [to msg]} out
+                       t (cond (or (nil? to) (= :all to)) (remove #{from} witnesses)
+                               (coll? to) to
+                               :else [to])]
+                 (let [block (:block msg)
+                       split? (or (= :sync-response (:type msg))
+                                  (= 4 (or (:height msg) (:inga.block/height block))))]
+                   (when (and split? block (nil? @first-round))
+                     (reset! first-round (:inga.block/round block)))
+                   (when (or (>= now heal-at)
+                             (not split?)
+                             (and block (contains? (half-for @first-round block) t)))
+                     (swap! queue conj [(+ now 2) t msg])))))
+        step (fn [now w f]
+               (let [[s out] (f (get @states w))]
+                 (swap! states assoc w s)
+                 (ship now w out)))
+        lead (c/leader-for witnesses 1)]
+    (step 0 lead #(r/start % 0))
+    (doseq [now (range 2 until 2)]
+      (let [due (filter #(<= (first %) now) @queue)]
+        (reset! queue (vec (remove #(<= (first %) now) @queue)))
+        (doseq [[_ t msg] due] (step now t #(r/on-message % msg now))))
+      (when (zero? (mod now 10))
+        (doseq [w witnesses] (step now w #(r/on-tick % now)))))
+    @states))
+
+(defn- tips [states]
+  (set (map #(hash-fn (peek (:chain %))) (vals states))))
+
+(deftest a-split-tip-is-settled-once-messages-arrive
+  (let [split (run heal-at)
+        healed (run (+ heal-at 12000))]
+    (testing "the setup is the stall: one height, more than one tip"
+      (is (= #{4} (set (map r/height (vals split)))))
+      (is (< 1 (count (tips split)))))
+    (testing "the chain moves again"
+      (is (> (apply min (map r/height (vals healed))) 20)
+          (str "heights " (mapv r/height (vals healed)))))
+    (testing "and nobody committed something else"
+      (let [h (apply min (map #(count (:committed %)) (vals healed)))]
+        (is (pos? h))
+        (is (= 1 (count (set (map #(mapv hash-fn (take h (:committed %)))
+                                  (vals healed))))))
+        (is (every? #(empty? (:equivocations %)) (vals healed)))))))
