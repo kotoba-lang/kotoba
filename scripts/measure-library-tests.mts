@@ -1,7 +1,10 @@
 // Runs the kbb test suites of the bundled libraries, one process per library,
 // and records what each one did (KOTOBA-360).
 //
-//   node scripts/measure-library-tests.mts [--jobs 3] [--timeout 180] [--out result.json] [lib id ...]
+//   node scripts/measure-library-tests.mts [--jobs 3] [--timeout 180] [--out result.json] [--only ns,ns] [lib id ...]
+//
+// --only runs the named namespaces of the given libraries and exits 1 unless
+// all of them pass.
 //
 // Entry point and working directory, the same for every library:
 //   classpath lib/<id>/{src,test,resources} plus `kbb -Spath -A:test` of its
@@ -10,7 +13,7 @@
 //             library that does not pass there is run once more from lib/<id>,
 //             because some suites open fixtures relative to it, and the better
 //             of the two runs is kept with its cwd
-//   tests     every namespace of test/**/*_test.cljk, each required on its own,
+//   tests     every namespace of test/**/*_test.cljk (and .cljc), each required on its own,
 //             so one that does not load does not hide the others
 //
 // This is an oracle measurement, not a gate: `pass` says that the tests that
@@ -36,7 +39,7 @@ export const testNamespaces = (root: string): string[] => {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       const file = path.join(dir, e.name);
       if (e.isDirectory()) visit(file);
-      else if (e.name.endsWith("_test.cljk")) {
+      else if (/_test\.clj[ck]$/.test(e.name)) {
         const ns = fs.readFileSync(file, "utf8").match(/^\(ns\s+(?:\^\S+\s+)?([^\s()]+)/m)?.[1];
         if (ns) out.push(ns);
       }
@@ -94,6 +97,7 @@ const main = async () => {
   const jobs = Number(opt("--jobs", "3"));
   const limit = Number(opt("--timeout", "180")) * 1000;
   const out = opt("--out", "");
+  const only = opt("--only", "").split(",").filter(Boolean);
   const lib = path.join(repo, "lib");
   const ids = (args.length ? args : fs.readdirSync(lib)).filter(id => testNamespaces(path.join(lib, id, "test")).length).sort();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "kotoba-measure-"));
@@ -119,7 +123,7 @@ const main = async () => {
   const todo = [...ids];
   const worker = async () => {
     for (let id = todo.shift(); id; id = todo.shift()) {
-      const cwd = path.join(lib, id), started = Date.now(), names = testNamespaces(path.join(cwd, "test"));
+      const cwd = path.join(lib, id), started = Date.now(), names = testNamespaces(path.join(cwd, "test")).filter(n => !only.length || only.includes(n));
       const row = (outcome: Outcome, r: Record<string, number> = {}, detail = ""): Row => ({ id: id!, outcome, namespaces: names.length,
         loaded: r.loaded ?? 0, tests: r.test ?? 0, pass: r.pass ?? 0, fail: r.fail ?? 0, error: r.error ?? 0, ms: Date.now() - started,
         ...(detail && outcome !== "pass" ? { detail: detail.replaceAll(repo, "<repo>").trim().slice(0, 600) } : {}) });
@@ -142,6 +146,11 @@ const main = async () => {
   };
   await Promise.all(Array.from({ length: jobs }, worker));
   console.log(JSON.stringify(save()));
+  if (only.length) {
+    const ran = rows.reduce((n, r) => n + r.namespaces, 0);
+    for (const r of rows) if (r.outcome !== "pass") console.error(`${r.id}: ${r.outcome} ${r.detail ?? ""}`);
+    if (ran !== only.length || rows.some(r => r.outcome !== "pass")) process.exitCode = 1;
+  }
   fs.rmSync(tmp, { recursive: true, force: true });
 };
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();

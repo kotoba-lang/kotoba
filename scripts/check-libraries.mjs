@@ -9,7 +9,11 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // the state of the other libraries (KOTOBA-1090).
 const problems = [];
 const soft = check => (...args) => {
-  try { check(...args); } catch (error) { problems.push(error.message.split("\n").slice(0, 6).join("\n")); }
+  try { check(...args); } catch (error) { 
+    // The line of the failed check, for the assertions without a message.
+    const line = error.stack.split("\n").filter(frame => frame.includes("check-libraries.mjs:"))[1]?.match(/:(\d+):\d+\)?$/)?.[1];
+    problems.push(`line ${line}: ${String(error).split("\n").slice(0, 6).join("\n")}`);
+  }
 };
 const assert = Object.fromEntries(["ok", "equal", "notEqual", "deepEqual", "match", "doesNotMatch", "throws"].map(name => [name, soft(strict[name])]));
 // A named file that is missing is one more problem, not the end of the run.
@@ -31,6 +35,11 @@ const catalogIDs = [...fs.readFileSync(path.join(repo, "lib/catalog.edn"), "utf8
   .matchAll(/:id\s+"([^"]+)"/g)].map(match => match[1]).sort();
 assert.deepEqual(ids, catalogIDs, "every catalog package must have a checked import inventory");
 const hostNamespaces = new Map();
+// Namespaces that two libraries define with different contents, each with its
+// reason. Byte-identical copies cannot disagree and need no entry.
+const duplicates = readJSON(path.join(repo, "lib/duplicate-namespaces.json"));
+assert.equal(duplicates.schema, "kotoba.library-duplicate-namespaces.v1");
+const recorded = (namespace, file) => duplicates.duplicates.some(row => row.namespace === namespace && row.reason?.trim() && row.paths.includes(`lib/${file}`));
 
 for (const id of ids) {
   const root = path.join(repo, "lib", id);
@@ -40,6 +49,7 @@ for (const id of ids) {
   assert.equal(changes.schema, "kotoba.library-local-changes.v1");
   const seen = new Map();
   const usedChanges = new Set();
+  const removals = new Set();
   for (const origin of provenance.imports) {
     assert.match(origin.commit, /^[0-9a-f]{40}$/);
     assert.match(origin.tree, /^[0-9a-f]{40}$/);
@@ -53,6 +63,16 @@ for (const id of ids) {
       assert.match(file.sha256, shaPattern);
       const destination = path.resolve(root, file.path);
       assert.ok(destination.startsWith(root + path.sep), `unconfined import: ${file.path}`);
+      const removal = changes.removed?.[file.path];
+      if (removal) {
+        // A deleted import keeps its record, and the file may not come back unnoticed.
+        assert.equal(removal["imported-sha256"], file.sha256);
+        assert.ok(removal.reason?.trim(), `unexplained removal: ${file.path}`);
+        assert.ok(!fs.existsSync(destination), `${id}/${file.path}: recorded as removed but present`);
+        seen.set(file.path, file.sha256);
+        removals.add(file.path);
+        continue;
+      }
       assert.ok(fs.lstatSync(destination).isFile(), `not a regular file: ${destination}`);
       const previous = seen.get(file.path);
       assert.ok(!previous || previous === file.sha256, `conflicting source origins: ${file.path}`);
@@ -73,6 +93,7 @@ for (const id of ids) {
     origins++;
   }
   assert.deepEqual([...usedChanges].sort(), Object.keys(changes.files).sort(), "unused local-change entry");
+  assert.deepEqual([...removals].sort(), Object.keys(changes.removed ?? {}).sort(), "unused removal entry");
   for (const [file, addition] of Object.entries(changes.added ?? {})) {
     const destination = path.resolve(root, file);
     assert.ok(destination.startsWith(root + path.sep), `unconfined addition: ${file}`);
@@ -104,9 +125,11 @@ for (const id of ids) {
           const namespace = fs.readFileSync(path.join(root, relative), "utf8")
             .match(/\(ns\s+([^\s()]+)/)?.[1];
           if (namespace) {
-            assert.ok(!hostNamespaces.has(namespace),
-                      `${namespace}: duplicate active host source in ${hostNamespaces.get(namespace)} and ${id}/${relative}`);
-            hostNamespaces.set(namespace, `${id}/${relative}`);
+            const other = hostNamespaces.get(namespace), here = `${id}/${relative}`;
+            assert.ok(!other || (recorded(namespace, other) && recorded(namespace, here)) ||
+                      digest(fs.readFileSync(path.join(repo, "lib", other))) === digest(fs.readFileSync(path.join(root, relative))),
+                      `${namespace}: duplicate active host source in ${other} and ${here}`);
+            hostNamespaces.set(namespace, here);
           }
         }
       }
@@ -120,8 +143,11 @@ for (const id of ids) {
   console.log(`${id}: ${provenance.imports.length} source origins; source-sha256:${digest(JSON.stringify(source))}`);
 }
 
-// All imported suites have an explicit host. JVM-only origins are executed
-// by run-library-jvm-tests; SCI executes every other registered suite.
+// All imported suites have exactly one registered host. "jvm-only" suites come
+// from a .clj source and are executed by run-library-jvm-tests; "portable" ones
+// share one SCI process in run-library-tests; "per-library" ones run on SCI in a
+// process of their own library, by measure-library-tests.mts. A null namespace
+// marks a script that is run as a file.
 const suites = readJSON(path.join(repo, "lib/test-suites.json"));
 assert.equal(suites.schema, "kotoba.library-test-suites.v1");
 const jvmRunner = ["run-library-jvm-tests.cljk", "run-library-async-tests.cljk"]
@@ -135,13 +161,19 @@ for (const id of ids) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const file = path.join(dir, entry.name);
       if (entry.isDirectory()) visit(file);
-      else if (entry.name.endsWith("_test.cljk")) {
+      else if (/_test\.clj[ck]$/.test(entry.name)) {
         const relative = path.relative(tests, file);
         const fullPath = path.relative(repo, file);
         const jvm = suites["jvm-only"].find(row => row.path === fullPath);
         const portable = suites.portable.find(row => row.path === fullPath);
-        assert.ok(Boolean(jvm) !== Boolean(portable), `${fullPath}: choose exactly one test host`);
+        const own = suites["per-library"].find(row => row.path === fullPath);
+        assert.equal([jvm, portable, own].filter(Boolean).length, 1, `${fullPath}: choose exactly one test host`);
         registered.add(fullPath);
+        if (own) {
+          assert.equal(fs.readFileSync(file, "utf8").match(/^\(ns\s+(?:\^\S+\s+)?([^\s()]+)/m)?.[1], own.namespace ?? undefined,
+                       `${fullPath}: registered under another namespace`);
+          continue;
+        }
         if (jvm) {
           const origins = fs.readFileSync(path.join(repo, "lib", id, "cljk-origin.edn"), "utf8");
           assert.ok(origins.includes(`"test/${relative}" ".clj"`), `${fullPath}: no JVM-only origin`);
@@ -158,7 +190,7 @@ for (const id of ids) {
   };
   visit(tests);
 }
-assert.deepEqual([...registered].sort(), [...suites.portable, ...suites["jvm-only"]].map(row => row.path).sort(),
+assert.deepEqual([...registered].sort(), [...suites.portable, ...suites["jvm-only"], ...suites["per-library"]].map(row => row.path).sort(),
                  "test registry contains a missing or duplicate suite");
 console.log(`libraries: ${origins} pinned origins, ${files} imported files, portable test inventory verified`);
 
@@ -214,10 +246,15 @@ console.log("licensed owner derivations: 12 compatibility modules bound to origi
 // and local WIP; this offline gate does not perform repository mutations.
 const migrations = readJSON(path.join(repo, "lib/repository-migrations.json"));
 const reviews = readJSON(path.join(repo, "lib/branch-reviews.json"));
+// Checked below: each of these files is absent and bound by its digest.
+const retiredPaths = new Set(readJSON(path.join(repo, "ontology/runtime-adapter-records.json"))
+  .adapters.flatMap(adapter => adapter["retired-files"].map(file => file.path)));
 assert.equal(migrations.schema, "kotoba.library-repository-migrations.v1");
-assert.equal(migrations.repositories.length, origins);
-const importedRepos = ids.flatMap(id => readJSON(path.join(repo, "lib", id, "imports.json"))
-  .imports.map(origin => `kotoba-lang/${origin.repo}`)).sort();
+// One row per kotoba-lang repository, also where two libraries took files from
+// it. The network-awai origins stay live private repositories and never retire.
+const importedRepos = [...new Set(ids.flatMap(id => readJSON(path.join(repo, "lib", id, "imports.json"))
+  .imports.filter(origin => origin.url.startsWith("https://github.com/kotoba-lang/"))
+  .map(origin => `kotoba-lang/${origin.repo}`)))].sort();
 assert.deepEqual(migrations.repositories.map(row => row.repo).sort(), importedRepos);
 for (const row of migrations.repositories) {
   assert.match(row["reviewed-default-commit"], /^[0-9a-f]{40}$/);
@@ -225,10 +262,20 @@ for (const row of migrations.repositories) {
   assert.ok(["hold", "archive-after-main-verification"].includes(row.disposition));
   assert.equal(row.disposition === "hold", row.holds.length > 0);
   if (row.disposition === "hold") continue;
-  assert.ok(row["current-source-files"].length > 0);
   const root = path.join(repo, row.destination);
-  const changes = readJSON(path.join(root, "local-changes.json")).files;
-  for (const file of row["current-source-files"]) {
+  const ledger = readJSON(path.join(root, "local-changes.json")), changes = ledger.files;
+  const inventory = readJSON(path.join(root, "imports.json")).imports
+    .filter(origin => `kotoba-lang/${origin.repo}` === row.repo).flatMap(origin => origin.files);
+  // Some repositories held only pages, lexicons or contracts.
+  assert.ok(row["current-source-files"].length > 0 || !inventory.some(file => /^(src|test|kotoba)\//.test(file.source)),
+            `${row.repo}: no reviewed source files`);
+  for (const reviewed of row["current-source-files"]) {
+    // A reviewed file that moved here is the inventory's file with the same
+    // source and bytes; one that was retired is bound by its own record.
+    const file = fs.existsSync(path.join(root, reviewed.path)) ? reviewed
+      : inventory.find(entry => entry.source === reviewed.source && entry.sha256 === reviewed.sha256) ?? reviewed;
+    if (ledger.removed?.[file.path]?.["imported-sha256"] === reviewed.sha256) continue;
+    if (retiredPaths.has(`${row.destination}/${file.path}`)) continue;
     const destination = path.resolve(root, file.path);
     assert.ok(destination.startsWith(root + path.sep));
     const actual = digest(fs.readFileSync(destination));
