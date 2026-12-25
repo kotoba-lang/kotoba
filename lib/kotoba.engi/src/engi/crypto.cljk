@@ -25,6 +25,7 @@
   (:require ["@noble/curves/ed25519.js" :refer [ed25519]]
             [kotobase.cid :as cid]
             [kotobase.cacao :as cacao]
+            [engi.chain :as chain]
             [engi.core :as core]
             [sha2.core :as sha2]))
 
@@ -136,11 +137,13 @@
   [charge secret-key]
   (sign-str (core/canonical-warrant-body (warrant-charge charge)) secret-key))
 
-(defn verify-warrant
-  "True when `warrant-entity`'s :engi/detector-sig verifies against its
-  :engi/detector over the warrant charge. False (never throws) for a
-  missing or malformed signature. A warrant whose evidence was altered
-  after signing fails here, which is the point."
+(defn verify-detector-sig
+  "Did the detector named in `warrant-entity` sign this charge? False (never
+  throws) for a missing or malformed signature, and for evidence altered after
+  signing.
+
+  It says who makes the claim and nothing about whether the claim is true: see
+  `proven-warrant?`."
   [warrant-entity]
   (boolean
    (and (:engi/detector-sig warrant-entity)
@@ -148,3 +151,103 @@
         (verify-str-sig (core/canonical-warrant-body (warrant-charge warrant-entity))
                         (:engi/detector-sig warrant-entity)
                         (:engi/detector warrant-entity)))))
+
+;; ── signing a head advance for one ordered chain (AWAI-4494) ─────────────
+;;
+;; `:engi/self-sig` covers the transfer-id and nothing else, which is enough
+;; when an entry is read out of a graph only its author can write. An ordered
+;; deployment takes entries from anyone, and there it is not: the entry beside
+;; a genuine signature could be given another amount, seq or parent. So an
+;; ordered entry carries two more fields, both outside its CID.
+;;
+;;   :engi/advance-sig    the author's signature over the entry's CID, its own
+;;                        did and the chain-id
+;;   :engi/transfer-body  on a debit, the TransferBody behind the transfer-id,
+;;                        so the amount the receiver countersigned can be
+;;                        compared with the amount in the entry
+
+(defn advance-payload [chain-id author entry]
+  (str "engi/advance\n"
+       "chain-id=" chain-id "\n"
+       "author=" author "\n"
+       "entry=" (chain/entry-cid entry) "\n"))
+
+(defn sign-advance
+  "`entry` with `author`'s signature for `chain-id`. The chain-id keeps an entry
+  signed for one deployment, or for no deployment at all, out of another.
+
+  A signed advance is a commitment. When a proposal is dropped, send the same
+  signed entry again. A different entry signed for the same head is a fork, and
+  the two signatures are the proof of it (`proven-warrant?`)."
+  [chain-id author entry secret-key]
+  (assoc entry :engi/advance-sig (sign-str (advance-payload chain-id author entry) secret-key)))
+
+(defn- transfer-body-matches? [author entry]
+  (let [body (:engi/transfer-body entry)]
+    (and (map? body)
+         (= (:engi/transfer-id entry) (transfer-id body))
+         (= author (:spender body))
+         (= (:engi/counterparty entry) (:receiver body))
+         (= (:engi/amount entry) (:amount body))
+         (= (:engi/prev-hash entry) (:spender-prev body)))))
+
+(defn verify-advance
+  "The `:verify-fn` of an `engi.pool` that serves the ordered chain `chain-id`.
+  Never throws: the entry comes from the network."
+  [chain-id author entry]
+  (try
+    (boolean
+     (and (:engi/advance-sig entry)
+          (verify-str-sig (advance-payload chain-id author entry)
+                          (:engi/advance-sig entry) author)
+          (verify-self-sig entry author)
+          (or (not (core/debit? entry)) (transfer-body-matches? author entry))))
+    (catch :default _ false)))
+
+;; ── what makes a warrant a proof ─────────────────────────────────────────
+
+(defn- signed-for-chain? [chain-id author entries]
+  (boolean (and (string? chain-id) (seq chain-id)
+                (every? #(verify-advance chain-id author %) entries))))
+
+(defn- in-own-graph? [author author-entities entries]
+  (let [cids (into #{} (comp (filter core/tx-entry?) (map chain/entry-cid)) author-entities)]
+    (every? #(and (contains? cids (chain/entry-cid %)) (verify-self-sig % author)) entries)))
+
+(defn proven-warrant?
+  "Does `w` prove that `author` forked? Only then may it have a consequence.
+  Never throws, and anything it cannot check is not proven.
+
+  The detector's signature is required and is not enough, because anyone can be
+  a detector. The evidence has to be the author's own, at the seq and parent it
+  shows. `:engi/self-sig` covers the transfer-id only, so it cannot say that.
+  One of these has to hold for BOTH entries:
+
+  - `:chain-id` is given and each carries the author's `:engi/advance-sig` for
+    that chain, which covers the entry's CID;
+  - `:author-entities`, read from the author's own graph, holds each of them
+    under the same CID.
+
+  One entry by each rule is not a proof. An agent that moved to an ordered
+  chain has a first entry on both histories and forked neither.
+
+  A legacy warrant names two entry ids. It is proven when the author's own graph
+  shows those two entries in conflict.
+
+  A `:engi/transfer-body` beside a debit is deliberately not accepted, although
+  it binds the parent. An honest spender may sign several bodies from one head:
+  `finalize!` refuses the stale one and the spender proposes again. The receiver
+  of the abandoned one could turn it into a fork."
+  [w author {:keys [chain-id author-entities]}]
+  (try
+    (boolean
+     (and (core/warrant? w)
+          (verify-detector-sig w)
+          (if (core/justiciable? w)
+            (let [evidence [(:engi/evidence-a w) (:engi/evidence-b w)]]
+              (and (= author (:engi/author w))
+                   (or (signed-for-chain? chain-id author evidence)
+                       (in-own-graph? author author-entities evidence))))
+            (and (contains? #{nil author} (:engi/author w))
+                 (core/shows-fork? author-entities w)))))
+    (catch :default _ false)))

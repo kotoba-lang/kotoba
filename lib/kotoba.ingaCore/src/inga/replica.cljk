@@ -150,6 +150,30 @@
   this replica already agreed to and wrong for anything else — so `replica`
   says so rather than defaulting quietly.
 
+  ## A block is admitted before it is voted for
+
+  Consensus decides an order; whether the proposals in it mean anything is the
+  application's question, and `inga.chain` says it is answered BEFORE the vote.
+  Nothing here asked it, so a quorum would certify a block whose proposals the
+  application refuses, or cannot even resolve, and the machine met them only
+  after they were final.
+
+  `:admission` is where the application answers:
+
+    :admit-fn   (fn [{:keys [machine-state uncommitted block]}] -> nil|reason)
+                nil admits. Anything else refuses: no vote, and the block is
+                not adopted.
+    :select-fn  (fn [{:keys [machine-state uncommitted pending]}]
+                  -> {:proposals [id ...] :pending [id ...]})
+                what this replica proposes out of its queue, and what it keeps
+                for later. Without one it proposes the whole queue, and a
+                queue that `:admit-fn` refuses costs it its round.
+
+  `uncommitted` is the block's ancestors above the commit line, oldest first.
+  It is there because the machine is always a few blocks behind the tip: a
+  check against `machine-state` alone would pass a proposal that an ancestor
+  already spent.
+
   ## Every witness id is normalised to its wire form
 
   `inga.wire` sends the keyword :w1 as the string w1, so a replica that
@@ -229,7 +253,7 @@
   `:head-count` because a deployment that believes it has Sybil resistance
   while counting heads has the belief and not the property."
   [{:keys [witness witnesses quorum genesis hash-fn params commit-rule vote-routing
-           chain-id sign-fn verify-fn machine]}]
+           chain-id sign-fn verify-fn machine admission]}]
   (let [params (merge default-params params)
         witness (wire/wire-id witness)
         witnesses (mapv wire/wire-id witnesses)
@@ -284,6 +308,9 @@
      ;; `state-root` returns nil rather than a plausible-looking constant.
      :machine machine
      :machine-state (when-let [f (:init-fn machine)] (f))
+     ;; nil means every proposal is admitted, which is right for an ordering
+     ;; service. See the ns docstring.
+     :admission admission
      :committed []
      :pending []
      :last-proposed-at 0}))
@@ -433,6 +460,47 @@
                          (into {} (remove (fn [[[height] _]] (<= height h))) t))))
       (and apply-fn (seq new))
       (update :machine-state #(reduce apply-fn % new)))))
+
+;; ── admission ───────────────────────────────────────────────────────────────
+
+(defn- uncommitted-to
+  "The blocks above the commit line up to and including `block`, oldest first,
+  or nil when this replica does not hold all of them."
+  [state block]
+  (let [floor (max 0 (committed-height state))]
+    (loop [b block acc ()]
+      (cond
+        (nil? b) nil
+        (<= (:inga.block/height b) floor) (vec acc)
+        :else (recur (get (:by-hash state) (:inga.block/parent-hash b))
+                     (conj acc b))))))
+
+(defn- inadmissible
+  "Why the application refuses `block`, or nil. See the ns docstring.
+
+  A replica that is missing an ancestor cannot answer, and not being able to
+  answer is a refusal: it is behind, and sync is what fixes that."
+  [state block]
+  (when-let [admit (:admit-fn (:admission state))]
+    (when (> (:inga.block/height block) (max 0 (committed-height state)))
+      (if-let [blocks (uncommitted-to state block)]
+        (admit {:machine-state (:machine-state state)
+                :uncommitted (pop blocks)
+                :block block})
+        :missing-ancestor))))
+
+(defn- select-proposals
+  "What to put in the block that extends `parent`."
+  [state parent]
+  (let [select (:select-fn (:admission state))
+        blocks (when select (uncommitted-to state parent))]
+    (cond
+      (nil? select) {:proposals (:pending state) :pending []}
+      ;; Propose nothing rather than something unchecked.
+      (nil? blocks) {:proposals [] :pending (:pending state)}
+      :else (select {:machine-state (:machine-state state)
+                     :uncommitted blocks
+                     :pending (:pending state)}))))
 
 ;; ── certificates ────────────────────────────────────────────────────────────
 
@@ -643,8 +711,9 @@
     (if (and justify
              (my-turn? state (proposable-round state t))
              (>= now (+ (:last-proposed-at state) (:block-interval (:params state)))))
-      (let [b (c/make-block {:height h :parent-hash parent-hash
-                             :proposals (:pending state)
+      (let [{:keys [proposals pending]} (select-proposals state t)
+            b (c/make-block {:height h :parent-hash parent-hash
+                             :proposals proposals
                              :proposer (:witness state)
                              :round (proposable-round state t)
                              ;; From the parent, not from the clock. See the
@@ -656,7 +725,7 @@
                              :justify justify})
             [state' out] (adopt-own state b now)
             state' (assoc state' :propose-refusal nil)]
-        [(assoc state' :pending [] :last-proposed-at now)
+        [(assoc state' :pending pending :last-proposed-at now)
          (into [{:to :all :msg {:type :proposal :block b}}] out)])
       ;; Silence with three reasons behind it.
       ;;
@@ -820,18 +889,29 @@
         (assoc r :type :sync-request :witness (:witness state))))))
 
 (defn- handle-proposal
-  [state {:keys [block]} now]
-  (if-let [refusal (certificate-refusal state (:inga.block/justify block))]
+  [received {:keys [block]} now]
+  (if-let [refusal (certificate-refusal received (:inga.block/justify block))]
     ;; Before the block is remembered: a block carrying a certificate that does
     ;; not hold is not evidence of anything, and a later answer to a sync
     ;; request would hand it on.
-    [(assoc-in (note-proposal state block :bad-certificate)
+    [(assoc-in (note-proposal received block :bad-certificate)
                [:last-proposal :certificate] refusal)
      []]
-    (let [state (remember-block state block)
+    (let [state (remember-block received block)
           parent (get (:by-hash state) (:inga.block/parent-hash block))
           ask (when parent (gap-sync-request state parent block))
-          [state' out] (handle-proposal* state block now)]
+          [state' out] (handle-proposal* state block now)
+          ;; A block the application refused leaves nothing behind but the
+          ;; record of its refusal, exactly as if the message had been lost.
+          ;; Keeping the block, and adopting it later from a peer's sync
+          ;; answer, stopped the chain: on kotoba.engi's four-process devnet 4
+          ;; of 14 runs ended after a refused block with the locks split two
+          ;; and two; 0 of 50 with this and the check in
+          ;; `handle-sync-response`.
+          {:keys [outcome reason]} (:last-proposal state')
+          state' (if (and (= :inadmissible outcome) (not= :missing-ancestor reason))
+                   (assoc received :last-proposal (:last-proposal state'))
+                   state')]
       [state' (cond-> (vec out) ask (conj {:to :all :msg ask}))])))
 
 (defn- handle-proposal*
@@ -845,6 +925,7 @@
         state (cond-> state
                 (and parent (c/direct-extends? hf parent block))
                 (fold-certificate (:inga.block/justify block) :justify now))
+        refusal (delay (inadmissible state block))
         h (:inga.block/height block)]
     (cond
       (conflicts-with-commit? state h (hf block))
@@ -884,6 +965,14 @@
       (not (c/proposed-by-its-leader? (:witnesses state) parent block
                                       (may-skip-to? state (:inga.block/round block))))
       [(note-proposal state block :not-the-leader) []]
+
+      ;; Refused by the application, and NOT adopted, for the reason given at
+      ;; `:locked-elsewhere` below. Ahead of the already-voted branch because
+      ;; that one adopts.
+      @refusal
+      [(assoc-in (note-proposal state block :inadmissible)
+                 [:last-proposal :reason] @refusal)
+       []]
 
       ;; Already voted at this height. Re-send the vote rather than saying
       ;; nothing.
@@ -1152,7 +1241,10 @@
   [state block now]
   (if (or (<= (:view (:pm state)) (voted-view state))
           (not (pm/safe-to-vote? (:pm state) block
-                                 #(ancestor? state %1 %2))))
+                                 #(ancestor? state %1 %2)))
+          ;; Here as well as in `handle-proposal*`, because a tip reached by
+          ;; sync is voted for without ever having been a proposal.
+          (inadmissible state block))
     [state []]
   (let [hf (:hash-fn state)
         view (:view (:pm state))
@@ -1552,6 +1644,18 @@
                                ;; read as ordinary sync noise.
                                :floor (committed-height state))
                         (:chain-id state) (:verify-fn state)))
+        ;; Every block but the last is certified by its child, so a quorum has
+        ;; admitted it. The last one is only the peer's word, and adopting a
+        ;; tip the application refuses leaves this replica on a block it may
+        ;; not vote for.
+        offered-tip (peek segment)
+        refused-tip (when (and (pos? adopted)
+                               (not (contains? (:qcs state) ((:hash-fn state) offered-tip))))
+                      (inadmissible (reduce remember-block state segment) offered-tip))
+        {:keys [chain adopted reason]}
+        (if refused-tip
+          {:chain (:chain state) :adopted 0 :reason :inadmissible}
+          {:chain chain :adopted adopted :reason reason})
         ;; Refusing a segment says nothing to anybody, correctly — and a
         ;; replica that cannot catch up looks exactly like a replica nobody is
         ;; answering. `inga.sync` has a closed set of reasons; this records
@@ -1881,8 +1985,9 @@
   (let [g (tip state)
         h 1]
     (if (my-turn? state h)
-      (let [b (c/make-block {:height h :parent-hash ((:hash-fn state) g)
-                             :proposals (:pending state)
+      (let [{:keys [proposals pending]} (select-proposals state g)
+            b (c/make-block {:height h :parent-hash ((:hash-fn state) g)
+                             :proposals proposals
                              :proposer (:witness state)
                              :ts (+ (:inga.block/ts g)
                                     (:block-interval (:params state)))
@@ -1890,7 +1995,7 @@
                                                           ((:hash-fn state) g) 0)]
                                             1 0)})
             [state' out] (adopt-own state b now)]
-        [(assoc state' :pending [] :last-proposed-at now)
+        [(assoc state' :pending pending :last-proposed-at now)
          (into [{:to :all :msg {:type :proposal :block b}}] out)])
       [state []])))
 
