@@ -45,18 +45,41 @@
   ;; the signature is typically PERFECTLY GOOD and that is the whole problem,
   ;; so an operator reading a log needs to see "a key nobody admitted signed
   ;; this", not "someone's crypto is broken".
-  #{:unsigned :not-admitted :missing-signature :bad-signature :below-quorum})
+  #{:unsigned :not-admitted :missing-signature :bad-signature :below-quorum
+    ;; a version 2 certificate that names no view, or more than one
+    :mixed-views
+    ;; a version this library does not know
+    :unknown-version})
 
-(defn vote-payload
-  "The canonical string a witness signs. Field-per-line with names, so two
-  different votes cannot collide by juxtaposition."
-  [chain-id view height block-hash witness]
-  (str "engi/vote/v1\n"
+(defn- vote-text [version chain-id view height block-hash witness]
+  (str "engi/vote/v" version "\n"
        "chain=" chain-id "\n"
        "view=" view "\n"
        "height=" height "\n"
        "block=" block-hash "\n"
        "witness=" witness "\n"))
+
+(defn vote-payload
+  "The canonical string a witness signs. Field-per-line with names, so two
+  different votes cannot collide by juxtaposition.
+
+  The first line carries the format version (`inga.consensus/format-version`).
+  A vote signed under version 1 therefore never counts in a version 2
+  certificate, whatever message it arrives in."
+  [chain-id view height block-hash witness]
+  (vote-text 2 chain-id view height block-hash witness))
+
+(defn- certificate-payload
+  "What `witness` signed for `qc`, by the rule of the version `qc` is in."
+  [qc chain-id witness]
+  (if (= 1 (:inga.qc/version qc 1))
+    ;; Version 1 kept a view per witness, falling back to the certificate's
+    ;; for one built before views were recorded.
+    (vote-text 1 chain-id
+               (get (:inga.qc/views qc) witness (:inga.qc/view qc 0))
+               (:inga.qc/height qc) (:inga.qc/block-hash qc) witness)
+    (vote-payload chain-id (:inga.qc/view qc)
+                  (:inga.qc/height qc) (:inga.qc/block-hash qc) witness)))
 
 (defn sign-vote
   "Attach a signature to a vote. `sign-fn` receives the payload."
@@ -88,39 +111,21 @@
        "high-view=" (:inga.qc/view high-qc -1) "\n"))
 
 (defn certify
-  "Attach the votes' signatures AND the view each was signed in, keyed by
-  witness.
+  "Attach the votes' signatures, keyed by witness.
 
-  Maps rather than vectors because a certificate's witnesses are a SET — a
+  A map rather than a vector because a certificate's witnesses are a SET — a
   vector would impose an order that two replicas could disagree about, and
   ordering is exactly what this project has had to fix three times.
 
-  The views are the part that was missing. `vote-payload` covers the view, so
-  a vote signed in view 16 and a vote signed in view 51 have different
-  payloads — and a certificate that remembers only one view can reconstruct
-  only one of them. Every other signature then fails to verify, the
-  certificate is refused `:below-quorum`, and a replica that needed the block
-  is refused by the check that exists to let it in.
-
-  It cannot be avoided by making the votes agree on a view: replicas time out
-  independently, so votes for one block genuinely are cast in different
-  views. The certificate has to remember which."
+  There is one view, the certificate's, and every signature is checked against
+  it. Version 1 also kept a view per witness, because it added up votes of
+  different views; that sum is what version 2 no longer allows."
   [qc votes]
   (assoc qc
          :inga.qc/sigs
          (into {} (keep (fn [v]
                           (when-let [s (:inga.vote/sig v)]
                             [(:inga.vote/witness v) s]))
-                        votes))
-         :inga.qc/views
-         ;; Only for votes that actually carry one. Recording a default of
-         ;; zero would be asserting that the vote was signed in view zero,
-         ;; which is a different claim from not knowing — and it made every
-         ;; certificate built from view-less votes unverifiable, since the
-         ;; fallback to the certificate's own view could no longer fire.
-         (into {} (keep (fn [v]
-                          (when (and (:inga.vote/sig v) (:inga.vote/view v))
-                            [(:inga.vote/witness v) (:inga.vote/view v)]))
                         votes))))
 
 (defn verify-certificate
@@ -130,6 +135,11 @@
   Requires a quorum of VERIFIED signatures rather than a quorum of names plus
   some signatures: counting names and checking signatures separately means a
   certificate naming five witnesses and signing for one passes both halves.
+
+  A version 2 certificate names one view and every signature has to be for it.
+  A certificate without a version is read by the version 1 rule: each signature
+  against its own witness's view. That says a quorum signed the block, not that
+  a quorum did so in one view, and it is here to read history.
 
   `verify-fn` receives `[witness payload sig]`. Injected, as everywhere else —
   a browser that cannot re-verify a certificate is not a verifier.
@@ -154,24 +164,19 @@
   [qc chain-id quorum verify-fn admitted?]
   (let [witnesses (:inga.qc/witnesses qc #{})
         sigs (:inga.qc/sigs qc)
-        views (:inga.qc/views qc)
-        ;; Each witness's own view, falling back to the certificate's for a
-        ;; certificate built before views were recorded.
-        view-of #(get views % (:inga.qc/view qc 0))]
+        version (:inga.qc/version qc 1)]
     (cond
+      (not (contains? #{1 2} version)) :unknown-version
+      (and (= 2 version)
+           (or (not (integer? (:inga.qc/view qc))) (some? (:inga.qc/views qc))))
+      :mixed-views
       (empty? sigs) :unsigned
       (not (ifn? admitted?)) :not-admitted
       (some (complement admitted?) witnesses) :not-admitted
       :else
       (let [verified (filter (fn [w]
                                (when-let [sig (get sigs w)]
-                                 (verify-fn w
-                                            (vote-payload chain-id
-                                                          (view-of w)
-                                                          (:inga.qc/height qc)
-                                                          (:inga.qc/block-hash qc)
-                                                          w)
-                                            sig)))
+                                 (verify-fn w (certificate-payload qc chain-id w) sig)))
                              (sort witnesses))]
         (cond
           (some #(nil? (get sigs %)) witnesses) :missing-signature
@@ -193,15 +198,11 @@
   resolves things, then hand back a lookup. The rules stay synchronous and the
   asynchrony stays at the edge where it came from."
   [qc chain-id]
-  (let [sigs (:inga.qc/sigs qc)
-        views (:inga.qc/views qc)]
+  (let [sigs (:inga.qc/sigs qc)]
     (vec (for [w (sort (:inga.qc/witnesses qc #{}))
                :let [sig (get sigs w)]
                :when sig]
-           [w (vote-payload chain-id (get views w (:inga.qc/view qc 0))
-                            (:inga.qc/height qc)
-                            (:inga.qc/block-hash qc) w)
-            sig]))))
+           [w (certificate-payload qc chain-id w) sig]))))
 
 (defn lookup-verifier
   "A `verify-fn` backed by an already-resolved map of

@@ -1,0 +1,142 @@
+(ns engi.devnet.client
+  "The agents of the loopback EN test deployment, in a process of their own.
+
+  Makes throwaway keys for alice, bob and carol, starts the replicas with their
+  credit lines as genesis, sends the scenario below, and prints what every
+  replica answers about one committed height. EN here is a number in a test: no
+  chain, account or money outside these processes is involved."
+  (:require [cljs.reader :as reader]
+            [engi.chain :as chain]
+            [engi.core :as core]
+            [engi.crypto :as crypto]))
+
+(def deadline-ms 120000)
+
+(defn- request! [url body]
+  (-> (js/fetch url (if body #js {:method "POST" :body (pr-str body)} #js {}))
+      (.then (fn [^js r] (.text r)))
+      (.then reader/read-string)))
+
+(defn- all! [promises] (.then (js/Promise.all (clj->js promises)) vec))
+
+(defn- statuses! [urls height]
+  (all! (map #(request! (str % "/status" (when height (str "?height=" height))) nil) urls)))
+
+(defn- until!
+  "Ask every replica until `done?` holds of the answers, doing `each-time!`
+  before every question."
+  [what urls done? & [each-time!]]
+  (let [deadline (+ (js/Date.now) deadline-ms)]
+    (letfn [(ask []
+              (-> (js/Promise.resolve (when each-time! (each-time!)))
+                  (.then #(statuses! urls nil))
+                  (.then (fn [answers]
+                           (cond
+                             (done? answers) answers
+                             (> (js/Date.now) deadline)
+                             (throw (js/Error. (str "timed out waiting for: " what "\n" (pr-str answers))))
+                             :else (.then (js/Promise. (fn [resolve] (js/setTimeout resolve 1000))) ask))))))]
+      (ask))))
+
+;; ── entries ────────────────────────────────────────────────────────────────
+
+(defn- transfer
+  "Both halves of a countersigned transfer, each the next link of its chain."
+  [chain-id {:keys [from from-seq from-prev to to-seq to-prev amount nonce]}]
+  (let [ts (js/Date.now)
+        body {:spender (:did from) :receiver (:did to) :amount amount
+              :spender-prev from-prev :nonce nonce :ts ts}
+        {:keys [transfer-id sig]} (crypto/sign-transfer body (:secret-key from))
+        counter-sig (crypto/sign-transfer-id transfer-id (:secret-key to))
+        entry (fn [kind sq prev other self counter]
+                (core/next-entry {:seq (dec sq)} prev
+                                 {:kind kind :counterparty (:did other) :amount amount
+                                  :transfer-id transfer-id :ts ts
+                                  :self-sig self :counter-sig counter}))
+        debit (assoc (entry "debit" from-seq from-prev to sig counter-sig) :engi/transfer-body body)
+        credit (entry "credit" to-seq to-prev from counter-sig sig)]
+    {:debit {:author (:did from) :entry (crypto/sign-advance chain-id (:did from) debit (:secret-key from))}
+     :credit {:author (:did to) :entry (crypto/sign-advance chain-id (:did to) credit (:secret-key to))}}))
+
+(defn- cid [{:keys [entry]}] (chain/entry-cid entry))
+
+(defn- submit! [url half]
+  (-> (request! (str url "/entry") half)
+      (.then (fn [{:keys [id] :as answer}]
+               (when (not= id (cid half))
+                 (throw (js/Error. (str "entry not taken: " (pr-str answer)))))
+               id))))
+
+;; ── the run ────────────────────────────────────────────────────────────────
+
+(defn- head-of [answer author] (get-in answer [:heads author :entry]))
+
+(defn main
+  "`urls`: the replicas. The last one is made to propose the overspend."
+  [urls]
+  (let [chain-id (str "en-devnet-" (random-uuid))
+        [alice bob carol] (repeatedly 3 crypto/generate-identity)
+        limits {(:did alice) -100 (:did bob) -100 (:did carol) -100}
+        [u0 u1 u2] urls
+        faulty (last urls)
+        first-transfer (transfer chain-id {:from alice :from-seq 0 :from-prev "genesis"
+                                           :to bob :to-seq 0 :to-prev "genesis"
+                                           :amount 10 :nonce "first"})
+        shared-head (cid (:debit first-transfer))
+        second-transfer (transfer chain-id {:from alice :from-seq 1 :from-prev shared-head
+                                            :to bob :to-seq 1 :to-prev (cid (:credit first-transfer))
+                                            :amount 30 :nonce "second"})
+        ;; The same head again, the same EN promised to somebody else.
+        double-spend (transfer chain-id {:from alice :from-seq 1 :from-prev shared-head
+                                         :to carol :to-seq 0 :to-prev "genesis"
+                                         :amount 30 :nonce "double-spend"})
+        ;; Properly signed and the right next link, but 40 + 61 > 100.
+        overspend (transfer chain-id {:from alice :from-seq 2 :from-prev (cid (:debit second-transfer))
+                                      :to carol :to-seq 0 :to-prev "genesis"
+                                      :amount 61 :nonce "overspend"})
+        committed? (fn [t] (fn [answers]
+                             (every? #(and (= (cid (:debit t)) (head-of % (:did alice)))
+                                           (= (cid (:credit t)) (head-of % (:did bob))))
+                                     answers)))]
+    (-> (all! (map #(request! (str % "/identity") nil) urls))
+        (.then (fn [ids]
+                 (let [roster (mapv (fn [{:keys [did]} url] {:did did :url url}) ids urls)]
+                   (all! (for [url urls]
+                           (request! (str url "/start")
+                                     {:chain-id chain-id :roster roster :credit-limits limits}))))))
+        ;; Two replicas get one half each: neither entry depends on who heard it.
+        (.then #(all! [(submit! u0 (:debit first-transfer)) (submit! u1 (:credit first-transfer))]))
+        (.then #(until! "the first transfer on every replica" urls (committed? first-transfer)))
+        (.then #(all! [(submit! u1 (:debit second-transfer)) (submit! u2 (:credit second-transfer))]))
+        (.then #(until! "the second transfer on every replica" urls (committed? second-transfer)))
+        (.then #(submit! u2 (:debit double-spend)))
+        (.then #(until! "the fork in every state root" urls
+                        (fn [answers] (every? (fn [a] (seq (get-in a [:forks (:did alice)]))) answers))))
+        (.then #(submit! faulty (:debit overspend)))
+        (.then #(until! "the overspend refused before the vote by every other replica" (butlast urls)
+                        (fn [answers]
+                          (every? (fn [a] (some (fn [b] (= (cid (:debit overspend)) (get-in b [:refusal :id])))
+                                                (:refusedBlocks a)))
+                                  answers))
+                        (fn [] (request! (str faulty "/force") {:id (cid (:debit overspend))}))))
+        (.then (fn [answers]
+                 (let [target (+ 3 (apply max (map :height answers)))]
+                   (-> (until! "every replica past one common height" urls
+                               (fn [answers] (every? #(>= (:height %) target) answers)))
+                       (.then #(statuses! urls target))))))
+        (.then (fn [answers]
+                 (println
+                  (js/JSON.stringify
+                   (clj->js
+                    {:chainId chain-id
+                     :clientPid (.-pid js/process)
+                     :agents {:alice (:did alice) :bob (:did bob) :carol (:did carol)}
+                     :creditLimits limits
+                     :entries {:sharedHead shared-head
+                               :committedDebit (cid (:debit second-transfer))
+                               :committedCredit (cid (:credit second-transfer))
+                               :secondAdvanceFromSharedHead (cid (:debit double-spend))
+                               :overFloorDebit (cid (:debit overspend))}
+                     :replicas answers})))
+                 (.exit js/process 0)))
+        (.catch (fn [e] (js/console.error (or (.-stack e) e)) (.exit js/process 1))))))

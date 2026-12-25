@@ -84,12 +84,8 @@
 (defn- h [b] (str "H" (:inga.block/height b)))
 
 (defn- chain-of [n signed?]
-  (loop [i 1 prev {:inga.block/height 0 :inga.block/parent-hash "genesis"
-                   :inga.block/proposals [] :inga.block/proposer "w1"
-                   :inga.block/ts 0 :inga.block/justify nil}
-         acc [{:inga.block/height 0 :inga.block/parent-hash "genesis"
-               :inga.block/proposals [] :inga.block/proposer "w1"
-               :inga.block/ts 0 :inga.block/justify nil}]]
+  (loop [i 1 prev (c/make-block {:height 0 :proposals [] :proposer "w1" :ts 0})
+         acc [prev]]
     (if (> i n)
       acc
       (let [ph (:inga.block/height prev)
@@ -98,7 +94,8 @@
                             signed? (att/sign-vote chain ph (partial sign w))))
                         ["w1" "w2" "w3"])
             qc (cond-> (c/qc votes 4 ph) signed? (att/certify votes))
-            b {:inga.block/height i :inga.block/parent-hash (h prev)
+            b {:inga.block/version 2
+               :inga.block/height i :inga.block/parent-hash (h prev)
                :inga.block/proposals [] :inga.block/proposer "w1"
                :inga.block/ts (* i 10) :inga.block/justify qc}]
         (recur (inc i) b (conj acc b))))))
@@ -185,34 +182,74 @@
 
 ;; ── votes for one block are cast in different views ─────────────────────────
 
-(deftest a-certificate-verifies-signatures-made-in-different-views
-  (testing "replicas time out independently, so votes for ONE block are
-            genuinely cast in different views — 16, 16 and 51 on the deployed
-            chain. vote-payload covers the view, so those are three different
-            payloads, and a certificate that remembered only one view could
-            reconstruct only one of them. The other two failed to verify, the
-            certificate was refused :below-quorum, and the replica that needed
-            the block was refused by the check that exists to let it in."
-    (let [votes (mapv (fn [[w v]]
-                        (-> (c/make-vote w "H4" 4)
-                            (assoc :inga.vote/view v)
-                            (att/sign-vote chain v #(sign w %))))
-                      [["w1" 16] ["w2" 16] ["w3" 51]])
-          q (att/certify (c/qc votes 4 51) votes)]
-      (is (= {"w1" 16 "w2" 16 "w3" 51} (:inga.qc/views q)))
-      (is (nil? (att/verify-certificate q chain 3 verify validators))
-          "every signature verifies, each against the view it was made in"))))
+(defn- signed-vote [w view]
+  (assoc (c/make-vote w "H4" 4) :inga.vote/view view
+         :inga.vote/sig (sign w (att/vote-payload chain view 4 "H4" w))))
 
-(deftest per-witness-views-survive-the-wire
-  (testing "a certificate that crosses the wire without them loses the only
-            thing that lets its signatures be reconstructed"
-    (let [votes (mapv (fn [[w v]]
-                        (-> (c/make-vote w "H4" 4)
-                            (assoc :inga.vote/view v)
-                            (att/sign-vote chain v #(sign w %))))
-                      [["w1" 16] ["w2" 16] ["w3" 51]])
-          q (att/certify (c/qc votes 4 51) votes)
-          [m _] (w/decode (w/encode {:type :new-view :witness "w1" :view 51
-                                     :high-qc q}))]
-      (is (= {"w1" 16 "w2" 16 "w3" 51} (:inga.qc/views (:high-qc m))))
-      (is (nil? (att/verify-certificate (:high-qc m) chain 3 verify validators))))))
+(defn- claimed
+  "A certificate put together from `votes` without asking `c/qc`, the way a
+  peer that does not follow the rule would."
+  [votes view]
+  (assoc (att/certify {:inga.qc/version 2 :inga.qc/block-hash "H4" :inga.qc/height 4
+                       :inga.qc/view view
+                       :inga.qc/witnesses (set (map :inga.vote/witness votes))}
+                      votes)
+         :inga.qc/vote-count (count votes)))
+
+(deftest a-certificate-is-a-quorum-of-one-view
+  (let [same (mapv #(signed-vote % 16) ["w1" "w2" "w3"])
+        mixed (mapv signed-vote ["w1" "w2" "w3"] [16 16 51])
+        check #(att/verify-certificate % chain 3 verify validators)]
+    (is (nil? (check (claimed same 16))))
+    (testing "every signature here is genuine, and there is no view it holds for"
+      (is (= :bad-signature (check (claimed mixed 51))))
+      (is (= :bad-signature (check (claimed mixed 16)))))
+    (testing "saying which vote is from which view does not help"
+      (is (= :mixed-views
+             (check (assoc (claimed mixed 51)
+                           :inga.qc/views {"w1" 16 "w2" 16 "w3" 51})))))
+    (is (= :mixed-views (check (dissoc (claimed same 16) :inga.qc/view))))
+    (is (= :unknown-version (check (assoc (claimed same 16) :inga.qc/version 3))))))
+
+(defn- version-1-certificate []
+  (let [payload (fn [w v] (str "engi/vote/v1\nchain=" chain "\nview=" v
+                               "\nheight=4\nblock=H4\nwitness=" w "\n"))
+        views {"w1" 16 "w2" 16 "w3" 51}]
+    {:inga.qc/block-hash "H4" :inga.qc/height 4 :inga.qc/view 51
+     :inga.qc/witnesses #{"w1" "w2" "w3"} :inga.qc/vote-count 3
+     :inga.qc/views views
+     :inga.qc/sigs (into {} (map (fn [[w v]] [w (sign w (payload w v))])) views)}))
+
+(deftest a-version-1-certificate-is-read-by-the-version-1-rule-only
+  (let [old (version-1-certificate)
+        check #(att/verify-certificate % chain 3 verify validators)]
+    (is (nil? (check old)) "history stays readable")
+    (is (= 3 (count (att/pending-checks old chain))))
+    (is (every? (fn [[w p s]] (verify w p s)) (att/pending-checks old chain)))
+    (testing "calling it version 2 does not make its signatures count"
+      (is (= :mixed-views (check (assoc old :inga.qc/version 2))))
+      (is (= :bad-signature (check (-> old (assoc :inga.qc/version 2)
+                                       (dissoc :inga.qc/views)))))))
+  (testing "nor does a version 2 vote count for version 1"
+    (is (= :bad-signature
+           (att/verify-certificate
+            (dissoc (claimed (mapv #(signed-vote % 16) ["w1" "w2" "w3"]) 16)
+                    :inga.qc/version)
+            chain 3 verify validators)))))
+
+(deftest both-versions-survive-the-wire-as-what-they-are
+  (doseq [q [(version-1-certificate)
+             (claimed (mapv #(signed-vote % 16) ["w1" "w2" "w3"]) 16)]]
+    (let [[m refusal] (w/decode (w/encode {:type :new-view :witness "w1" :view 51
+                                           :high-qc q}))]
+      (is (nil? refusal))
+      (is (= q (:high-qc m)))
+      (is (nil? (att/verify-certificate (:high-qc m) chain 3 verify validators)))))
+  (testing "a version nobody defined is refused, and so is version 2 with a view per vote"
+    (let [send (fn [q] (second (w/decode (assoc (w/encode {:type :new-view :witness "w1" :view 1
+                                                           :high-qc (version-1-certificate)})
+                                                "high-qc" q))))
+          m (get (w/encode {:type :new-view :witness "w1" :view 1
+                            :high-qc (version-1-certificate)}) "high-qc")]
+      (is (= :bad-shape (send (assoc m "version" 3))))
+      (is (= :bad-shape (send (assoc m "version" 2)))))))

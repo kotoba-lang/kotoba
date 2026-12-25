@@ -88,6 +88,31 @@
   [n]
   (quot (dec n) 3))
 
+;; ── format version ───────────────────────────────────────────────────────────
+
+(def ^:const format-version
+  "The format this library writes. **2.**
+
+  Version 2 means three things that hold together:
+
+  - a certificate is a quorum of votes cast in ONE view, and that view is the
+    certificate's view;
+  - a block's hash covers the view of the certificate it carries, so everybody
+    who voted for a block saw the same one;
+  - a block is final when its certificate and its child's certificate come from
+    two CONSECUTIVE views (`three-chain-commits`).
+
+  Version 1 added votes up across views and asked only for parent links. Its
+  blocks and certificates carry no version field. They are still readable, by
+  the version 1 rule and by nothing else, and `inga.replica` neither signs nor
+  accepts them. A chain keeps the version of its genesis block for its whole
+  life: `direct-extends?` refuses a child of another version, so moving a chain
+  to version 2 is starting a new chain with a new chain id."
+  2)
+
+(defn block-version [block] (:inga.block/version block 1))
+(defn qc-version [qc] (:inga.qc/version qc 1))
+
 ;; ── block / vote / QC shape ──────────────────────────────────────────────────
 
 (defn canonical-block
@@ -95,7 +120,8 @@
   style as `engi.core/canonical-entry` (plain string concatenation, no
   JSON/EDN printer dependency, byte-identical across JVM and cljs)."
   [{:keys [inga.block/height inga.block/parent-hash inga.block/proposals
-           inga.block/proposer inga.block/ts inga.block/round]}]
+           inga.block/proposer inga.block/ts inga.block/round
+           inga.block/justify] :as block}]
   (str "engi/block\n"
        "height=" height "\n"
        "parent-hash=" parent-hash "\n"
@@ -107,7 +133,13 @@
        ;; changes every block hash, which is why ADR-2608680000 D3 resets the
        ;; testnet chain rather than migrating it — the durable committed log
        ;; is keyed by (ref, seq) and survives a chain reset untouched.
-       "round=" round "\n"))
+       "round=" round "\n"
+       ;; Version 2 only, so a version 1 block still hashes to what it did.
+       ;; `parent-hash` already names the block the certificate is for; the view
+       ;; is the other half of what the certificate says.
+       (when (not= 1 (block-version block))
+         (str "version=" (block-version block) "\n"
+              "justify-view=" (:inga.qc/view justify) "\n"))))
 
 (defn make-block
   "Build a block. `justify` is the QC (see `qc`) certifying this block's
@@ -129,15 +161,21 @@
   certified the parent — which is the only round a proposer is entitled to
   without further evidence. Skipping rounds (the case a departed leader
   creates) additionally needs a timeout certificate and is NOT yet accepted;
-  see `inga.replica/proposal-round-ok?`."
-  [{:keys [height parent-hash proposals proposer ts justify round]}]
+  see `inga.replica/proposal-round-ok?`.
+
+  `version` defaults to `format-version`. Pass 1 only to rebuild a block of a
+  chain that was made under version 1, its genesis for example."
+  [{:keys [height parent-hash proposals proposer ts justify round version]
+    :or {version format-version}}]
+  (cond->
   {:inga.block/height height
    :inga.block/parent-hash (or parent-hash "genesis")
    :inga.block/proposals (vec proposals)
    :inga.block/proposer proposer
    :inga.block/ts ts
    :inga.block/round (or round (inc (:inga.qc/view justify -1)))
-   :inga.block/justify justify})
+   :inga.block/justify justify}
+    (not= 1 version) (assoc :inga.block/version version)))
 
 (defn make-vote
   "A witness's vote for a specific block. Unsigned here — signing is
@@ -160,7 +198,12 @@
   twice toward quorum; this is the concrete place equivocation gets
   neutralized. Throws if the votes don't actually agree on block-hash/height
   (a caller bug, not a Byzantine-tolerance case — routing votes for
-  different blocks into one `qc` call is a programming error)."
+  different blocks into one `qc` call is a programming error).
+
+  The same goes for the view: a certificate is a quorum of ONE view. Two
+  quorums share an honest witness and an honest witness votes once per view,
+  so one view certifies at most one block. Votes of different views share no
+  such witness, and adding them up proves nothing about either view."
   ([votes n] (qc votes n nil))
   ([votes n view]
    (when (seq votes)
@@ -170,9 +213,13 @@
                          votes)
         (throw (ex-info "qc: all votes must target the same block-hash/height"
                          {:votes votes})))
+      (when-not (every? #(= view (:inga.vote/view % view)) votes)
+        (throw (ex-info "qc: all votes must be cast in the certificate's view"
+                        {:view view :votes votes})))
       (let [distinct-witnesses (set (map :inga.vote/witness votes))]
         (when (>= (count distinct-witnesses) (quorum-size n))
-          (cond-> {:inga.qc/block-hash block-hash
+          (cond-> {:inga.qc/version format-version
+                   :inga.qc/block-hash block-hash
                    :inga.qc/height height
                    :inga.qc/witnesses distinct-witnesses
                    :inga.qc/vote-count (count distinct-witnesses)}
@@ -192,13 +239,21 @@
   block that merely NAMES a parent hash without a QC actually certifying
   that parent is not a safe direct extension — this double-check (link +
   justify) is what stops a Byzantine proposer from splicing an uncertified
-  block into the chain."
+  block into the chain.
+
+  Parent, child and certificate are of one format version. The genesis block
+  is the one parent nobody voted for, so the certificate that names it carries
+  no view of its own: any other view than 0 is a claim nobody can check."
   [hash-fn parent child]
   (let [parent-hash (hash-fn parent)
         justify (:inga.block/justify child)]
     (boolean
      (and (= parent-hash (:inga.block/parent-hash child))
           justify
+          (= (block-version parent) (block-version child))
+          (if (= 0 (:inga.block/height parent))
+            (or (= 1 (block-version child)) (= 0 (:inga.qc/view justify 0)))
+            (= (block-version child) (qc-version justify)))
           (= parent-hash (:inga.qc/block-hash justify))
           (= (:inga.block/height parent) (:inga.qc/height justify))))))
 
@@ -213,6 +268,46 @@
           (recur (inc mid) hi)
           (recur lo mid)))
       lo)))
+
+;; ── version 2: consecutive views ─────────────────────────────────────────────
+
+(defn- certified-views
+  "The views in which the block at `i` is known to be certified: the one its
+  child carries, and the one of a certificate the caller holds."
+  [hash-fn chain i held-qc]
+  (let [b (nth chain i)
+        child (nth chain (inc i) nil)
+        held (when held-qc (held-qc (hash-fn b)))]
+    (keep :inga.qc/view
+          [(when (and child (direct-extends? hash-fn b child))
+             (:inga.block/justify child))
+           (when (= format-version (qc-version held)) held)])))
+
+(defn- consecutive-view-commits
+  "Version 2: the block at `i` is final when it is certified in view v, by the
+  certificate its child carries, and the child is certified in view v+1. Every
+  block below a final block is final with it, so the answer is the whole
+  prefix.
+
+  Why v+1 and not just later: the quorum of view v+1 voted for the child, so
+  it had seen the certificate of view v and locked on it. No view lies between
+  the two in which a rival could have been certified without that quorum
+  knowing. With a gap there is one."
+  [hash-fn chain start held-qc]
+  (let [final? (fn [i]
+                 (let [b0 (nth chain i)
+                       b1 (nth chain (inc i))
+                       v (:inga.qc/view (:inga.block/justify b1))]
+                   (and (pos? (:inga.block/height b0))
+                        (integer? v)
+                        (direct-extends? hash-fn b0 b1)
+                        (boolean (some #(= (inc v) %)
+                                       (certified-views hash-fn chain (inc i) held-qc))))))
+        top (first (filter final? (range (- (count chain) 2) (dec start) -1)))]
+    (if top (subvec (vec chain) start (inc top)) [])))
+
+(defn- version-2? [chain]
+  (and (seq chain) (= format-version (block-version (nth chain 0)))))
 
 (defn two-chain-commits
   "Blocks committed under the TWO-chain rule: `b0` commits once a single block
@@ -242,11 +337,19 @@
   one that makes one link sufficient.
 
   Same `above-height` bound as `three-chain-commits`, for the same reason: the
-  windows below what a caller already committed are work it would discard."
+  windows below what a caller already committed are work it would discard.
+
+  On a version 2 chain the rule is `consecutive-view-commits`, and `held-qc`
+  (block hash to a VERIFIED certificate, or nil) is what lets a caller use the
+  certificate it holds for the tip instead of waiting for the block that will
+  carry it. That is the one link this rule saves."
   ([hash-fn chain] (two-chain-commits hash-fn chain nil))
-  ([hash-fn chain above-height]
+  ([hash-fn chain above-height] (two-chain-commits hash-fn chain above-height nil))
+  ([hash-fn chain above-height held-qc]
    (let [n (count chain)
          start (if (nil? above-height) 0 (first-index-above chain above-height))]
+     (if (version-2? chain)
+       (consecutive-view-commits hash-fn chain start held-qc)
      (vec
       (keep (fn [i]
               (let [b0 (nth chain i) b1 (nth chain (inc i))]
@@ -254,7 +357,7 @@
                            (= (inc (:inga.block/round b0 0))
                               (:inga.block/round b1 -1)))
                   b0)))
-            (range start (max 0 (dec n))))))))
+            (range start (max 0 (dec n)))))))))
 
 (defn three-chain-commits
   "Given `chain` (a vector of blocks in strictly increasing height order,
@@ -282,18 +385,39 @@
   most needs to catch up is the one least able to.**
 
   Passing the committed height skips exactly the windows the caller would
-  discard, so the answer is unchanged by construction; only the work is."
+  discard, so the answer is unchanged by construction; only the work is.
+
+  ## Version 2 asks for consecutive views
+
+  Three links say that B and B' were certified, not that nothing was certified
+  between them. On a version 2 chain B is final only when the certificate B''
+  carries for B' is from the view right after the one B' carries for B; see
+  `consecutive-view-commits`. When a view failed in between, B waits and is
+  committed together with the next block that qualifies."
   ([hash-fn chain] (three-chain-commits hash-fn chain nil))
   ([hash-fn chain above-height]
    (let [n (count chain)
          start (if (nil? above-height) 0 (first-index-above chain above-height))]
-     (vec
-      (keep (fn [i]
-              (let [b0 (nth chain i) b1 (nth chain (inc i)) b2 (nth chain (+ i 2))]
-                (when (and (direct-extends? hash-fn b0 b1)
-                           (direct-extends? hash-fn b1 b2))
-                  b0)))
-            (range start (max 0 (- n 2))))))))
+     (if (version-2? chain)
+       (consecutive-view-commits hash-fn chain start nil)
+       (vec
+        (keep (fn [i]
+                (let [b0 (nth chain i) b1 (nth chain (inc i)) b2 (nth chain (+ i 2))]
+                  (when (and (direct-extends? hash-fn b0 b1)
+                             (direct-extends? hash-fn b1 b2))
+                    b0)))
+              (range start (max 0 (- n 2)))))))))
+
+(defn fold-final
+  "One step of the three-chain rule for a reader that streams a validated chain
+  and does not keep it. `pending` is the blocks it has not seen final yet.
+  Returns `[newly-final pending']`."
+  [hash-fn pending block]
+  (let [pending (conj (vec pending) block)
+        n (count pending)]
+    (if (and (<= 3 n) (seq (three-chain-commits hash-fn (subvec pending (- n 3)))))
+      [(subvec pending 0 (- n 2)) (subvec pending (- n 2))]
+      [[] pending])))
 
 ;; ── leader rotation ──────────────────────────────────────────────────────────
 
@@ -308,26 +432,25 @@
   (if (keyword? x) (subs (str x) 1) (str x)))
 
 (defn entitled-round
-  "The round a block extending `parent` may claim: one past the parent's own.
+  "The round a block carrying the certificate `justify` for `parent` may claim
+  without further evidence.
 
-  ## Why the parent's round and not the certificate's view
+  In version 2 it is the view after the certificate's. Everybody who holds the
+  block derives the same number, because its hash covers that view, and
+  everybody who has seen the certificate is in that view, because a
+  certificate moves them there (`inga.replica/fold-certificate`). So a round
+  is the view a block is proposed in, each one has one leader, and one that
+  passes without a block hands the turn on.
 
-  The first version derived it from `justify`'s view, which is also exactly
-  agreed and is nevertheless wrong: a QC's view is the view its VOTES were
-  cast in, and that only moves when the pacemaker moves. Two consecutive
-  blocks therefore landed in the same round, so the same witness led both —
-  and, blocked by its own `block-interval`, proposed neither. Measured: every
-  replica voted at height one, reached it, and the network then went quiet
-  with nothing committed.
-
-  A parent's round is carried in the parent block, which is as exactly agreed
-  as its height and moves once per block by construction. With no timeouts the
-  round tracks the height exactly, so leadership rotates block by block just
-  as it did when it was keyed by height — and the ONLY difference is that a
-  round can be skipped when a leader does not produce one, which is the
-  fault-tolerance gap this whole change exists to close."
-  [parent]
-  (inc (:inga.block/round parent 0)))
+  Version 1 took one past the PARENT'S round. A certificate's view was then no
+  fact anybody could rely on, and following it left two blocks in a row to the
+  same leader. The price was that views ran ahead of rounds after every
+  timeout, and a round far enough behind the view needs no evidence: at almost
+  every height a faulty witness could find one it leads and split the votes."
+  [parent justify]
+  (if (= 1 (block-version parent))
+    (inc (:inga.block/round parent 0))
+    (inc (or (:inga.qc/view justify) 0))))
 
 (defn leader-for
   "v1 leader election: plain round-robin over `witnesses` (a vector of
@@ -356,8 +479,8 @@
 
   ## Two entitlements, and only one of them is free
 
-  `parent.round + 1` needs nothing: the parent's round is carried in the
-  parent, so every replica derives the same next one.
+  `entitled-round` needs nothing: it follows from the certificate the block
+  carries, so every replica derives the same one.
 
   Anything HIGHER is a skip — the case a departed leader creates — and is
   only entitled if the intervening rounds actually failed. This function
@@ -379,7 +502,7 @@
   ([witnesses parent block] (proposed-by-its-leader? witnesses parent block (constantly false)))
   ([witnesses parent block skip-ok?]
    (let [r (:inga.block/round block)
-         base (entitled-round parent)]
+         base (entitled-round parent (:inga.block/justify block))]
      (and (integer? r)
           (or (= r base) (and (> r base) (skip-ok? r)))
           (= (id (:inga.block/proposer block)) (id (leader-for witnesses r)))))))
