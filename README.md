@@ -908,10 +908,10 @@ on stderr with its reason. It resolves **no** Maven coordinate and refuses
 
 The kotoba stdlib — `kotoba-lang/{text, edn, spec, coll, test, io, fs, process,
 bytes, json, http, pprint, error}` — is on every classpath **implicitly**, appended after the
-project's own entries from the west sibling checkouts next to this repo, the
+project's own entries from this repository's `lib/kotoba.*`, the
 way `clojure.string` needs no declaration on the host. A project that declares
 one of them keeps its own pin. `KBB_NO_STDLIB=1` turns it off,
-`KBB_STDLIB_ROOT` points at another sibling root, `KBB_DEPS_VERBOSE=1` prints
+`KBB_STDLIB_ROOT` points at another root (`kotoba.text` or `text` in it), `KBB_DEPS_VERBOSE=1` prints
 the pins a first-wins resolution ignored. (Until 2026-09-23 a repository with
 no project file had nowhere to declare `kotoba.lang.text`, and a `deps.edn`
 git coordinate was invisible here.) The same stdlib reaches the two doors that
