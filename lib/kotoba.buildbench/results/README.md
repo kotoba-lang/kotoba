@@ -24,8 +24,8 @@ them is zero:
 | `invalid` | it built something that is not the program; `error` says what |
 | `failed` | the build exited non-zero; `error` carries the tool's own text |
 
-`method.declaredKotobaFuel` records the call-fuel budget the Kotoba lanes were
-given. It is raised above the compiler default on purpose — see the fuel
+`method.declaredKotobaFuel` records the call-fuel budget given to the lanes
+whose `fuelPolicy` is `declared`. The Amu lanes run without one. It is raised above the compiler default on purpose — see the fuel
 section of the top-level README — and the comparators have no equivalent bound
 to raise.
 
