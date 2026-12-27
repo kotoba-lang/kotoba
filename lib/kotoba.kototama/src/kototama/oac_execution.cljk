@@ -1,0 +1,1614 @@
+(ns kototama.oac-execution
+  "Kotoba Lisp / Form / IPLD -> Kototama 7-stage OaC execution core (AWAI-4712).
+
+  Implements ADR 0056 Stages 1->2->3->6->7 and ADR 0061 fail-closed invariants
+  without Holochain dependencies, reusing existing kotoba.vm,
+  kotoba.vm.kototama.datalog, kotoba.vm.kototama.program, kotoba.vm.keccak,
+  ipld.core, multiformats.core, sha2.core, and ed25519.sign primitives.
+
+  - Stage 1->2: parse OaC `(action ...)`, anchor Form/S-form as canonical
+    DAG-CBOR (`monCid` / `monDigest`), check capability parity against all
+    reachable VM method effects, and enforce 5-origin grant intersection
+    (`amu:requires`, `vm:requests`, `grant:right`, `policy:allows`,
+    `runtime:available`) with strict `Data != Authority`.
+  - Stage 3: execute through `kotoba.vm/apply-message` and produce canonical
+    `kototama/receipt/v1` bound by SHA-256 `receiptDigest` and DAG-CBOR
+    `receiptCid`.
+  - Stage 6: reject replayed `opHash`, conflicting payloads, forged digests or
+    CIDs, forbidden secret keys, and unknown/revoked/expired author keys.
+  - Stage 7: append verified receipts to a hash-linked `kotoba.source-chain/v1`
+    `ito` chain (358-byte ASCII message, 454-byte Ed25519-signed frame) and
+    emit the deterministic typed `kototama/mon-ito-anchor-ir/v1` payload for
+    `MonItoAnchor.recordItoReceipt(bytes32,bytes32,address,bytes32,bytes32,uint8)`.
+
+  Transpile boundary (owner directive 2026-12-27):
+  `MonItoAnchor.sol` (network-awai-apex#651), `MonItoAnchorAdapter.sol`
+  (torihiki#124), and `awai-l1-evm-profile.mts` are current `otehon` / `oracle`
+  references. The canonical target direction is deterministic transpilation
+  Kotoba -> `.sol` and Kotoba -> `.mts`; the `MonItoAnchor` IR emitted here
+  carries explicit typed fields suited as a future transpile source.
+
+  Honest conformance boundary (ADR 0056 D6):
+  Loopback Anvil (`chainId: 31337`) rehearsal only; zero Holochain dependency,
+  zero real-money custody, and no claim of full Kototama `core/v1` or `evm/v1`
+  bytecode conformance. Mainnet launch, real funds, and validator genesis
+  remain `requiresOwner: true` outside this module."
+  (:require [ed25519.sign :as ed]
+            [ipld.core :as ipld]
+            [kotoba.bytes :as kbytes]
+            [kotoba.lang.edn :as edn]
+            [kotoba.lang.text :as str]
+            [kotoba.vm :as vm]
+            [kotoba.vm.keccak :as keccak]
+            [kotoba.vm.kototama.datalog :as datalog]
+            [kotoba.vm.kototama.program :as vm-program]
+            [multiformats.core :as mf]
+            [sha2.core :as sha2]))
+
+;; ── Constants & Pinned Contract Metadata ────────────────────────────────────
+
+(def receipt-schema "kototama/receipt/v1")
+(def envelope-schema "kototama/oac-envelope/v1")
+(def grant-decision-schema "kototama/grant-decision/v1")
+(def op-hash-schema "kototama/op-hash/v1")
+(def ito-chain-schema "kototama/ito-chain/v1")
+(def source-chain-schema "kotoba.source-chain/v1")
+(def mon-ito-anchor-ir-schema "kototama/mon-ito-anchor-ir/v1")
+
+(def allowed-chain-id 31337)
+(def max-safe-i53 9007199254740991)
+(def source-chain-msg-len 358)
+(def source-chain-entry-len 454)
+
+(def record-ito-receipt-signature
+  "recordItoReceipt(bytes32,bytes32,address,bytes32,bytes32,uint8)")
+
+(def record-ito-receipt-selector-expected "0x67750446")
+
+(def op-hash-type
+  "MonItoOp(uint256 chainId,address contractAddress,bytes32 monDigest,address author,bytes32 entryDigest,bytes32 stateRoot,uint64 sequence)")
+
+(def valid-statuses #{"pending" "rejected" "reverted" "finalized"})
+
+;; Matches MonItoAnchor.sol (network-awai-apex#651) STATUS_* constants (0 is unset/rejected).
+(def status->mon-ito-code
+  {"pending" 1
+   "rejected" 2
+   "reverted" 3
+   "finalized" 4})
+
+(def mon-ito-code->status
+  {1 "pending"
+   2 "rejected"
+   3 "reverted"
+   4 "finalized"})
+
+;; Compatibility code table matching MonItoAnchorAdapter.sol (torihiki#124).
+(def status->torihiki-code
+  {"pending" 0
+   "rejected" 1
+   "reverted" 2
+   "finalized" 3})
+
+(def trusted-origins #{:amu :vm :grant :policy :runtime})
+
+(def forbidden-secret-keys
+  #{:raw-bearer-token :raw-biscuit :private-key :ambient-host-handle
+    "rawBearerToken" "rawBiscuit" "privateKey" "ambientHostHandle"
+    "raw-bearer-token" "raw-biscuit" "private-key" "ambient-host-handle"})
+
+(def ^:private zero-bytes32 (str "0x" (apply str (repeat 64 "0"))))
+(def ^:private zero-address (str "0x" (apply str (repeat 40 "0"))))
+(def ^:private genesis-prev-dashes (apply str (repeat 64 "-")))
+
+(def ^:private mon-ito-anchor-typed-fields
+  [{:name "opHash" :solidityType "bytes32" :tsType "string" :indexed true :role "idempotency-key"}
+   {:name "monDigest" :solidityType "bytes32" :tsType "string" :indexed true :role "rule-anchor"}
+   {:name "author" :solidityType "address" :tsType "string" :indexed true :role "actor-account"}
+   {:name "entryDigest" :solidityType "bytes32" :tsType "string" :indexed false :role "ito-entry-digest"}
+   {:name "stateRoot" :solidityType "bytes32" :tsType "string" :indexed false :role "post-state-root"}
+   {:name "status" :solidityType "uint8" :tsType "1 | 2 | 3 | 4" :indexed false :role "receipt-status-code"}])
+
+(def ^:private otehon-refs
+  {:solidity "network-awai/network-awai-apex#651:contracts/itonami-core/src/MonItoAnchor.sol"
+   :solidityAdapter "kotoba-lang/torihiki#124:contracts/src/MonItoAnchorAdapter.sol"
+   :typescript "network-awai/network-awai-apex#651:ontology/otehon/awai-l1-evm-profile.mts"})
+
+;; ── Portable byte, hex, digest, and ABI helpers ─────────────────────────────
+
+(defn utf8-bytes
+  "UTF-8 bytes of string `s` as a persistent vector of unsigned ints (0..255)."
+  [s]
+  #?(:clj (mapv #(bit-and (int %) 0xff) (kbytes/utf8-bytes ^String s))
+     :cljs (mapv #(bit-and % 0xff) (array-seq (.encode (js/TextEncoder.) s)))))
+
+(defn bytes->hex
+  "Lowercase hex string (no 0x prefix) for any byte sequence."
+  [bs]
+  (apply str
+         (map (fn [b]
+                (let [n (bit-and (int b) 0xff)
+                      h #?(:clj (Integer/toString n 16)
+                           :cljs (.toString n 16))]
+                  (if (= 1 (count h)) (str "0" h) h)))
+              (seq bs))))
+
+(defn- strip0x [h]
+  (if (and (string? h)
+           (or (str/starts-with? h "0x") (str/starts-with? h "0X")))
+    (subs h 2)
+    (or h "")))
+
+(defn hex->bytes
+  "Decode a hex string (optional 0x prefix) into a vector of 0..255 ints, or nil."
+  [h]
+  (when (string? h)
+    (let [clean (str/lower (strip0x h))]
+      (when (and (even? (count clean))
+                 (or (empty? clean) (boolean (re-matches #"[0-9a-f]+" clean))))
+        (mapv (fn [[a b]]
+                #?(:clj (Integer/parseInt (str a b) 16)
+                   :cljs (js/parseInt (str a b) 16)))
+              (partition 2 clean))))))
+
+(defn sha256-bytes
+  "SHA-256 digest of byte sequence `bs` as a vector of 32 unsigned ints."
+  [bs]
+  (sha2/sha256 (mapv #(bit-and (int %) 0xff) (seq bs))))
+
+(defn sha256-hex-0x
+  "0x-prefixed lowercase SHA-256 hex digest of byte sequence `bs`."
+  [bs]
+  (str "0x" (sha2/sha256-hex (mapv #(bit-and (int %) 0xff) (seq bs)))))
+
+(defn keccak256-bytes
+  "Keccak-256 digest (original padding, Ethereum compatible) as 32 unsigned ints."
+  [bs]
+  (mapv #(bit-and (int %) 0xff) (keccak/keccak256 (mapv #(bit-and (int %) 0xff) (seq bs)))))
+
+(defn keccak256-hex-0x
+  "0x-prefixed lowercase Keccak-256 hex digest of byte sequence `bs`."
+  [bs]
+  (str "0x" (bytes->hex (keccak256-bytes bs))))
+
+(def record-ito-receipt-selector
+  "4-byte ABI function selector derived via Keccak-256."
+  (subs (keccak256-hex-0x (utf8-bytes record-ito-receipt-signature)) 0 10))
+
+(defn norm-bytes32 [h]
+  (when (string? h)
+    (let [clean (str/lower (strip0x h))]
+      (when (and (= 64 (count clean))
+                 (boolean (re-matches #"[0-9a-f]{64}" clean)))
+        (str "0x" clean)))))
+
+(defn nonzero-bytes32? [h]
+  (let [n (norm-bytes32 h)]
+    (boolean (and n (not= n zero-bytes32)))))
+
+(defn norm-address [a]
+  (when (string? a)
+    (let [clean (str/lower (strip0x a))]
+      (when (and (= 40 (count clean))
+                 (boolean (re-matches #"[0-9a-f]{40}" clean)))
+        (str "0x" clean)))))
+
+(defn nonzero-address? [a]
+  (let [n (norm-address a)]
+    (boolean (and n (not= n zero-address)))))
+
+(defn- nat-i53? [n]
+  (and (integer? n) (<= 0 n) (<= n max-safe-i53)))
+
+(defn uint-word-bytes
+  "Encode non-negative integer (0..2^53-1) as 32 big-endian bytes."
+  [n]
+  (when (nat-i53? n)
+    (loop [v n, i 0, low []]
+      (if (= i 8)
+        (vec (concat (repeat 24 0) (reverse low)))
+        (recur (quot v 256) (inc i) (conj low (mod v 256)))))))
+
+(defn pubkey->evm-address
+  "Deterministically derive a 20-byte EVM account address from a 32-byte
+  Ed25519 public key (last 20 bytes of Keccak-256)."
+  [pubkey-bytes]
+  (let [pk (mapv #(bit-and (int %) 0xff) (seq pubkey-bytes))]
+    (when-not (= 32 (count pk))
+      (throw (ex-info "kototama.oac-execution: Ed25519 public key must be 32 bytes"
+                      {:length (count pk)})))
+    (str "0x" (bytes->hex (subvec (keccak256-bytes pk) 12 32)))))
+
+(defn- zero-pad-decimal [n width]
+  (let [s (str n)
+        pad (- width (count s))]
+    (when (neg? pad)
+      (throw (ex-info "kototama.oac-execution: decimal field exceeds width"
+                      {:value n :width width})))
+    (str (apply str (repeat pad "0")) s)))
+
+;; ── Holochain-free & secret guards ──────────────────────────────────────────
+
+(defn forbidden-holochain-text?
+  "True when a string names a retired Holochain runtime/wire dependency.
+  Boolean invariant keys like `holochainDependency` do not match."
+  [s]
+  (boolean (and (string? s)
+                (re-find #"(?i)\b(holochain|holoport|lair|zome|conductor|happ)\b" s))))
+
+(defn- key-name-str [k]
+  (cond
+    (keyword? k) (if (namespace k) (str (namespace k) "/" (name k)) (name k))
+    (symbol? k) (if (namespace k) (str (namespace k) "/" (name k)) (name k))
+    (string? k) k
+    :else (str k)))
+
+(defn- contains-holochain-flag-true? [x]
+  (cond
+    (map? x)
+    (some (fn [[k v]]
+            (let [kn (str/lower (key-name-str k))]
+              (or (and (or (= kn "holochain-dependency")
+                           (= kn "holochaindependency"))
+                       (true? v))
+                  (contains-holochain-flag-true? v))))
+          x)
+    (sequential? x) (some contains-holochain-flag-true? x)
+    (set? x) (some contains-holochain-flag-true? x)
+    :else false))
+
+(defn- contains-holochain-ref? [x]
+  (cond
+    (string? x) (forbidden-holochain-text? x)
+    (keyword? x) (forbidden-holochain-text? (key-name-str x))
+    (symbol? x) (forbidden-holochain-text? (key-name-str x))
+    (map? x) (some (fn [[k v]]
+                     (let [kn (str/lower (key-name-str k))]
+                       (or (and (or (= kn "holochain-dependency")
+                                    (= kn "holochaindependency"))
+                                (true? v))
+                           (and (not= kn "holochain-dependency")
+                                (not= kn "holochaindependency")
+                                (contains-holochain-ref? k))
+                           (contains-holochain-ref? v))))
+                   x)
+    (sequential? x) (some contains-holochain-ref? x)
+    (set? x) (some contains-holochain-ref? x)
+    :else false))
+
+(defn- contains-authority-from-cid-true? [x]
+  (cond
+    (map? x)
+    (some (fn [[k v]]
+            (let [kn (str/lower (key-name-str k))]
+              (or (and (or (= kn "authority-from-cid-allowed")
+                           (= kn "authorityfromcidallowed"))
+                       (true? v))
+                  (contains-authority-from-cid-true? v))))
+          x)
+    (sequential? x) (some contains-authority-from-cid-true? x)
+    (set? x) (some contains-authority-from-cid-true? x)
+    :else false))
+
+(defn- find-forbidden-secret-key [x]
+  (cond
+    (map? x)
+    (some (fn [[k v]]
+            (if (contains? forbidden-secret-keys k)
+              k
+              (find-forbidden-secret-key v)))
+          x)
+    (sequential? x) (some find-forbidden-secret-key x)
+    (set? x) (some find-forbidden-secret-key x)
+    :else nil))
+
+;; ── Canonical IPLD Data Model conversion ────────────────────────────────────
+
+(defn- sort-key-str [x]
+  (pr-str x))
+
+(defn canonical-ipld-value
+  "Convert closed Kotoba Lisp S-form / Form / EDN data into deterministic
+  IPLD DAG-CBOR Data Model values (string map keys, vectors for sequences,
+  explicit tags for keywords, symbols, and sorted sets). Rejects host objects."
+  [x]
+  (cond
+    (nil? x) nil
+    (boolean? x) x
+    (integer? x) x
+    (string? x) x
+    (ipld/link? x) x
+    (keyword? x) ["$kw" (key-name-str x)]
+    (symbol? x) ["$sym" (key-name-str x)]
+    (set? x) ["$set" (mapv canonical-ipld-value (sort-by sort-key-str x))]
+    (list? x) ["$list" (mapv canonical-ipld-value x)]
+    (vector? x) (mapv canonical-ipld-value x)
+    (sequential? x) (mapv canonical-ipld-value x)
+    (map? x)
+    (reduce (fn [acc [k v]]
+              (when-not (or (string? k) (keyword? k) (symbol? k))
+                (throw (ex-info "kototama.oac-execution: map key must be string, keyword, or symbol"
+                                {:key k})))
+              (assoc acc (key-name-str k) (canonical-ipld-value v)))
+            (sorted-map)
+            (sort-by (comp key-name-str key) x))
+    :else
+    (throw (ex-info "kototama.oac-execution: non-portable value cannot enter IPLD"
+                    {:value x :type (type x)}))))
+
+(defn- fail
+  ([reason] (fail reason {}))
+  ([reason detail]
+   (merge {:ok? false
+           :status "rejected"
+           :reason reason
+           :holochainDependency false
+           :authorityFromCidAllowed false}
+          detail)))
+
+(defn- canonical-cbor-bytes [value]
+  (ipld/encode (canonical-ipld-value value)))
+
+(defn- canonical-sha256-0x [value]
+  (sha256-hex-0x (canonical-cbor-bytes value)))
+
+;; ── Stage 1: Parse OaC `(action ...)` and anchor Form -> `monDigest` ────────
+
+(defn- parse-action-clauses [clauses]
+  (reduce (fn [acc clause]
+            (if (and (sequential? clause) (= 2 (count clause)))
+              (assoc acc (first clause) (second clause))
+              (throw (ex-info "kototama.oac-execution: malformed action clause"
+                              {:clause clause}))))
+          {}
+          clauses))
+
+(defn- normalize-action-map [raw]
+  (let [action-id (or (:action/id raw) (:id raw) (get raw "actionId"))
+        id-str (when action-id (key-name-str action-id))
+        effect-row (set (map key-name-str (or (:effect-row raw) (get raw "effectRow") [])))
+        capabilities (set (map key-name-str (or (:capabilities raw) (get raw "capabilities") [])))
+        modes (set (map (fn [m] (keyword (key-name-str m)))
+                        (or (:modes raw) (get raw "modes") [])))
+        receipt-required (if (contains? raw :receipt-required)
+                           (:receipt-required raw)
+                           (get raw "receiptRequired"))
+        authority-source (when-let [s (or (:authority-source raw) (get raw "authoritySource"))]
+                           (keyword (key-name-str s)))
+        params (vec (or (:params raw) (get raw "params") []))
+        reads (vec (or (:reads raw) (get raw "reads") []))
+        writes (vec (or (:writes raw) (get raw "writes") []))
+        effectful? (or (seq effect-row) (seq capabilities))]
+    (cond
+      (contains-holochain-flag-true? raw)
+      (fail :holochain-dependency-forbidden)
+
+      (contains-holochain-ref? raw)
+      (fail :holochain-dependency-forbidden)
+
+      (contains-authority-from-cid-true? raw)
+      (fail :authority-from-cid-forbidden)
+
+      (or (nil? id-str) (str/blank? id-str))
+      (fail :invalid-action-id)
+
+      (and effectful? (not= :host-grant-intersection authority-source))
+      (fail :invalid-authority-source {:expected :host-grant-intersection
+                                       :actual authority-source})
+
+      (and effectful? (not (true? receipt-required)))
+      (fail :receipt-required-must-be-true)
+
+      (and effectful? (empty? capabilities))
+      (fail :empty-action-capabilities)
+
+      (and effectful? (not (contains? modes :validate-only)))
+      (fail :missing-validate-only-mode {:modes modes})
+
+      :else
+      {:ok? true
+       :action {:action/id id-str
+                :params params
+                :reads reads
+                :writes writes
+                :effect-row effect-row
+                :capabilities capabilities
+                :modes modes
+                :receipt-required (boolean receipt-required)
+                :authority-source authority-source
+                :holochainDependency false
+                :authorityFromCidAllowed false}})))
+
+(defn parse-oac-action
+  "Parse and validate a kotoba/oac/v1 `(action ...)` declaration given as an
+  EDN string, S-expression list, or normalized map."
+  [input]
+  (try
+    (let [form (if (string? input) (edn/read-string input) input)]
+      (cond
+        (map? form)
+        (normalize-action-map form)
+
+        (and (sequential? form) (>= (count form) 2) (= 'action (first form)))
+        (let [action-id (second form)
+              clauses (parse-action-clauses (drop 2 form))]
+          (normalize-action-map (assoc clauses :action/id action-id)))
+
+        :else
+        (fail :invalid-oac-action-form {:form form})))
+    (catch #?(:clj Exception :cljs :default) e
+      (fail :malformed-oac-action {:message #?(:clj (.getMessage e) :cljs (str e))}))))
+
+(defn form->mon-anchor
+  "Anchor a Kotoba Lisp S-form, rule/logic Form, `forms.model` map, or
+  `kototama.vm/program` into canonical DAG-CBOR bytes, `monCid`, `monDigest`,
+  and `kotobaSchemaDigest`. Never grants authority (`Data != Authority`)."
+  ([form-data] (form->mon-anchor form-data {}))
+  ([form-data {:keys [schema-version] :or {schema-version "kotoba/form/v1"}}]
+   (try
+     (cond
+       (contains-holochain-ref? form-data)
+       (fail :holochain-dependency-forbidden)
+
+       (contains-authority-from-cid-true? form-data)
+       (fail :authority-from-cid-forbidden)
+
+       :else
+       (let [canon (canonical-ipld-value form-data)
+             bytes (ipld/encode canon)
+             mon-cid (ipld/cid bytes)
+             mon-digest (sha256-hex-0x bytes)
+             schema-digest (canonical-sha256-0x {"schema" schema-version
+                                                 "monDigest" mon-digest
+                                                 "holochainDependency" false
+                                                 "authorityFromCidAllowed" false})]
+         {:ok? true
+          :monCid mon-cid
+          :monDigest mon-digest
+          :kotobaSchemaDigest schema-digest
+          :bytes bytes
+          :holochainDependency false
+          :authorityFromCidAllowed false
+          :grantsAuthority false}))
+     (catch #?(:clj Exception :cljs :default) e
+       (fail :invalid-form-data {:message #?(:clj (.getMessage e) :cljs (str e))})))))
+
+(defn encode-ipld-envelope
+  "Validate a canonical `kototama.vm/program`, store program/state/envelope
+  blocks in `store` (`{:get-fn :put!}`), and return their CIDs."
+  [store {:keys [action form-anchor program actor-state]}]
+  (try
+    (cond
+      (or (not (map? store)) (not (ifn? (:put! store))))
+      (fail :invalid-store)
+
+      (or (contains-holochain-ref? action)
+          (contains-holochain-ref? form-anchor)
+          (contains-holochain-ref? program))
+      (fail :holochain-dependency-forbidden)
+
+      :else
+      (let [_ (vm-program/decode-canonical program)
+            put! (:put! store)
+            program-cid (ipld/put-node! put! program)
+            mon-bytes (:bytes form-anchor)
+            mon-cid (:monCid form-anchor)
+            _ (when (and mon-cid mon-bytes) (put! mon-cid mon-bytes))
+            state-cid (when (some? actor-state)
+                        (ipld/put-node! put! (canonical-ipld-value actor-state)))
+            envelope (cond-> {"schema" envelope-schema
+                              "actionId" (or (:action/id action) "")
+                              "monCid" (ipld/link mon-cid)
+                              "monDigest" (:monDigest form-anchor)
+                              "programCid" (ipld/link program-cid)
+                              "holochainDependency" false
+                              "authorityFromCidAllowed" false}
+                       state-cid (assoc "stateCid" (ipld/link state-cid)))
+            envelope-cid (ipld/put-node! put! envelope)]
+        {:ok? true
+         :envelopeCid envelope-cid
+         :programCid program-cid
+         :stateCid state-cid
+         :monCid mon-cid
+         :monDigest (:monDigest form-anchor)
+         :holochainDependency false
+         :authorityFromCidAllowed false}))
+    (catch #?(:clj Exception :cljs :default) e
+      (fail :invalid-envelope-or-program {:message #?(:clj (.getMessage e) :cljs (str e))}))))
+
+;; ── Stage 1->2: Capability parity + 5-origin grant intersection ─────────────
+
+(defn normalize-effect-name
+  "Normalize a Kototama / Amu effect representation into its canonical string
+  capability name, or nil on malformed shapes."
+  [eff]
+  (cond
+    (keyword? eff) (key-name-str eff)
+    (string? eff) (when-not (str/blank? eff) eff)
+    (and (vector? eff) (= 1 (count eff)) (string? (first eff)) (not (str/blank? (first eff))))
+    (first eff)
+    (and (vector? eff) (= 2 (count eff)) (= ["keyword" "cap/call"] (first eff)))
+    (let [[tag v] (second eff)]
+      (cond
+        (and (= "keyword" tag) (string? v) (not (str/blank? v))) v
+        (and (= "integer" tag) (string? v) (not (str/blank? v))) (str "cap/call:" v)
+        :else nil))
+    :else nil))
+
+(defn- collect-called-methods [expr]
+  (if-not (and (vector? expr) (string? (first expr)))
+    []
+    (let [[tag a b c] expr]
+      (case tag
+        ("const" "var") []
+        "call" (into [a] (mapcat collect-called-methods b))
+        ("do" "vector" "list" "set" "recur") (vec (mapcat collect-called-methods a))
+        ("arith" "compare" "effect") (vec (mapcat collect-called-methods b))
+        "map" (vec (mapcat (fn [[k v]] (concat (collect-called-methods k)
+                                               (collect-called-methods v)))
+                           a))
+        ("let" "loop") (into (vec (mapcat (fn [[_ v]] (collect-called-methods v)) a))
+                             (collect-called-methods b))
+        "if" (vec (concat (collect-called-methods a)
+                          (collect-called-methods b)
+                          (collect-called-methods c)))
+        ("get" "dissoc") (vec (concat (collect-called-methods a)
+                                      (collect-called-methods b)))
+        "assoc" (vec (concat (collect-called-methods a)
+                             (collect-called-methods b)
+                             (collect-called-methods c)))
+        []))))
+
+(defn method-reachable-effects
+  "Return `{:ok? true :effects [raw-effect ...]}` for `method-name` and every
+  internal method reachable from its body via `call` (cycle-safe)."
+  [program method-name]
+  (try
+    (let [decoded (vm-program/decode-canonical program)
+          methods (get decoded "methods")
+          exports (set (get decoded "exports"))]
+      (cond
+        (not (contains? exports method-name))
+        (fail :method-not-exported {:method method-name})
+
+        (not (contains? methods method-name))
+        (fail :unknown-method {:method method-name})
+
+        :else
+        (loop [queue [method-name], visited #{}, raw-effects []]
+          (if (empty? queue)
+            {:ok? true :effects (vec (distinct raw-effects))}
+            (let [mname (first queue)
+                  rest-q (subvec queue 1)]
+              (if (contains? visited mname)
+                (recur rest-q visited raw-effects)
+                (if-let [m (get methods mname)]
+                  (let [callees (collect-called-methods (get m "body"))
+                        effs (get m "effects" [])]
+                    (recur (into rest-q callees)
+                           (conj visited mname)
+                           (into raw-effects effs)))
+                  (fail :unknown-method {:method mname}))))))))
+    (catch #?(:clj Exception :cljs :default) e
+      (fail :invalid-vm-program {:message #?(:clj (.getMessage e) :cljs (str e))}))))
+
+(defn check-capability-parity
+  "Stage 1->2 parity check: verify that the OaC action's declared
+  `:capabilities` strictly cover every effect declared on `method-name` and any
+  internal callee it reaches. Unknown effects and undeclared effects fail closed."
+  ([action program method-name] (check-capability-parity action program method-name {}))
+  ([action program method-name {:keys [catalog]}]
+   (let [reach (method-reachable-effects program method-name)]
+     (if-not (:ok? reach)
+       reach
+       (let [raw-effects (:effects reach)
+             normalized (mapv normalize-effect-name raw-effects)
+             declared-caps (set (map key-name-str (:capabilities action)))
+             effect-row (set (map key-name-str (:effect-row action)))
+             catalog-set (when (some? catalog) (set (map key-name-str catalog)))
+             malformed? (some nil? normalized)
+             unknown (when catalog-set
+                       (vec (sort (remove catalog-set normalized))))
+             missing (vec (sort (remove declared-caps normalized)))]
+         (cond
+           malformed?
+           (fail :malformed-vm-effect {:rawEffects raw-effects})
+
+           (seq unknown)
+           (fail :unknown-effect {:unknownEffects unknown})
+
+           (and (seq normalized) (empty? effect-row))
+           (fail :pure-action-cannot-bind-effectful-method
+                 {:vmEffects (vec (sort normalized))})
+
+           (seq missing)
+           (fail :undeclared-vm-effect
+                 {:missingCapabilities missing
+                  :declaredCapabilities (vec (sort declared-caps))
+                  :vmEffects (vec (sort normalized))})
+
+           :else
+           {:ok? true
+            :effectRow (vec (sort (distinct normalized)))
+            :rawEffects raw-effects
+            :declaredCapabilities (vec (sort declared-caps))}))))))
+
+(defn authorize-five-origins
+  "Stage 2 authorization using the real five-origin Datalog join
+  (`kotoba.vm.kototama.datalog/authorize`). Enforces `Data != Authority`:
+  CID presence, state facts, or missing origins NEVER mint `grant:right`."
+  [{:keys [actor program-cid method effects resource origin-facts
+           authority-metadata datalog-budget
+           authority-from-cid-allowed cid-only-grant state-fact-as-grant
+           holochain-dependency]}]
+  (let [secret-key (find-forbidden-secret-key authority-metadata)]
+    (cond
+      (or (true? holochain-dependency) (contains-holochain-ref? authority-metadata))
+      (fail :holochain-dependency-forbidden)
+
+      (or (true? authority-from-cid-allowed) (some? cid-only-grant))
+      (fail :authority-from-cid-forbidden)
+
+      (some? state-fact-as-grant)
+      (fail :state-fact-cannot-mint-grant)
+
+      (some? secret-key)
+      (fail :forbidden-secret-in-authority {:key secret-key})
+
+      (empty? effects)
+      (let [meta-safe (or (when (map? authority-metadata)
+                            (canonical-ipld-value authority-metadata))
+                          {})
+            grant-digest (canonical-sha256-0x
+                          {"schema" grant-decision-schema
+                           "actor" (or actor "")
+                           "method" (or method "")
+                           "programCid" (or program-cid "")
+                           "resource" (or resource "")
+                           "effectRow" []
+                           "origins" []
+                           "decisions" []
+                           "metadata" meta-safe})]
+        {:ok? true
+         :grantDigest grant-digest
+         :decisions []
+         :origins []
+         :fuelUsed 0})
+
+      (not (map? origin-facts))
+      (fail :missing-authority-origin {:missingOrigins (vec (sort (map name trusted-origins)))})
+
+      :else
+      (let [extra-origins (vec (sort (remove trusted-origins (keys origin-facts))))
+            missing-origins (vec (sort (keep (fn [o]
+                                               (let [v (get origin-facts o)]
+                                                 (when-not (and (vector? v) (seq v)) (name o))))
+                                             trusted-origins)))]
+        (cond
+          (seq extra-origins)
+          (fail :untrusted-authority-origin {:extraOrigins (mapv name extra-origins)})
+
+          (seq missing-origins)
+          (fail :missing-authority-origin {:missingOrigins missing-origins})
+
+          :else
+          (loop [remaining (seq effects), decisions [], fuel-used 0]
+            (if (nil? remaining)
+              (let [effect-row (vec (sort (distinct (map :effect decisions))))
+                    origins-list (vec (sort (map name trusted-origins)))
+                    meta-safe (or (when (map? authority-metadata)
+                                    (canonical-ipld-value authority-metadata))
+                                  {})
+                    grant-digest (canonical-sha256-0x
+                                  {"schema" grant-decision-schema
+                                   "actor" actor
+                                   "method" method
+                                   "programCid" (or program-cid "")
+                                   "resource" resource
+                                   "effectRow" effect-row
+                                   "origins" origins-list
+                                   "decisions" (mapv (fn [d]
+                                                       {"actor" (:actor d)
+                                                        "method" (:method d)
+                                                        "effect" (:effect d)
+                                                        "resource" (:resource d)
+                                                        "origins" (:origins d)})
+                                                     decisions)
+                                   "metadata" meta-safe})]
+                {:ok? true
+                 :grantDigest grant-digest
+                 :decisions decisions
+                 :origins (vec (sort trusted-origins))
+                 :fuelUsed fuel-used})
+              (let [raw-eff (first remaining)
+                    res (datalog/authorize origin-facts actor raw-eff resource datalog-budget)
+                    step-fuel (+ fuel-used (long (or (:fuel-used res) 0)))]
+                (cond
+                  (= :allow (:decision res))
+                  (recur (next remaining)
+                         (conj decisions {:actor actor
+                                          :method method
+                                          :effect (normalize-effect-name raw-eff)
+                                          :resource resource
+                                          :origins (vec (sort (map name trusted-origins)))})
+                         step-fuel)
+
+                  (= :resource-exhaustion (:decision res))
+                  (fail :authority-budget-exhausted
+                        {:status "reverted"
+                         :detail res
+                         :fuelUsed step-fuel})
+
+                  :else
+                  (fail (if (= :invalid-authority-evidence (:reason res))
+                          :origin-impersonation-or-invalid-evidence
+                          :incomplete-authority-intersection)
+                        {:detail res
+                         :fuelUsed step-fuel}))))))))))
+
+;; ── Stage 3: Op hash, canonical `kototama/receipt/v1`, VM execution ─────────
+
+(defn compute-op-hash
+  "Deterministic 0x-prefixed SHA-256 operation hash (idempotency key) binding
+  chainId, monDigest, actor, method, args, nonce, and prevStateRoot."
+  [{:keys [chain-id mon-digest actor method args nonce prev-state-root]}]
+  (when-not (and (integer? chain-id) (pos? chain-id))
+    (throw (ex-info "kototama.oac-execution: invalid chain-id" {:chain-id chain-id})))
+  (when-not (nonzero-bytes32? mon-digest)
+    (throw (ex-info "kototama.oac-execution: invalid mon-digest" {:mon-digest mon-digest})))
+  (when-not (and (string? actor) (not (str/blank? actor)))
+    (throw (ex-info "kototama.oac-execution: invalid actor" {:actor actor})))
+  (when-not (and (string? method) (not (str/blank? method)))
+    (throw (ex-info "kototama.oac-execution: invalid method" {:method method})))
+  (when-not (nat-i53? nonce)
+    (throw (ex-info "kototama.oac-execution: invalid nonce" {:nonce nonce})))
+  (when-not (norm-bytes32 prev-state-root)
+    (throw (ex-info "kototama.oac-execution: invalid prev-state-root" {:prev-state-root prev-state-root})))
+  (canonical-sha256-0x
+   {"schema" op-hash-schema
+    "chainId" chain-id
+    "monDigest" (norm-bytes32 mon-digest)
+    "actor" actor
+    "method" method
+    "args" (canonical-ipld-value (vec (or args [])))
+    "nonce" nonce
+    "prevStateRoot" (norm-bytes32 prev-state-root)}))
+
+(defn compute-evm-op-hash
+  "Exact EIP-style Keccak-256 MonItoOp hash matching `MonItoAnchorAdapter.sol`
+  and `torihiki.evm.anchor/compute-op-hash` (torihiki#124)."
+  [{:keys [chain-id contract mon-digest author entry-digest state-root sequence]}]
+  (let [cid-w (uint-word-bytes chain-id)
+        contract-n (norm-address contract)
+        mon-n (norm-bytes32 mon-digest)
+        author-n (norm-address author)
+        entry-n (norm-bytes32 entry-digest)
+        root-n (norm-bytes32 state-root)
+        seq-w (uint-word-bytes sequence)]
+    (when-not (and cid-w contract-n mon-n author-n entry-n root-n seq-w)
+      (throw (ex-info "kototama.oac-execution: invalid EVM opHash input"
+                      {:chain-id chain-id :contract contract :sequence sequence})))
+    (let [typehash (keccak256-bytes (utf8-bytes op-hash-type))
+          contract-w (vec (concat (repeat 12 0) (hex->bytes contract-n)))
+          author-w (vec (concat (repeat 12 0) (hex->bytes author-n)))]
+      (keccak256-hex-0x
+       (concat typehash
+               cid-w
+               contract-w
+               (hex->bytes mon-n)
+               author-w
+               (hex->bytes entry-n)
+               (hex->bytes root-n)
+               seq-w)))))
+
+(defn- receipt-body-for-digest [receipt]
+  (dissoc receipt :receiptDigest :receiptCid))
+
+(defn- compute-receipt-digests [receipt]
+  (let [bytes (canonical-cbor-bytes (receipt-body-for-digest receipt))]
+    {:receiptDigest (sha256-hex-0x bytes)
+     :receiptCid (ipld/cid bytes)}))
+
+(defn- state-root-of [store state-cid return-val]
+  (let [state-node (when (and state-cid (ifn? (:get-fn store)))
+                     (ipld/get-node (:get-fn store) state-cid))]
+    (canonical-sha256-0x
+     {"stateCid" (or state-cid "")
+      "stateNode" (canonical-ipld-value state-node)
+      "return" (canonical-ipld-value return-val)})))
+
+(defn- denied-grant-digest [op-hash reason]
+  (canonical-sha256-0x
+   {"schema" grant-decision-schema
+    "decision" "denied"
+    "reason" (key-name-str reason)
+    "opHash" (or (norm-bytes32 op-hash) zero-bytes32)}))
+
+(defn build-receipt-v1
+  "Construct a canonical, digest- and CID-bound `kototama/receipt/v1` map.
+  Always records `:holochainDependency false` and `:authorityFromCidAllowed false`."
+  [{:keys [monDigest opHash actor method effectRow grantDigest status
+           prevStateRoot nextStateRoot fuelUsed
+           chainId programCid monCid messageCid stateBeforeCid stateAfterCid
+           actionId outcomeDetail authorityDecision]}]
+  (let [base {:schema receipt-schema
+              :monDigest (norm-bytes32 monDigest)
+              :opHash (norm-bytes32 opHash)
+              :actor actor
+              :method method
+              :effectRow (vec (sort (distinct (map key-name-str (or effectRow [])))))
+              :grantDigest (norm-bytes32 grantDigest)
+              :status status
+              :prevStateRoot (norm-bytes32 prevStateRoot)
+              :nextStateRoot (norm-bytes32 nextStateRoot)
+              :fuelUsed (long (or fuelUsed 0))
+              :holochainDependency false
+              :authorityFromCidAllowed false}
+        enriched (cond-> base
+                   chainId (assoc :chainId chainId)
+                   programCid (assoc :programCid programCid)
+                   monCid (assoc :monCid monCid)
+                   messageCid (assoc :messageCid messageCid)
+                   stateBeforeCid (assoc :stateBeforeCid stateBeforeCid)
+                   stateAfterCid (assoc :stateAfterCid stateAfterCid)
+                   actionId (assoc :actionId actionId)
+                   (some? outcomeDetail) (assoc :outcomeDetail outcomeDetail)
+                   authorityDecision (assoc :authorityDecision authorityDecision))
+        {:keys [receiptDigest receiptCid]} (compute-receipt-digests enriched)]
+    (assoc enriched
+           :receiptDigest receiptDigest
+           :receiptCid receiptCid)))
+
+(defn receipt-v1->vm-spec-receipt
+  "Project a `kototama/receipt/v1` into the 11-key `spec/kototama-vm-v1.edn`
+  `:receipt` shape accepted by `kototama.receipt-debug/problems`."
+  [receipt]
+  {:machine-spec :kototama.vm/spec-v1
+   :implementation "kototama.oac-execution"
+   :profile :core/v1
+   :message-cid (or (:messageCid receipt) (:opHash receipt))
+   :program-cid (or (:programCid receipt) (:monCid receipt))
+   :state-before (or (:stateBeforeCid receipt) (:prevStateRoot receipt))
+   :state-after (or (:stateAfterCid receipt) (:nextStateRoot receipt))
+   :outcome (case (:status receipt)
+              "finalized" :success
+              "pending" :pending
+              "reverted" :revert
+              "rejected" :rejected
+              :invalid)
+   :fuel-used (:fuelUsed receipt)
+   :events (vec (for [eff (:effectRow receipt)]
+                  {:event :capability-effect :effect eff}))
+   :authority-decision (or (:authorityDecision receipt)
+                           {:manifest-cid (or (:monCid receipt) (:monDigest receipt))
+                            :grant-ids [(:grantDigest receipt)]
+                            :policy-id "five-origin-policy"
+                            :world "kototama/core/v1"
+                            :epoch 0})})
+
+(defn execute-and-receipt
+  "Stage 1->2->3 execution: verify capability parity and 5-origin grant
+  intersection BEFORE invoking `kotoba.vm/apply-message`, and ALWAYS return a
+  canonical `kototama/receipt/v1` (including on rejection and revert)."
+  [store {:keys [action form-anchor program actor caller method args
+                 actor-state nonce fuel chain-id resource origin-facts
+                 authority-metadata datalog-budget effect-fn mode catalog
+                 authority-from-cid-allowed cid-only-grant state-fact-as-grant
+                 holochain-dependency]
+          :or {chain-id allowed-chain-id nonce 0 fuel vm/default-fuel
+               args [] mode :validate-and-execute}}]
+  (let [env (encode-ipld-envelope store {:action action
+                                         :form-anchor form-anchor
+                                         :program program
+                                         :actor-state actor-state})]
+    (if-not (:ok? env)
+      env
+      (let [program-cid (:programCid env)
+            state-before-cid (:stateCid env)
+            prev-state-root (state-root-of store state-before-cid nil)
+            op-hash (compute-op-hash {:chain-id chain-id
+                                      :mon-digest (:monDigest env)
+                                      :actor actor
+                                      :method method
+                                      :args args
+                                      :nonce nonce
+                                      :prev-state-root prev-state-root})
+            message-cid (canonical-sha256-0x
+                         {"chainId" chain-id "caller" (or caller actor)
+                          "actor" actor "method" method
+                          "args" (canonical-ipld-value args) "nonce" nonce})
+            parity (check-capability-parity action program method {:catalog catalog})
+            auth (when (:ok? parity)
+                   (authorize-five-origins
+                    {:actor actor
+                     :program-cid program-cid
+                     :method method
+                     :effects (:rawEffects parity)
+                     :resource resource
+                     :origin-facts origin-facts
+                     :authority-metadata authority-metadata
+                     :datalog-budget datalog-budget
+                     :authority-from-cid-allowed authority-from-cid-allowed
+                     :cid-only-grant cid-only-grant
+                     :state-fact-as-grant state-fact-as-grant
+                     :holochain-dependency holochain-dependency}))]
+        (cond
+          (not (:ok? parity))
+          (let [r (build-receipt-v1
+                   {:monDigest (:monDigest env)
+                    :opHash op-hash
+                    :actor actor
+                    :method method
+                    :effectRow []
+                    :grantDigest (denied-grant-digest op-hash (:reason parity))
+                    :status "rejected"
+                    :prevStateRoot prev-state-root
+                    :nextStateRoot prev-state-root
+                    :fuelUsed 0
+                    :chainId chain-id
+                    :programCid program-cid
+                    :monCid (:monCid env)
+                    :messageCid message-cid
+                    :stateBeforeCid state-before-cid
+                    :stateAfterCid state-before-cid
+                    :actionId (:action/id action)
+                    :outcomeDetail (key-name-str (:reason parity))})]
+            (assoc parity :receipt r))
+
+          (not (:ok? auth))
+          (let [r (build-receipt-v1
+                   {:monDigest (:monDigest env)
+                    :opHash op-hash
+                    :actor actor
+                    :method method
+                    :effectRow (:effectRow parity)
+                    :grantDigest (denied-grant-digest op-hash (:reason auth))
+                    :status (if (= "reverted" (:status auth)) "reverted" "rejected")
+                    :prevStateRoot prev-state-root
+                    :nextStateRoot prev-state-root
+                    :fuelUsed (long (or (:fuelUsed auth) 0))
+                    :chainId chain-id
+                    :programCid program-cid
+                    :monCid (:monCid env)
+                    :messageCid message-cid
+                    :stateBeforeCid state-before-cid
+                    :stateAfterCid state-before-cid
+                    :actionId (:action/id action)
+                    :outcomeDetail (key-name-str (:reason auth))})]
+            (assoc auth :receipt r))
+
+          :else
+          (let [auth-facts-fn (when (seq (:rawEffects parity))
+                                (fn [_req]
+                                  {:resource resource
+                                   :origin-facts origin-facts}))
+                machine (cond-> {:get-fn (:get-fn store)
+                                 :put! (:put! store)
+                                 :authority-facts-fn auth-facts-fn
+                                 :datalog-budget datalog-budget}
+                          effect-fn (assoc :effect-fn effect-fn))
+                vm-res (vm/apply-message
+                        machine
+                        {:actors {actor {:code program-cid
+                                         :state state-before-cid
+                                         :nonce nonce
+                                         :balance 0}}
+                         :from (or caller actor)
+                         :to actor
+                         :method method
+                         :args (vec args)
+                         :fuel fuel})
+                vm-receipt (:receipt vm-res)
+                exit (:exit vm-receipt)
+                ok? (true? (:ok? vm-res))
+                state-after-cid (if ok?
+                                  (get-in vm-res [:actors actor :state])
+                                  state-before-cid)
+                status (cond
+                         (and ok? (= :validate-only mode)) "pending"
+                         ok? "finalized"
+                         (= :unauthorized exit) "rejected"
+                         :else "reverted")
+                next-state-root (if ok?
+                                  (state-root-of store state-after-cid (:return vm-receipt))
+                                  prev-state-root)
+                world-val (or (some (fn [[pred w]] (when (= "runtime:world" pred) w))
+                                    (:runtime origin-facts))
+                              "kototama/core/v1")
+                authority-decision {:manifest-cid (:monCid env)
+                                    :grant-ids [(:grantDigest auth)]
+                                    :policy-id (or (get authority-metadata :policy-id)
+                                                   (get authority-metadata "policyId")
+                                                   "five-origin-policy")
+                                    :world world-val
+                                    :epoch (long (or (get authority-metadata :epoch)
+                                                     (get authority-metadata "epoch")
+                                                     0))}
+                receipt (build-receipt-v1
+                         {:monDigest (:monDigest env)
+                          :opHash op-hash
+                          :actor actor
+                          :method method
+                          :effectRow (:effectRow parity)
+                          :grantDigest (:grantDigest auth)
+                          :status status
+                          :prevStateRoot prev-state-root
+                          :nextStateRoot next-state-root
+                          :fuelUsed (long (or (:fuel-used vm-receipt) 0))
+                          :chainId chain-id
+                          :programCid program-cid
+                          :monCid (:monCid env)
+                          :messageCid message-cid
+                          :stateBeforeCid state-before-cid
+                          :stateAfterCid state-after-cid
+                          :actionId (:action/id action)
+                          :outcomeDetail (key-name-str exit)
+                          :authorityDecision authority-decision})]
+            (if ok?
+              {:ok? true
+               :status status
+               :return (:return vm-receipt)
+               :receipt receipt
+               :envelope env
+               :grant auth
+               :vm-result vm-res}
+              {:ok? false
+               :status status
+               :reason exit
+               :receipt receipt
+               :envelope env
+               :grant auth
+               :vm-result vm-res})))))))
+
+;; ── Stage 6: Key lifecycle & receipt forgery / replay verification ──────────
+
+(defn new-key-registry
+  "Create an immutable author-key registry for `ito` append verification."
+  []
+  {:keys {}})
+
+(defn register-author-key
+  "Register an Ed25519 author key with explicit validity bounds."
+  [registry {:keys [key-id public-key-bytes author-address not-before-ms expires-at-ms]}]
+  (let [pk (mapv #(bit-and (int %) 0xff) (seq public-key-bytes))]
+    (when-not (and (string? key-id) (not (str/blank? key-id)))
+      (throw (ex-info "kototama.oac-execution: invalid key-id" {:key-id key-id})))
+    (when-not (= 32 (count pk))
+      (throw (ex-info "kototama.oac-execution: public key must be 32 bytes" {:key-id key-id})))
+    (when-not (and (integer? not-before-ms) (integer? expires-at-ms)
+                   (< not-before-ms expires-at-ms))
+      (throw (ex-info "kototama.oac-execution: invalid key validity window" {:key-id key-id})))
+    (let [addr (if author-address
+                 (do (when-not (nonzero-address? author-address)
+                       (throw (ex-info "kototama.oac-execution: invalid author address"
+                                       {:author-address author-address})))
+                     (norm-address author-address))
+                 (pubkey->evm-address pk))]
+      (assoc-in registry [:keys key-id]
+                {:key-id key-id
+                 :public-key-bytes pk
+                 :public-key-hex (bytes->hex pk)
+                 :author-address addr
+                 :not-before-ms not-before-ms
+                 :expires-at-ms expires-at-ms
+                 :status :active}))))
+
+(defn revoke-author-key
+  "Revoke an author key fail-closed."
+  [registry key-id]
+  (if (get-in registry [:keys key-id])
+    (assoc-in registry [:keys key-id :status] :revoked)
+    (assoc-in registry [:keys key-id] {:key-id key-id :status :revoked})))
+
+(defn check-author-key
+  "Validate author key status and validity window at `now-ms`."
+  [registry key-id now-ms]
+  (let [rec (get-in registry [:keys key-id])]
+    (cond
+      (nil? rec) (fail :unknown-author-key {:keyId key-id})
+      (= :revoked (:status rec)) (fail :revoked-author-key {:keyId key-id})
+      (not (integer? now-ms)) (fail :invalid-clock {:nowMs now-ms})
+      (< now-ms (:not-before-ms rec)) (fail :author-key-not-yet-valid {:keyId key-id :nowMs now-ms})
+      (>= now-ms (:expires-at-ms rec)) (fail :expired-author-key {:keyId key-id :nowMs now-ms})
+      :else {:ok? true :key rec})))
+
+(defn verify-receipt-v1
+  "Verify structure, ADR 0061 invariants, absence of secrets, and exact
+  recomputed SHA-256 `receiptDigest` and DAG-CBOR `receiptCid`."
+  [receipt]
+  (cond
+    (not (map? receipt))
+    (fail :receipt-not-a-map)
+
+    (not= receipt-schema (:schema receipt))
+    (fail :invalid-receipt-schema {:schema (:schema receipt)})
+
+    (not= false (:holochainDependency receipt))
+    (fail :holochain-dependency-forbidden)
+
+    (not= false (:authorityFromCidAllowed receipt))
+    (fail :authority-from-cid-forbidden)
+
+    (some? (find-forbidden-secret-key receipt))
+    (fail :forbidden-secret-in-receipt {:key (find-forbidden-secret-key receipt)})
+
+    (not (contains? valid-statuses (:status receipt)))
+    (fail :invalid-receipt-status {:status (:status receipt)})
+
+    (not (nonzero-bytes32? (:monDigest receipt)))
+    (fail :invalid-mon-digest)
+
+    (not (nonzero-bytes32? (:opHash receipt)))
+    (fail :invalid-op-hash)
+
+    (not (nonzero-bytes32? (:grantDigest receipt)))
+    (fail :invalid-grant-digest)
+
+    (not (norm-bytes32 (:prevStateRoot receipt)))
+    (fail :invalid-prev-state-root)
+
+    (not (norm-bytes32 (:nextStateRoot receipt)))
+    (fail :invalid-next-state-root)
+
+    (and (= "finalized" (:status receipt))
+         (not (nonzero-bytes32? (:nextStateRoot receipt))))
+    (fail :zero-state-root-for-finalized)
+
+    (not (and (integer? (:fuelUsed receipt)) (not (neg? (:fuelUsed receipt)))))
+    (fail :invalid-fuel-used)
+
+    (or (not (string? (:actor receipt))) (str/blank? (:actor receipt)))
+    (fail :invalid-actor)
+
+    (or (not (string? (:method receipt))) (str/blank? (:method receipt)))
+    (fail :invalid-method)
+
+    (not (vector? (:effectRow receipt)))
+    (fail :invalid-effect-row)
+
+    :else
+    (let [{expected-digest :receiptDigest
+           expected-cid :receiptCid} (compute-receipt-digests receipt)]
+      (cond
+        (not= expected-digest (:receiptDigest receipt))
+        (fail :forged-receipt-digest {:expected expected-digest
+                                      :actual (:receiptDigest receipt)})
+
+        (not= expected-cid (:receiptCid receipt))
+        (fail :forged-receipt-cid {:expected expected-cid
+                                   :actual (:receiptCid receipt)})
+
+        :else
+        {:ok? true :receipt receipt}))))
+
+;; ── Stage 7: `ito` chain (`kotoba.source-chain/v1`) + `MonItoAnchor` IR ─────
+
+(defn format-source-chain-v1-message
+  "Format the exact 358-byte fixed-width ASCII message defined in
+  `lib/kotoba.sourceChain/kotoba/source_chain.kotoba`."
+  [{:keys [agent-pubkey-hex seq prev-hex ts policy-hex content-hex]}]
+  (let [agent (str/lower (strip0x agent-pubkey-hex))
+        policy (str/lower (strip0x policy-hex))
+        content (str/lower (strip0x content-hex))
+        prev (if (zero? seq) genesis-prev-dashes (str/lower (strip0x prev-hex)))]
+    (when-not (re-matches #"[0-9a-f]{64}" agent)
+      (throw (ex-info "kototama.oac-execution: invalid agent pubkey hex" {})))
+    (when-not (re-matches #"[0-9a-f]{64}" policy)
+      (throw (ex-info "kototama.oac-execution: invalid policy hex" {})))
+    (when-not (re-matches #"[0-9a-f]{64}" content)
+      (throw (ex-info "kototama.oac-execution: invalid content hex" {})))
+    (when-not (or (and (zero? seq) (= prev genesis-prev-dashes))
+                  (boolean (re-matches #"[0-9a-f]{64}" prev)))
+      (throw (ex-info "kototama.oac-execution: invalid prev hash" {:seq seq :prev prev})))
+    (let [seq-str (zero-pad-decimal seq 20)
+          ts-str (zero-pad-decimal ts 20)
+          _ (when-not (and (str/starts-with? seq-str "00")
+                           (str/starts-with? ts-str "00"))
+              (throw (ex-info "kototama.oac-execution: seq/ts must start with 00" {})))
+          msg (str source-chain-schema "\n"
+                   "agent:" agent "\n"
+                   "seq:" seq-str "\n"
+                   "prev:" prev "\n"
+                   "ts:" ts-str "\n"
+                   "policy:" policy "\n"
+                   "content:" content "\n")
+          bs (utf8-bytes msg)]
+      (when-not (= source-chain-msg-len (count bs))
+        (throw (ex-info "kototama.oac-execution: source-chain message length mismatch"
+                        {:length (count bs) :expected source-chain-msg-len})))
+      msg)))
+
+(defn new-ito-chain
+  "Construct an empty append-only, hash-linked `ito` chain state."
+  ([] (new-ito-chain {}))
+  ([{:keys [chain-id contract-address] :or {chain-id allowed-chain-id}}]
+   {:schema ito-chain-schema
+    :chainId chain-id
+    :contractAddress (when contract-address (norm-address contract-address))
+    :monAnchors {}
+    :entries []
+    :seenOpHashes {}
+    :holochainDependency false
+    :authorityFromCidAllowed false}))
+
+(defn anchor-mon
+  "Immutably anchor a `monDigest` inside `ito-chain`. Overwrites fail closed."
+  [ito-chain mon-anchor]
+  (let [mon-d (norm-bytes32 (:monDigest mon-anchor))
+        schema-d (norm-bytes32 (:kotobaSchemaDigest mon-anchor))
+        mon-cid (:monCid mon-anchor)]
+    (cond
+      (or (true? (:holochainDependency mon-anchor))
+          (contains-holochain-ref? mon-anchor))
+      (fail :holochain-dependency-forbidden)
+
+      (true? (:authorityFromCidAllowed mon-anchor))
+      (fail :authority-from-cid-forbidden)
+
+      (not (nonzero-bytes32? mon-d))
+      (fail :invalid-mon-digest)
+
+      (not (nonzero-bytes32? schema-d))
+      (fail :invalid-kotoba-schema-digest)
+
+      (or (not (string? mon-cid)) (str/blank? mon-cid))
+      (fail :invalid-mon-cid)
+
+      (contains? (:monAnchors ito-chain) mon-d)
+      (fail :mon-already-anchored {:monDigest mon-d})
+
+      :else
+      (let [rec {:monDigest mon-d
+                 :monCid mon-cid
+                 :kotobaSchemaDigest schema-d
+                 :holochainDependency false
+                 :authorityFromCidAllowed false}]
+        {:ok? true
+         :chain (assoc-in ito-chain [:monAnchors mon-d] rec)
+         :mon rec}))))
+
+(defn query-by-op-hash
+  "Look up an already-recorded `ito` entry by normalized `opHash`
+  (ADR 0056 D4: query after timeout instead of resending)."
+  [ito-chain op-hash]
+  (when-let [k (norm-bytes32 op-hash)]
+    (get-in ito-chain [:seenOpHashes k])))
+
+(defn append-ito-receipt
+  "Verify a `receipt-v1`, check author key validity, enforce anchored
+  `monDigest` and `opHash` replay rejection, sign/verify a 454-byte
+  `kotoba.source-chain/v1` frame, and append to `ito-chain`."
+  [ito-chain {:keys [receipt key-registry key-id secret-key signature-hex now-ms]}]
+  (let [rv (verify-receipt-v1 receipt)]
+    (if-not (:ok? rv)
+      rv
+      (let [kv (check-author-key key-registry key-id now-ms)]
+        (if-not (:ok? kv)
+          kv
+          (let [mon-d (norm-bytes32 (:monDigest receipt))
+                op-h (norm-bytes32 (:opHash receipt))
+                existing (get-in ito-chain [:seenOpHashes op-h])]
+            (cond
+              (not (contains? (:monAnchors ito-chain) mon-d))
+              (fail :mon-not-anchored {:monDigest mon-d})
+
+              (some? existing)
+              (if (= (:receiptDigest existing) (:receiptDigest receipt))
+                (fail :op-hash-replay-rejected {:opHash op-h :existingSeq (:seq existing)})
+                (fail :op-hash-conflict {:opHash op-h}))
+
+              :else
+              (let [key-rec (:key kv)
+                    pk (:public-key-bytes key-rec)
+                    pk-hex (:public-key-hex key-rec)
+                    seq-num (count (:entries ito-chain))
+                    prev-hex (if (zero? seq-num)
+                               genesis-prev-dashes
+                               (strip0x (:entryDigest (last (:entries ito-chain)))))
+                    msg (format-source-chain-v1-message
+                         {:agent-pubkey-hex pk-hex
+                          :seq seq-num
+                          :prev-hex prev-hex
+                          :ts now-ms
+                          :policy-hex (strip0x mon-d)
+                          :content-hex (strip0x (:receiptDigest receipt))})
+                    msg-bytes (utf8-bytes msg)
+                    sig-bytes (cond
+                                (some? secret-key)
+                                (let [sk (if (map? secret-key)
+                                           secret-key
+                                           (ed/secret-key! secret-key))]
+                                  (ed/sign sk msg-bytes))
+
+                                (some? signature-hex)
+                                (hex->bytes signature-hex)
+
+                                :else nil)]
+                (cond
+                  (not (and sig-bytes (= 64 (count sig-bytes))))
+                  (fail :missing-or-invalid-signature)
+
+                  (not (ed/verify pk msg-bytes sig-bytes))
+                  (fail :invalid-author-signature {:keyId key-id})
+
+                  :else
+                  (let [frame (vec (concat pk sig-bytes msg-bytes))
+                        _ (when-not (= source-chain-entry-len (count frame))
+                            (throw (ex-info "kototama.oac-execution: invalid source-chain frame length"
+                                            {:length (count frame)})))
+                        entry-digest (sha256-hex-0x msg-bytes)
+                        entry {:seq seq-num
+                               :opHash op-h
+                               :monDigest mon-d
+                               :receiptDigest (:receiptDigest receipt)
+                               :receiptCid (:receiptCid receipt)
+                               :prevEntryDigest (if (zero? seq-num)
+                                                  zero-bytes32
+                                                  (str "0x" prev-hex))
+                               :entryDigest entry-digest
+                               :keyId key-id
+                               :authorPubkeyHex pk-hex
+                               :authorAddress (:author-address key-rec)
+                               :signatureHex (bytes->hex sig-bytes)
+                               :timestampMs now-ms
+                               :sourceChainSchema source-chain-schema
+                               :sourceChainMessage msg
+                               :sourceChainFrameLength (count frame)
+                               :holochainDependency false
+                               :authorityFromCidAllowed false
+                               :receipt receipt}
+                        entry-cid (ipld/cid (canonical-cbor-bytes (dissoc entry :receipt)))
+                        entry (assoc entry :entryCid entry-cid)]
+                    {:ok? true
+                     :chain (-> ito-chain
+                                (update :entries conj entry)
+                                (assoc-in [:seenOpHashes op-h] entry))
+                     :entry entry}))))))))))
+
+(defn verify-ito-chain
+  "Verify every entry in `ito-chain`: linkage, fixed-width 358-byte message,
+  454-byte frame length, Ed25519 signature, receipt digest/CID, unique opHash,
+  and Holochain-free invariants."
+  [ito-chain]
+  (let [entries (:entries ito-chain)]
+    (loop [i 0, prev-digest nil, seen #{}]
+      (if (>= i (count entries))
+        {:ok? true :count (count entries) :headDigest (or prev-digest zero-bytes32)}
+        (let [e (nth entries i)
+              pk (hex->bytes (:authorPubkeyHex e))
+              sig (hex->bytes (:signatureHex e))
+              msg (:sourceChainMessage e)
+              msg-bytes (when (string? msg) (utf8-bytes msg))
+              expected-prev (if (zero? i) genesis-prev-dashes (strip0x prev-digest))
+              expected-msg (when (and pk (= 32 (count pk))
+                                      (nonzero-bytes32? (:monDigest e))
+                                      (nonzero-bytes32? (:receiptDigest e))
+                                      (integer? (:timestampMs e)))
+                             (try
+                               (format-source-chain-v1-message
+                                {:agent-pubkey-hex (:authorPubkeyHex e)
+                                 :seq i
+                                 :prev-hex expected-prev
+                                 :ts (:timestampMs e)
+                                 :policy-hex (strip0x (:monDigest e))
+                                 :content-hex (strip0x (:receiptDigest e))})
+                               (catch #?(:clj Exception :cljs :default) _ nil)))
+              rv (verify-receipt-v1 (:receipt e))]
+          (cond
+            (not= false (:holochainDependency e))
+            (fail :holochain-dependency-forbidden {:at i})
+
+            (not (:ok? rv))
+            (assoc rv :at i)
+
+            (not= i (:seq e))
+            (fail :seq-mismatch {:at i :expected i :actual (:seq e)})
+
+            (not= (if (zero? i) zero-bytes32 prev-digest) (:prevEntryDigest e))
+            (fail :prev-digest-mismatch {:at i})
+
+            (contains? seen (:opHash e))
+            (fail :op-hash-replay-rejected {:at i :opHash (:opHash e)})
+
+            (not= (:receiptDigest (:receipt e)) (:receiptDigest e))
+            (fail :receipt-digest-mismatch {:at i})
+
+            (not= (:monDigest (:receipt e)) (:monDigest e))
+            (fail :mon-digest-mismatch {:at i})
+
+            (not= source-chain-entry-len (:sourceChainFrameLength e))
+            (fail :invalid-frame-length {:at i})
+
+            (or (nil? expected-msg) (not= expected-msg msg))
+            (fail :malformed-source-chain-message {:at i})
+
+            (not (and pk sig (= 32 (count pk)) (= 64 (count sig))
+                      (ed/verify pk msg-bytes sig)))
+            (fail :invalid-author-signature {:at i})
+
+            (not= (sha256-hex-0x msg-bytes) (:entryDigest e))
+            (fail :entry-digest-mismatch {:at i})
+
+            :else
+            (recur (inc i) (:entryDigest e) (conj seen (:opHash e)))))))))
+
+(defn build-mon-ito-anchor-payload
+  "Emit the deterministic typed `kototama/mon-ito-anchor-ir/v1` payload and ABI
+  calldata for `MonItoAnchor.recordItoReceipt(opHash, monDigest, author,
+  entryDigest, stateRoot, status)`.
+
+  Uses `MonItoAnchor.sol` (`network-awai-apex#651`) and `awai-l1-evm-profile.mts`
+  as current `otehon` / `oracle` references while keeping typed IR fields clean
+  for future deterministic transpilation Kotoba -> `.sol` and Kotoba -> `.mts`."
+  [{:keys [receipt ito-entry chain-id author-address contract-address
+           real-money-enabled mainnet-allowed]
+    :or {chain-id allowed-chain-id real-money-enabled false mainnet-allowed false}}]
+  (let [rv (verify-receipt-v1 receipt)
+        author (norm-address (or author-address (:authorAddress ito-entry)))]
+    (cond
+      (not= false real-money-enabled)
+      (fail :real-money-requires-owner {:requiresOwner true})
+
+      (not= false mainnet-allowed)
+      (fail :mainnet-requires-owner {:requiresOwner true})
+
+      (not= allowed-chain-id chain-id)
+      (fail :chain-id-not-rehearsal-loopback {:chainId chain-id :requiresOwner true})
+
+      (not (:ok? rv))
+      rv
+
+      (not (map? ito-entry))
+      (fail :missing-ito-entry)
+
+      (not= (norm-bytes32 (:opHash receipt)) (norm-bytes32 (:opHash ito-entry)))
+      (fail :op-hash-mismatch)
+
+      (not= (norm-bytes32 (:monDigest receipt)) (norm-bytes32 (:monDigest ito-entry)))
+      (fail :mon-digest-mismatch)
+
+      (not= (:receiptDigest receipt) (:receiptDigest ito-entry))
+      (fail :receipt-digest-mismatch)
+
+      (not (nonzero-address? author))
+      (fail :invalid-author-address)
+
+      (not (nonzero-bytes32? (:entryDigest ito-entry)))
+      (fail :invalid-entry-digest)
+
+      (and (= "finalized" (:status receipt))
+           (not (nonzero-bytes32? (:nextStateRoot receipt))))
+      (fail :zero-state-root-for-finalized)
+
+      (and (some? contract-address) (not (nonzero-address? contract-address)))
+      (fail :invalid-contract-address)
+
+      :else
+      (let [op-hash (norm-bytes32 (:opHash receipt))
+            mon-digest (norm-bytes32 (:monDigest receipt))
+            entry-digest (norm-bytes32 (:entryDigest ito-entry))
+            state-root (norm-bytes32 (:nextStateRoot receipt))
+            status-name (:status receipt)
+            status-code (get status->mon-ito-code status-name)
+            torihiki-code (get status->torihiki-code status-name)
+            author-word (str (apply str (repeat 24 "0")) (strip0x author))
+            status-word (bytes->hex (uint-word-bytes status-code))
+            calldata (str record-ito-receipt-selector
+                          (strip0x op-hash)
+                          (strip0x mon-digest)
+                          author-word
+                          (strip0x entry-digest)
+                          (strip0x state-root)
+                          status-word)]
+        {:ok? true
+         :payload {:irSchema mon-ito-anchor-ir-schema
+                   :contract "MonItoAnchor"
+                   :function "recordItoReceipt"
+                   :signature record-ito-receipt-signature
+                   :selector record-ito-receipt-selector
+                   :calldata calldata
+                   :chainId chain-id
+                   :contractAddress (when contract-address (norm-address contract-address))
+                   :transpileTargets ["solidity" "typescript-mts"]
+                   :otehonRefs otehon-refs
+                   :invariants {:holochainDependency false
+                                :authorityFromCidAllowed false
+                                :realMoneyEnabled false
+                                :mainnetAllowed false
+                                :requiresOwner false}
+                   :typedFields mon-ito-anchor-typed-fields
+                   :args {:opHash op-hash
+                          :monDigest mon-digest
+                          :author author
+                          :entryDigest entry-digest
+                          :stateRoot state-root
+                          :status status-code
+                          :statusName status-name}
+                   :torihikiCompat {:adapter "MonItoAnchorAdapter"
+                                    :statusCodeZeroBased torihiki-code}}}))))
+
+(defn execute-oac-pipeline
+  "Full end-to-end ADR 0056 / ADR 0061 pipeline:
+  S-form `(action ...)` -> Form `monDigest` -> IPLD envelope ->
+  Stage 1->2 capability parity & 5-origin grant -> Stage 3 `receipt-v1` ->
+  Stage 6 verification -> Stage 7 `ito` append -> `MonItoAnchor` payload."
+  [{:keys [store action-form form-data program actor caller method args
+           actor-state nonce fuel chain-id contract-address resource
+           origin-facts authority-metadata datalog-budget effect-fn mode
+           catalog ito-chain key-registry key-id secret-key now-ms
+           author-address auto-anchor-mon?
+           authority-from-cid-allowed cid-only-grant state-fact-as-grant
+           holochain-dependency real-money-enabled mainnet-allowed]
+    :or {chain-id allowed-chain-id nonce 0 fuel vm/default-fuel
+         args [] mode :validate-and-execute auto-anchor-mon? true
+         real-money-enabled false mainnet-allowed false}}]
+  (let [parsed (parse-oac-action action-form)]
+    (if-not (:ok? parsed)
+      parsed
+      (let [mon-anchor (form->mon-anchor (or form-data program))]
+        (if-not (:ok? mon-anchor)
+          mon-anchor
+          (let [exec-res (execute-and-receipt
+                          store
+                          {:action (:action parsed)
+                           :form-anchor mon-anchor
+                           :program program
+                           :actor actor
+                           :caller caller
+                           :method method
+                           :args args
+                           :actor-state actor-state
+                           :nonce nonce
+                           :fuel fuel
+                           :chain-id chain-id
+                           :resource resource
+                           :origin-facts origin-facts
+                           :authority-metadata authority-metadata
+                           :datalog-budget datalog-budget
+                           :effect-fn effect-fn
+                           :mode mode
+                           :catalog catalog
+                           :authority-from-cid-allowed authority-from-cid-allowed
+                           :cid-only-grant cid-only-grant
+                           :state-fact-as-grant state-fact-as-grant
+                           :holochain-dependency holochain-dependency})]
+            (if-not (:ok? exec-res)
+              exec-res
+              (let [base-chain (or ito-chain (new-ito-chain {:chain-id chain-id
+                                                             :contract-address contract-address}))
+                    anchored (if (or (not auto-anchor-mon?)
+                                     (contains? (:monAnchors base-chain)
+                                                (norm-bytes32 (:monDigest mon-anchor))))
+                               {:ok? true :chain base-chain}
+                               (anchor-mon base-chain mon-anchor))]
+                (if-not (:ok? anchored)
+                  anchored
+                  (let [appended (append-ito-receipt
+                                  (:chain anchored)
+                                  {:receipt (:receipt exec-res)
+                                   :key-registry key-registry
+                                   :key-id key-id
+                                   :secret-key secret-key
+                                   :now-ms now-ms})]
+                    (if-not (:ok? appended)
+                      (assoc appended :receipt (:receipt exec-res))
+                      (let [payload-res (build-mon-ito-anchor-payload
+                                         {:receipt (:receipt exec-res)
+                                          :ito-entry (:entry appended)
+                                          :chain-id chain-id
+                                          :author-address author-address
+                                          :contract-address contract-address
+                                          :real-money-enabled real-money-enabled
+                                          :mainnet-allowed mainnet-allowed})]
+                        (if-not (:ok? payload-res)
+                          (assoc payload-res :receipt (:receipt exec-res) :entry (:entry appended))
+                          {:ok? true
+                           :action (:action parsed)
+                           :monAnchor (dissoc mon-anchor :bytes)
+                           :envelope (:envelope exec-res)
+                           :grant (:grant exec-res)
+                           :receipt (:receipt exec-res)
+                           :return (:return exec-res)
+                           :chain (:chain appended)
+                           :entry (:entry appended)
+                           :anchorPayload (:payload payload-res)})))))))))))))
