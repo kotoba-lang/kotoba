@@ -118,6 +118,20 @@ Identity, clock, persistence, scheduling, and execution stay outside this pure
 kernel and enter through `kotoba-lang` providers. The retained CLJC/event-fold
 boundary is recorded in `migration/bounded-run-v1.edn`.
 
+## Proposal-only cybernetics outer loop (KOTOBA-1100 / JUN-1876)
+
+`lib/kotoba.ontologyRuntime/otehon/cybernetics/dynamics-adapter.mts` exposes
+`projectAgentRunTelemetry` and `evaluateAgentRunTelemetry` to project bounded
+run-loop telemetry (`agent.run` statuses/budgets and `agent.turn-loop`
+iteration counts, grace flag, and exit reasons `0..4`) into the offline
+`awai.cybernetics-feedback.v1` evaluator.
+
+That outer loop is strictly proposal-only (`proposalOnly: true`,
+`grantsAuthority: false`, `dataEqualsAuthority: false`, `maxStartsWhenHeld: 0`):
+it never overrides run budgets, `:held` states, `:rejected`/`:cancelled`
+dead-end refusals, or owner gates, and leaves `src/agent/turn_loop.kotoba` and
+`migration/hermes-turn-loop-golden.edn` unchanged.
+
 ## Status
 
 Split out of `kotoba-lang/ao` on 2026-07-29, where it had been placed by
