@@ -1,0 +1,457 @@
+(ns kototama.oac-execution-test
+  "Positive and negative tests for ADR 0056 / ADR 0061 7-stage OaC execution core
+  (AWAI-4712). Runs identically on JVM Clojure and kbb --backend sci."
+  (:require #?(:clj [kotoba.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer [deftest is testing] :include-macros true])
+            [ed25519.sign :as ed]
+            [ipld.core :as ipld]
+            [kotoba.vm :as vm]
+            [kototama.oac-execution :as oac]
+            [kototama.receipt-debug :as receipt-debug]))
+
+;; ── Shared fixtures ─────────────────────────────────────────────────────────
+
+(def ^:private sample-action-sform
+  "(action :ocx/approve-gate
+     (:params [[:case-id :kotoba/String]
+               [:gate-id :kotoba/String]
+               [:content-hash :kotoba/String]])
+     (:reads [:ocx/ActionBinding :ocx/ExecutionLayer])
+     (:writes [:ocx/GateApproval])
+     (:effect-row #{:ledger/append})
+     (:capabilities #{:itonami/gate-approve})
+     (:consistency :validated)
+     (:modes #{:validate-only :validate-and-execute})
+     (:receipt-required true)
+     (:authority-source :host-grant-intersection))")
+
+(def ^:private sample-rule-form
+  {:forms/id "approval-gate-rule"
+   :forms/type :form
+   :forms/title "Approval Gate Rule Form"
+   :forms/fields [{:forms/id "case-id" :forms/field-type :text :forms/required? true}
+                  {:forms/id "gate-id" :forms/field-type :text :forms/required? true}]})
+
+(def ^:private approve-program
+  ["kototama.vm/program" 1
+   {"entry" "approve"
+    "exports" ["approve"]
+    "value-profile" "kototama.data-i64/v1"
+    "methods" {"approve" {"params" ["caseId" "gateId"]
+                          "param-types" ["value" "value"]
+                          "result" "value"
+                          "effects" [["itonami/gate-approve"]]
+                          "body" ["const" "approved"]}}}])
+
+(def ^:private hidden-effect-program
+  ["kototama.vm/program" 1
+   {"entry" "approve"
+    "exports" ["approve"]
+    "value-profile" "kototama.data-i64/v1"
+    "methods" {"approve" {"params" []
+                          "param-types" []
+                          "result" "value"
+                          "effects" []
+                          "body" ["call" "persist" []]}
+               "persist" {"params" []
+                          "param-types" []
+                          "result" "value"
+                          "effects" [["fs/write"]]
+                          "body" ["const" "written"]}}}])
+
+(def ^:private test-contract-addr "0x5fbdb2315678afecb367f032d93f642f64180aa3")
+(def ^:private test-actor "itonami.approval-gate")
+(def ^:private test-caller "alice")
+(def ^:private test-resource "case://case-001/gate/legal")
+(def ^:private test-now-ms 1798377600000)
+(def ^:private test-not-before-ms 1798300000000)
+(def ^:private test-expires-at-ms 1798500000000)
+
+;; Deterministic 32-byte test Ed25519 seed (NOT a real credential).
+(def ^:private test-seed
+  (vec (range 1 33)))
+
+(def ^:private test-sk (ed/secret-key! test-seed))
+(def ^:private test-pk (:public test-sk))
+
+(defn- make-key-registry []
+  (oac/register-author-key
+   (oac/new-key-registry)
+   {:key-id "author-key-1"
+    :public-key-bytes test-pk
+    :not-before-ms test-not-before-ms
+    :expires-at-ms test-expires-at-ms}))
+
+(defn- make-origin-facts [actor program-cid effect resource]
+  {:amu [["amu:requires" program-cid effect]
+         ["amu:world" program-cid "awai-l1-loopback-31337"]]
+   :vm [["vm:runs" actor program-cid]
+        ["vm:requests" actor effect resource]]
+   :grant [["grant:right" actor effect resource]]
+   :policy [["policy:allows" actor effect resource]]
+   :runtime [["runtime:world" "awai-l1-loopback-31337"]
+             ["runtime:available" effect resource]]})
+
+(defn- program-cid-of [store program]
+  (ipld/put-node! (:put! store) program))
+
+(defn- decode-abi-payload [calldata]
+  (let [hex (subs calldata 10)
+        word (fn [i] (subs hex (* 64 i) (* 64 (inc i))))]
+    {:selector (subs calldata 0 10)
+     :opHash (str "0x" (word 0))
+     :monDigest (str "0x" (word 1))
+     :author (str "0x" (subs (word 2) 24 64))
+     :authorPadding (subs (word 2) 0 24)
+     :entryDigest (str "0x" (word 3))
+     :stateRoot (str "0x" (word 4))
+     :status #?(:clj (Long/parseLong (subs (word 5) 48 64) 16)
+                :cljs (js/parseInt (subs (word 5) 48 64) 16))
+     :statusPadding (subs (word 5) 0 48)}))
+
+(defn- run-happy-step
+  ([store ito-chain nonce args]
+   (run-happy-step store ito-chain nonce args {}))
+  ([store ito-chain nonce args overrides]
+   (let [p-cid (program-cid-of store approve-program)
+         origins (make-origin-facts test-actor p-cid ["itonami/gate-approve"] test-resource)]
+     (oac/execute-oac-pipeline
+      (merge {:store store
+              :action-form sample-action-sform
+              :form-data sample-rule-form
+              :program approve-program
+              :actor test-actor
+              :caller test-caller
+              :method "approve"
+              :args args
+              :actor-state {"case-001" {"status" "open"}}
+              :nonce nonce
+              :fuel 5000
+              :chain-id oac/allowed-chain-id
+              :contract-address test-contract-addr
+              :resource test-resource
+              :origin-facts origins
+              :authority-metadata {:policy-id "awai-gate-policy-v1" :epoch 7}
+              :catalog #{"itonami/gate-approve"}
+              :ito-chain ito-chain
+              :key-registry (make-key-registry)
+              :key-id "author-key-1"
+              :secret-key test-sk
+              :now-ms (+ test-now-ms nonce)}
+             overrides)))))
+
+;; ── Positive: full end-to-end pipeline + deterministic parity ───────────────
+
+(deftest happy-path-sform-to-mon-ito-anchor-payload
+  (let [store (vm/memory-store)
+        res1 (run-happy-step store nil 0 ["case-001" "gate-legal"])
+        res2 (run-happy-step store (:chain res1) 1 ["case-001" "gate-sec"])
+        receipt (:receipt res1)
+        entry1 (:entry res1)
+        entry2 (:entry res2)
+        payload (:anchorPayload res1)
+        decoded (decode-abi-payload (:calldata payload))]
+    (testing "first execution completes all stages cleanly"
+      (is (true? (:ok? res1)) (pr-str res1))
+      (is (= "approved" (:return res1)))
+      (is (= "ocx/approve-gate" (get-in res1 [:action :action/id])))
+      (is (re-matches #"0x[0-9a-f]{64}" (get-in res1 [:monAnchor :monDigest])))
+      (is (string? (get-in res1 [:monAnchor :monCid])))
+      (is (string? (get-in res1 [:envelope :envelopeCid]))))
+    (testing "canonical kototama/receipt/v1 fields and invariants"
+      (is (= "kototama/receipt/v1" (:schema receipt)))
+      (is (= (get-in res1 [:monAnchor :monDigest]) (:monDigest receipt)))
+      (is (re-matches #"0x[0-9a-f]{64}" (:opHash receipt)))
+      (is (= test-actor (:actor receipt)))
+      (is (= "approve" (:method receipt)))
+      (is (= ["itonami/gate-approve"] (:effectRow receipt)))
+      (is (re-matches #"0x[0-9a-f]{64}" (:grantDigest receipt)))
+      (is (= "finalized" (:status receipt)))
+      (is (re-matches #"0x[0-9a-f]{64}" (:prevStateRoot receipt)))
+      (is (re-matches #"0x[0-9a-f]{64}" (:nextStateRoot receipt)))
+      (is (not= (:prevStateRoot receipt) (:nextStateRoot receipt)))
+      (is (pos? (:fuelUsed receipt)))
+      (is (false? (:holochainDependency receipt)))
+      (is (false? (:authorityFromCidAllowed receipt)))
+      (is (true? (:ok? (oac/verify-receipt-v1 receipt))))
+      (is (empty? (receipt-debug/problems (oac/receipt-v1->vm-spec-receipt receipt)))))
+    (testing "append-only hash-linked kotoba.source-chain/v1 ito chain"
+      (is (true? (:ok? res2)) (pr-str res2))
+      (is (= 0 (:seq entry1)))
+      (is (= 1 (:seq entry2)))
+      (is (= (:entryDigest entry1) (:prevEntryDigest entry2)))
+      (is (= 358 (count (oac/utf8-bytes (:sourceChainMessage entry1)))))
+      (is (= 454 (:sourceChainFrameLength entry1)))
+      (is (= 454 (:sourceChainFrameLength entry2)))
+      (is (= {:ok? true :count 2 :headDigest (:entryDigest entry2)}
+             (oac/verify-ito-chain (:chain res2))))
+      (is (= (:opHash receipt) (:opHash (oac/query-by-op-hash (:chain res2) (:opHash receipt))))))
+    (testing "MonItoAnchor.recordItoReceipt ABI payload and typed transpile IR"
+      (is (= "kototama/mon-ito-anchor-ir/v1" (:irSchema payload)))
+      (is (= "MonItoAnchor" (:contract payload)))
+      (is (= "recordItoReceipt" (:function payload)))
+      (is (= "0x67750446" (:selector payload)))
+      (is (= "0x67750446" oac/record-ito-receipt-selector))
+      (is (= 394 (count (:calldata payload))))
+      (is (= ["solidity" "typescript-mts"] (:transpileTargets payload)))
+      (is (= 6 (count (:typedFields payload))))
+      (is (false? (get-in payload [:invariants :holochainDependency])))
+      (is (false? (get-in payload [:invariants :authorityFromCidAllowed])))
+      (is (false? (get-in payload [:invariants :realMoneyEnabled])))
+      (is (false? (get-in payload [:invariants :mainnetAllowed])))
+      (is (= 4 (get-in payload [:args :status])))
+      (is (= 3 (get-in payload [:torihikiCompat :statusCodeZeroBased])))
+      (is (= "0x67750446" (:selector decoded)))
+      (is (= (:opHash receipt) (:opHash decoded)))
+      (is (= (:monDigest receipt) (:monDigest decoded)))
+      (is (= (:authorAddress entry1) (:author decoded)))
+      (is (= (apply str (repeat 24 "0")) (:authorPadding decoded)))
+      (is (= (:entryDigest entry1) (:entryDigest decoded)))
+      (is (= (:nextStateRoot receipt) (:stateRoot decoded)))
+      (is (= 4 (:status decoded)))
+      (is (= (apply str (repeat 48 "0")) (:statusPadding decoded))))
+    (testing "determinism: identical form yields identical monDigest and monCid"
+      (let [a (oac/form->mon-anchor sample-rule-form)
+            b (oac/form->mon-anchor sample-rule-form)]
+        (is (= (:monDigest a) (:monDigest b)))
+        (is (= (:monCid a) (:monCid b)))))))
+
+(deftest torihiki-124-pinned-keccak-op-hash-parity
+  (let [typehash (oac/keccak256-hex-0x (oac/utf8-bytes oac/op-hash-type))
+        op-hash (oac/compute-evm-op-hash
+                 {:chain-id 31337
+                  :contract "0x000000000000000000000000000000000000a4c0"
+                  :mon-digest "0x1111111111111111111111111111111111111111111111111111111111111111"
+                  :author "0x2222222222222222222222222222222222222222"
+                  :entry-digest "0x3333333333333333333333333333333333333333333333333333333333333333"
+                  :state-root "0x4444444444444444444444444444444444444444444444444444444444444444"
+                  :sequence 1})]
+    (is (= "0x459fadb42dbebcd0950537ce624a93fff90c3df3d65669165bbd0812fbb775cf"
+           typehash))
+    (is (= "0x38ab951521d79acb9c07069bc628865c53f9c57c80dd5e3ad478c8c68d1ec9cf"
+           op-hash))))
+
+;; ── Negative: Stage 1->2 capability parity ──────────────────────────────────
+
+(deftest capability-mismatch-rejected-fail-closed
+  (let [store (vm/memory-store)
+        effect-calls (atom 0)
+        parsed (oac/parse-oac-action sample-action-sform)
+        anchor (oac/form->mon-anchor sample-rule-form)
+        p-cid (program-cid-of store hidden-effect-program)
+        origins (make-origin-facts test-actor p-cid ["fs/write"] test-resource)
+        res (oac/execute-and-receipt
+             store
+             {:action (:action parsed)
+              :form-anchor anchor
+              :program hidden-effect-program
+              :actor test-actor
+              :caller test-caller
+              :method "approve"
+              :args []
+              :actor-state {}
+              :nonce 0
+              :resource test-resource
+              :origin-facts origins
+              :effect-fn (fn [_] (swap! effect-calls inc) {:ok? true :value "nope"})})]
+    (is (false? (:ok? res)))
+    (is (= :undeclared-vm-effect (:reason res)))
+    (is (= ["fs/write"] (:missingCapabilities res)))
+    (is (zero? @effect-calls))
+    (is (= "rejected" (get-in res [:receipt :status])))
+    (is (true? (:ok? (oac/verify-receipt-v1 (:receipt res)))))))
+
+(deftest unknown-effect-and-pure-action-binding-rejected
+  (let [parsed (oac/parse-oac-action sample-action-sform)
+        unknown (oac/check-capability-parity (:action parsed) approve-program "approve"
+                                             {:catalog #{"other/effect"}})
+        pure-action (oac/parse-oac-action
+                     "(action :ocx/read-only
+                        (:effect-row #{})
+                        (:capabilities #{})
+                        (:modes #{:validate-only})
+                        (:receipt-required false)
+                        (:authority-source :pure-no-authority))")
+        pure-bind (oac/check-capability-parity (:action pure-action) approve-program "approve")]
+    (is (false? (:ok? unknown)))
+    (is (= :unknown-effect (:reason unknown)))
+    (is (false? (:ok? pure-bind)))
+    (is (= :pure-action-cannot-bind-effectful-method (:reason pure-bind)))))
+
+;; ── Negative: Stage 2 missing origins & impersonation & Data != Authority ───
+
+(deftest missing-any-of-the-five-origins-rejected
+  (let [origins (make-origin-facts test-actor "bafyprog" ["itonami/gate-approve"] test-resource)]
+    (doseq [missing [:amu :vm :grant :policy :runtime]]
+      (testing (str "missing origin " missing)
+        (let [res (oac/authorize-five-origins
+                   {:actor test-actor
+                    :program-cid "bafyprog"
+                    :method "approve"
+                    :effects [["itonami/gate-approve"]]
+                    :resource test-resource
+                    :origin-facts (dissoc origins missing)})]
+          (is (false? (:ok? res)))
+          (is (= :missing-authority-origin (:reason res)))
+          (is (= [(name missing)] (:missingOrigins res))))))
+    (testing "origin impersonation rejected by datalog"
+      (let [forged (update origins :grant conj ["amu:requires" "bafyprog" ["itonami/gate-approve"]])
+            res (oac/authorize-five-origins
+                 {:actor test-actor
+                  :program-cid "bafyprog"
+                  :method "approve"
+                  :effects [["itonami/gate-approve"]]
+                  :resource test-resource
+                  :origin-facts forged})]
+        (is (false? (:ok? res)))
+        (is (= :origin-impersonation-or-invalid-evidence (:reason res)))))))
+
+(deftest cid-only-and-state-fact-authority-and-secrets-rejected
+  (let [origins (make-origin-facts test-actor "bafyprog" ["itonami/gate-approve"] test-resource)
+        base {:actor test-actor
+              :program-cid "bafyprog"
+              :method "approve"
+              :effects [["itonami/gate-approve"]]
+              :resource test-resource
+              :origin-facts origins}]
+    (is (= :authority-from-cid-forbidden
+           (:reason (oac/authorize-five-origins (assoc base :authority-from-cid-allowed true)))))
+    (is (= :authority-from-cid-forbidden
+           (:reason (oac/authorize-five-origins (assoc base :cid-only-grant "bafyreicidonly")))))
+    (is (= :state-fact-cannot-mint-grant
+           (:reason (oac/authorize-five-origins (assoc base :state-fact-as-grant {:credential "stored"})))))
+    (is (= :forbidden-secret-in-authority
+           (:reason (oac/authorize-five-origins (assoc base :authority-metadata {:raw-biscuit "secret"})))))
+    (is (= :untrusted-authority-origin
+           (:reason (oac/authorize-five-origins (assoc base :origin-facts (assoc origins :cid [["cid:has" "bafy"]]))))))))
+
+;; ── Negative: Stage 3 fuel exhaustion / revert receipted ────────────────────
+
+(deftest vm-fuel-exhaustion-discards-overlay-and-receipts-revert
+  (let [store (vm/memory-store)
+        res (run-happy-step store nil 0 ["case-001" "gate-low-fuel"] {:fuel 1})
+        receipt (:receipt res)]
+    (is (false? (:ok? res)))
+    (is (= "reverted" (:status receipt)))
+    (is (= (:prevStateRoot receipt) (:nextStateRoot receipt)))
+    (is (true? (:ok? (oac/verify-receipt-v1 receipt))))))
+
+;; ── Negative: Stage 6 replay, forged receipt, revoked/expired/unknown keys ──
+
+(deftest duplicate-op-hash-replay-and-conflict-rejected
+  (let [store (vm/memory-store)
+        res1 (run-happy-step store nil 0 ["case-001" "gate-legal"])
+        chain (:chain res1)
+        receipt (:receipt res1)
+        replay (oac/append-ito-receipt chain {:receipt receipt
+                                              :key-registry (make-key-registry)
+                                              :key-id "author-key-1"
+                                              :secret-key test-sk
+                                              :now-ms (+ test-now-ms 10)})
+        conflict-receipt (oac/build-receipt-v1 (assoc receipt :fuelUsed (inc (:fuelUsed receipt))))
+        conflict (oac/append-ito-receipt chain {:receipt conflict-receipt
+                                                :key-registry (make-key-registry)
+                                                :key-id "author-key-1"
+                                                :secret-key test-sk
+                                                :now-ms (+ test-now-ms 11)})]
+    (is (false? (:ok? replay)))
+    (is (= :op-hash-replay-rejected (:reason replay)))
+    (is (= 1 (count (:entries chain))))
+    (is (false? (:ok? conflict)))
+    (is (= :op-hash-conflict (:reason conflict)))))
+
+(deftest tampered-receipt-digest-cid-and-secrets-rejected
+  (let [store (vm/memory-store)
+        res1 (run-happy-step store nil 0 ["case-001" "gate-legal"])
+        receipt (:receipt res1)
+        chain (oac/anchor-mon (oac/new-ito-chain) (:monAnchor res1))
+        tampered-status (assoc receipt :status "pending")
+        tampered-fuel (assoc receipt :fuelUsed 999999)
+        tampered-cid (assoc receipt :receiptCid "bafyreibadcid000000000000000000000000000000000000000000")
+        tampered-hc (assoc receipt :holochainDependency true)
+        tampered-secret (assoc receipt :private-key "leak")
+        zero-root (oac/build-receipt-v1 (assoc receipt :nextStateRoot (str "0x" (apply str (repeat 64 "0")))))]
+    (is (= :forged-receipt-digest (:reason (oac/verify-receipt-v1 tampered-status))))
+    (is (= :forged-receipt-digest (:reason (oac/verify-receipt-v1 tampered-fuel))))
+    (is (= :forged-receipt-cid (:reason (oac/verify-receipt-v1 tampered-cid))))
+    (is (= :holochain-dependency-forbidden (:reason (oac/verify-receipt-v1 tampered-hc))))
+    (is (= :forbidden-secret-in-receipt (:reason (oac/verify-receipt-v1 tampered-secret))))
+    (is (= :zero-state-root-for-finalized (:reason (oac/verify-receipt-v1 zero-root))))
+    (let [append-bad (oac/append-ito-receipt (:chain chain)
+                                             {:receipt tampered-fuel
+                                              :key-registry (make-key-registry)
+                                              :key-id "author-key-1"
+                                              :secret-key test-sk
+                                              :now-ms (+ test-now-ms 5)})]
+      (is (false? (:ok? append-bad)))
+      (is (= :forged-receipt-digest (:reason append-bad))))))
+
+(deftest revoked-expired-not-yet-valid-unknown-keys-and-bad-sig-rejected
+  (let [store (vm/memory-store)
+        res1 (run-happy-step store nil 0 ["case-001" "gate-legal"])
+        receipt (:receipt res1)
+        anchored (:chain (oac/anchor-mon (oac/new-ito-chain) (:monAnchor res1)))
+        reg (make-key-registry)
+        revoked-reg (oac/revoke-author-key reg "author-key-1")
+        bad-chain (assoc-in (:chain res1) [:entries 0 :signatureHex] (apply str (repeat 128 "0")))]
+    (is (= :revoked-author-key
+           (:reason (oac/append-ito-receipt anchored {:receipt receipt
+                                                      :key-registry revoked-reg
+                                                      :key-id "author-key-1"
+                                                      :secret-key test-sk
+                                                      :now-ms test-now-ms}))))
+    (is (= :expired-author-key
+           (:reason (oac/append-ito-receipt anchored {:receipt receipt
+                                                      :key-registry reg
+                                                      :key-id "author-key-1"
+                                                      :secret-key test-sk
+                                                      :now-ms test-expires-at-ms}))))
+    (is (= :author-key-not-yet-valid
+           (:reason (oac/append-ito-receipt anchored {:receipt receipt
+                                                      :key-registry reg
+                                                      :key-id "author-key-1"
+                                                      :secret-key test-sk
+                                                      :now-ms (dec test-not-before-ms)}))))
+    (is (= :unknown-author-key
+           (:reason (oac/append-ito-receipt anchored {:receipt receipt
+                                                      :key-registry reg
+                                                      :key-id "unknown-key"
+                                                      :secret-key test-sk
+                                                      :now-ms test-now-ms}))))
+    (is (= :invalid-author-signature
+           (:reason (oac/verify-ito-chain bad-chain))))))
+
+;; ── Negative: ADR 0061 Holochain, mon overwrite, and owner-reserved gates ───
+
+(deftest holochain-mon-overwrite-and-owner-gates-fail-closed
+  (let [store (vm/memory-store)
+        res1 (run-happy-step store nil 0 ["case-001" "gate-legal"])
+        anchor (:monAnchor res1)
+        hc-action (oac/parse-oac-action
+                   "(action :ocx/bad
+                      (:holochain-dependency true)
+                      (:effect-row #{:ledger/append})
+                      (:capabilities #{:itonami/gate-approve})
+                      (:modes #{:validate-only})
+                      (:receipt-required true)
+                      (:authority-source :host-grant-intersection))")
+        hc-form (oac/form->mon-anchor {:module "holochain/zome"})
+        overwrite (oac/anchor-mon (:chain res1) (assoc anchor :monCid "bafyreidifferent"))
+        mainnet-payload (oac/build-mon-ito-anchor-payload {:receipt (:receipt res1)
+                                                           :ito-entry (:entry res1)
+                                                           :chain-id 261030})
+        real-money-payload (oac/build-mon-ito-anchor-payload {:receipt (:receipt res1)
+                                                              :ito-entry (:entry res1)
+                                                              :real-money-enabled true})
+        mainnet-flag-payload (oac/build-mon-ito-anchor-payload {:receipt (:receipt res1)
+                                                                :ito-entry (:entry res1)
+                                                                :mainnet-allowed true})]
+    (is (= :holochain-dependency-forbidden (:reason hc-action)))
+    (is (= :holochain-dependency-forbidden (:reason hc-form)))
+    (is (= :mon-already-anchored (:reason overwrite)))
+    (is (true? (:requiresOwner mainnet-payload)))
+    (is (= :chain-id-not-rehearsal-loopback (:reason mainnet-payload)))
+    (is (true? (:requiresOwner real-money-payload)))
+    (is (= :real-money-requires-owner (:reason real-money-payload)))
+    (is (true? (:requiresOwner mainnet-flag-payload)))
+    (is (= :mainnet-requires-owner (:reason mainnet-flag-payload)))))
