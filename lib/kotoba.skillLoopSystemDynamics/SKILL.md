@@ -86,3 +86,10 @@ procedure below is a one-shot `nbb` invocation an agent runs on demand.
   `fleet_registration_xmile.cljs`/`query.cljs` already compute — this
   package is instructions for invoking those, not a parallel
   implementation.
+- Does not grant execution authority through the optional proposal-only
+  `awai.cybernetics-feedback.v1` outer loop in
+  `lib/kotoba.ontologyRuntime/otehon/cybernetics/` (`KOTOBA-1100` /
+  `JUN-1876`). When consuming `dynamics.core` (`:band/A`..`:band/E`,
+  `:unmeasured`) or XMILE delay metadata via `fromDynamicsLoop`, keep
+  unmeasured values explicitly `"unmeasured"` and never use the proposal
+  output to lift holds, `crtChanged`, or owner gates.

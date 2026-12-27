@@ -35,6 +35,18 @@ This repo never re-implements anything `loop-system-dynamics` (or the
 `kotoba-lang/dynamics` library it depends on) already computes — it points
 an agent at the real commands and tells it how to read the real output.
 
+## Proposal-only cybernetics outer loop (KOTOBA-1100 / JUN-1876)
+
+When projecting observed `dynamics.core` loop readings (`:band/A`..`:band/E`,
+`:unmeasured`) and OASIS XMILE delay metadata into a negative-feedback check,
+use `lib/kotoba.ontologyRuntime/otehon/cybernetics/dynamics-adapter.mts`
+(`fromDynamicsLoop` with `evaluateCyberneticsFeedback`, schema
+`awai.cybernetics-feedback.v1`). `loop-system-dynamics` and `dynamics.core`
+remain the sole domain scoring authorities; the cybernetics evaluator is
+proposal-only (`proposalOnly: true`, `grantsAuthority: false`,
+`dataEqualsAuthority: false`), preserves `:unmeasured` signals, and never
+overrides holds or owner gates.
+
 ## License
 
 MIT.
