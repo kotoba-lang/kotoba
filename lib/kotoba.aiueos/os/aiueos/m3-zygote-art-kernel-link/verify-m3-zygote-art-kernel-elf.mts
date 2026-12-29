@@ -37,6 +37,10 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  FIXTURE_PATH,
+  FIXTURE_QEMU_ARGS,
+} from "./m3-avb-fixture.mts";
+import {
   ALIAS_LD_NAME,
   DRIVER_FUEL,
   DRIVER_QEMU_ARGS,
@@ -114,6 +118,9 @@ export const EXPECTED_SKM_MARKERS = ["AIUEOS_M3_SELINUX_KEYMINT_OK"] as const;
 
 /** os-vfs-proc-sys-dev live .bss-backed engine marker. */
 export const EXPECTED_VFS_MARKERS = ["AIUEOS_M3_VFS_PROC_SYS_DEV_OK"] as const;
+
+/** os-avb2-ab-kvm live AVB 2.0 verified-boot & A/B slot marker. */
+export const EXPECTED_AVB_MARKERS = ["AIUEOS_M3_AVB2_AB_OK"] as const;
 
 export interface M3ModuleSpec {
   name: string;
@@ -384,7 +391,9 @@ export type M3MutationName =
   | "skm-neverallow-bypass"
   | "skm-keymint-export-raw"
   | "vfs-ro-write-bypass"
-  | "vfs-path-escape-bypass";
+  | "vfs-path-escape-bypass"
+  | "avb-sig-verify-bypass"
+  | "avb-rollback-floor-bypass";
 
 export interface SourceMutationSpec {
   moduleName: string;
@@ -542,6 +551,20 @@ export const M3_SOURCE_MUTATIONS: Record<Exclude<M3MutationName, "none" | "elf-w
     expectedFailMarker: "AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL",
     description: "Weaken VFS parent-traversal jail-root and NO_DOTDOT escape refusal (-18 -EXDEV)",
   },
+  "avb-sig-verify-bypass": {
+    moduleName: "o1_avb2_ab_live",
+    oldSnippet: "(if (not (= sig-ok 1))\n                    -1438",
+    newSnippet: "(if false\n                    -1438",
+    expectedFailMarker: "AIUEOS_M3_AVB2_AB_FAIL",
+    description: "Weaken AVB2 RSA-2048 signature verification gate so untrusted vbmeta_x is admitted",
+  },
+  "avb-rollback-floor-bypass": {
+    moduleName: "o1_avb2_ab_live",
+    oldSnippet: "(< rb floor) -1435",
+    newSnippet: "false -1435",
+    expectedFailMarker: "AIUEOS_M3_AVB2_AB_FAIL",
+    description: "Weaken AVB2 anti-rollback floor enforcement so rollback index 2 passes floor 3",
+  },
 };
 
 export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
@@ -567,6 +590,8 @@ export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
   "skm-keymint-export-raw",
   "vfs-ro-write-bypass",
   "vfs-path-escape-bypass",
+  "avb-sig-verify-bypass",
+  "avb-rollback-floor-bypass",
 ];
 
 export interface ElfSegmentInfo {
@@ -1055,7 +1080,7 @@ export function evaluateBootOutput(exitCode: number, serialText: string): { pass
       reason: `unexpected QEMU exit code ${exitCode} (expected 85 from isa-debug-exit 0x2a)`,
     };
   }
-  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS, ...EXPECTED_VFS_MARKERS].filter((m) => !serialText.includes(m));
+  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS, ...EXPECTED_VFS_MARKERS, ...EXPECTED_AVB_MARKERS].filter((m) => !serialText.includes(m));
   if (missing.length > 0) {
     return {
       passed: false,
@@ -1217,7 +1242,7 @@ export function runDryCheck(linkDir: string = discoverLinkDir()): DryRunReport {
     const src = readFileSync(absPath, "utf8");
     moduleSources.set(drv.name, src);
     for (const exp of drv.exports) {
-      if (!new RegExp(`\\(defn ${exp} \\[`).test(src)) errors.push(`Driver ${drv.name} missing export '${exp}'`);
+      if (!new RegExp(`\\(defn\\s+${exp}\\s+\\[`).test(src)) errors.push(`Driver ${drv.name} missing export '${exp}'`);
     }
   }
 
@@ -1409,6 +1434,7 @@ export function buildAndBootLocal(
   timeoutSec: number = 60,
   harness: CompiledHarness = EMPTY_HARNESS,
   nic: boolean = true,
+  avbDiskPath: string | null = FIXTURE_PATH,
 ): BootRunResult {
   mkdirSync(buildDir, { recursive: true });
   const entryO = join(buildDir, "m3_entry.o");
@@ -1495,6 +1521,7 @@ export function buildAndBootLocal(
       "-device",
       "isa-debug-exit,iobase=0xf4,iosize=0x04",
       ...(nic ? DRIVER_QEMU_ARGS : NO_NIC_QEMU_ARGS),
+      ...(avbDiskPath ? FIXTURE_QEMU_ARGS(avbDiskPath) : []),
       "-display",
       "none",
       "-serial",
@@ -1545,6 +1572,7 @@ export function buildAndBootGad(
   sshHost: string = "gad",
   harness: CompiledHarness = EMPTY_HARNESS,
   nic: boolean = true,
+  avbDiskPath: string | null = FIXTURE_PATH,
 ): BootRunResult {
   mkdirSync(buildDir, { recursive: true });
   const remoteDir = `/tmp/w6-m3-${process.pid}-${Date.now()}-${mutation}${nic ? "" : "-nonic"}`;
@@ -1562,6 +1590,9 @@ export function buildAndBootGad(
     mkdirSync(stageDir, { recursive: true });
     for (const f of filesToCopy) {
       copyFileSync(f, join(stageDir, basename(f)));
+    }
+    if (avbDiskPath) {
+      copyFileSync(avbDiskPath, join(stageDir, "avb2-ab-disk.img"));
     }
     const bundleTgz = join(buildDir, "inputs.tgz");
     runChecked("tar", ["-czf", bundleTgz, "-C", stageDir, "."], {
@@ -1646,6 +1677,7 @@ export function buildAndBootGad(
       "-device",
       "isa-debug-exit,iobase=0xf4,iosize=0x04",
       ...(nic ? DRIVER_QEMU_ARGS : NO_NIC_QEMU_ARGS),
+      ...(avbDiskPath ? FIXTURE_QEMU_ARGS(`${remoteDir}/avb2-ab-disk.img`) : []),
       "-display",
       "none",
       "-serial",

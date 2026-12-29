@@ -1,0 +1,509 @@
+(ns aiueos.native.o1-avb2-ab-live
+  ;; KOTOBA-1045 (os-avb2-ab-kvm, Dijkstra #4): live pure-Kotoba AVB 2.0
+  ;; verified-boot & A/B slot state machine executing directly against the
+  ;; AOSP avbtool 1.4.0 signed AIUEAB01 fixture disk mapped read-only + NX at
+  ;; PD_MMIO[4] (0xC0800000). Uses 1 x 4096 B static .bss, real pure-Kotoba
+  ;; IEEE CRC-32 + SHA-256, and delegates RSA-2048 PKCS#1 v1.5 verification
+  ;; to the pinned AOSP test key object o1_avb_rsa2048.kotoba (zero C/asm).
+  ;;
+  ;; Test key boundary: verifies against public AOSP external/avb testkey_rsa2048
+  ;; (NOT a product trust anchor; KOTOBA-296 physicalScorePct=0).
+  ;;
+  ;; Static .bss layout (4096 B):
+  ;;   0..255    : SHA-256 message schedule W[0..63] (u32)
+  ;;   256..287  : SHA-256 hash state H[0..7] (u32)
+  ;;   288..319  : SHA-256 working vars a..h (u32)
+  ;;   320..383  : SHA-256 64-byte block buffer
+  ;;   384..415  : SHA-256 32-byte digest output
+  ;;   416..463  : active_slot, fallback_count, slot_a_word, slot_b_word,
+  ;;               verified_mask, misc_crc_ok (6 x i64)
+  ;;   464..511  : 6 partition (u32 off, u32 size) entries
+  ;;   512..1795 : RSA-2048 verifier workspace (1284 B)
+  ;;   2048..2079: mutable copy of misc bootloader_control (32 B)
+  (:export [o1_avb_map_disk
+            o1_avb_parse_disk
+            o1_avb_verify_slot
+            o1_avb_boot_select
+            o1_avb_mark_slot
+            o1_avb_query]))
+
+(defn- bss-addr-0-4096 [] 0)
+(defn- extern-o1_avb_rsa2048_sha256_verify [sig slen dig dlen ws wlen unused] 0)
+
+;; ---- basic memory helpers -------------------------------------------------
+(defn- bss-r8 [b :i64 off :i64] :i64 (kernel-load-u8-4k b 4096 off))
+(defn- bss-w8 [b :i64 off :i64 v :i64] :i64 (kernel-store-u8-4k b 4096 off v))
+(defn- bss-r32 [b :i64 off :i64] :i64 (kernel-load-u32-4k b 4096 off))
+(defn- bss-w32 [b :i64 off :i64 v :i64] :i64 (kernel-store-u32-4k b 4096 off v))
+(defn- bss-r64 [b :i64 off :i64] :i64 (kernel-load-u64-4k b 4096 off))
+(defn- bss-w64 [b :i64 off :i64 v :i64] :i64 (kernel-store-u64-4k b 4096 off v))
+
+(defn- d-r8 [d :i64 dlen :i64 off :i64] :i64
+  (kernel-load-u8 (kernel-subregion d dlen off 1) 1 0))
+
+(defn- d-le32 [d :i64 dlen :i64 off :i64] :i64
+  (bit-or (d-r8 d dlen off)
+    (bit-or (* (d-r8 d dlen (+ off 1)) 256)
+      (bit-or (* (d-r8 d dlen (+ off 2)) 65536)
+              (* (d-r8 d dlen (+ off 3)) 16777216)))))
+
+(defn- d-be32 [d :i64 dlen :i64 off :i64] :i64
+  (bit-or (* (d-r8 d dlen off) 16777216)
+    (bit-or (* (d-r8 d dlen (+ off 1)) 65536)
+      (bit-or (* (d-r8 d dlen (+ off 2)) 256)
+              (d-r8 d dlen (+ off 3))))))
+
+(defn- d-be64 [d :i64 dlen :i64 off :i64] :i64
+  (+ (* (d-be32 d dlen off) 4294967296) (d-be32 d dlen (+ off 4))))
+
+(defn- u32 [x :i64] :i64 (bit-and x 4294967295))
+(defn- bxor3 [a :i64 b :i64 c :i64] :i64 (bit-xor (bit-xor a b) c))
+
+;; ---- IEEE CRC-32 (0xedb88320) ---------------------------------------------
+(defn- crc32-bits [c :i64] :i64
+  (loop [k 0 v c]
+    (if (= k 8)
+      v
+      (recur (+ k 1)
+             (if (= (bit-and v 1) 1)
+               (bit-xor (quot v 2) 3988292384)
+               (quot v 2))))))
+
+(defn- crc32-bss [b :i64 off :i64 len :i64] :i64
+  (loop [i 0 c 4294967295]
+    (if (= i len)
+      (bit-xor c 4294967295)
+      (recur (+ i 1)
+             (crc32-bits (bit-xor c (bss-r8 b (+ off i))))))))
+
+(defn- crc32-disk [d :i64 dlen :i64 off :i64 len :i64] :i64
+  (loop [i 0 c 4294967295]
+    (if (= i len)
+      (bit-xor c 4294967295)
+      (recur (+ i 1)
+             (crc32-bits (bit-xor c (d-r8 d dlen (+ off i))))))))
+
+;; ---- compact SHA-256 (u32 word state in .bss[0..383], digest [384..415]) ---
+(defn- rotr [x :i64 n :i64 div :i64 mul :i64] :i64
+  (u32 (+ (quot x div) (* (bit-and x (- div 1)) mul))))
+
+(defn- round-k [i :i64] :i64
+  (if (= i 0) 1116352408 (if (= i 1) 1899447441 (if (= i 2) 3049323471 (if (= i 3) 3921009573
+  (if (= i 4) 961987163 (if (= i 5) 1508970993 (if (= i 6) 2453635748 (if (= i 7) 2870763221
+  (if (= i 8) 3624381080 (if (= i 9) 310598401 (if (= i 10) 607225278 (if (= i 11) 1426881987
+  (if (= i 12) 1925078388 (if (= i 13) 2162078206 (if (= i 14) 2614888103 (if (= i 15) 3248222580
+  (if (= i 16) 3835390401 (if (= i 17) 4022224774 (if (= i 18) 264347078 (if (= i 19) 604807628
+  (if (= i 20) 770255983 (if (= i 21) 1249150122 (if (= i 22) 1555081692 (if (= i 23) 1996064986
+  (if (= i 24) 2554220882 (if (= i 25) 2821834349 (if (= i 26) 2952996808 (if (= i 27) 3210313671
+  (if (= i 28) 3336571891 (if (= i 29) 3584528711 (if (= i 30) 113926993 (if (= i 31) 338241895
+  (if (= i 32) 666307205 (if (= i 33) 773529912 (if (= i 34) 1294757372 (if (= i 35) 1396182291
+  (if (= i 36) 1695183700 (if (= i 37) 1986661051 (if (= i 38) 2177026350 (if (= i 39) 2456956037
+  (if (= i 40) 2730485921 (if (= i 41) 2820302411 (if (= i 42) 3259730800 (if (= i 43) 3345764771
+  (if (= i 44) 3516065817 (if (= i 45) 3600352804 (if (= i 46) 4094571909 (if (= i 47) 275423344
+  (if (= i 48) 430227734 (if (= i 49) 506948616 (if (= i 50) 659060556 (if (= i 51) 883997877
+  (if (= i 52) 958139571 (if (= i 53) 1322822218 (if (= i 54) 1537002063 (if (= i 55) 1747873779
+  (if (= i 56) 1955562222 (if (= i 57) 2024104815 (if (= i 58) 2227730452 (if (= i 59) 2361852424
+  (if (= i 60) 2428436474 (if (= i 61) 2756734187 (if (= i 62) 3204031479 3329325298
+  ))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+(defn- sha-init [b :i64] :i64
+  (let [s0 (bss-w32 b 256 1779033703)
+        s1 (bss-w32 b 260 3144134277)
+        s2 (bss-w32 b 264 1013904242)
+        s3 (bss-w32 b 268 2773480762)
+        s4 (bss-w32 b 272 1359893119)
+        s5 (bss-w32 b 276 2600822924)
+        s6 (bss-w32 b 280 528734635)
+        s7 (bss-w32 b 284 1541459225)]
+    (* 0 (+ s0 s1 s2 s3 s4 s5 s6 s7))))
+
+(defn- sha-blk-be32 [b :i64 i :i64] :i64
+  (let [o (+ 320 (* i 4))]
+    (bit-or (* (bss-r8 b o) 16777216)
+      (bit-or (* (bss-r8 b (+ o 1)) 65536)
+        (bit-or (* (bss-r8 b (+ o 2)) 256)
+                (bss-r8 b (+ o 3)))))))
+
+(defn- sha-compress [b :i64] :i64
+  (let [p1 (loop [i 0]
+             (if (= i 16) 0
+               (let [w (bss-w32 b (* i 4) (sha-blk-be32 b i))]
+                 (recur (+ i 1 (* 0 w))))))
+        p2 (loop [i 16]
+             (if (= i 64) 0
+               (let [x (bss-r32 b (* (- i 15) 4))
+                     y (bss-r32 b (* (- i 2) 4))
+                     s0 (bxor3 (rotr x 7 128 33554432) (rotr x 18 262144 16384) (quot x 8))
+                     s1 (bxor3 (rotr y 17 131072 32768) (rotr y 19 524288 8192) (quot y 1024))
+                     v (u32 (+ (bss-r32 b (* (- i 16) 4)) s0 (bss-r32 b (* (- i 7) 4)) s1))
+                     w (bss-w32 b (* i 4) v)]
+                 (recur (+ i 1 (* 0 w))))))
+        p3 (loop [i 0]
+             (if (= i 8) 0
+               (let [w (bss-w32 b (+ 288 (* i 4)) (bss-r32 b (+ 256 (* i 4))))]
+                 (recur (+ i 1 (* 0 w))))))
+        p4 (loop [i 0]
+             (if (= i 64) 0
+               (let [va (bss-r32 b 288) vb (bss-r32 b 292)
+                     vc (bss-r32 b 296) vd (bss-r32 b 300)
+                     ve (bss-r32 b 304) vf (bss-r32 b 308)
+                     vg (bss-r32 b 312) vh (bss-r32 b 316)
+                     sum1 (bxor3 (rotr ve 6 64 67108864) (rotr ve 11 2048 2097152) (rotr ve 25 33554432 128))
+                     ch (bit-xor (bit-and ve vf) (bit-and (bit-xor ve 4294967295) vg))
+                     t1 (u32 (+ vh sum1 ch (round-k i) (bss-r32 b (* i 4))))
+                     sum0 (bxor3 (rotr va 2 4 1073741824) (rotr va 13 8192 524288) (rotr va 22 4194304 1024))
+                     maj (bxor3 (bit-and va vb) (bit-and va vc) (bit-and vb vc))
+                     t2 (u32 (+ sum0 maj))
+                     s7 (bss-w32 b 316 vg) s6 (bss-w32 b 312 vf)
+                     s5 (bss-w32 b 308 ve) s4 (bss-w32 b 304 (u32 (+ vd t1)))
+                     s3 (bss-w32 b 300 vc) s2 (bss-w32 b 296 vb)
+                     s1 (bss-w32 b 292 va) s0 (bss-w32 b 288 (u32 (+ t1 t2)))]
+                 (recur (+ i 1 (* 0 (+ s0 s1 s2 s3 s4 s5 s6 s7)))))))
+        p5 (loop [i 0]
+             (if (= i 8) 0
+               (let [ho (+ 256 (* i 4))
+                     w (bss-w32 b ho (u32 (+ (bss-r32 b ho) (bss-r32 b (+ 288 (* i 4))))))]
+                 (recur (+ i 1 (* 0 w))))))]
+    (* 0 (+ p1 p2 p3 p4 p5))))
+
+(defn- sha-put-byte [b :i64 pos :i64 byte :i64] :i64
+  (let [idx (bit-and pos 63)
+        w (bss-w8 b (+ 320 idx) byte)
+        c (if (= idx 63) (sha-compress b) 0)]
+    (+ pos 1 (* 0 (+ w c)))))
+
+(defn- sha-feed-slice [b :i64 d :i64 dlen :i64 off :i64 len-pos :i64] :i64
+  ;; len-pos = len * 1048576 + pos (supports pos < 1048576).
+  (let [len (quot len-pos 1048576)
+        pos0 (bit-and len-pos 1048575)]
+    (loop [i 0 pos pos0]
+      (if (= i len)
+        pos
+        (recur (+ i 1) (sha-put-byte b pos (d-r8 d dlen (+ off i))))))))
+
+(defn- sha-put-be32 [b :i64 off :i64 v :i64] :i64
+  (let [s0 (bss-w8 b off (bit-and (quot v 16777216) 255))
+        s1 (bss-w8 b (+ off 1) (bit-and (quot v 65536) 255))
+        s2 (bss-w8 b (+ off 2) (bit-and (quot v 256) 255))
+        s3 (bss-w8 b (+ off 3) (bit-and v 255))]
+    (* 0 (+ s0 s1 s2 s3))))
+
+(defn- sha-finish [b :i64 total :i64] :i64
+  (let [p0 (sha-put-byte b total 128)
+        p1 (loop [p p0]
+             (if (= (bit-and p 63) 56)
+               p
+               (recur (sha-put-byte b p 0))))
+        bits (* total 8)
+        hi (quot bits 4294967296)
+        lo (u32 bits)
+        w0 (sha-put-be32 b 376 hi)
+        w1 (sha-put-be32 b 380 lo)
+        c (sha-compress b)
+        out (loop [i 0]
+              (if (= i 8) 0
+                (let [w (sha-put-be32 b (+ 384 (* i 4)) (bss-r32 b (+ 256 (* i 4))))]
+                  (recur (+ i 1 (* 0 w))))))]
+    (* 0 (+ p1 w0 w1 c out))))
+
+(defn- ct-eq32 [b :i64 d :i64 dlen :i64 off :i64] :i64
+  (loop [i 0 diff 0]
+    (if (= i 32)
+      (if (= diff 0) 1 0)
+      (recur (+ i 1)
+             (bit-or diff (bit-xor (bss-r8 b (+ 384 i)) (d-r8 d dlen (+ off i))))))))
+
+;; ---- slot word helpers (256 | prio[0..3] | tries[4..6] | succ[7]) ---------
+(defn- slot-unpack [byte :i64] :i64 (bit-or 256 (bit-and byte 255)))
+(defn- slot-prio [s :i64] :i64 (bit-and s 15))
+(defn- slot-tries [s :i64] :i64 (bit-and (quot s 16) 7))
+(defn- slot-succ [s :i64] :i64 (bit-and (quot s 128) 1))
+(defn- slot-pack [p :i64 t :i64 su :i64] :i64 (bit-or 256 (bit-or p (bit-or (* t 16) (* su 128)))))
+(defn- slot-bootable [s :i64] :i64
+  (if (and (= (bit-and s 256) 256)
+           (> (slot-prio s) 0)
+           (or (= (slot-succ s) 1) (> (slot-tries s) 0)))
+    1 0))
+
+(defn- slot-word-read [b :i64 slot-id :i64] :i64
+  (if (= slot-id 0) (bss-r64 b 432) (bss-r64 b 440)))
+
+(defn- slot-word-write [b :i64 slot-id :i64 w :i64] :i64
+  (let [off (if (= slot-id 0) 432 440)
+        b-off (if (= slot-id 0) 2060 2062)
+        s0 (bss-w64 b off w)
+        s1 (bss-w8 b b-off (bit-and w 255))]
+    (* 0 (+ s0 s1))))
+
+(defn- misc-recompute-crc [b :i64] :i64
+  (let [crc (crc32-bss b 2048 28)
+        s0 (bss-w8 b 2076 (bit-and crc 255))
+        s1 (bss-w8 b 2077 (bit-and (quot crc 256) 255))
+        s2 (bss-w8 b 2078 (bit-and (quot crc 65536) 255))
+        s3 (bss-w8 b 2079 (bit-and (quot crc 16777216) 255))
+        s4 (bss-w64 b 456 1)]
+    (* 0 (+ s0 s1 s2 s3 s4))))
+
+;; ---- exported entry 1: RO + NX 2 MiB map at PD_MMIO[4] (0xC0800000) -------
+(defn- map-disk-impl [pd :i64 pd-len :i64 phys-addr :i64 size :i64] :i64
+  (cond
+    (not (= pd-len 4096)) -1413
+    (or (< phys-addr 4194304) (> phys-addr 125829120) (not (= (rem phys-addr 2097152) 0))) -1410
+    (or (<= size 0) (> size 2097152)) -1411
+    :else
+    (let [entry (bit-or (bit-or phys-addr 129) -9223372036854775808)
+          old (kernel-load-u64-4k pd pd-len 32)]
+      (cond
+        (= old entry) 3229614080
+        (not (= old 0)) -1412
+        :else (let [w (kernel-store-u64-4k pd pd-len 32 entry)] 3229614080)))))
+
+(defn o1_avb_map_disk [pd :i64 pd-len :i64 phys-addr :i64 size :i64] :i64
+  (map-disk-impl pd pd-len phys-addr size))
+
+;; ---- exported entry 2: parse AIUEAB01 container + misc bootloader_control -
+(defn- parse-parts [b :i64 d :i64 dlen :i64] :i64
+  (loop [i 0]
+    (if (= i 6) 0
+      (let [e (+ 16 (* i 16))
+            poff (d-le32 d dlen (+ e 8))
+            psz (d-le32 d dlen (+ e 12))]
+        (if (or (< poff 4096)
+                (not (= (bit-and poff 4095) 0))
+                (<= psz 0)
+                (> (+ poff psz) dlen))
+          -1421
+          (let [w0 (bss-w32 b (+ 464 (* i 8)) poff)
+                w1 (bss-w32 b (+ 468 (* i 8)) psz)]
+            (recur (+ i 1 (* 0 (+ w0 w1))))))))))
+
+(defn- parse-disk-impl [d :i64 dlen :i64] :i64
+  (if (or (= d 0) (< dlen 4096))
+    -1420
+    (if (or (not (= (d-le32 d dlen 0) 1163217217))
+            (not (= (d-le32 d dlen 4) 825246273))
+            (not (= (d-le32 d dlen 8) 1))
+            (not (= (d-le32 d dlen 12) 6)))
+      -1420
+      (let [b (bss-addr-0-4096)
+            prc (parse-parts b d dlen)]
+        (if (< prc 0)
+          prc
+          (let [moff (bss-r32 b 464)
+                msz (bss-r32 b 468)]
+            (if (< msz 2080)
+              -1422
+              (let [bco (+ moff 2048)]
+                (if (or (not (= (d-le32 d dlen (+ bco 4)) 1111573314))
+                        (not (= (d-r8 d dlen (+ bco 8)) 1))
+                        (not (= (bit-and (d-r8 d dlen (+ bco 9)) 7) 2)))
+                  -1422
+                  (let [calc (crc32-disk d dlen bco 28)
+                        stored (d-le32 d dlen (+ bco 28))]
+                    (if (not (= calc stored))
+                      -1423
+                      (let [cp (loop [i 0]
+                                 (if (= i 32) 0
+                                   (let [w (bss-w8 b (+ 2048 i) (d-r8 d dlen (+ bco i)))]
+                                     (recur (+ i 1 (* 0 w))))))
+                            s0 (bss-w64 b 416 -1)
+                            s1 (bss-w64 b 424 0)
+                            s2 (bss-w64 b 432 (slot-unpack (bss-r8 b 2060)))
+                            s3 (bss-w64 b 440 (slot-unpack (bss-r8 b 2062)))
+                            s4 (bss-w64 b 448 0)
+                            s5 (bss-w64 b 456 1)]
+                        (+ 6 (* 0 (+ cp s0 s1 s2 s3 s4 s5)))))))))))))))
+
+(defn o1_avb_parse_disk [disk :i64 disk-len :i64] :i64
+  (parse-disk-impl disk disk-len))
+
+;; ---- exported entry 3: verify vbmeta + RSA-2048 + boot hash descriptor ----
+(defn- verify-slot-impl [d :i64 dlen :i64 slot-id :i64 floor :i64] :i64
+  (if (or (< slot-id 0) (> slot-id 2))
+    -1429
+    (let [b (bss-addr-0-4096)
+          vbp (if (= slot-id 0) 1 (if (= slot-id 1) 3 5))
+          btp (if (= slot-id 0) 2 4)
+          voff (bss-r32 b (+ 464 (* vbp 8)))
+          vsz (bss-r32 b (+ 468 (* vbp 8)))
+          boff (bss-r32 b (+ 464 (* btp 8)))
+          bsz (bss-r32 b (+ 468 (* btp 8)))]
+      (if (or (= d 0) (< vsz 256) (< bsz 1) (> (+ voff vsz) dlen) (> (+ boff bsz) dlen))
+        -1430
+        (let [magic (d-be32 d dlen voff)
+              vmaj (d-be32 d dlen (+ voff 4))
+              vmin (d-be32 d dlen (+ voff 8))
+              auth-sz (d-be64 d dlen (+ voff 12))
+              aux-sz (d-be64 d dlen (+ voff 20))
+              alg (d-be32 d dlen (+ voff 28))
+              h-off (d-be64 d dlen (+ voff 32))
+              h-sz (d-be64 d dlen (+ voff 40))
+              s-off (d-be64 d dlen (+ voff 48))
+              s-sz (d-be64 d dlen (+ voff 56))
+              d-off (d-be64 d dlen (+ voff 96))
+              d-sz (d-be64 d dlen (+ voff 104))
+              rb (d-be64 d dlen (+ voff 112))
+              flags (d-be32 d dlen (+ voff 120))
+              rbloc (d-be32 d dlen (+ voff 124))]
+          (cond
+            (not (= magic 1096172080)) -1430
+            (or (not (= vmaj 1)) (> vmin 3)) -1431
+            (or (<= auth-sz 0) (<= aux-sz 0)
+                (not (= (bit-and auth-sz 63) 0))
+                (not (= (bit-and aux-sz 63) 0))
+                (> (+ 256 auth-sz aux-sz) vsz)) -1432
+            (not (= alg 1)) -1433
+            (not (= flags 0)) -1434
+            (or (not (= rbloc 0)) (< floor 0) (< rb 0)) -1435
+            (< rb floor) -1435
+            (or (not (= h-sz 32)) (not (= s-sz 256))
+                (> (+ h-off 32) auth-sz) (> (+ s-off 256) auth-sz)) -1436
+            (or (< d-sz 132) (> (+ d-off d-sz) aux-sz)) -1439
+            :else
+            (let [aux-abs (+ voff 256 auth-sz)
+                  auth-abs (+ voff 256)
+                  si (sha-init b)
+                  p0 (sha-feed-slice b d dlen voff (+ (* 256 1048576) (* 0 si)))
+                  p1 (sha-feed-slice b d dlen aux-abs (+ (* aux-sz 1048576) p0))
+                  sf (sha-finish b p1)
+                  hm (ct-eq32 b d dlen (+ auth-abs h-off))]
+              (if (not (= hm 1))
+                -1437
+                (let [sig-ok (extern-o1_avb_rsa2048_sha256_verify
+                               (kernel-subregion d dlen (+ auth-abs s-off) 256) 256
+                               (+ b 384) 32
+                               (+ b 512) 1284
+                               (* 0 sf))]
+                  (if (not (= sig-ok 1))
+                    -1438
+                    (let [da (+ aux-abs d-off)
+                          tag (d-be64 d dlen da)
+                          img-sz (d-be64 d dlen (+ da 16))
+                          pn-len (d-be32 d dlen (+ da 56))
+                          salt-len (d-be32 d dlen (+ da 60))
+                          dig-len (d-be32 d dlen (+ da 64))
+                          ha-ok (if (and (= (d-r8 d dlen (+ da 24)) 115)
+                                         (= (d-r8 d dlen (+ da 25)) 104)
+                                         (= (d-r8 d dlen (+ da 26)) 97)
+                                         (= (d-r8 d dlen (+ da 27)) 50)
+                                         (= (d-r8 d dlen (+ da 28)) 53)
+                                         (= (d-r8 d dlen (+ da 29)) 54)
+                                         (= (d-r8 d dlen (+ da 30)) 0))
+                                  1 0)]
+                      (if (or (not (= tag 2))
+                              (not (= img-sz bsz))
+                              (not (= ha-ok 1))
+                              (> salt-len 64)
+                              (not (= dig-len 32))
+                              (> (+ 132 pn-len salt-len 32) d-sz))
+                        -1439
+                        (let [salt-abs (+ da 132 pn-len)
+                              dig-abs (+ salt-abs salt-len)
+                              si2 (sha-init b)
+                              q0 (sha-feed-slice b d dlen salt-abs (+ (* salt-len 1048576) (* 0 si2)))
+                              q1 (sha-feed-slice b d dlen boff (+ (* img-sz 1048576) q0))
+                              sf2 (sha-finish b q1)
+                              bm (ct-eq32 b d dlen dig-abs)]
+                          (if (not (= bm 1))
+                            -1440
+                            (let [bit (if (= slot-id 0) 1 (if (= slot-id 1) 2 4))
+                                  vm (bss-w64 b 448 (bit-or (bss-r64 b 448) bit))]
+                              (+ rb (* 0 (+ sf2 vm))))))))))))))))))
+
+(defn o1_avb_verify_slot [disk :i64 disk-len :i64 slot-id :i64 floor :i64] :i64
+  (verify-slot-impl disk disk-len slot-id floor))
+
+;; ---- exported entry 4: A/B boot select with verified fallback/rollback ----
+(defn- consume-attempt [b :i64 slot-id :i64] :i64
+  (let [s (slot-word-read b slot-id)]
+    (if (= (slot-succ s) 1)
+      0
+      (let [t (slot-tries s)]
+        (slot-word-write b slot-id (slot-pack (slot-prio s) (if (> t 0) (- t 1) 0) 0))))))
+
+(defn- boot-select-impl [d :i64 dlen :i64 floor :i64 force-a-untrusted :i64] :i64
+  (let [b (bss-addr-0-4096)
+        sa (bss-r64 b 432)
+        sb (bss-r64 b 440)
+        ba (slot-bootable sa)
+        bb (slot-bootable sb)
+        prim (cond
+               (and (= ba 0) (= bb 0)) -1450
+               (and (= ba 1) (= bb 0)) 0
+               (and (= ba 0) (= bb 1)) 1
+               (>= (slot-prio sa) (slot-prio sb)) 0
+               :else 1)]
+    (if (< prim 0)
+      -1450
+      (let [peer (if (= prim 0) 1 0)
+            p-vid (if (and (= prim 0) (= force-a-untrusted 1)) 2 prim)
+            rb0 (verify-slot-impl d dlen p-vid floor)]
+        (if (>= rb0 0)
+          (let [u0 (consume-attempt b prim)
+                u1 (bss-w64 b 416 prim)
+                u2 (misc-recompute-crc b)]
+            (+ prim (* rb0 256) (* 0 (+ u0 u1 u2))))
+          (let [u0 (slot-word-write b prim 256)
+                u1 (bss-w64 b 424 (+ (bss-r64 b 424) 1))
+                u2 (misc-recompute-crc b)
+                peer-b (slot-bootable (slot-word-read b peer))]
+            (if (= peer-b 0)
+              (+ -1450 (* 0 (+ u0 u1 u2)))
+              (let [rb1 (verify-slot-impl d dlen peer floor)]
+                (if (< rb1 0)
+                  (let [u3 (slot-word-write b peer 256)
+                        u4 (misc-recompute-crc b)]
+                    (+ -1450 (* 0 (+ u3 u4))))
+                  (let [u3 (consume-attempt b peer)
+                        u4 (bss-w64 b 416 peer)
+                        u5 (misc-recompute-crc b)]
+                    (+ peer (* rb1 256) 65536 (* 0 (+ u3 u4 u5)))))))))))))
+
+(defn o1_avb_boot_select [disk :i64 disk-len :i64 floor :i64 force-a-untrusted :i64] :i64
+  (boot-select-impl disk disk-len floor force-a-untrusted))
+
+;; ---- exported entry 5: mark_successful / mark_unbootable / set_active -----
+(defn- mark-slot-impl [slot-id :i64 op :i64] :i64
+  (if (or (< slot-id 0) (> slot-id 1))
+    -1451
+    (let [b (bss-addr-0-4096)
+          s (slot-word-read b slot-id)]
+      (cond
+        (= op 1) (if (<= (slot-prio s) 0)
+                   -1451
+                   (let [ns (slot-pack (slot-prio s) 0 1)
+                         w0 (slot-word-write b slot-id ns)
+                         w1 (misc-recompute-crc b)]
+                     (+ ns (* 0 (+ w0 w1)))))
+        (= op 2) (let [ns 256
+                       w0 (slot-word-write b slot-id ns)
+                       w1 (misc-recompute-crc b)]
+                   (+ ns (* 0 (+ w0 w1))))
+        (= op 3) (let [peer (if (= slot-id 0) 1 0)
+                       ps (slot-word-read b peer)
+                       pp (slot-prio ps)
+                       dp (if (> pp 14) 14 pp)
+                       ns (slot-pack 15 7 0)
+                       w0 (slot-word-write b slot-id ns)
+                       w1 (slot-word-write b peer (slot-pack dp (slot-tries ps) (slot-succ ps)))
+                       w2 (misc-recompute-crc b)]
+                   (+ ns (* 0 (+ w0 w1 w2))))
+        :else -1451))))
+
+(defn o1_avb_mark_slot [slot-id :i64 op :i64] :i64
+  (mark-slot-impl slot-id op))
+
+;; ---- exported entry 6: live state query -----------------------------------
+(defn- query-impl [sel :i64] :i64
+  (let [b (bss-addr-0-4096)]
+    (cond
+      (= sel 0) (bss-r64 b 416)
+      (= sel 1) (bss-r64 b 424)
+      (= sel 2) (bss-r64 b 432)
+      (= sel 3) (bss-r64 b 440)
+      (= sel 4) (bss-r64 b 448)
+      (= sel 5) (bss-r64 b 456)
+      :else -1452)))
+
+(defn o1_avb_query [sel :i64] :i64
+  (query-impl sel))
