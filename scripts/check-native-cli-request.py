@@ -151,7 +151,7 @@ def main(amu, contract, compiler, out):
 # KOTOBA-174: x86 execution of this fixture is BLOCKED at the pinned Amu.
 # The kseed above is A64 code; the packed runner route exists only for
 # --target aarch64-linux, and running an ARM image on x86 would be emulation.
-# At Amu 7f0cc5bf the only x86_64-linux route that accepts --source-path and
+# At Amu 7f96480c the only x86_64-linux route that accepts --source-path and
 # --source-lock is the project adapter (seed/98-x86_64-project.kotoba,
 # --format kx64-v1). It refuses unsupported value operations (observed:
 # E7102, f64-to-bits in Amu src/kotoba/form.kotoba) and every capability
@@ -160,7 +160,7 @@ def main(amu, contract, compiler, out):
 # CID-locked sources (the "compile" call above). The refusal below is
 # asserted, so an Amu that accepts the locked project on x86 turns this red
 # and the x86 execution must then be wired instead of this marker.
-X86_BLOCKED = ("Amu 7f0cc5bf has no x86_64-linux route that compiles this CID-locked multi-module fixture: "
+X86_BLOCKED = ("Amu 7f96480c has no x86_64-linux route that compiles this CID-locked multi-module fixture: "
                "the kx64-v1 project route refuses its value operations (E7102 f64-to-bits in amu form.kotoba) "
                "and capability calls (E7101), static takes no source lock, packed runner is aarch64-linux only")
 

@@ -12,8 +12,8 @@ import subprocess
 PACKAGE = Path(__file__).resolve().parents[1] / "lib/kotoba.scheduler"
 MODULE = Path("kotoba/scheduler/markov.kotoba")
 FIXTURE = Path("kotoba/scheduler/markov_test.kotoba")
-AMU_REVISION = "7f0cc5bfe83b008040be46c618e3ae47d6fde31d"
-COMPILER_SHA256 = "5f918a8318e1abafc21e761061d0166f3913fab5937b64bab48bcfc0edbdfc61"
+AMU_REVISION = "7f96480cd14804c1313c2f0710367f8f8f242323"
+COMPILER_SHA256 = "76ec2072edccfb0bf0c7582608ec3459e0fb24f69f36e3febaf3c1dd4514c3bb"
 CALIBRATION_EXPECTATION = b"(m/probability-bps row 1 3) 6666"
 
 

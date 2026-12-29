@@ -1,8 +1,8 @@
 # AIUEOS Pure-Kotoba UEFI PE32+ Boot (`os-uefi-pe32-boot`)
 
-- **Date**: 2026-12-29 (UTC)
-- **Tracking**: `KOTOBA-1045`, `KOTOBA-1088`
-- **Pinned Amu**: `7f0cc5bfe83b008040be46c618e3ae47d6fde31d` (`amu#1976` Part A / ADR 0427, `amu#2053` Part B / ADR 0433, `amu#2055` Part C / ADR 0434, `amu#2056` `__nm-even` fix + `bytes-of-n` perf fix)
+- **Date**: 2026-12-30 (UTC)
+- **Tracking**: `KOTOBA-1045`, `KOTOBA-1088` (4/4 Done)
+- **Pinned Amu**: `7f96480cd14804c1313c2f0710367f8f8f242323` (`amu#2057` Wave 3: explicit `:document`/`:keyword` exports + 4 sound `E7106` prover fixes; supersedes `7f0cc5bfe83b008040be46c618e3ae47d6fde31d` / `amu#2056` / `amu#2055` / `amu#2053` / `amu#1976`)
 - **ADR 0400 Owner-Hold**: Unchanged (`requiresOwner: true`). Output ports `0xe9` / `0xf4` remain refused with `E7107`; `os/aiueos/uefi/loader-probe.kotoba` and `os/aiueos/uefi/boot-fixture.kotoba` are preserved unmodified as the ADR 0400 negative control.
 
 ## Artifacts Built With Pinned Amu `7f0cc5bf`
@@ -70,6 +70,17 @@ parked 1
     - `qwen35-attention.o`: `41,804 -> 41,899 B` (`00f0538cde9d4c368bd50317603e4235ed9e3d2382689ff5a1a5843a222adead`)
     - `qwen35-norm.o`: `21,988 -> 22,083 B` (`f3f4d9d7930d04810fb05262aee6a7ecd993731e0e98840476deea15b88970a7`)
     - `qwen35-rope.o`: `12,601 -> 12,696 B` (`865bd02f2e23c5266da60299714b637ec1f79a4c89ea38126e40adfb81937507`)
+
+## KOTOBA-1088 Wave 3 (`amu#2057`, `7f96480c`) Verification
+
+Verified via `tools/aiueos-k1088-5files.test.mts` against pinned `amu 7f96480cd14804c1313c2f0710367f8f8f242323` (155/155 previously reproduced kernel objects remain byte-identical; `BOOTX64.EFI` `133,120 B` and boot-fixture `KERNEL.ELF` `110,872 B` remain byte-identical to `7f0cc5bf`):
+
+- `aiueos/network_bootstrap.kotoba`: `check` `rc=0` (`ok`), `aarch64-macos` `217,888 B`; profile-0 scalar `x86_64-linux` remains fail-closed (`E7102`, zero output).
+- `aiueos/session/live.kotoba`: `check` `rc=0` (`ok`), `wasm32-browser` `167,068 B`, `aarch64-macos` `185,340 B`; profile-0 scalar `x86_64-linux` remains fail-closed (`E7102`, zero output).
+- `qwen35-detokenize.kotoba` (unmodified, `--fuel 250000000`): `x86_64-aiueos-kernel-v1` `19,081 B` (`51feaf84f010126a02fc0090b5eda9ba1c57a5aa4ff9707f144c914bacdf7dc7`, `AIUEOS_KOTOBA_OBJECT_OK`, `exports=cp-byte,aiueos-qwen35-detokenize,main`), `aarch64-aiueos-kernel-v1` `14,697 B` (`ET_REL`).
+- `qwen35-vocab-index-build.kotoba` (1 TOCTOU `let`-binding `nlen` in `needle-st`, `--fuel 250000000`): `x86_64-aiueos-kernel-v1` `27,990 B` (`fbdf119f825287b8ffa2c9174600dddf820f2bc5ec413c3019abe76ac498becf`, `AIUEOS_KOTOBA_OBJECT_OK`), `aarch64-aiueos-kernel-v1` `21,392 B` (`ET_REL`). Reintroducing the duplicate unbound `(u32-at wb wl 104)` load is refused fail-closed with `E7106` (zero output).
+- `qwen35-tokenize.kotoba` (3 TOCTOU `let`-bindings `nlen`/`ilen`/`ilen` in `needle-st`/`do-chunk`/`split-n`, `--fuel 250000000`): `x86_64-aiueos-kernel-v1` `73,151 B` (`629cb238c01a12beaaf1eef200a9ddb2e70afd31aa45f10bb4352678b5004534`, `AIUEOS_KOTOBA_OBJECT_OK`), `aarch64-aiueos-kernel-v1` `57,512 B` (`ET_REL`).
+- Committed `qwen35-{detokenize,vocab-index-build,tokenize}.o` remain intentionally kept at their existing bytes so full `KERNEL.ELF` stays below the `2 MiB` (`2,097,152 B`) `KERNEL_BUFFER_SIZE` limit (`7f96480c` emits `+73,423 B` larger `.text` across the three objects).
 
 ## Honest Boundaries (`KOTOBA-296`)
 
