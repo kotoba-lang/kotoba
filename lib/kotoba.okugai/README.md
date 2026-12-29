@@ -1,24 +1,26 @@
 # okugai
 
-**屋外広告物（physical / out-of-home advertising）の一般ドメイン。純 `.cljc`、依存ゼロ。**
+**屋外広告物および非 OOH 物理・伝統媒体（physical / traditional advertising）の一般ドメイン。純 `.cljk`（元 `.cljc`）、依存ゼロ。**
 
-「おくがい」= 屋外。電柱広告（[`denchu`](../denchu)）はこの体系の中の **1 媒体**でしか
-ない。この repo が答えるのは、媒体を問わず共通の 5 つ:
+「おくがい」= 屋外。電柱広告（[`denchu`](../kotoba.denchu)）はこの体系の中の **1 媒体**でしか
+ない。このライブラリが答えるのは、媒体を問わず共通の 5 つ:
 
 | 問い | ns |
 |---|---|
-| どんな物理媒体があり、**どの観測タグで見つかるか** | `okugai.medium` |
+| どんな物理・伝統媒体があり、**どの観測タグで見つかるか**（非 OOH は観測不可） | `okugai.medium` |
 | その座標に掲出地点があるか（複数の観測源をどう束ねるか） | `okugai.site` |
-| **どの法令が実際に効くか**（管轄別・媒体別・寸法別） | `okugai.facts` |
-| 誰に照会できるか（媒体非依存の部分） | `okugai.route` |
-| いくらか（**常に参考値**）／出稿はどう進むか | `okugai.pricing` `okugai.order` |
+| **どの法令が実際に効くか**（OOH 14 法域・29 instrument；非 OOH は未転写で `:unenumerated`） | `okugai.facts` |
+| 誰に照会できるか（媒体非依存の部分；OOH 7 社のみ収録、非 OOH は未収録で `:unresolved`） | `okugai.route` `okugai.operator` |
+| いくらか（**常に参考値 `:indicative`**）／出稿はどう進むか（**常に照会起点 `:execution :inquiry`**） | `okugai.pricing` `okugai.order` |
 
-媒体固有の知識 — 電柱の供給区域・指定代理店・巻付/袖の面・公開料金表 — は媒体 repo
-が持つ。観測の収集は [`loop-okugai-survey`](../loop-okugai-survey) が
-[`org-openstreetmap-overpass`](../org-openstreetmap-overpass) と
-[`com-mapillary-graph-api`](../com-mapillary-graph-api) を叩いて行う。
+媒体固有の知識 — 電柱の供給区域・指定代理店・巻付/袖の面・公開料金表 — は媒体ライブラリ
+が持つ。観測の収集は [`loop-okugai-survey`](../kotoba.loopOkugaiSurvey) が
+[`org-openstreetmap-overpass`](../org.openstreetmap.overpass) と
+[`com-mapillary-graph-api`](../kotoba.comMapillaryGraphApi) を叩いて行う。
 
-## 媒体タクソノミー（14 媒体、うち観測で見つかるのは 10）
+## 媒体タクソノミー（計 30 媒体：OOH 14 + 非 OOH 16）
+
+### OOH（`:family :ooh`、14 媒体 — うち観測で見つかるのは 10）
 
 ```
 utility-pole  電柱広告        power=pole / man_made=utility_pole   → denchu
@@ -45,6 +47,47 @@ transit-shelter         シェルター広告（停留所の位置はあるが�
 OSM タグの値は**実測に基づく**（2026-08-04、都心 bbox で 46 件: board 25 / billboard 9
 / screen 7 / poster_box 2 / column 1 / totem 1 / sign 1）。推測した値を混ぜると、
 空応答が「媒体が無い」に見える。
+
+### 非 OOH 物理・伝統媒体（16 媒体 — タクソノミー収録のみ）
+
+`okugai.medium/ooh-media`（14 媒体）、`okugai.medium/non-ooh-media`（16 媒体）、
+`okugai.medium/all-media`（30 媒体）で明確に分離できる。`:transit-shelter` は既存どおり
+`:family :ooh` に留まる（`:kotsu` へ重複登録しない）。
+
+| family | id | 名称 | `:observable?` | `:execution` | `:regulatory-status` | `:transcription-status` |
+|---|---|---|---|---|---|---|
+| `:kotsu` (4) | `:transit-interior` | 電車・地下鉄・バス車内広告 | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:kotsu` (4) | `:station` | 駅構内広告・駅サイネージ | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:kotsu` (4) | `:airport` | 空港広告 | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:kotsu` (4) | `:taxi` | タクシー広告・後部サイネージ | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:hoso` (3) | `:tv-terrestrial` | 地上波テレビ CM | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:hoso` (3) | `:tv-bs-cs` | BS/CS 衛星放送 CM | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:hoso` (3) | `:radio` | ラジオ CM | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:insatsu` (5) | `:newspaper` | 新聞広告 | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:insatsu` (5) | `:magazine` | 雑誌広告 | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:insatsu` (5) | `:insert-flyer` | 折込チラシ | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:insatsu` (5) | `:posting` | ポスティング | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:insatsu` (5) | `:direct-mail` | ダイレクトメール / DM | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:sonota` (4) | `:cinema` | 映画館広告 / シネアド | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:sonota` (4) | `:event-exhibition` | イベント・展示会出展/協賛 | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:sonota` (4) | `:sports-sponsorship` | スポーツスポンサー・スタジアム看板 | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+| `:sonota` (4) | `:in-store-pop` | 店頭販促・POP・インストアサイネージ | `false` | `:inquiry` | `:unenumerated` | `:unverified` |
+
+## 検証済みスコープと未収録ギャップ（Honest Gap Statement）
+
+- **媒体社カタログは OOH の 7 社のみ**（`okugai.operator/operators`）。非 OOH 16 媒体の
+  カタログ事業者は 0 社であり、`route/stamp` は明示的な `:site/operator-raw` が無ければ
+  `:unresolved`（照会不可）を返す。`:unresolved` のまま `:inquiry-proposed` に進むことは
+  `okugai.order/advance` が保留（`:held`）する。
+- **規制カタログは OOH の 14 法域・29 instrument のみ**（人口 1 億超の未収録法域として
+  `BGD` / `ETH` / `EGY` の 3 件を明示）。非 OOH 16 媒体は一次法令が未転写であり、
+  `:medium/regulatory-triggers` は空集合、`okugai.facts/applicable` / `required-evidence` /
+  `missing-evidence` は `:unenumerated`（未知媒体・未収録法域は `:no-spec-basis`）を返し、
+  `facts/undetermined?` は `true` となる。**空集合を「規制なし」と誤認させず**、
+  `okugai.order/advance` は `:permit-filed` への遷移を常に fail-closed で保留する。
+- **常に `:execution :inquiry` / `:quote/confidence :indicative`**。公開料金表が無い媒体の
+  見積は `:quote/total nil` と `:quote/unknowns` を返し、推定値で埋めない。
+  `okugai.order/inquiry-draft` は確定価格を主張せず、未転写の規制状態も本文に明示する。
 
 ## 規制は「効きうる」と「効く」を分ける（`okugai.facts`）
 
@@ -79,23 +122,34 @@ OSM タグの値は**実測に基づく**（2026-08-04、都心 bbox で 46 件:
 ## 使う
 
 ```clojure
-(require '[okugai.medium :as medium] '[okugai.facts :as facts] '[okugai.site :as site])
+(require '[okugai.medium :as medium] '[okugai.facts :as facts] '[okugai.order :as order])
 
 (medium/osm-selectors [:billboard :board :screen])
 ;; => [["advertising" "billboard"] ["advertising" "board"] ["advertising" "screen"]]
 
-(facts/applicable {:medium :billboard :height-m 5.2 :fire-prevention-district? false
-                   :overhangs-road? false :expressway-adjacent? false})
-;; => {:required #{:outdoor-ad-permit :building-code-88} :undetermined #{} :not-applicable #{...}}
+(facts/applicable "JPN" {:medium :billboard :height-m 5.2 :special-zones #{}
+                         :overhangs-road? false :highway-adjacent? false})
+;; => {:required #{:jp-outdoor-ad-ordinance :jp-building-code-88}
+;;     :undetermined #{}
+;;     :not-applicable #{:jp-building-code-64 :jp-expressway}}
 
-(facts/applicable {:medium :billboard})          ; 高さ不明
-;; => {:required #{:outdoor-ad-permit} :undetermined #{:building-code-88 :building-code-64 ...}}
+(facts/applicable "JPN" {:medium :billboard})          ; 高さ不明
+;; => {:required #{:jp-outdoor-ad-ordinance} :undetermined #{:jp-building-code-64 :jp-building-code-88 ...}}
+
+(facts/applicable "JPN" {:medium :tv-terrestrial})     ; 非 OOH（一次法令未転写）
+;; => :unenumerated
 ```
 
 ## テスト
 
+リポジトリルートから実行（`KBB_ENGINE` は `org-babashka-nbb/cli.js`）:
+
 ```bash
-kbb --backend sci --classpath src:test test/run.cljk     # 29 tests / 155 assertions
+CP="lib/kotoba.okugai/src:lib/kotoba.okugai/test:lib/kotoba.denchu/src:lib/kotoba.denchu/test:lib/kotoba.loopOkugaiSurvey/src:lib/kotoba.loopOkugaiSurvey/test:lib/kotoba.text/src:lib/kotoba.test/src:lib/kotoba.spec/src:lib/kotoba.coll/src:lib/kotoba.set/src:lib/kotoba.walk/src:lib/kotoba.string/src:lib/kotoba.pprint/src:lib/kotoba.error/src"
+KBB_NO_STDLIB=1 ./bin/kbb --backend sci --config bin/kbb_deps.nbb.edn --classpath "$CP" lib/kotoba.okugai/test/run.cljk
+# => 43 tests, 1428 assertions, 0 failures, 0 errors.
+# (denchu: 47 tests, 256 assertions, 0 failures, 0 errors.)
+# (loopOkugaiSurvey: 9 tests, 38 assertions, 0 failures, 0 errors.)
 ```
 
 第一の runtime は ClojureScript / nbb。`.kotoba` に載せていないのは、地点→観測列→
