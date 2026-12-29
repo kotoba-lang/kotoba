@@ -311,7 +311,7 @@ All `22 / 22` mutant SHA-256 digests (`gad` KVM):
 - `vfs-ro-write-bypass`: `25514ab7eee23d38d958a3447c3569172166d5769dd85b9f8490d0c67e110ccb` (`exit=87`, `vfs.ro_wr got=65 want=-30`, `vfs.sys_wr got=-13 want=-30`, `AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL`)
 - `vfs-path-escape-bypass`: `2e50c8d2dd6cf3d31eb9547cba4f78ae1acf154662889e59b97dcf760bd57dec` (`exit=87`, `vfs.esc_root got=1 want=-18`, `vfs.esc_flag got=7 want=-18`, `AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL`)
 
-Boundary note: `scripts/native-ci-inputs.json` stays pinned at `ce982703` (`KOTOBA-1088` unchanged). Local macOS TCG retains the pre-existing environmental `AIUEOS_M3_EXCEPTION vec=14` after `o1` before `drv`/`pml`/`sxs`/`bnd`/`skm`/`vfs`; `gad` KVM is the counted evidence. Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`).
+Boundary note: Amu pin bumped to `7f0cc5bfe83b008040be46c618e3ae47d6fde31d` (`amu#2056`, resolving `KOTOBA-1088` #4 `__nm-even E7102` on `aosp_avb2_ab.kotoba` and unlocking `os-uefi-pe32-boot`; see [uefi-pe32-pure-kotoba-boot.md](./uefi-pe32-pure-kotoba-boot.md)). Local macOS TCG retains the pre-existing environmental `AIUEOS_M3_EXCEPTION vec=14` after `o1` before `drv`/`pml`/`sxs`/`bnd`/`skm`/`vfs`; `gad` KVM is the counted evidence. Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`).
 
 ---
 

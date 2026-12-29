@@ -1173,7 +1173,7 @@ if [ -n "$model_handoff_link" ] || [ -n "$qwen35_parity_cflags" ]; then
   case "${AIUEOS_QWEN35_KOTOBA_PARITY:-0}" in
     0|5)
       python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_qwen35_rope_object" \
-        470af3dc41f1d1c7a01bc49db7bf11af1d3236ed8228f7056c0c84c502006521 \
+        865bd02f2e23c5266da60299714b637ec1f79a4c89ea38126e40adfb81937507 \
         kotoba_aiueos_qwen35_rope
       ;;
   esac
@@ -1187,7 +1187,7 @@ if [ -n "$model_handoff_link" ] || [ -n "$qwen35_parity_cflags" ]; then
   case "${AIUEOS_QWEN35_KOTOBA_PARITY:-0}" in
     0|3)
       python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_qwen35_attention_object" \
-        49b4f39ec6520601ccd70c900c96e3a5ceb13ded358def8c618aee34f261cd17 \
+        00f0538cde9d4c368bd50317603e4235ed9e3d2382689ff5a1a5843a222adead \
         kotoba_aiueos_qwen35_attention
       ;;
   esac
@@ -1196,7 +1196,7 @@ if [ -n "$model_handoff_link" ] || [ -n "$qwen35_parity_cflags" ]; then
       python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_qwen35_activation_object" \
         d4cb757b667012b54c71c687aabadf642416de8c6d2c371f3a00abeb1ae5fc6b kotoba_aiueos_qwen35_activation
       python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_qwen35_norm_object" \
-        470fc0d1c37c0a8fca28ff6be0230e00312d403014f9ab59c68db46d3adc0f76 kotoba_aiueos_qwen35_norm
+        f3f4d9d7930d04810fb05262aee6a7ecd993731e0e98840476deea15b88970a7 kotoba_aiueos_qwen35_norm
       ;;
   esac
   if [ "${AIUEOS_QWEN35_KOTOBA_PARITY:-0}" = 2 ]; then

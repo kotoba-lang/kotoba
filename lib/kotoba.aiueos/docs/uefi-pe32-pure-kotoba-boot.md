@@ -1,0 +1,81 @@
+# AIUEOS Pure-Kotoba UEFI PE32+ Boot (`os-uefi-pe32-boot`)
+
+- **Date**: 2026-12-29 (UTC)
+- **Tracking**: `KOTOBA-1045`, `KOTOBA-1088`
+- **Pinned Amu**: `7f0cc5bfe83b008040be46c618e3ae47d6fde31d` (`amu#1976` Part A / ADR 0427, `amu#2053` Part B / ADR 0433, `amu#2055` Part C / ADR 0434, `amu#2056` `__nm-even` fix + `bytes-of-n` perf fix)
+- **ADR 0400 Owner-Hold**: Unchanged (`requiresOwner: true`). Output ports `0xe9` / `0xf4` remain refused with `E7107`; `os/aiueos/uefi/loader-probe.kotoba` and `os/aiueos/uefi/boot-fixture.kotoba` are preserved unmodified as the ADR 0400 negative control.
+
+## Artifacts Built With Pinned Amu `7f0cc5bf`
+
+Verified via `tools/aiueos-uefi-pe32-boot.test.mts` composing the seven unmodified modules in `os/aiueos/kotoba/aiueos/{uefi/{console,elf,exit,fs,integrity,memory},lib/sha256_stream}.kotoba` with `--source-path /lib --source-lock ... --source-lock-sha256 ... --fuel 16777216`:
+
+| Artifact | Source | Target | Bytes | SHA-256 |
+| --- | --- | --- | ---: | --- |
+| `BOOTX64.EFI` | `os/aiueos/uefi/loader-firmware.kotoba` | `x86_64-aiueos-uefi-v1` (PE32+ EFI app, Subsystem=10, Entry=`0x1000`, zero `callq *0x38(%rdi)`) | `133,120` | `8c3c802efd6f2756c20b01c5408fa6670e4f8992c216802d2df2b785577ac947` |
+| `KERNEL.ELF` (boot fixture) | `os/aiueos/uefi/boot-fixture-firmware.kotoba` | `x86_64-aiueos-kernel-v1` (`--artifact image --fuel 32768`) | `110,872` | `e8cbf5f80a582e8b28a63f361c413fcb1164c39e55a18bec50b4025907169491` |
+
+`loader-firmware.kotoba` gates segment placement and `memory/copy-mem` fail-closed on `fadmit == 0`, so a corrupt ELF on the ESP produces `esp 0 0 3 0 0 2` and `boot 0 0 ... 0 0` without copying un-admitted segments.
+
+## Live `gad` OVMF 2024.02 KVM Boot Verdicts
+
+Command profile: `qemu-system-x86_64 -enable-kvm -m 256 -machine q35` with `/usr/share/OVMF/OVMF_CODE_4M.fd` + `/usr/share/OVMF/OVMF_VARS_4M.fd`, `fat:rw:boot`, `-display none -net none -no-reboot`.
+
+### Positive Boot (`QEMU_RC=0`, zero `xstat`, `ExitBootServices` + `ResetSystem(EfiResetShutdown)`)
+
+```text
+AIUEOS LOADER
+entry  0000000000101000
+verdict 0 2 5 24 23 41
+page 1
+window 0 4 3 6 7
+digest 0 4
+esp 0 0 3 0 0 0
+boot 1 1 0 110872 110872 1052672 1081344 1052672 1081344
+map 0 6144 48
+parked 1
+```
+
+### Corrupt-ELF Negative Control (`e_ident[1]` `0x45 -> 0x46`, `QEMU_RC=0`, zero `xstat`)
+
+```text
+AIUEOS LOADER
+entry  0000000000101000
+verdict 0 2 5 24 23 41
+page 1
+window 0 4 3 6 7
+digest 0 4
+esp 0 0 3 0 0 2
+boot 0 0 0 110872 110872 1052672 1081344 0 0
+map 0 6144 48
+parked 1
+```
+
+### Compile-Time Negative Controls
+
+- `uefi/loader-probe.kotoba` (`0xe9`/`0xf4`): refused with `E7107` (no output written; ADR 0400 intact).
+- Missing `--source-lock`, wrong `--source-lock-sha256`, and `--unpinned`: refused with `E6015` (no output written).
+- Foreign artifact check: zero `.c`/`.S`/`.o`/`.obj`/`.a`/`.so` files in loader output.
+
+## Dual-ISA & Kernel Object Reproduction Under Amu `7f0cc5bf`
+
+- **`aosp_avb2_ab.kotoba`** (`KOTOBA-1088` #4 `__nm-even` eliminated):
+  - `x86_64-aiueos-kernel-v1`: **PASS**, `18,486 B`, `sha256=9164accbcc06d80aa03e0adce0ff4cd69505d91ef8bf11e57985e8e8513e1a2f` (`ET_REL`).
+  - `aarch64-aiueos-kernel-v1`: **PASS**, `14,932 B`, `sha256=af92c2184f2e03165b2d91786a3e8819fd40f391708daa2a4d6f72a11418ca52` (`ET_REL`).
+- **`o1_*_live.kotoba` honest status** (unchanged on `aarch64-aiueos-kernel-v1`):
+  - All 5 compile cleanly on `x86_64-aiueos-kernel-v1`.
+  - On `aarch64-aiueos-kernel-v1`: `o1_pmm_vmm_live.kotoba` returns `E2101 unknown or unsupported form 'kernel-fence-full'`; `o1_binder_ashmem_live.kotoba`, `o1_selinux_keymint_live.kotoba`, `o1_smp_sched_live.kotoba`, and `o1_vfs_proc_sys_dev_live.kotoba` return `E7102 unsupported object profile or code limit; detail 1`.
+- **`check-kernel-objects-reproduce.py`**:
+  - Moved from `136 reproduced / 27 notReproduced` (on `ce982703`) to **`155 reproduced / 8 notReproduced`** (`+19` newly byte-identical objects: `aes128-gcm`, `aes128-gcm-selftest`, `browser-frame2`, `browser-ime`, `device-worker-canonical`, `ecdsa-p256`, `ecdsa-p256-public`, `ecdsa-p256-sign`, `hkdf-sha256`, `msr-read`, `msr-write`, `pci-config-read`, `rsa2048`, `rtl8125-program`, `rtl8125-ring-build`, `rtl8125-rx-poll`, `rtl8125-tx-submit`, `tls13-record`, `x25519`).
+  - Rebuilt 3 optional Qwen35 parity objects (`+95 B` each, not linked in default `KERNEL.ELF`) and updated their SHA-256 pins in `os/aiueos/scripts/build-uefi.sh`:
+    - `qwen35-attention.o`: `41,804 -> 41,899 B` (`00f0538cde9d4c368bd50317603e4235ed9e3d2382689ff5a1a5843a222adead`)
+    - `qwen35-norm.o`: `21,988 -> 22,083 B` (`f3f4d9d7930d04810fb05262aee6a7ecd993731e0e98840476deea15b88970a7`)
+    - `qwen35-rope.o`: `12,601 -> 12,696 B` (`865bd02f2e23c5266da60299714b637ec1f79a4c89ea38126e40adfb81937507`)
+
+## Honest Boundaries (`KOTOBA-296`)
+
+- This milestone executes on `gad` OVMF 2024.02 KVM / QEMU only — physical hardware remains unverified:
+  - `physicalScorePct=0`
+  - `strictHardwareVerified=false`
+  - `hardwareDrivers <= 15`
+  - `requiresOwnerPhysicalGate=true`
+- `uefi/main.c` and `uefi/model_slots.{c,h}` remain in place for the full `KERNEL.ELF` UEFI smoke profile (`build-uefi.sh` / `smoke-qemu-uefi.sh`).
