@@ -1,0 +1,496 @@
+(ns aiueos.native.o1-selinux-keymint-live
+  ;; KOTOBA-1045 / KOTOBA-1048 gap node os-selinux-keymint
+  ;; (surfaces l4-selinux-grant-bridge + l4-keystore-keymint-trusty):
+  ;; Live .bss-backed C-free SELinux <-> kotoba.grant 5-way policy engine
+  ;; (enforcing-only, neverallow, domain transitions, grant attenuation,
+  ;; production wildcard refusal) and software Keystore2 / KeyMint state machine
+  ;; (domain-bound key slots, PQ-floor alg check, purpose/quota/expiry/revoke,
+  ;; zero secret leakage ADR-0093, deterministic tamper-seal verification).
+  ;; Software KVM model only; hardware TEE on 7735HS stays owner/P5 gated.
+  ;; Zero C, zero assembly, zero heap allocation.
+  ;;
+  ;; Static kernel memory (2 x 4096 B = 8 KiB .bss, Amu ADR 0385 / 0387):
+  ;;   bss-addr-0-4096 (SELinux + Grant Bridge + Atomic State):
+  ;;     0..255    : 32 allow rules (8 B each): sdom(0..3)|tdom(4..7)|tcls(8..11)|perms(12..18)|act(19)
+  ;;     256..383  : 16 neverallow rules (8 B each; sdom=0 matches any source domain)
+  ;;     384..511  : 16 domain transition rules (8 B each):
+  ;;                   src_dom(0..3)|target_type(4..7)|new_dom(8..11)|grant_ceil(12..28)|act(29)
+  ;;     512..639  : 16 subject contexts (8 B each):
+  ;;                   pid(0..7)|dom(8..11)|grant_mask(12..28)|revoked(29)|active(30)
+  ;;     1024..1095: atomic state & counters:
+  ;;                   1024 skm_spinlock   1032 enforcing   1040 initialized
+  ;;                   1048 se_denials     1056 km_ops      1064 km_denials
+  ;;                   1072 now_tick       1080 next_key_gen 1088 profile
+  ;;   bss-addr-1-4096 (Software Keystore2 / KeyMint Slots):
+  ;;     0..1023   : 32 key slots (32 B each, valid slot 1..31, slot 0 reserved):
+  ;;                   +0  km_hdr: owner_dom(0..3)|alg(4..7)|purpose(8..11)|state(12..14: 1=ACT,2=REV,3=DES)|
+  ;;                               gen(15..30)|use_count(31..46)
+  ;;                   +8  km_limits: expire_tick(0..31)|max_uses(32..47)
+  ;;                   +16 km_seal: deterministic integrity seal over (slot, km_hdr, km_limits)
+  ;;                   +24 km_secret_opaque: non-exportable slot entropy word (zeroed on revoke/destroy)
+  ;;
+  ;; Errors (negative :i64):
+  ;;   -220 wildcard in PROD profile       -231 bad key slot (not 1..31)
+  ;;   -221 SELinux deny / export_raw      -232 owner mismatch / isolated app
+  ;;   -222 grant revoked or missing       -233 weak/unsupported alg (<2 or >4)
+  ;;   -223 bad profile/context/class/perm -234 bad purpose / op / max-uses
+  ;;   -224 permissive mode refused        -235 key expired
+  ;;   -225 neverallow violation           -236 max-uses quota exceeded
+  ;;   -226 grant widening refused         -237 key seal tamper detected
+  ;;   -230 KEY_EXPORT_FORBIDDEN (ADR-0093)-238 key revoked or destroyed
+  ;;   -961 bad arg / not initialized      -962 table full / duplicate
+  ;;   -963 spinlock timeout
+  (:export [o1_skm_init
+            o1_skm_policy
+            o1_skm_check
+            o1_skm_transition
+            o1_skm_key_gen
+            o1_skm_key_op
+            o1_skm_tamper_or_clock
+            o1_skm_query]))
+
+(defn- bss-addr-0-4096 [] 0)
+(defn- bss-addr-1-4096 [] 0)
+
+;; ---- Low-level table accessors ----
+(defn- p0-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-0-4096) 4096 off))
+(defn- p0-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-0-4096) 4096 off v))
+(defn- p1-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-1-4096) 4096 off))
+(defn- p1-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-1-4096) 4096 off v))
+
+(defn- alw-get [i :i64] :i64 (p0-get (* i 8)))
+(defn- alw-set [i :i64 w :i64] :i64 (p0-set (* i 8) w))
+(defn- nev-get [i :i64] :i64 (p0-get (+ 256 (* i 8))))
+(defn- nev-set [i :i64 w :i64] :i64 (p0-set (+ 256 (* i 8)) w))
+(defn- trn-get [i :i64] :i64 (p0-get (+ 384 (* i 8))))
+(defn- trn-set [i :i64 w :i64] :i64 (p0-set (+ 384 (* i 8)) w))
+(defn- sbj-get [i :i64] :i64 (p0-get (+ 512 (* i 8))))
+(defn- sbj-set [i :i64 w :i64] :i64 (p0-set (+ 512 (* i 8)) w))
+
+(defn- km-hdr-get [slot :i64] :i64 (p1-get (* slot 32)))
+(defn- km-hdr-set [slot :i64 w :i64] :i64 (p1-set (* slot 32) w))
+(defn- km-lim-get [slot :i64] :i64 (p1-get (+ (* slot 32) 8)))
+(defn- km-lim-set [slot :i64 w :i64] :i64 (p1-set (+ (* slot 32) 8) w))
+(defn- km-seal-get [slot :i64] :i64 (p1-get (+ (* slot 32) 16)))
+(defn- km-seal-set [slot :i64 w :i64] :i64 (p1-set (+ (* slot 32) 16) w))
+(defn- km-sec-get [slot :i64] :i64 (p1-get (+ (* slot 32) 24)))
+(defn- km-sec-set [slot :i64 w :i64] :i64 (p1-set (+ (* slot 32) 24) w))
+
+;; ---- Atomic SMP helpers ----
+(defn- spin-lock [rem :i64] :i64
+  (cond
+    (<= rem 0) -963
+    (= (kernel-atomic-cas64 (+ (bss-addr-0-4096) 1024) 0 1) 0) 0
+    :else (spin-lock (- rem 1))))
+
+(defn- spin-unlock [] :i64
+  (kernel-atomic-store-rel (+ (bss-addr-0-4096) 1024) 0))
+
+(defn- bump-atomic [off :i64] :i64
+  (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) 1))
+
+(defn- init-ok? [] :bool
+  (= (kernel-atomic-load-acq (+ (bss-addr-0-4096) 1040)) 1))
+
+;; ---- Bit packers & unpackers ----
+(defn- rule-pack [sdom :i64 tdom :i64 tcls :i64 perms :i64] :i64
+  (bit-or sdom
+    (bit-or (* tdom 16)
+      (bit-or (* tcls 256)
+        (bit-or (* perms 4096) 524288)))))
+(defn- rule-sdom [w :i64] :i64 (bit-and w 15))
+(defn- rule-tdom [w :i64] :i64 (bit-and (u64-shift-right w 4) 15))
+(defn- rule-tcls [w :i64] :i64 (bit-and (u64-shift-right w 8) 15))
+(defn- rule-perms [w :i64] :i64 (bit-and (u64-shift-right w 12) 127))
+(defn- rule-active [w :i64] :i64 (bit-and (u64-shift-right w 19) 1))
+
+(defn- trn-pack [sdom :i64 ttype :i64 ndom :i64 ceil :i64] :i64
+  (bit-or sdom
+    (bit-or (* ttype 16)
+      (bit-or (* ndom 256)
+        (bit-or (* ceil 4096) 536870912)))))
+(defn- trn-sdom [w :i64] :i64 (bit-and w 15))
+(defn- trn-ttype [w :i64] :i64 (bit-and (u64-shift-right w 4) 15))
+(defn- trn-ndom [w :i64] :i64 (bit-and (u64-shift-right w 8) 15))
+(defn- trn-ceil [w :i64] :i64 (bit-and (u64-shift-right w 12) 131071))
+(defn- trn-active [w :i64] :i64 (bit-and (u64-shift-right w 29) 1))
+
+(defn- sbj-pack [pid :i64 dom :i64 grant :i64 rev :i64] :i64
+  (bit-or pid
+    (bit-or (* dom 256)
+      (bit-or (* grant 4096)
+        (bit-or (* rev 536870912) 1073741824)))))
+(defn- sbj-pid [w :i64] :i64 (bit-and w 255))
+(defn- sbj-dom [w :i64] :i64 (bit-and (u64-shift-right w 8) 15))
+(defn- sbj-grant [w :i64] :i64 (bit-and (u64-shift-right w 12) 131071))
+(defn- sbj-rev [w :i64] :i64 (bit-and (u64-shift-right w 29) 1))
+
+(defn- km-hdr-lo [odom :i64 alg :i64 purp :i64 st :i64] :i64
+  (bit-or odom
+    (bit-or (* alg 16)
+      (bit-or (* purp 256)
+              (* st 4096)))))
+(defn- km-hdr-pack [odom :i64 alg :i64 purp :i64 st :i64 gen :i64] :i64
+  (bit-or (km-hdr-lo odom alg purp st) (* gen 32768)))
+(defn- km-hdr-full [odom :i64 alg :i64 purp :i64 st :i64 uses :i64] :i64
+  (bit-or (km-hdr-lo odom alg purp st) (* uses 2147483648)))
+(defn- km-with-st-uses [hdr :i64 st :i64 uses :i64] :i64
+  (let [gen (bit-and (u64-shift-right hdr 15) 65535)]
+    (bit-or (km-hdr-full (bit-and hdr 15)
+                         (bit-and (u64-shift-right hdr 4) 15)
+                         (bit-and (u64-shift-right hdr 8) 15)
+                         st
+                         uses)
+            (* gen 32768))))
+(defn- km-odom [w :i64] :i64 (bit-and w 15))
+(defn- km-alg [w :i64] :i64 (bit-and (u64-shift-right w 4) 15))
+(defn- km-purp [w :i64] :i64 (bit-and (u64-shift-right w 8) 15))
+(defn- km-state [w :i64] :i64 (bit-and (u64-shift-right w 12) 7))
+(defn- km-gen [w :i64] :i64 (bit-and (u64-shift-right w 15) 65535))
+(defn- km-uses [w :i64] :i64 (bit-and (u64-shift-right w 31) 65535))
+(defn- km-lim-pack [exp :i64 maxu :i64] :i64 (bit-or exp (* maxu 4294967296)))
+(defn- km-exp [w :i64] :i64 (bit-and w 4294967295))
+(defn- km-maxu [w :i64] :i64 (bit-and (u64-shift-right w 32) 65535))
+
+(defn- compute-seal [slot :i64 hdr :i64 lim :i64] :i64
+  (let [hmix (bit-xor (bit-and hdr 4294967295) (u64-shift-right hdr 32))
+        lmix (bit-xor (* (bit-and lim 4294967295) 17) (u64-shift-right lim 32))]
+    (bit-xor (+ (* slot 104729) hmix) (bit-xor lmix 2654435761))))
+
+;; ---- Zero / Scan helpers ----
+(defn- zero-u64-arr [base :i64 i :i64 n :i64] :i64
+  (if (>= i n)
+    0
+    (let [w (kernel-store-u64-4k base 4096 (* i 8) 0)]
+      (zero-u64-arr base (+ i 1) n))))
+
+(defn- find-free-alw [i :i64] :i64
+  (cond (>= i 32) -962 (= (alw-get i) 0) i :else (find-free-alw (+ i 1))))
+(defn- find-free-nev [i :i64] :i64
+  (cond (>= i 16) -962 (= (nev-get i) 0) i :else (find-free-nev (+ i 1))))
+(defn- find-free-trn [i :i64] :i64
+  (cond (>= i 16) -962 (= (trn-get i) 0) i :else (find-free-trn (+ i 1))))
+(defn- find-free-sbj [i :i64] :i64
+  (cond (>= i 16) -962 (= (sbj-get i) 0) i :else (find-free-sbj (+ i 1))))
+(defn- find-free-km [slot :i64] :i64
+  (cond (>= slot 32) -962 (= (km-hdr-get slot) 0) slot :else (find-free-km (+ slot 1))))
+
+(defn- find-sbj [i :i64 pid :i64] :i64
+  (if (>= i 16)
+    -223
+    (let [w (sbj-get i)]
+      (if (and (not (= w 0)) (= (sbj-pid w) pid))
+        i
+        (find-sbj (+ i 1) pid)))))
+
+(defn- check-neverallow [i :i64 sd :i64 td :i64 tc :i64 pm :i64] :i64
+  (if (>= i 16)
+    0
+    (let [w (nev-get i)]
+      (if (and (not (= w 0))
+               (= (rule-active w) 1)
+               (or (= (rule-sdom w) 0) (= (rule-sdom w) sd))
+               (= (rule-tdom w) td)
+               (= (rule-tcls w) tc)
+               (not (= (bit-and (rule-perms w) pm) 0)))
+        1
+        (check-neverallow (+ i 1) sd td tc pm)))))
+
+(defn- collect-allow [i :i64 sd :i64 td :i64 tc :i64 acc :i64] :i64
+  (if (>= i 32)
+    acc
+    (let [w (alw-get i)]
+      (if (and (not (= w 0))
+               (= (rule-active w) 1)
+               (= (rule-sdom w) sd)
+               (= (rule-tdom w) td)
+               (= (rule-tcls w) tc))
+        (collect-allow (+ i 1) sd td tc (bit-or acc (rule-perms w)))
+        (collect-allow (+ i 1) sd td tc acc)))))
+
+(defn- find-trn [i :i64 sd :i64 tt :i64] :i64
+  (if (>= i 16)
+    -221
+    (let [w (trn-get i)]
+      (if (and (not (= w 0)) (= (trn-active w) 1) (= (trn-sdom w) sd) (= (trn-ttype w) tt))
+        i
+        (find-trn (+ i 1) sd tt)))))
+
+;; ---- Locked operation cores ----
+(defn- policy-locked [op :i64 a0 :i64 a1 :i64 a2 :i64 a3 :i64] :i64
+  (cond
+    (= op 1)
+      (cond
+        (or (< a0 0) (> a0 6) (< a1 1) (> a1 6) (< a2 1) (> a2 5) (<= a3 0) (> a3 63)) -223
+        :else
+          (let [idx (find-free-nev 0)]
+            (if (< idx 0) idx (let [w0 (nev-set idx (rule-pack a0 a1 a2 a3))] idx))))
+    (= op 2)
+      (cond
+        (or (< a0 1) (> a0 6) (< a1 1) (> a1 6) (< a2 1) (> a2 5) (<= a3 0) (> a3 127)) -223
+        (not (= (bit-and a3 64) 0)) -221
+        (not (= (check-neverallow 0 a0 a1 a2 a3) 0)) -225
+        :else
+          (let [idx (find-free-alw 0)]
+            (if (< idx 0) idx (let [w0 (alw-set idx (rule-pack a0 a1 a2 a3))] idx))))
+    (= op 3)
+      (cond
+        (or (< a0 1) (> a0 6) (< a1 1) (> a1 15) (< a2 1) (> a2 6) (< a3 0) (> a3 131071)) -223
+        :else
+          (let [idx (find-free-trn 0)]
+            (if (< idx 0) idx (let [w0 (trn-set idx (trn-pack a0 a1 a2 a3))] idx))))
+    (= op 4)
+      (cond
+        (or (< a0 1) (> a0 255) (< a1 1) (> a1 6) (< a2 0) (> a2 131071)
+            (and (not (= a3 0)) (not (= a3 1)))) -961
+        (>= (find-sbj 0 a0) 0) -962
+        :else
+          (let [idx (find-free-sbj 0)]
+            (if (< idx 0) idx (let [w0 (sbj-set idx (sbj-pack a0 a1 a2 a3))] idx))))
+    (= op 5)
+      (if (not (= a0 1)) -224 1)
+    :else -961))
+
+(defn- check-locked [pid :i64 tdom :i64 tcls :i64 perm :i64 flags :i64] :i64
+  (let [sidx (find-sbj 0 pid)
+        prof (p0-get 1088)]
+    (cond
+      (< sidx 0) (let [d (bump-atomic 1048)] -223)
+      (and (= prof 1)
+           (or (= tdom 0) (= tdom 255) (= tcls 0) (= tcls 255)
+               (= perm 0) (= perm 255) (not (= (bit-and flags 1) 0))))
+        (let [d (bump-atomic 1048)] -220)
+      (or (< tdom 1) (> tdom 6) (< tcls 1) (> tcls 5) (<= perm 0) (> perm 127))
+        (let [d (bump-atomic 1048)] -223)
+      (not (= (bit-and perm 64) 0))
+        (let [d (bump-atomic 1048)] -221)
+      :else
+        (let [sw (sbj-get sidx)
+              sdom (sbj-dom sw)
+              sgrt (sbj-grant sw)]
+          (cond
+            (not (= (check-neverallow 0 sdom tdom tcls perm) 0))
+              (let [d (bump-atomic 1048)] -225)
+            (= (sbj-rev sw) 1)
+              (let [d (bump-atomic 1048)] -222)
+            :else
+              (let [amask (collect-allow 0 sdom tdom tcls 0)
+                    eff (bit-and (bit-and amask sgrt) 63)]
+                (cond
+                  (not (= (bit-and amask perm) perm))
+                    (let [d (bump-atomic 1048)] -221)
+                  (not (= (bit-and eff perm) perm))
+                    (let [d (bump-atomic 1048)] -222)
+                  :else 1)))))))
+
+(defn- transition-locked [pid :i64 ttype :i64 req-grant :i64] :i64
+  (let [sidx (find-sbj 0 pid)]
+    (cond
+      (< sidx 0) -223
+      (or (< ttype 1) (> ttype 15) (< req-grant 0) (> req-grant 131071)) -223
+      :else
+        (let [sw (sbj-get sidx)
+              sdom (sbj-dom sw)
+              sgrt (sbj-grant sw)]
+          (cond
+            (= (sbj-rev sw) 1) -222
+            :else
+              (let [tidx (find-trn 0 sdom ttype)]
+                (if (< tidx 0)
+                  -221
+                  (let [tw (trn-get tidx)
+                        ndom (trn-ndom tw)
+                        allowed (bit-and sgrt (trn-ceil tw))]
+                    (if (not (= (bit-and req-grant allowed) req-grant))
+                      (let [d (bump-atomic 1048)] -226)
+                      (let [u0 (sbj-set sidx (sbj-pack pid ndom req-grant 0))]
+                        (+ ndom (* req-grant 16))))))))))))
+
+(defn- key-gen-locked [odom :i64 alg :i64 purp :i64 exp :i64 maxu :i64] :i64
+  (cond
+    (or (< odom 1) (> odom 6) (= odom 2)) (let [d (bump-atomic 1064)] -232)
+    (or (< alg 2) (> alg 4)) (let [d (bump-atomic 1064)] -233)
+    (or (<= purp 0) (> purp 15) (<= maxu 0) (> maxu 65535)) (let [d (bump-atomic 1064)] -234)
+    (<= exp (p0-get 1072)) (let [d (bump-atomic 1064)] -235)
+    :else
+      (let [slot (find-free-km 1)]
+        (if (< slot 0)
+          slot
+          (let [gen (bump-atomic 1080)
+                hdr (km-hdr-pack odom alg purp 1 gen)
+                lim (km-lim-pack exp maxu)
+                seal (compute-seal slot hdr lim)
+                sec (bit-or 1 (+ (* slot 1315423911) (* gen 2654435761)))
+                w0 (km-hdr-set slot hdr)
+                w1 (km-lim-set slot lim)
+                w2 (km-seal-set slot seal)
+                w3 (km-sec-set slot sec)
+                op0 (bump-atomic 1056)]
+            slot)))))
+
+(defn- key-op-locked [op :i64 slot :i64 cdom :i64 msg-or-flag :i64 now-tick :i64] :i64
+  (cond
+    ;; ADR-0093 HARD INVARIANT: raw key export is unconditionally forbidden.
+    (or (= op 5) (not (= (bit-and msg-or-flag 1) 0)))
+      (let [d (bump-atomic 1064)] -230)
+    (or (< slot 1) (> slot 31) (= (km-hdr-get slot) 0))
+      (let [d (bump-atomic 1064)] -231)
+    :else
+      (let [hdr (km-hdr-get slot)
+            lim (km-lim-get slot)
+            seal (km-seal-get slot)
+            odom (km-odom hdr)
+            alg (km-alg hdr)
+            purp (km-purp hdr)
+            st (km-state hdr)
+            gen (km-gen hdr)
+            uses (km-uses hdr)
+            exp (km-exp lim)
+            maxu (km-maxu lim)]
+        (cond
+          (or (< cdom 1) (> cdom 6) (= cdom 2) (not (= cdom odom)))
+            (let [d (bump-atomic 1064)] -232)
+          (not (= seal (compute-seal slot hdr lim)))
+            (let [d (bump-atomic 1064)] -237)
+          (not (= st 1))
+            (let [d (bump-atomic 1064)] -238)
+          (>= now-tick exp)
+            (let [d (bump-atomic 1064)] -235)
+          (= op 1)
+            (cond
+              (= (bit-and purp 1) 0) (let [d (bump-atomic 1064)] -234)
+              (>= uses maxu) (let [d (bump-atomic 1064)] -236)
+              :else
+                (let [nh (km-with-st-uses hdr 1 (+ uses 1))
+                      ns (compute-seal slot nh lim)
+                      u0 (km-hdr-set slot nh)
+                      u1 (km-seal-set slot ns)
+                      op0 (bump-atomic 1056)]
+                  (bit-and (+ (* slot 1009) (+ (* gen 65521) (+ (* alg 257) msg-or-flag))) 2147483647)))
+          (= op 2)
+            (if (= (bit-and purp 8) 0)
+              (let [d (bump-atomic 1064)] -234)
+              (let [op0 (bump-atomic 1056)]
+                (bit-or (* odom 1048576) (bit-or (* alg 65536) gen))))
+          (= op 3)
+            (let [nh (km-with-st-uses hdr 2 uses)
+                  ns (compute-seal slot nh lim)
+                  z0 (km-sec-set slot 0)
+                  u0 (km-hdr-set slot nh)
+                  u1 (km-seal-set slot ns)
+                  op0 (bump-atomic 1056)]
+              2)
+          (= op 4)
+            (let [nh (km-with-st-uses hdr 3 uses)
+                  ns (compute-seal slot nh lim)
+                  z0 (km-sec-set slot 0)
+                  u0 (km-hdr-set slot nh)
+                  u1 (km-seal-set slot ns)
+                  op0 (bump-atomic 1056)]
+              3)
+          :else (let [d (bump-atomic 1064)] -234)))))
+
+;; ---- Exported C-ABI Kernel Functions (8 exports, <= 5 :i64 params each) ----
+
+(defn o1_skm_init [enforcing :i64 profile :i64 init-tick :i64] :i64
+  (cond
+    (not (= enforcing 1)) -224
+    (and (not (= profile 1)) (not (= profile 2))) -223
+    (< init-tick 1) -961
+    :else
+      (let [z0 (zero-u64-arr (bss-addr-0-4096) 0 512)
+            z1 (zero-u64-arr (bss-addr-1-4096) 0 512)
+            e0 (p0-set 1032 1)
+            t0 (p0-set 1072 init-tick)
+            g0 (p0-set 1080 1)
+            pr (p0-set 1088 profile)
+            lk (kernel-atomic-store-rel (+ (bss-addr-0-4096) 1024) 0)
+            in (kernel-atomic-store-rel (+ (bss-addr-0-4096) 1040) 1)]
+        1)))
+
+(defn o1_skm_policy [op :i64 a0 :i64 a1 :i64 a2 :i64 a3 :i64] :i64
+  (if (not (init-ok?))
+    -961
+    (let [lk (spin-lock 64)]
+      (if (< lk 0)
+        lk
+        (let [res (policy-locked op a0 a1 a2 a3)
+              ul (spin-unlock)]
+          res)))))
+
+(defn o1_skm_check [pid :i64 tdom :i64 tcls :i64 perm :i64 flags :i64] :i64
+  (if (not (init-ok?))
+    -961
+    (let [lk (spin-lock 64)]
+      (if (< lk 0)
+        lk
+        (let [res (check-locked pid tdom tcls perm flags)
+              ul (spin-unlock)]
+          res)))))
+
+(defn o1_skm_transition [pid :i64 target-type :i64 req-grant :i64] :i64
+  (if (not (init-ok?))
+    -961
+    (let [lk (spin-lock 64)]
+      (if (< lk 0)
+        lk
+        (let [res (transition-locked pid target-type req-grant)
+              ul (spin-unlock)]
+          res)))))
+
+(defn o1_skm_key_gen [owner-dom :i64 alg :i64 purpose-mask :i64 expire-tick :i64 max-uses :i64] :i64
+  (if (not (init-ok?))
+    -961
+    (let [lk (spin-lock 64)]
+      (if (< lk 0)
+        lk
+        (let [res (key-gen-locked owner-dom alg purpose-mask expire-tick max-uses)
+              ul (spin-unlock)]
+          res)))))
+
+(defn o1_skm_key_op [op :i64 slot :i64 caller-dom :i64 msg-or-flag :i64 now-tick :i64] :i64
+  (if (not (init-ok?))
+    -961
+    (let [lk (spin-lock 64)]
+      (if (< lk 0)
+        lk
+        (let [res (key-op-locked op slot caller-dom msg-or-flag now-tick)
+              ul (spin-unlock)]
+          res)))))
+
+(defn o1_skm_tamper_or_clock [op :i64 arg0 :i64 arg1 :i64] :i64
+  (if (not (init-ok?))
+    -961
+    (let [lk (spin-lock 64)]
+      (if (< lk 0)
+        lk
+        (let [res (cond
+                    (= op 1)
+                      (if (<= arg0 (p0-get 1072))
+                        -961
+                        (let [w0 (p0-set 1072 arg0)] arg0))
+                    (= op 2)
+                      (if (or (< arg0 1) (> arg0 31) (= (km-hdr-get arg0) 0))
+                        -231
+                        (let [w0 (km-seal-set arg0 (bit-xor (km-seal-get arg0) 1))] 1))
+                    (= op 3)
+                      (if (or (< arg0 1) (> arg0 31))
+                        -231
+                        (if (= (km-sec-get arg0) 0) 1 0))
+                    :else -961)
+              ul (spin-unlock)]
+          res)))))
+
+(defn o1_skm_query [kind :i64 arg :i64] :i64
+  (cond
+    (= kind 0) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 1048))
+    (= kind 1) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 1056))
+    (= kind 2) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 1064))
+    (= kind 3) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 1024))
+    (= kind 4) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 1032))
+    (= kind 5) (if (or (< arg 1) (> arg 31)) -231 (km-state (km-hdr-get arg)))
+    (= kind 6) (if (or (< arg 1) (> arg 31)) -231 (km-uses (km-hdr-get arg)))
+    (= kind 7)
+      (let [i (find-sbj 0 arg)]
+        (if (< i 0) -223 (sbj-dom (sbj-get i))))
+    :else -961))
