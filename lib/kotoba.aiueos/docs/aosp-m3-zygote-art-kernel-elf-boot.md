@@ -96,6 +96,38 @@ Negative controls on `gad` KVM, each with the source restored afterwards:
 
 What this does not show: `:f32` externs, more than six integer arguments beside an `:f64` one, float externs on the aarch64 and `shared` routes (all still `E7102` in Amu), `:string` operations other than `string-length`, and physical hardware (`KOTOBA-296`, §7).
 
+### 0.3 KOTOBA-1045 gap node `os-cfree-pmm-vmm`: live `.bss`-backed PMM/VMM/PTE/CoW engine (2026-12-29)
+
+`native/o1_pmm_vmm_live.kotoba` (`41,658 B`, `39,889 B` `.text`, `8` exports, `4 x 4096 B = 16 KiB` static `.bss` via Amu ADR 0385/0387) adds a stateful pure-Kotoba memory-management engine on the M3 boot path with zero C and zero assembly (`m3_entry.S` unchanged at `210` / `220` code lines):
+
+- `bss-addr-0-4096`: 64 physical frames (`idx 0..63` -> PFNs `256..319`) plus `free_count`, `tlb_gen`, `cow_splits`, `guard_traps`, and `initialized` metadata qwords.
+- `bss-addr-1-4096`: 32 VMA slots (`start_vpn`, `npages`, `prot`, `guard_below`, `sealed`, `sticky_written`, `owner_asid`).
+- `bss-addr-2-4096`: 512 hardware-format x86_64 4 KiB PTEs (`P`, `RW`, `US`, `AVL_COW`, `AVL_GUARD`, `phys_addr`, `NX = bit 63`).
+- `bss-addr-3-4096`: 64 physical frame backing pages (64 B = 8 qwords each) supporting real VA->PTE->PA reads/writes and 64-byte CoW cloning.
+
+`m3_harness_chain_a.kotoba` (`3,107 B`, `2,158 B` `.text`) was refactored to aggregate `checks + 4096 * fails + 16777216 * stage_mask` instead of base-`2^24` shifting per chained stage, eliminating signed 64-bit overflow at 3+ chained stages. Stage `pml` (`harness/m3_harness_pml_a.kotoba`, `12,373 B`, `10,625 B` `.text`, bit 12, required mask `8191`, `24` sequential checks) brings the total to `checks=206` and prints `AIUEOS_M3_PMM_VMM_LIVE_OK exports=8`.
+
+**Runs (2026-12-29, `gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `e7d3786b` `sha256=5595cb7128b18f2463544ba9551eb63519dfd0d8556416691af72ee93a62ee81`).**
+
+| Metric | Value |
+|---|---|
+| ELF size / `.bss` end | `602,512 B` / `aiueos_m3_bss_end = 0x1a3b00` (`<= 0x200000`, `378 KiB` headroom) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `6efc4f565c351353d02936b25081dc63a29baa3fe6e3f9b2dca695a2c6dcb49e` |
+| Amu `.text` / entry `.text` | `333,740 + 235,539 B` (`99.83%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=206` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`; note `o1_pmm_vmm_live.kotoba` itself is x86_64-only today because Amu `e7d3786b` reports `E2101` for `kernel-fence-full` on `aarch64-aiueos-kernel-v1`) |
+| Mutants trapped on `gad` KVM | `14 / 14` (all 12 prior mutants + 2 new `pml` mutants below; `elf-wx-rwx` rejected pre-boot with `W^X VIOLATION: PT_LOAD[0] flags=0x7`) |
+
+New `pml` mutant SHA-256 evidence (`gad` KVM):
+- `pml-sticky-w2x`: `16104bd0c8b5f6ebdba808120d06d42e7d389e3977c48ec4cd343997503286f2` — `AIUEOS_M3_MISMATCH pml.sticky_wx got=0 want=-809`, `AIUEOS_M3_PMM_VMM_LIVE_FAIL`, exit `87`.
+- `pml-cow-no-split`: `39ca738e4684cbb7804710c2e4cddb00aac99638288b74867a38e5440f6b5dd6` — `AIUEOS_M3_MISMATCH pml.cow_flt got=260 want=263`, `pml.cow_iso got=999999 want=424242`, `pml.um_ok got=6 want=7`, `AIUEOS_M3_PMM_VMM_LIVE_FAIL`, exit `87`.
+
+Note on prior 12 mutants (all re-run and trapped on `602,512 B` image in `w6-m3-k3VlR0`): `zygote-uid-priv` (`35b4e4b3…`), `dex-unknown-op` (`e85b4142…`), `dex-fuel-exhaust` (`1cdba58a…`), `apk-v1-only` (`6cbd15dc…`), `treble-vintf-domain` (`44523324…`), `elf-wx-rwx` (`6e12a3d1…`, pre-boot W^X reject), `gpt-crc32` (`1c7f0216…`), `amdgpu-bar-wx` (`a32189bb…`), `o1-pte-wx` (`f9969fed…`), `o1-irq-spurious` (`ec2ad81b…`), `o1-binder-wildcard` (`6661abc8…`), `pmw-overlap-accept` (`7078d356…`).
+
+Note on Amu pin (`KOTOBA-1088`): `scripts/native-ci-inputs.json` stays pinned at `ce982703` (not bumped in this PR). Newer Amu preview.4+ (`14b125ad`, `bf3a44ef`) injects `(defn- __nm-even [x :i64 w :any] :bool ...)` in `seed/21-check.kotoba:8925`, which `x86_64-aiueos-kernel-v1` rejects with `E7102 detail 35` when compiling `aosp_avb2_ab.kotoba`. Local macOS TCG still hits the pre-existing environmental `vec=14` before `drv`/`pml` (same as `#1451`); `gad` KVM is the counted evidence. Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`).
+
 ---
 
 ## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)
