@@ -887,7 +887,7 @@ python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_blk_wait_objec
 # JUN-598: the virtio keyboard's used-ring reap step (kbd_recycle) is kotoba/kbd-reap.o (fuel 4194304).
 kotoba_kbd_reap_object=${AIUEOS_KOTOBA_KBD_REAP_OBJECT:-"$aiueos/kotoba/kbd-reap.o"}
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_kbd_reap_object" \
-  4016035258ccd0e324495e7d9750b35afc7b5bc8d87e4a920427bb4b32f4466d kotoba_aiueos_kbd_reap
+  2766a29a8ac0950ef95d8c03cde4e5404d7a7cbf4532eb1f95c9d747b5335a2b kotoba_aiueos_kbd_reap
 # JUN-598: the virtio-gpu control queue's used-entry classification (gpu_ctrl) is kotoba/gpu-reap.o (fuel 4194304).
 kotoba_gpu_reap_object=${AIUEOS_KOTOBA_GPU_REAP_OBJECT:-"$aiueos/kotoba/gpu-reap.o"}
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_gpu_reap_object" \
@@ -1237,7 +1237,7 @@ python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_ime_object" \
   0cdc81a87e8d1a10aca416b635e4fd287a9bbe9cc4ea18b9fcddee1555be776a \
   kotoba_aiueos_ime_commit
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_wm_object" \
-  4c80cb6b14c3a4a412e94b69784cf3507c7e48cb7abb0635f918f2aeb31898d0 \
+  91bb8d21a6e2ccf156c54e003e2fd672b482567257edb6f88de4a49383381d60 \
   kotoba_aiueos_wm_hit
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_scanout_object" \
   5318fd39d4d1bba145aeb68e3b0df40843a34e20db9ab2a72390e635d0353bba \
@@ -1332,7 +1332,9 @@ zig cc -target x86_64-freestanding-none -std=c11 -O2 \
 # ADR-0272: the virtio-sound driver is compiled into the guest-browser build only.
 kernel_pci_audio=
 if [ "${AIUEOS_GUEST_BROWSER:-0}" = 1 ]; then kernel_pci_audio=-DAIUEOS_AUDIO; fi
-zig cc -target x86_64-freestanding-none -std=c11 -O2 \
+# -Os -fno-builtin keeps KERNEL.ELF under 2 MiB KERNEL_BUFFER_SIZE after VULN-003/004/005/008 hardening
+# (same -fno-builtin rationale as main.c above: avoid freestanding memset/memcpy calls).
+zig cc -target x86_64-freestanding-none -std=c11 -Os -fno-builtin \
   -ffreestanding -fno-stack-protector -mno-red-zone -I "$out" \
   $input_smoke_cflags $physical_network_qualification_cflags \
   $physical_direct_https_qualification_cflags \
@@ -1533,7 +1535,7 @@ python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_udp_checksum_o
 # JUN-552: pci.c's DHCP DISCOVER / REQUEST builder (net_build_dhcp) is kotoba/dhcp-build.o (fuel 4194304).
 kotoba_dhcp_build_object=${AIUEOS_KOTOBA_DHCP_BUILD_OBJECT:-"$aiueos/kotoba/dhcp-build.o"}
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_dhcp_build_object" \
-  b54cd5b240b94b58e8ec7176314f42bb014d5ea51d54a27ee7ef394d48cb8ae0 kotoba_aiueos_dhcp_build
+  0d0c040df22224a431b3d48f55d8d7dc627fead915d806f6d5a387d26f70c497 kotoba_aiueos_dhcp_build
 # JUN-552: pci.c's HTTP response heads (net_http_cid_admit's status line and terminator, rtl8125_http_success) are
 # kotoba/http-head.o (fuel 4194304).
 kotoba_http_head_object=${AIUEOS_KOTOBA_HTTP_HEAD_OBJECT:-"$aiueos/kotoba/http-head.o"}
@@ -1546,11 +1548,11 @@ python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_tcp_build_obje
 # JUN-552: pci.c's DNS A admission (net_dns_answer_ok_named) is kotoba/dns-answer.o (fuel 4194304).
 kotoba_dns_answer_object=${AIUEOS_KOTOBA_DNS_ANSWER_OBJECT:-"$aiueos/kotoba/dns-answer.o"}
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_dns_answer_object" \
-  34811e0ba6d69f4218441a82a258fe523dd1c90b8bd0aa04c015ab920c558645 kotoba_aiueos_dns_answer
+  066f0d4367fb3bfa65c6d3012cba78e893b5a628f0699764f8a38bdf47a75576 kotoba_aiueos_dns_answer
 # JUN-552: pci.c's DNS query builder (net_build_dns_query_named) is kotoba/dns-query.o (fuel 4194304).
 kotoba_dns_query_object=${AIUEOS_KOTOBA_DNS_QUERY_OBJECT:-"$aiueos/kotoba/dns-query.o"}
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_dns_query_object" \
-  49da0d3cb999e99a3ed3a4dc60e35c4d1a5fa3767f57a27c4ff73ef1d2d85c94 kotoba_aiueos_dns_query_build
+  dba3a527d54b8338fc3c7cb01be8a943d2f5d5fd78e358cfa36e99d738e98846 kotoba_aiueos_dns_query_build
 # JUN-552: aiueos_acpi_initialize's MADT walk is kotoba/acpi-madt-parse.o (fuel 4194304); acpi.c keeps the globals.
 kotoba_acpi_madt_object=${AIUEOS_KOTOBA_ACPI_MADT_OBJECT:-"$aiueos/kotoba/acpi-madt-parse.o"}
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_acpi_madt_object" \

@@ -226,13 +226,24 @@ const struct aiueos_desktop_input_event *aiueos_desktop_input_event(void) {
    mailbox held them). Returns 1 and clears the mailbox on a press. */
 /* How many input-ring events the poll has seen (JUN-144 diagnosis; pci.c
    holds state, main.c prints it -- this file's evidence channel). */
+#define AIUEOS_EV_KEY_MAX 767U /* Linux KEY_MAX (0x2ff) */
 uint32_t aiueos_input_ring_events;
+uint32_t aiueos_input_dropped_events;
 uint32_t aiueos_input_ring(void) { return aiueos_input_ring_events; }
+uint32_t aiueos_input_dropped(void) { return aiueos_input_dropped_events; }
 
 int aiueos_desktop_input_take_key(uint32_t *code) {
   if (desktop_input_ready &&
       desktop_input_event.kind == AIUEOS_DESKTOP_INPUT_KEY &&
       desktop_input_event.value) {
+    if (desktop_input_event.code == 0 ||
+        desktop_input_event.code > AIUEOS_EV_KEY_MAX ||
+        desktop_input_event.value < 0 ||
+        desktop_input_event.value > 2) {
+      desktop_input_ready = 0;
+      aiueos_input_dropped_events++;
+      return 0;
+    }
     /* The form browser_key takes is code * 4 + value (press 1, repeat
        2, release 0) -- the same kbd_recycle produces. A bare code is a
        RELEASE and draws nothing (measured 2026-10-20). */
@@ -2030,12 +2041,23 @@ static uint32_t kbd_recycle(int want_press) {
     kbd_seen++;
     /* kbd_seen, the event counter, the doorbell and the break stay here, in the
        order the C had them. */
-    if (got < 2) continue;
+    if (got < 2) {
+      if (got == 1) aiueos_input_dropped_events++;
+      continue;
+    }
     /* Every used entry the reap path touches is counted here, and only here
        (JUN-34, measured 2026-10-23: the boot probe used to count its own read
        of ring slot 0 and the poll path then re-read the same entry, so the
        ring evidence double-counted and lagged what the desktop actually saw). */
     aiueos_input_ring_events++;
+    if (got & 1ULL) {
+      /* kotoba/kbd-reap.o returns 3 for invalid type/keycode/value (VULN-008):
+         buffer was recycled, event is dropped fail-closed. */
+      aiueos_input_dropped_events++;
+      __asm__ volatile("" ::: "memory");
+      *kbd_doorbell = 0;
+      continue;
+    }
     press = (uint32_t)(got >> 2);
     __asm__ volatile("" ::: "memory");
     *kbd_doorbell = 0;
@@ -2334,7 +2356,12 @@ static int virtio_input(uint8_t b, uint8_t d, uint8_t f) {
            it does not reap -- kbd_seen stays 0, so kbd_recycle reaps and
            counts every entry the probe looked at. Counting here too made the
            ring evidence double-count slot 0 and lag the desktop. */
-        if (ev->type != 1 || ev->value > 2) continue; /* EV_KEY; up/down/repeat */
+        if (ev->type == 0 && ev->code == 0 && ev->value == 0) continue; /* valid EV_SYN */
+        if (ev->type != 1 || ev->code == 0 || ev->code > AIUEOS_EV_KEY_MAX ||
+            ev->value > 2) {
+          aiueos_input_dropped_events++;
+          continue; /* fail-closed: EV_KEY 1..KEY_MAX; up/down/repeat (VULN-008) */
+        }
         desktop_input_event = (struct aiueos_desktop_input_event){
           AIUEOS_DESKTOP_INPUT_ABI, sizeof(desktop_input_event), 1,
           AIUEOS_DESKTOP_INPUT_KEY, ev->code, (int32_t)ev->value, 0,
@@ -2952,7 +2979,6 @@ unsigned aiueos_tcp_stage(void) { return tcp_stage; }
    no post-evidence service loop) are gone. Compiled only when AIUEOS_SSH_LISTEN
    is defined; every other build is byte-for-byte unchanged. */
 #define NET_SSH_PORT 22
-#define NET_SSH_ISN 0x55350000U
 static unsigned ssh_listen_stage;   /* 0 idle 1 syn 2 established 3 sent-id 4 got-id */
 static int ssh_client_id_valid;
 static uint32_t ssh_client_id_len;
@@ -3042,6 +3068,183 @@ static void net_store_be32(uint8_t *at, uint32_t value) {
   at[0] = (uint8_t)(value >> 24); at[1] = (uint8_t)(value >> 16);
   at[2] = (uint8_t)(value >> 8); at[3] = (uint8_t)value;
 }
+
+static uint8_t net_mac[6] = {0x52,0x54,0x00,0xa1,0xe0,0x51};
+
+/* Shared fail-closed entropy and keyed SHA-256 PRF for DHCP XID (VULN-003),
+   RFC 6528 TCP ISN (VULN-004), and DNS TXID / ephemeral port (VULN-005).
+   Reads CPU RDRAND and/or the already-filled virtio-rng page without calling
+   rng_refill() so boot IRQ counts remain unchanged. */
+static uint8_t net_entropy_key[32] __attribute__((section(".high_bss")));
+static int net_entropy_seeded;
+static uint64_t net_entropy_seq;
+static uint32_t net_isn_clock_step;
+
+#ifdef AIUEOS_NET_SECURITY_TEST_HOOKS
+typedef int (*aiueos_net_entropy_hook_fn)(uint8_t out[32]);
+static aiueos_net_entropy_hook_fn net_test_entropy_hook;
+#endif
+
+static int net_bytes_nonconstant(const uint8_t *buf, uint32_t n) {
+  int nonzero = 0, varies = 0;
+  if (!buf || n == 0) return 0;
+  for (uint32_t i = 0; i < n; i++) {
+    if (buf[i] != 0) nonzero = 1;
+    if (buf[i] != buf[0]) varies = 1;
+  }
+  return nonzero && varies;
+}
+
+static uint64_t net_rdtsc(void) {
+  uint32_t lo, hi;
+  __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+  return ((uint64_t)hi << 32) | lo;
+}
+
+static int net_rdrand64(uint64_t *out) {
+  uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
+  __asm__ volatile("cpuid"
+                   : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                   : "a"(1), "c"(0));
+  if (((ecx >> 30) & 1U) == 0) return 0;
+  for (unsigned tries = 0; tries < 40; tries++) {
+    uint64_t val = 0;
+    unsigned char ok = 0;
+    __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok));
+    if (ok && val != 0) {
+      *out = val;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int net_hw_entropy32(uint8_t out[32]) {
+#ifdef AIUEOS_NET_SECURITY_TEST_HOOKS
+  if (net_test_entropy_hook) {
+    if (!net_test_entropy_hook(out)) return 0;
+    return net_bytes_nonconstant(out, 32);
+  }
+#endif
+  int have = 0;
+  for (unsigned i = 0; i < 32; i++) out[i] = 0;
+  uint8_t hw[32];
+  int rdrand_ok = 1;
+  for (unsigned w = 0; w < 4; w++) {
+    uint64_t word = 0;
+    if (!net_rdrand64(&word)) { rdrand_ok = 0; break; }
+    for (unsigned b = 0; b < 8; b++) hw[w * 8 + b] = (uint8_t)(word >> (8 * b));
+  }
+  if (rdrand_ok && net_bytes_nonconstant(hw, 32)) {
+    for (unsigned i = 0; i < 32; i++) out[i] ^= hw[i];
+    have = 1;
+  }
+  if (rng_backend.ready && rng_backend.page &&
+      net_bytes_nonconstant(rng_backend.page, 32)) {
+    for (unsigned i = 0; i < 32; i++) out[i] ^= rng_backend.page[i];
+    have = 1;
+  }
+  return have && net_bytes_nonconstant(out, 32);
+}
+
+static void net_put_le64(uint8_t *dst, uint64_t v) {
+  for (unsigned i = 0; i < 8; i++) dst[i] = (uint8_t)(v >> (8 * i));
+}
+
+static void net_put_le32(uint8_t *dst, uint32_t v) {
+  for (unsigned i = 0; i < 4; i++) dst[i] = (uint8_t)(v >> (8 * i));
+}
+
+static int net_entropy_ensure(void) {
+  if (net_entropy_seeded) return 1;
+  uint8_t seed[48];
+  if (!net_hw_entropy32(seed)) return 0;
+  for (unsigned i = 0; i < 6; i++) seed[32 + i] = net_mac[i];
+  seed[38] = 'A';
+  seed[39] = 'I';
+  net_put_le64(seed + 40, net_rdtsc());
+  if (!sha256(seed, sizeof(seed), net_entropy_key)) return 0;
+  for (unsigned i = 0; i < sizeof(seed); i++) seed[i] = 0;
+  net_entropy_seeded = 1;
+  return 1;
+}
+
+static int net_prf_u32(const char domain[4], uint32_t a0, uint32_t a1,
+                       uint32_t a2, uint32_t a3, uint32_t *out) {
+  if (!out || !net_entropy_ensure()) return 0;
+  uint8_t msg[68];
+  uint8_t digest[32];
+  for (unsigned i = 0; i < 32; i++) msg[i] = net_entropy_key[i];
+  for (unsigned i = 0; i < 4; i++) msg[32 + i] = (uint8_t)domain[i];
+  net_put_le32(msg + 36, a0);
+  net_put_le32(msg + 40, a1);
+  net_put_le32(msg + 44, a2);
+  net_put_le32(msg + 48, a3);
+  net_put_le64(msg + 52, ++net_entropy_seq);
+  uint64_t mix = 0;
+#ifdef AIUEOS_NET_SECURITY_TEST_HOOKS
+  if (net_test_entropy_hook) {
+    uint8_t tmp[32];
+    if (!net_test_entropy_hook(tmp) || !net_bytes_nonconstant(tmp, 32)) return 0;
+    for (unsigned b = 0; b < 8; b++) mix |= ((uint64_t)tmp[b]) << (8 * b);
+  } else
+#endif
+  if (!net_rdrand64(&mix)) mix = net_rdtsc();
+  net_put_le64(msg + 60, mix);
+  if (!sha256(msg, sizeof(msg), digest)) return 0;
+  *out = ((uint32_t)digest[0] << 24) | ((uint32_t)digest[1] << 16) |
+         ((uint32_t)digest[2] << 8) | (uint32_t)digest[3];
+  return 1;
+}
+
+static int net_tcp_isn(uint32_t local_ip, uint32_t remote_ip,
+                       uint16_t local_port, uint16_t remote_port,
+                       uint32_t *out_isn) {
+  uint32_t f = 0;
+  if (!out_isn) return 0;
+  uint32_t step = ++net_isn_clock_step;
+  uint32_t ports = ((uint32_t)local_port << 16) | (uint32_t)remote_port;
+  if (!net_prf_u32("TISN", local_ip, remote_ip, ports, step, &f)) return 0;
+  uint32_t m = (uint32_t)(net_rdtsc() >> 12) + (step * 64000U);
+  uint32_t isn = f + m;
+  if (isn == 0xa1e00000U || isn == 0xa1e01000U || isn == 0xa1e02000U ||
+      isn == 0x55350000U)
+    isn ^= 0x9e3779b9U;
+  *out_isn = isn;
+  return 1;
+}
+
+static int net_dhcp_pick_xid(uint32_t *out_xid) {
+  if (!out_xid) return 0;
+  for (unsigned tries = 0; tries < 4; tries++) {
+    uint32_t xid = 0;
+    if (!net_prf_u32("DHCP", tries, (uint32_t)net_rdtsc(), 0, 0, &xid))
+      return 0;
+    if (xid != 0 && xid != 0xa1e05dc0U) {
+      *out_xid = xid;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int net_dns_pick_params(uint32_t dst, uint16_t *out_txid,
+                               uint16_t *out_client_port) {
+  if (!out_txid || !out_client_port) return 0;
+  for (unsigned tries = 0; tries < 4; tries++) {
+    uint32_t r = 0;
+    if (!net_prf_u32("DNSQ", dst, tries, (uint32_t)net_rdtsc(), 0, &r))
+      return 0;
+    uint16_t txid = (uint16_t)(r & 0xffffU);
+    uint16_t cport = (uint16_t)(49152U + ((r >> 16) & 0x3fffU));
+    if (txid != 0 && txid != 0xa1e0U) {
+      *out_txid = txid;
+      *out_client_port = cport;
+      return 1;
+    }
+  }
+  return 0;
+}
 /* The inverse pair, needed only once TCP has to carry a number the PEER chose --
    every field this driver sent before was one it had picked itself. Reading a
    field is not admitting it: these are used only on frames a Kotoba object has
@@ -3057,8 +3260,7 @@ static uint32_t net_load_be32(const uint8_t *at) {
 
 /* A locally-administered address. The peer replies to whatever source it sees,
    so this needs no VIRTIO_NET_F_MAC negotiation and reads nothing from the
-   device's own config space. */
-static uint8_t net_mac[6] = {0x52,0x54,0x00,0xa1,0xe0,0x51};
+   device's own config space. (Declared above net_entropy_ensure.) */
 
 /* JUN-552: the ARP request and the ICMP echo request are kotoba/arp-icmp-build.o; it takes the frame's 42 bytes and
    the peer's MAC then ours (12 bytes), and answers 42. */
@@ -3202,7 +3404,6 @@ static int net_ipv4_echo(struct net_ring *rx, struct net_ring *tx,
    neither adds anything against a `cat` on the other side of a virtual switch,
    and constants make a capture of a failed run readable at a glance. */
 #define NET_TCP_LOCAL_PORT 49152
-#define NET_TCP_ISN 0xa1e00000U
 /* Advertised once and never updated. Nothing here holds more than one segment,
    so this is a constant rather than a variable that would have to shrink. */
 #define NET_TCP_WINDOW 2048
@@ -3349,20 +3550,22 @@ static int net_tcp_peer_next(const uint8_t *frame, uint32_t *next) {
 static int net_tcp_probe(struct net_ring *rx, struct net_ring *tx,
                          uint8_t *rx_page, uint8_t *tx_page) {
   const uint8_t *frame = rx_page + sizeof(struct virtio_net_hdr);
-  uint32_t peer_next;
+  uint32_t peer_next, isn = 0;
   if (!net_peer_mac_known) return 0;
+  if (!net_tcp_isn(NET_GUEST_IP, NET_TCP_PEER_IP,
+                   NET_TCP_LOCAL_PORT, NET_TCP_PEER_PORT, &isn)) return 0;
 
   /* --- three-way handshake ------------------------------------------------ */
   net_post(rx);
   if (!net_tcp_send(tx, tx_page, NET_GUEST_IP, NET_TCP_PEER_IP,
                     NET_TCP_LOCAL_PORT, NET_TCP_PEER_PORT,
-                    NET_TCP_ISN, 0, NET_TCP_SYN, 0, 0)) return 0;
+                    isn, 0, NET_TCP_SYN, 0, 0)) return 0;
   tcp_stage = NET_TCP_STAGE_SYN_ACK;
   /* SYN|ACK exactly: a bare SYN would be a simultaneous open, which this cannot
      complete, and a SYN|ACK|ECE would mean the peer negotiated ECN, which this
      never requested. Either is a real segment and neither is the answer asked
      for. The acknowledgement pins it to the SYN this boot sent. */
-  if (!net_tcp_receive(rx, rx_page, NET_TCP_PEER_IP, NET_TCP_ISN + 1,
+  if (!net_tcp_receive(rx, rx_page, NET_TCP_PEER_IP, isn + 1,
                        NET_TCP_SYN | NET_TCP_ACK, 8))
     return 0;
   /* A SYN occupies one sequence number even though it carries no data, so the
@@ -3370,14 +3573,14 @@ static int net_tcp_probe(struct net_ring *rx, struct net_ring *tx,
   peer_next = net_load_be32(frame + 38) + 1;
   if (!net_tcp_send(tx, tx_page, NET_GUEST_IP, NET_TCP_PEER_IP,
                     NET_TCP_LOCAL_PORT, NET_TCP_PEER_PORT,
-                    NET_TCP_ISN + 1, peer_next, NET_TCP_ACK, 0, 0))
+                    isn + 1, peer_next, NET_TCP_ACK, 0, 0))
     return 0;
 
   /* --- one payload out, the peer's echo of it back ------------------------ */
   net_post(rx);
   if (!net_tcp_send(tx, tx_page, NET_GUEST_IP, NET_TCP_PEER_IP,
                     NET_TCP_LOCAL_PORT, NET_TCP_PEER_PORT,
-                    NET_TCP_ISN + 1, peer_next,
+                    isn + 1, peer_next,
                     NET_TCP_PSH | NET_TCP_ACK, net_tcp_payload, NET_TCP_PAYLOAD))
     return 0;
   tcp_stage = NET_TCP_STAGE_ECHO;
@@ -3391,7 +3594,7 @@ static int net_tcp_probe(struct net_ring *rx, struct net_ring *tx,
      what was sent -- that would need a third object, and the admission's arity
      is spent. */
   if (!net_tcp_receive(rx, rx_page, NET_TCP_PEER_IP,
-                       NET_TCP_ISN + 1 + NET_TCP_PAYLOAD,
+                       isn + 1 + NET_TCP_PAYLOAD,
                        NET_TCP_PSH | NET_TCP_ACK, 8)) return 0;
   if (!net_tcp_peer_next(frame, &peer_next)) return 0;
 
@@ -3399,7 +3602,7 @@ static int net_tcp_probe(struct net_ring *rx, struct net_ring *tx,
   net_post(rx);
   if (!net_tcp_send(tx, tx_page, NET_GUEST_IP, NET_TCP_PEER_IP,
                     NET_TCP_LOCAL_PORT, NET_TCP_PEER_PORT,
-                    NET_TCP_ISN + 1 + NET_TCP_PAYLOAD, peer_next,
+                    isn + 1 + NET_TCP_PAYLOAD, peer_next,
                     NET_TCP_FIN | NET_TCP_ACK, 0, 0)) return 0;
   tcp_stage = NET_TCP_STAGE_FIN_ACK;
   /* A FIN occupies a sequence number too, so the peer acknowledges one past the
@@ -3407,7 +3610,7 @@ static int net_tcp_probe(struct net_ring *rx, struct net_ring *tx,
      SLIRP closes behind it -- the peer's FIN is a consequence of ours, which is
      why waiting for it is a close and not just a shutdown. */
   if (!net_tcp_receive(rx, rx_page, NET_TCP_PEER_IP,
-                       NET_TCP_ISN + 2 + NET_TCP_PAYLOAD,
+                       isn + 2 + NET_TCP_PAYLOAD,
                        NET_TCP_FIN | NET_TCP_ACK, 8)) return 0;
   /* Courtesy, not evidence: the exchange is already proved by the admitted FIN.
      It is sent so the peer's half closes instead of retransmitting into a boot
@@ -3415,7 +3618,7 @@ static int net_tcp_probe(struct net_ring *rx, struct net_ring *tx,
      here would retract evidence that has already been earned. */
   net_tcp_send(tx, tx_page, NET_GUEST_IP, NET_TCP_PEER_IP,
                NET_TCP_LOCAL_PORT, NET_TCP_PEER_PORT,
-               NET_TCP_ISN + 2 + NET_TCP_PAYLOAD, peer_next + 1,
+               isn + 2 + NET_TCP_PAYLOAD, peer_next + 1,
                NET_TCP_ACK, 0, 0);
   tcp_stage = NET_TCP_STAGE_DONE;
   return 1;
@@ -4392,26 +4595,30 @@ static int net_ssh_listen(struct aiueos_ssh_io *io, unsigned listen_rounds) {
   if (net_load_be16(frame + 36) != NET_SSH_PORT) return 0;   /* not for :22 */
   uint16_t cport = net_load_be16(frame + 34);
   uint32_t cseq = net_load_be32(frame + 38);
+  uint32_t ssh_isn = 0;
+  if (!net_tcp_isn(dhcp_address ? dhcp_address : NET_GUEST_IP,
+                   io->peer_ip, NET_SSH_PORT, cport, &ssh_isn))
+    return 0;
 
   /* 2. SYN|ACK: our ISN, acknowledging the client's SYN (one sequence number). */
-  if (!ssh_io_send(io, cport, NET_SSH_ISN, cseq + 1,
+  if (!ssh_io_send(io, cport, ssh_isn, cseq + 1,
                    NET_TCP_SYN | NET_TCP_ACK, 0, 0))
     return 0;
 
   /* 3. the client's bare ACK completing the handshake. A cooperating client
         waits for our banner before sending data, so this ACK arrives alone. */
-  if (!ssh_io_receive(io, NET_SSH_ISN + 1, NET_TCP_ACK, 8))
+  if (!ssh_io_receive(io, ssh_isn + 1, NET_TCP_ACK, 8))
     return 0;
   ssh_listen_stage = 2;
 
   /* 4. send our identification string. */
-  if (!ssh_io_send(io, cport, NET_SSH_ISN + 1, cseq + 1,
+  if (!ssh_io_send(io, cport, ssh_isn + 1, cseq + 1,
                    NET_TCP_PSH | NET_TCP_ACK, net_ssh_id, NET_SSH_ID_LEN))
     return 0;
   ssh_listen_stage = 3;
 
   /* 5. the client's identification string, acknowledging ours. */
-  if (!net_ssh_recv(io, NET_SSH_ISN + 1 + NET_SSH_ID_LEN, 8))
+  if (!net_ssh_recv(io, ssh_isn + 1 + NET_SSH_ID_LEN, 8))
     return 0;
   ssh_listen_stage = 4;
   {
@@ -4437,7 +4644,7 @@ static int net_ssh_listen(struct aiueos_ssh_io *io, unsigned listen_rounds) {
     /* 6. the real curve25519-sha256 kex (KEXINIT / KEX_ECDH_REPLY / NEWKEYS).
           Our KEXINIT acks the client's id, so no separate bare ACK first. */
     if (ssh_client_id_valid)
-      net_ssh_kex(io, cport, NET_SSH_ISN + 1 + NET_SSH_ID_LEN, cnext);
+      net_ssh_kex(io, cport, ssh_isn + 1 + NET_SSH_ID_LEN, cnext);
   }
   return ssh_client_id_valid;
 }
@@ -4468,7 +4675,6 @@ static int net_ssh_listen(struct aiueos_ssh_io *io, unsigned listen_rounds) {
    randomly, and an attacker who can guess it can answer a DISCOVER it never
    saw -- which is why the object checks it at all, and why this constant is a
    property of a probe rather than of the protocol. */
-#define NET_DHCP_XID 0xa1e05dc0U
 #define NET_DHCP_DISCOVER 1
 #define NET_DHCP_REQUEST 3
 #define NET_DHCP_OFFER 2
@@ -4518,19 +4724,21 @@ static uint16_t net_udp_checksum(const uint8_t *frame, uint32_t udp_length) {
    address being accepted and the server that offered it, so a second server's offer is declined by omission -- then
    the parameter request list (mask, router, DNS, lease; asking is not receiving) and END, both checksums included. */
 extern int64_t kotoba_aiueos_dhcp_build(uint64_t frame, uint64_t length, uint64_t mac, uint64_t mac_length,
-                                        uint64_t message_type, uint64_t requested, uint64_t server);
+                                        uint64_t message_type, uint64_t requested, uint64_t server, uint64_t xid);
 static uint32_t net_build_dhcp(uint8_t *frame, uint8_t message_type,
-                               uint32_t requested, uint32_t server) {
+                               uint32_t requested, uint32_t server, uint32_t xid) {
   return (uint32_t)kotoba_aiueos_dhcp_build((uint64_t)(uintptr_t)frame, 14 + 20 + 8 + NET_DHCP_BOOTP,
                                             (uint64_t)(uintptr_t)net_mac, sizeof net_mac,
-                                            message_type, requested, server);
+                                            message_type, requested, server, xid);
 }
 
 static int net_dhcp_send(struct net_ring *tx, uint8_t *tx_page,
-                         uint8_t message_type, uint32_t requested, uint32_t server) {
+                         uint8_t message_type, uint32_t requested, uint32_t server,
+                         uint32_t xid) {
   uint8_t *frame = tx_page + sizeof(struct virtio_net_hdr);
   for (unsigned i = 0; i < sizeof(struct virtio_net_hdr); i++) tx_page[i] = 0;
-  uint32_t frame_length = net_build_dhcp(frame, message_type, requested, server);
+  uint32_t frame_length = net_build_dhcp(frame, message_type, requested, server, xid);
+  if (!frame_length) return 0;
   tx->desc[0].length = (uint32_t)sizeof(struct virtio_net_hdr) + frame_length;
   net_post(tx);
   if (!net_await(tx->used, tx->posted) || tx->used->ring[0].id != 0) return 0;
@@ -4587,7 +4795,7 @@ static void net_dhcp_tamper(uint8_t *frame, uint32_t length) {
    own ARP traffic lands here too and is refused by the object at its first
    clause. */
 static int net_dhcp_receive(struct net_ring *rx, uint8_t *rx_page,
-                            uint8_t expected_type) {
+                            uint8_t expected_type, uint32_t xid) {
   uint8_t *frame = rx_page + sizeof(struct virtio_net_hdr);
   for (unsigned attempt = 0; attempt < 8; attempt++) {
     if (attempt) net_post(rx);
@@ -4601,7 +4809,7 @@ static int net_dhcp_receive(struct net_ring *rx, uint8_t *rx_page,
     net_dhcp_tamper(frame, payload);
 #endif
     uint64_t reason = kotoba_aiueos_dhcp_reply_valid(
-      (uint64_t)(uintptr_t)frame, payload, NET_DHCP_XID, net_mac_value(),
+      (uint64_t)(uintptr_t)frame, payload, xid, net_mac_value(),
       expected_type);
     /* ZERO ADMITS. The object returns a reason code, so the natural
        `if (kotoba_...)` would accept every frame it just rejected. */
@@ -4619,14 +4827,19 @@ static int net_dhcp_receive(struct net_ring *rx, uint8_t *rx_page,
 static int net_dhcp_exchange(struct net_ring *rx, struct net_ring *tx,
                              uint8_t *rx_page, uint8_t *tx_page) {
   const uint8_t *frame = rx_page + sizeof(struct virtio_net_hdr);
-  uint32_t offered, server;
+  uint32_t offered, server, xid = 0;
+
+  if (!net_dhcp_pick_xid(&xid)) {
+    dhcp_stage = NET_DHCP_STAGE_TX_DISCOVER;
+    return 0;
+  }
 
   net_post(rx);
-  if (!net_dhcp_send(tx, tx_page, NET_DHCP_DISCOVER, 0, 0)) {
+  if (!net_dhcp_send(tx, tx_page, NET_DHCP_DISCOVER, 0, 0, xid)) {
     dhcp_stage = NET_DHCP_STAGE_TX_DISCOVER; return 0;
   }
   dhcp_stage = NET_DHCP_STAGE_OFFER;
-  if (!net_dhcp_receive(rx, rx_page, NET_DHCP_OFFER)) return 0;
+  if (!net_dhcp_receive(rx, rx_page, NET_DHCP_OFFER, xid)) return 0;
 
   /* Deriving from an ADMITTED frame, the same rule under which the peer's MAC
      is lifted out of an admitted ARP reply. `yiaddr` is at a constant offset so
@@ -4636,11 +4849,11 @@ static int net_dhcp_exchange(struct net_ring *rx, struct net_ring *tx,
     (uint64_t)(uintptr_t)frame, dhcp_frame_length, 54);
 
   net_post(rx);
-  if (!net_dhcp_send(tx, tx_page, NET_DHCP_REQUEST, offered, server)) {
+  if (!net_dhcp_send(tx, tx_page, NET_DHCP_REQUEST, offered, server, xid)) {
     dhcp_stage = NET_DHCP_STAGE_TX_REQUEST; return 0;
   }
   dhcp_stage = NET_DHCP_STAGE_ACK;
-  if (!net_dhcp_receive(rx, rx_page, NET_DHCP_ACK)) return 0;
+  if (!net_dhcp_receive(rx, rx_page, NET_DHCP_ACK, xid)) return 0;
 
   dhcp_address = net_load_be32(frame + 58);
   dhcp_mask = (uint32_t)kotoba_aiueos_dhcp_option_u32(
@@ -4668,8 +4881,6 @@ static int net_dhcp_exchange(struct net_ring *rx, struct net_ring *tx,
 /* ------------------------------------------------------------------------- */
 
 #define NET_DNS_IP 0x0a000203U
-#define NET_DNS_CLIENT_PORT 49154
-#define NET_DNS_XID 0xa1e0
 #define NET_DNS_STAGE_IDLE 0
 #define NET_DNS_STAGE_TX 1
 #define NET_DNS_STAGE_NO_ANSWER 2
@@ -4677,7 +4888,6 @@ static int net_dhcp_exchange(struct net_ring *rx, struct net_ring *tx,
 
 #define NET_CLOUD_PORT 443
 #define NET_CLOUD_LOCAL_PORT 49153
-#define NET_CLOUD_ISN 0xa1e01000U
 
 static const uint8_t net_dns_question[18] = {
   8,'k','o','t','o','b','a','s','e',3,'n','e','t',0,0,1,0,1
@@ -4702,16 +4912,18 @@ extern int64_t kotoba_aiueos_dns_query_build(uint64_t frame, uint64_t length, ui
                                              uint64_t question, uint64_t question_length);
 static uint32_t net_build_dns_query_named(uint8_t *frame, uint32_t src,
                                           uint32_t dst, uint16_t server_port,
+                                          uint16_t client_port, uint16_t txid,
                                           const uint8_t *question,
                                           uint32_t question_length) {
-  uint32_t record[6] = {0};
+  uint32_t record[7] = {0};
   uint8_t *macs = (uint8_t *)record;
   if (!frame || !question) return 0;
   for (unsigned i = 0; i < 6; i++) macs[i] = net_peer_mac[i];
   for (unsigned i = 0; i < 6; i++) macs[6 + i] = net_mac[i];
   record[3] = src;
   record[4] = dst;
-  record[5] = server_port;
+  record[5] = (uint32_t)server_port | ((uint32_t)client_port << 16);
+  record[6] = (uint32_t)txid;
   return (uint32_t)kotoba_aiueos_dns_query_build((uint64_t)(uintptr_t)frame, 54 + (uint64_t)question_length,
                                                  (uint64_t)(uintptr_t)record, sizeof record,
                                                  (uint64_t)(uintptr_t)question, question_length);
@@ -4729,17 +4941,20 @@ static int net_udp_rx_checksum_ok(const uint8_t *frame, uint32_t udp_length) {
    The UDP checksum is summed over the pseudo header in place, so
    net_dhcp_scratch is no longer written here. */
 extern int64_t kotoba_aiueos_dns_answer(uint64_t frame, uint64_t length, uint64_t src, uint64_t dst,
-                                        uint64_t server_port, uint64_t question, uint64_t question_length);
+                                        uint64_t ports, uint64_t question, uint64_t question_length,
+                                        uint64_t txid);
 static int net_dns_answer_ok_named(const uint8_t *frame, uint32_t length,
                                    uint32_t src, uint32_t dst,
-                                   uint16_t server_port,
+                                   uint16_t server_port, uint16_t client_port,
+                                   uint16_t txid,
                                    const uint8_t *question,
                                    uint32_t question_length,
                                    uint32_t *out_a) {
   int64_t answer;
+  uint64_t ports = (uint64_t)server_port | ((uint64_t)client_port << 16);
   if (!frame || !question || !out_a) return 0;
-  answer = kotoba_aiueos_dns_answer((uint64_t)(uintptr_t)frame, length, src, dst, server_port,
-                                    (uint64_t)(uintptr_t)question, question_length);
+  answer = kotoba_aiueos_dns_answer((uint64_t)(uintptr_t)frame, length, src, dst, ports,
+                                    (uint64_t)(uintptr_t)question, question_length, txid);
   if (answer < (int64_t)4294967296LL) return 0;
   *out_a = (uint32_t)answer;
   return *out_a != 0;
@@ -4752,14 +4967,19 @@ static int net_dns_probe(struct net_ring *rx, struct net_ring *tx,
   uint32_t src = dhcp_address;
   uint32_t dst = net_dns_server();
   uint32_t frame_length;
+  uint16_t txid = 0, client_port = 0;
   if (!dhcp_ready || !src || !net_peer_mac_known) {
+    dns_stage = NET_DNS_STAGE_IDLE;
+    return 0;
+  }
+  if (!net_dns_pick_params(dst, &txid, &client_port)) {
     dns_stage = NET_DNS_STAGE_IDLE;
     return 0;
   }
   net_post(rx);
   for (unsigned i = 0; i < sizeof(struct virtio_net_hdr); i++) tx_page[i] = 0;
   frame_length = net_build_dns_query_named(
-    frame, src, dst, 53, net_dns_question, sizeof(net_dns_question));
+    frame, src, dst, 53, client_port, txid, net_dns_question, sizeof(net_dns_question));
   if (!frame_length) return 0;
   tx->desc[0].length = (uint32_t)sizeof(struct virtio_net_hdr) + frame_length;
   net_post(tx);
@@ -4776,7 +4996,7 @@ static int net_dns_probe(struct net_ring *rx, struct net_ring *tx,
         received <= sizeof(struct virtio_net_hdr) ||
         received > sizeof(struct virtio_net_hdr) + NET_FRAME_MAX) continue;
     payload = received - (uint32_t)sizeof(struct virtio_net_hdr);
-    if (net_dns_answer_ok_named(rx_frame, payload, dst, src, 53,
+    if (net_dns_answer_ok_named(rx_frame, payload, dst, src, 53, client_port, txid,
                                 net_dns_question, sizeof(net_dns_question),
                                 &a)) {
       dns_a = a;
@@ -4905,12 +5125,16 @@ static int net_tcp_cloud_probe(struct net_ring *rx, struct net_ring *tx,
   const uint8_t *frame = rx_page + sizeof(struct virtio_net_hdr);
   uint32_t src = dhcp_address;
   uint32_t dst = dns_a;
-  uint32_t peer_next, our_next;
+  uint32_t peer_next, our_next, cloud_isn = 0;
   uint8_t ch[160], flight[512];
   uint32_t ch_len = 0;
   int got_synack = 0;
   unsigned syn;
   if (!dns_ready || !src || !dst || !net_peer_mac_known) {
+    tcp_cloud_stage = NET_TCP_STAGE_IDLE;
+    return 0;
+  }
+  if (!net_tcp_isn(src, dst, NET_CLOUD_LOCAL_PORT, NET_CLOUD_PORT, &cloud_isn)) {
     tcp_cloud_stage = NET_TCP_STAGE_IDLE;
     return 0;
   }
@@ -4920,11 +5144,11 @@ static int net_tcp_cloud_probe(struct net_ring *rx, struct net_ring *tx,
   for (syn = 0; syn < 2 && !got_synack; syn++) {
     net_post(rx);
     if (!net_tcp_send(tx, tx_page, src, dst, NET_CLOUD_LOCAL_PORT, NET_CLOUD_PORT,
-                      NET_CLOUD_ISN, 0, NET_TCP_SYN, 0, 0)) {
+                      cloud_isn, 0, NET_TCP_SYN, 0, 0)) {
       net_tx_window = NET_TCP_WINDOW;
       return 0;
     }
-    got_synack = net_tcp_receive(rx, rx_page, dst, NET_CLOUD_ISN + 1,
+    got_synack = net_tcp_receive(rx, rx_page, dst, cloud_isn + 1,
                                  NET_TCP_SYN | NET_TCP_ACK, 4);
   }
   if (!got_synack) {
@@ -4937,12 +5161,12 @@ static int net_tcp_cloud_probe(struct net_ring *rx, struct net_ring *tx,
     net_tx_window = NET_TCP_WINDOW;
     return 1;
   }
-  our_next = NET_CLOUD_ISN + 1 + ch_len;
+  our_next = cloud_isn + 1 + ch_len;
   net_post(rx);
   /* Handshake ACK carries ClientHello so the peer's next flight is one
      segment, not ACK-then-record on a one-buffer queue. */
   if (!net_tcp_send(tx, tx_page, src, dst, NET_CLOUD_LOCAL_PORT, NET_CLOUD_PORT,
-                    NET_CLOUD_ISN + 1, peer_next,
+                    cloud_isn + 1, peer_next,
                     NET_TCP_PSH | NET_TCP_ACK, ch, ch_len)) {
     net_tx_window = NET_TCP_WINDOW;
     return 1;
@@ -5501,7 +5725,6 @@ int aiueos_rtl8125_physical_qualification(void) {
 #define RTL_DIRECT_DNS_PORT 1053U
 #define RTL_DIRECT_TLS_PORT 8443U
 #define RTL_DIRECT_LOCAL_PORT 49155
-#define RTL_DIRECT_ISN 0xa1e02000U
 /* The direct path normally receives a LAN ACK or Cloudflare TLS segment in
    milliseconds.  A larger spin budget turned one dropped certificate flight
    into minutes without a heartbeat, so persistent workers use a bounded
@@ -5991,8 +6214,11 @@ static int rtl8125_direct_tcp_receive(uint32_t dst, uint32_t expected_ack,
 static int rtl8125_direct_dns(void) {
   uint8_t *tx = rtl8125_qualification_device.tx_frame;
   uint8_t *rx = rtl8125_qualification_device.rx_frame;
+  uint16_t txid = 0, client_port = 0;
+  if (!net_dns_pick_params(RTL_DIRECT_GATEWAY, &txid, &client_port)) return 0;
   uint32_t bytes = net_build_dns_query_named(
     tx, RTL_DIRECT_IP, RTL_DIRECT_GATEWAY, RTL_DIRECT_DNS_PORT,
+    client_port, txid,
     rtl_direct_dns_question, sizeof(rtl_direct_dns_question));
   if (!bytes) return 0;
   /* A failed TLS close may race one late TCP segment into the K16's sole RX
@@ -6008,7 +6234,7 @@ static int rtl8125_direct_dns(void) {
     if (!rtl8125_direct_rx(&received)) continue;
     if (net_dns_answer_ok_named(
           rx, received, RTL_DIRECT_GATEWAY, RTL_DIRECT_IP,
-          RTL_DIRECT_DNS_PORT,
+          RTL_DIRECT_DNS_PORT, client_port, txid,
           rtl_direct_dns_question, sizeof(rtl_direct_dns_question), &answer)) {
       rtl8125_direct_dns_a = answer;
       return 1;
@@ -6152,8 +6378,12 @@ static int rtl8125_direct_tls_attempt(uint32_t dst, uint32_t request_length,
   uint32_t peer_next = 0, our_next = 0, received = 0;
   uint32_t client_hello_length = 0, finished_length = 0, http_length = 0;
   uint32_t lane = connection_sequence * RTL_DIRECT_TLS_ATTEMPTS + attempt;
-  uint32_t isn = RTL_DIRECT_ISN + (lane << 16) + lane;
   uint16_t local_port = (uint16_t)(RTL_DIRECT_LOCAL_PORT + (lane % 12000U));
+  uint32_t isn = 0;
+  if (!net_tcp_isn(RTL_DIRECT_IP, dst, local_port, RTL_DIRECT_TLS_PORT, &isn)) {
+    rtl8125_direct_https_error = RTL_DIRECT_STAGE_ERROR(3);
+    return 0;
+  }
   uint8_t client_hello[256];
   int tcp_established = 0;
   rtl8125_direct_tls_pump_error = 0;
@@ -6753,6 +6983,7 @@ int aiueos_pci_enumerate(void) {
   desktop_input_ready = 0;
   desktop_input_from_eventq = 0;
   desktop_input_eventq_empty = 0;
+  aiueos_input_dropped_events = 0;
   virtio_input_devices_seen = 0;
   virtio_input_fail_line = 0;
   virtio_input_fail_reason = 0;
@@ -6787,3 +7018,49 @@ int aiueos_pci_enumerate(void) {
   }
   return (int)kotoba_aiueos_virtio_probe_result(rng_ok, blk_ok, input_ok, gpu_ok, present, virtio);
 }
+
+#ifdef AIUEOS_NET_SECURITY_TEST_HOOKS
+void aiueos_net_test_set_entropy_hook(aiueos_net_entropy_hook_fn fn) {
+  net_test_entropy_hook = fn;
+  net_entropy_seeded = 0;
+  for (unsigned i = 0; i < 32; i++) net_entropy_key[i] = 0;
+}
+int aiueos_net_test_dhcp_pick_xid(uint32_t *out) { return net_dhcp_pick_xid(out); }
+uint32_t aiueos_net_test_build_dhcp(uint8_t *frame, uint8_t msg_type,
+                                    uint32_t req, uint32_t srv, uint32_t xid) {
+  return net_build_dhcp(frame, msg_type, req, srv, xid);
+}
+int aiueos_net_test_tcp_isn(uint32_t lip, uint32_t rip, uint16_t lp, uint16_t rp, uint32_t *out) {
+  return net_tcp_isn(lip, rip, lp, rp, out);
+}
+int aiueos_net_test_dns_pick_params(uint32_t dst, uint16_t *txid, uint16_t *cport) {
+  return net_dns_pick_params(dst, txid, cport);
+}
+uint32_t aiueos_net_test_build_dns_query(uint8_t *frame, uint32_t src, uint32_t dst,
+                                         uint16_t sport, uint16_t cport, uint16_t txid,
+                                         const uint8_t *q, uint32_t qlen) {
+  for (unsigned i = 0; i < 6; i++) net_peer_mac[i] = (uint8_t)(0x10 + i);
+  return net_build_dns_query_named(frame, src, dst, sport, cport, txid, q, qlen);
+}
+int aiueos_net_test_dns_answer_ok(const uint8_t *frame, uint32_t len,
+                                  uint32_t src, uint32_t dst,
+                                  uint16_t sport, uint16_t cport, uint16_t txid,
+                                  const uint8_t *q, uint32_t qlen, uint32_t *out_a) {
+  return net_dns_answer_ok_named(frame, len, src, dst, sport, cport, txid, q, qlen, out_a);
+}
+uint64_t aiueos_net_test_mac_value(void) { return net_mac_value(); }
+uint32_t aiueos_net_test_kbd_recycle_one(void *used, void *avail, void *event,
+                                         volatile uint16_t *doorbell, int want_press) {
+  kbd_used = (struct virtq_used *)used;
+  kbd_avail = (struct virtq_avail *)avail;
+  kbd_event = (struct virtio_input_event *)event;
+  kbd_doorbell = doorbell;
+  kbd_seen = 0;
+  kbd_ready = 1;
+  return kbd_recycle(want_press);
+}
+void aiueos_net_test_input_reset(void) {
+  aiueos_input_ring_events = 0;
+  aiueos_input_dropped_events = 0;
+}
+#endif

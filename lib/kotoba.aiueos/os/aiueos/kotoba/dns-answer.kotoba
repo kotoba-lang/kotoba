@@ -1,21 +1,20 @@
-;; net_dns_answer_ok_named of kernel/pci.c in Kotoba (JUN-552): the constant-offset admission of a DNS A answer to the
-;; query net_build_dns_query_named sent.
+;; net_dns_answer_ok_named of kernel/pci.c in Kotoba (JUN-552, hardened for VULN-005): fail-closed validation of a DNS A
+;; answer to a query sent with entropy-derived TXID and ephemeral client port.
 ;;
-;; answer(frame, n, src, dst, port, question, qlen): 2^32 + A when frame[0..n) is an Ethernet / IPv4 (IHL 5) / UDP frame
-;; from src to dst, from port to the client port 49154, whose IPv4 header checksum is right and whose UDP checksum is
-;; zero or right, carrying a DNS response (QR, RCODE 0) to transaction 0xa1e0 with one question equal to
-;; question[0..qlen) and at least one answer, whose first answer is either the RFC 1035 pointer 0xc00c then type A,
-;; class IN, RDLENGTH 4, or the question copied uncompressed then RDLENGTH 4 at +4, A the address there (big-endian on
-;; the wire): the C wrote it to *out_a at that point and admitted the answer only if it was non-zero. Else 0, where the C
-;; returned before writing. 5 <= qlen <= 255 and n >= 70 + qlen as the C required; n above 16384 (16 KiB windows, amu
-;; ADR 0386; pci.c's frames are at most 2048 bytes), a null pointer or a non-canonical value is refused (0).
-;; The checksums are the ones kotoba_aiueos_ipv4_checksum answers (RFC 1071, a trailing odd byte the high half, refused
-;; past 2048 bytes); the UDP one is summed over the pseudo header in place instead of in net_dhcp_scratch.
+;; answer(frame, n, src, dst, ports, question, qlen, txid): ports = server_port | (client_port << 16). Returns 2^32 + A
+;; when frame[0..n) is an Ethernet / IPv4 (IHL 5) / UDP frame from src:server_port to dst:client_port (server_port >= 1,
+;; client_port >= 1024), valid IPv4 header checksum, UDP checksum zero or valid, carrying a DNS response (QR=1, OPCODE=0,
+;; TC=0, RCODE=0) matching txid (1..65535 and not retired static 0xa1e0 = 41440), QDCOUNT=1 matching question[0..qlen),
+;; ANCOUNT>=1, and whose first answer's NAME matches the question QNAME (case-insensitive, uncompressed or strictly
+;; backward RFC 1035 compression pointers bounded by <= 8 hops and end = 14 + IPv4.total; self-loops, cycles, forward
+;; pointers, header pointers ptr<12, and reserved 0x40/0x80 label bits are refused), followed by TYPE=A(1), CLASS=IN(1),
+;; RDLENGTH=4, and 4 bytes of RDATA within end. Else returns 0. 5 <= qlen <= 255, n >= 70 + qlen, n <= 16384.
 (ns aiueos.dns-answer (:export [kotoba_aiueos_dns_answer]))
 (defn- canonical? [x :i64] :bool (= (u64-shift-right x 32) 0))
 (defn- b [f :i64 n :i64 i :i64] :i64 (kernel-load-u8-16k f n i))
 (defn- be16 [f :i64 n :i64 i :i64] :i64 (+ (* 256 (b f n i)) (b f n (+ i 1))))
 (defn- be32 [f :i64 n :i64 i :i64] :i64 (+ (* 65536 (be16 f n i)) (be16 f n (+ i 2))))
+(defn- low [c :i64] :i64 (if (and (>= c 65) (<= c 90)) (+ c 32) c))
 ;; the RFC 1071 words of w[off..wn), a trailing odd byte the high half, added to acc
 (defn- sum16 [w :i64 wn :i64 off :i64 acc :i64] :i64
   (if (>= off wn) acc
@@ -33,32 +32,77 @@
     (let [u (kernel-subregion f n 34 ul) src (be32 f n 26) dst (be32 f n 30)
           pseudo (+ (+ (quot src 65536) (bit-and src 65535)) (+ (+ (quot dst 65536) (bit-and dst 65535)) (+ 17 ul)))]
       (= (fold (sum16 u ul 0 pseudo)) 65535))))
+;; st: pos (0..14), qi (15..23), rem (24..30)
+(defn- match-lbl [f :i64 n :i64 q :i64 qn :i64 st :i64] :bool
+  (let [pos (bit-and st 32767)
+        qi (bit-and (u64-shift-right st 15) 511)
+        rem (bit-and (u64-shift-right st 24) 127)]
+    (if (= rem 0) true
+      (let [x (low (b f n pos)) y (low (b q qn qi))]
+        (if (not= x y) false
+          (match-lbl f n q qn (+ (+ (+ pos 1) (* (+ qi 1) 32768)) (* (- rem 1) 16777216))))))))
+;; st: pos (0..14), qi (15..23), end (24..38), ret (39..53), hops (54..57)
+;; returns offset immediately after the answer NAME (inside original end), or 0 on mismatch/loop/truncation.
+(defn- match-name [f :i64 n :i64 q :i64 qn :i64 st :i64] :i64
+  (let [pos (bit-and st 32767)
+        qi (bit-and (u64-shift-right st 15) 511)
+        end (bit-and (u64-shift-right st 24) 32767)
+        ret (bit-and (u64-shift-right st 39) 32767)
+        hops (bit-and (u64-shift-right st 54) 15)
+        qname-len (- qn 4)]
+    (if (or (>= pos end) (>= hops 8) (>= qi qname-len)) 0
+      (let [c (b f n pos)]
+        (if (= c 0)
+          (if (and (= (b q qn qi) 0) (= (+ qi 1) qname-len))
+            (if (= ret 0) (+ pos 1) ret)
+            0)
+          (if (= (bit-and c 192) 192)
+            (if (>= (+ pos 1) end) 0
+              (let [ptr (+ (* (bit-and c 63) 256) (b f n (+ pos 1)))
+                    target (+ 42 ptr)
+                    next-ret (if (= ret 0) (+ pos 2) ret)]
+                (if (or (< ptr 12) (>= target pos)) 0
+                  (match-name f n q qn
+                    (+ (+ target (* qi 32768))
+                       (+ (* pos 16777216) (+ (* next-ret 549755813888) (* (+ hops 1) 18014398509481984))))))))
+            (if (not= (bit-and c 192) 0) 0
+              (if (or (not= c (b q qn qi)) (> (+ (+ pos 1) c) end) (> (+ (+ qi 1) c) qname-len)) 0
+                (if (not (match-lbl f n q qn (+ (+ (+ pos 1) (* (+ qi 1) 32768)) (* c 16777216)))) 0
+                  (match-name f n q qn
+                    (+ (+ (+ (+ pos 1) c) (* (+ (+ qi 1) c) 32768))
+                       (+ (* end 16777216) (+ (* ret 549755813888) (* hops 18014398509481984))))))))))))))
 (def REACHED 4294967296)
-;; the answer section at a (after the question): the two layouts
-(defn- answer [f :i64 n :i64 q :i64 qn :i64] :i64
-  (let [a (+ 54 qn)]
-    (if (and (= (b f n a) 192) (= (b f n (+ a 1)) 12))
-      (if (or (< n (+ a 16)) (not= (be16 f n (+ a 2)) 1) (not= (be16 f n (+ a 4)) 1) (not= (be16 f n (+ a 10)) 4)) 0
-        (+ REACHED (be32 f n (+ a 12))))
-      (if (< n (+ (+ a qn) 10)) 0
-        (let [w (kernel-subregion f n a qn)]
-          (if (or (not (same? w qn q qn 0)) (not= (be16 f n (+ (+ a qn) 4)) 4)) 0
-            (+ REACHED (be32 f n (+ (+ a qn) 6)))))))))
-(defn- dns-ok? [f :i64 n :i64 q :i64 qn :i64] :bool
+(defn- answer [f :i64 n :i64 q :i64 qn :i64 end :i64] :i64
+  (let [rr (match-name f n q qn (+ (+ 54 qn) (* end 16777216)))]
+    (if (or (= rr 0) (> (+ rr 14) end)
+            (not= (be16 f n rr) 1) (not= (be16 f n (+ rr 2)) 1) (not= (be16 f n (+ rr 8)) 4)) 0
+      (+ REACHED (be32 f n (+ rr 10))))))
+(defn- dns-ok? [f :i64 n :i64 q :i64 qn :i64 txid :i64] :bool
   (let [flags (be16 f n 44) w (kernel-subregion f n 54 qn)]
-    (and (= (be16 f n 42) 41440) (not= (bit-and flags 32768) 0) (= (bit-and flags 15) 0)
-         (= (be16 f n 46) 1) (not= (be16 f n 48) 0) (same? w qn q qn 0))))
-(defn- udp-head-ok? [f :i64 n :i64 port :i64 qn :i64] :bool
-  (let [total (be16 f n 16) ul (be16 f n 38)]
-    (and (= (be16 f n 34) port) (= (be16 f n 36) 49154)
-         (>= ul (+ 20 qn)) (= (+ 20 ul) total)
+    (and (= (be16 f n 42) txid)
+         (not= (bit-and flags 32768) 0)
+         (= (bit-and flags 30720) 0)
+         (= (bit-and flags 512) 0)
+         (= (bit-and flags 15) 0)
+         (= (be16 f n 46) 1)
+         (not= (be16 f n 48) 0)
+         (same? w qn q qn 0))))
+(defn- udp-head-ok? [f :i64 n :i64 ports :i64 qn :i64] :bool
+  (let [total (be16 f n 16) ul (be16 f n 38)
+        sport (bit-and ports 65535) cport (u64-shift-right ports 16)]
+    (and (= (be16 f n 34) sport) (= (be16 f n 36) cport)
+         (>= ul (+ 36 qn)) (= (+ 20 ul) total)
          (or (= (be16 f n 40) 0) (udp-ok? f n ul)))))
-(defn kotoba_aiueos_dns_answer [frame :i64 n :i64 src :i64 dst :i64 port :i64 question :i64 qlen :i64] :i64
-  (if (or (= frame 0) (= question 0) (not (canonical? n)) (> n 16384) (not (canonical? src)) (not (canonical? dst))
-          (not (canonical? port)) (not (canonical? qlen)) (< qlen 5) (> qlen 255) (< n (+ 70 qlen))) 0
-    (let [total (be16 frame n 16)]
+(defn kotoba_aiueos_dns_answer [frame :i64 n :i64 src :i64 dst :i64 ports :i64 question :i64 qlen :i64 txid :i64] :i64
+  (if (or (= frame 0) (= question 0) (not (canonical? n)) (> n 16384)
+          (not (canonical? src)) (not (canonical? dst)) (not (canonical? ports))
+          (not (canonical? qlen)) (not (canonical? txid))
+          (< (bit-and ports 65535) 1) (< (u64-shift-right ports 16) 1024)
+          (< txid 1) (> txid 65535) (= txid 41440)
+          (< qlen 5) (> qlen 255) (< n (+ 70 qlen))) 0
+    (let [total (be16 frame n 16) end (+ 14 total)]
       (if (or (not= (be16 frame n 12) 2048) (not= (b frame n 14) 69) (not= (b frame n 23) 17)
-              (< total 58) (> (+ 14 total) n) (not (ip-ok? frame n))
+              (< total (+ 56 qlen)) (> end n) (not (ip-ok? frame n))
               (not= (be32 frame n 26) src) (not= (be32 frame n 30) dst)
-              (not (udp-head-ok? frame n port qlen)) (not (dns-ok? frame n question qlen))) 0
-        (answer frame n question qlen)))))
+              (not (udp-head-ok? frame n ports qlen)) (not (dns-ok? frame n question qlen txid))) 0
+        (answer frame n question qlen end)))))
