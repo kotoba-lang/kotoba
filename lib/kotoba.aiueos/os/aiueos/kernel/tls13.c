@@ -18,9 +18,14 @@ extern uint64_t kotoba_aiueos_tls13_record(uint8_t *, uint64_t, uint8_t *,
 extern int64_t kotoba_aiueos_tls13_hmac(const uint8_t *, uint64_t, const uint8_t *, uint64_t, uint8_t *);
 extern int64_t kotoba_aiueos_tls13_hkdf_expand_label(const uint8_t *, uint64_t, const uint8_t *, uint64_t,
                                                      const uint8_t *, uint64_t, uint8_t *, uint64_t);
-/* The certificate parsers are kotoba/tls13-cert.kotoba (JUN-553): 1 is success, as below. */
+/* The certificate, X.509, and SAN parsers are kotoba/tls13-cert.kotoba, kotoba/tls13-x509.kotoba,
+   and kotoba/tls13-san.kotoba (VULN-001/002/006): 1 is success. */
 extern int64_t kotoba_aiueos_tls13_find_p256_point(const uint8_t *, uint64_t, uint8_t *, uint64_t);
 extern int64_t kotoba_aiueos_tls13_parse_ecdsa_der(const uint8_t *, uint64_t, uint8_t *, uint64_t);
+extern int64_t kotoba_aiueos_tls13_parse_cert_entry(const uint8_t *, uint64_t, uint64_t, uint8_t *, uint64_t);
+extern int64_t kotoba_aiueos_tls13_parse_x509(const uint8_t *, uint64_t, uint8_t *, uint64_t);
+extern int64_t kotoba_aiueos_tls13_match_san(const uint8_t *, uint64_t, uint64_t, uint64_t,
+                                             const uint8_t *, uint64_t);
 /* The ClientHello record and the ServerHello validation are kotoba/tls13-hello.kotoba (JUN-553). */
 extern int64_t kotoba_aiueos_tls13_clienthello(const uint8_t *, uint64_t, const uint8_t *, uint64_t,
                                                const uint8_t *, uint64_t, uint8_t *, uint64_t);
@@ -64,9 +69,42 @@ extern int64_t kotoba_aiueos_tls13_inner_step(const uint8_t *, uint64_t, uint64_
    scorecard branch pushed `aiueos_low_end` to 0x1f5000, one page past
    linker.ld's 0x1f4000 assert. These three are CPU-only scratch reached from
    the selftests and the handshake, both after `main.c` zeroes the section. */
-static uint8_t TLS_SCRATCH sha_ws[512];
-static uint8_t TLS_SCRATCH x_ws[646];
-static uint8_t TLS_SCRATCH ecdsa_ws[2048];
+static uint8_t TLS_SCRATCH sha_ws[AIUEOS_SHA256_WS_MIN];
+static uint8_t TLS_SCRATCH x_ws[AIUEOS_X25519_WS_MIN];
+static uint8_t TLS_SCRATCH ecdsa_ws[AIUEOS_ECDSA_P256_WS_MIN];
+_Static_assert(sizeof(sha_ws) >= AIUEOS_SHA256_WS_MIN, "sha_ws too small");
+_Static_assert(sizeof(x_ws) >= AIUEOS_X25519_WS_MIN, "x_ws too small");
+_Static_assert(sizeof(ecdsa_ws) >= AIUEOS_ECDSA_P256_WS_MIN, "ecdsa_ws too small");
+
+#define TLS_X509_OUT_SIZE 192u
+#define TLS_X509_FLAG_HAS_BC 1u
+#define TLS_X509_FLAG_IS_CA 2u
+#define TLS_X509_FLAG_HAS_PATHLEN 4u
+#define TLS_X509_FLAG_HAS_KU 8u
+#define TLS_X509_FLAG_KU_DIGITAL_SIG 16u
+#define TLS_X509_FLAG_KU_KEY_CERT_SIGN 32u
+#define TLS_X509_FLAG_HAS_SAN 64u
+#define TLS_X509_FLAG_IS_V3 128u
+#define TLS_DN_MAX 256u
+
+struct aiueos_tls13_anchor {
+  uint8_t subject[TLS_DN_MAX];
+  uint32_t subject_len;
+  uint8_t pubkey[64];
+  uint64_t not_before;
+  uint64_t not_after;
+  uint32_t flags;
+  uint32_t pathlen;
+};
+static struct aiueos_tls13_anchor trust_anchors[AIUEOS_TLS13_MAX_TRUST_ANCHORS] AIUEOS_TLS_HIGH_BSS;
+static uint32_t trust_anchor_count;
+static uint8_t spki_pin_sha256[32];
+static int spki_pin_set;
+static uint64_t current_time_unix;
+static int current_time_set;
+static uint8_t cert_parse_buf[AIUEOS_TLS13_MAX_CHAIN_DEPTH][TLS_X509_OUT_SIZE] AIUEOS_TLS_HIGH_BSS;
+static uint8_t cert_entry_info[12] AIUEOS_TLS_HIGH_BSS;
+static uint8_t anchor_parse_buf[TLS_X509_OUT_SIZE] AIUEOS_TLS_HIGH_BSS;
 static uint8_t leaf_pub[64];
 static int have_leaf_pub;
 static int certverify_ok;
@@ -357,16 +395,237 @@ static int finish_check(const uint8_t *verify, uint32_t n) {
   return 1;
 }
 
-static int find_p256_point(const uint8_t *p, uint32_t n, uint8_t out[64]) {
-  return kotoba_aiueos_tls13_find_p256_point(p, n, out, 64) == 1;
+static uint32_t le32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t le64(const uint8_t *p) {
+  return (uint64_t)le32(p) | ((uint64_t)le32(p + 4) << 32);
+}
+static int bytes_equal_ct(const uint8_t *a, const uint8_t *b, uint32_t n) {
+  uint32_t i, diff = 0;
+  for (i = 0; i < n; i++) diff |= (uint32_t)(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+int aiueos_tls13_ecdsa_verify_checked(const uint8_t *sig, uint64_t sig_len,
+                                      const uint8_t *digest, uint64_t digest_len,
+                                      const uint8_t *pub, uint64_t pub_len,
+                                      uint8_t *ws, uint64_t ws_len) {
+  if (!sig || !digest || !pub || !ws) return 0;
+  if (sig_len != 64u || digest_len != 32u || pub_len != 64u) return 0;
+  if ((ws_len >> 32) != 0 || ws_len < AIUEOS_ECDSA_P256_WS_MIN) return 0;
+  return kotoba_aiueos_ecdsa_p256_sha256_verify(
+           sig, sig_len, digest, digest_len, pub, pub_len, ws, ws_len) == 1;
+}
+
+void aiueos_tls13_clear_trust_anchors(void) {
+  uint32_t i, j;
+  trust_anchor_count = 0;
+  for (i = 0; i < AIUEOS_TLS13_MAX_TRUST_ANCHORS; i++) {
+    trust_anchors[i].subject_len = 0;
+    trust_anchors[i].not_before = 0;
+    trust_anchors[i].not_after = 0;
+    trust_anchors[i].flags = 0;
+    trust_anchors[i].pathlen = 0;
+    for (j = 0; j < TLS_DN_MAX; j++) trust_anchors[i].subject[j] = 0;
+    for (j = 0; j < 64u; j++) trust_anchors[i].pubkey[j] = 0;
+  }
+}
+
+void aiueos_tls13_clear_spki_pin(void) {
+  uint32_t i;
+  spki_pin_set = 0;
+  for (i = 0; i < 32u; i++) spki_pin_sha256[i] = 0;
+}
+
+int aiueos_tls13_set_spki_pin(const uint8_t pin[32]) {
+  if (!pin) return 0;
+  copy_bytes(spki_pin_sha256, pin, 32u);
+  spki_pin_set = 1;
+  return 1;
+}
+
+void aiueos_tls13_set_current_time(uint64_t unix_seconds) {
+  current_time_unix = unix_seconds;
+  current_time_set = (unix_seconds != 0);
+}
+
+int aiueos_tls13_add_trust_anchor_der(const uint8_t *cert_der, uint32_t cert_len) {
+  uint32_t sub_off, sub_len, flags, pathlen;
+  struct aiueos_tls13_anchor *a;
+  if (!cert_der || !cert_len || cert_len > 16384u) return 0;
+  if (trust_anchor_count >= AIUEOS_TLS13_MAX_TRUST_ANCHORS) return 0;
+  if (kotoba_aiueos_tls13_parse_x509(cert_der, cert_len, anchor_parse_buf,
+                                     sizeof(anchor_parse_buf)) != 1)
+    return 0;
+  flags = le32(anchor_parse_buf + 184);
+  if (!(flags & TLS_X509_FLAG_HAS_BC) || !(flags & TLS_X509_FLAG_IS_CA)) return 0;
+  if ((flags & TLS_X509_FLAG_HAS_KU) && !(flags & TLS_X509_FLAG_KU_KEY_CERT_SIGN)) return 0;
+  sub_off = le32(anchor_parse_buf + 160);
+  sub_len = le32(anchor_parse_buf + 164);
+  if (!sub_len || sub_len > TLS_DN_MAX || sub_off + sub_len > cert_len) return 0;
+  pathlen = le32(anchor_parse_buf + 188);
+  a = &trust_anchors[trust_anchor_count++];
+  copy_bytes(a->subject, cert_der + sub_off, sub_len);
+  a->subject_len = sub_len;
+  copy_bytes(a->pubkey, anchor_parse_buf, 64u);
+  a->not_before = le64(anchor_parse_buf + 128);
+  a->not_after = le64(anchor_parse_buf + 136);
+  a->flags = flags;
+  a->pathlen = pathlen;
+  return 1;
+}
+
+int aiueos_tls13_match_hostname_san(const uint8_t *cert_der, uint32_t cert_len,
+                                    const char *host) {
+  uint32_t host_len = 0, flags, san_off, san_len;
+  if (!cert_der || !cert_len || cert_len > 16384u || !host) return 0;
+  while (host[host_len]) {
+    if (host_len >= 255u) return 0;
+    host_len++;
+  }
+  if (!host_len) return 0;
+  if (kotoba_aiueos_tls13_parse_x509(cert_der, cert_len, anchor_parse_buf,
+                                     sizeof(anchor_parse_buf)) != 1)
+    return 0;
+  flags = le32(anchor_parse_buf + 184);
+  san_off = le32(anchor_parse_buf + 176);
+  san_len = le32(anchor_parse_buf + 180);
+  if (!(flags & TLS_X509_FLAG_HAS_SAN) || !san_len || san_off + san_len > cert_len)
+    return 0;
+  return kotoba_aiueos_tls13_match_san(cert_der, cert_len, san_off, san_len,
+                                       (const uint8_t *)host, host_len) == 1;
+}
+
+static int verify_chain_link_sig(const uint8_t *cert_der, const uint8_t parsed[TLS_X509_OUT_SIZE],
+                                 const uint8_t issuer_pub[64]) {
+  uint8_t digest[32];
+  uint32_t tbs_off = le32(parsed + 144);
+  uint32_t tbs_len = le32(parsed + 148);
+  if (!sha256(cert_der + tbs_off, tbs_len, digest)) return 0;
+  return aiueos_tls13_ecdsa_verify_checked(parsed + 64, 64u, digest, 32u,
+                                           issuer_pub, 64u,
+                                           ecdsa_ws, sizeof(ecdsa_ws));
+}
+
+int aiueos_tls13_verify_cert_message(const uint8_t *hs, uint32_t n) {
+  const uint8_t *target_host = configured ? configured_host : (const uint8_t *)default_host;
+  uint32_t target_host_len = configured ? configured_host_len : (uint32_t)(sizeof(default_host) - 1);
+  uint32_t chain_count = 0, i, j;
+  uint32_t cert_offs[AIUEOS_TLS13_MAX_CHAIN_DEPTH];
+  uint32_t cert_lens[AIUEOS_TLS13_MAX_CHAIN_DEPTH];
+  uint32_t leaf_flags, leaf_san_off, leaf_san_len;
+  int anchored = 0;
+
+  have_leaf_pub = 0;
+  for (i = 0; i < 64u; i++) leaf_pub[i] = 0;
+  if (!hs || n < 8u || n > 16384u) return 0;
+  if (!current_time_set || current_time_unix == 0) return 0;
+  if (trust_anchor_count == 0 && !spki_pin_set) return 0;
+  if (target_host_len == 0) return 0;
+
+  if (kotoba_aiueos_tls13_parse_cert_entry(hs, n, 0, cert_entry_info,
+                                           sizeof(cert_entry_info)) != 1)
+    return 0;
+  chain_count = le32(cert_entry_info);
+  if (chain_count == 0 || chain_count > AIUEOS_TLS13_MAX_CHAIN_DEPTH) return 0;
+
+  for (i = 0; i < chain_count; i++) {
+    uint32_t coff, clen;
+    uint64_t nb, na;
+    if (kotoba_aiueos_tls13_parse_cert_entry(hs, n, i, cert_entry_info,
+                                             sizeof(cert_entry_info)) != 1)
+      return 0;
+    coff = le32(cert_entry_info + 4);
+    clen = le32(cert_entry_info + 8);
+    if (!clen || coff + clen > n) return 0;
+    cert_offs[i] = coff;
+    cert_lens[i] = clen;
+    if (kotoba_aiueos_tls13_parse_x509(hs + coff, clen, cert_parse_buf[i],
+                                       sizeof(cert_parse_buf[i])) != 1)
+      return 0;
+    nb = le64(cert_parse_buf[i] + 128);
+    na = le64(cert_parse_buf[i] + 136);
+    if (current_time_unix < nb || current_time_unix > na) return 0;
+  }
+
+  leaf_flags = le32(cert_parse_buf[0] + 184);
+  if ((leaf_flags & TLS_X509_FLAG_HAS_BC) && (leaf_flags & TLS_X509_FLAG_IS_CA)) return 0;
+  if ((leaf_flags & TLS_X509_FLAG_HAS_KU) && !(leaf_flags & TLS_X509_FLAG_KU_DIGITAL_SIG)) return 0;
+  leaf_san_off = le32(cert_parse_buf[0] + 176);
+  leaf_san_len = le32(cert_parse_buf[0] + 180);
+  if (!(leaf_flags & TLS_X509_FLAG_HAS_SAN) || !leaf_san_len ||
+      leaf_san_off + leaf_san_len > cert_lens[0])
+    return 0;
+  if (kotoba_aiueos_tls13_match_san(hs + cert_offs[0], cert_lens[0],
+                                    leaf_san_off, leaf_san_len,
+                                    target_host, target_host_len) != 1)
+    return 0;
+
+  if (spki_pin_set) {
+    uint32_t spki_off = le32(cert_parse_buf[0] + 168);
+    uint32_t spki_len = le32(cert_parse_buf[0] + 172);
+    uint8_t spki_digest[32];
+    if (!spki_len || spki_off + spki_len > cert_lens[0]) return 0;
+    if (!sha256(hs + cert_offs[0] + spki_off, spki_len, spki_digest)) return 0;
+    if (!bytes_equal_ct(spki_digest, spki_pin_sha256, 32u)) return 0;
+    if (trust_anchor_count == 0) {
+      copy_bytes(leaf_pub, cert_parse_buf[0], 64u);
+      have_leaf_pub = 1;
+      return 1;
+    }
+  }
+
+  for (i = 0; i < chain_count; i++) {
+    uint32_t iss_off = le32(cert_parse_buf[i] + 152);
+    uint32_t iss_len = le32(cert_parse_buf[i] + 156);
+    if (!iss_len || iss_off + iss_len > cert_lens[i]) return 0;
+
+    for (j = 0; j < trust_anchor_count; j++) {
+      const struct aiueos_tls13_anchor *a = &trust_anchors[j];
+      if (current_time_unix < a->not_before || current_time_unix > a->not_after) continue;
+      if (iss_len != a->subject_len) continue;
+      if (!bytes_equal_ct(hs + cert_offs[i] + iss_off, a->subject, iss_len)) continue;
+      if ((a->flags & TLS_X509_FLAG_HAS_PATHLEN) && i > a->pathlen) continue;
+      if (verify_chain_link_sig(hs + cert_offs[i], cert_parse_buf[i], a->pubkey)) {
+        anchored = 1;
+        break;
+      }
+    }
+    if (anchored) break;
+
+    if (i + 1u >= chain_count) return 0;
+    {
+      uint32_t next_flags = le32(cert_parse_buf[i + 1u] + 184);
+      uint32_t next_pathlen = le32(cert_parse_buf[i + 1u] + 188);
+      uint32_t next_sub_off = le32(cert_parse_buf[i + 1u] + 160);
+      uint32_t next_sub_len = le32(cert_parse_buf[i + 1u] + 164);
+      if (!(next_flags & TLS_X509_FLAG_HAS_BC) || !(next_flags & TLS_X509_FLAG_IS_CA))
+        return 0;
+      if ((next_flags & TLS_X509_FLAG_HAS_KU) &&
+          !(next_flags & TLS_X509_FLAG_KU_KEY_CERT_SIGN))
+        return 0;
+      if ((next_flags & TLS_X509_FLAG_HAS_PATHLEN) && i > next_pathlen)
+        return 0;
+      if (iss_len != next_sub_len || next_sub_off + next_sub_len > cert_lens[i + 1u])
+        return 0;
+      if (!bytes_equal_ct(hs + cert_offs[i] + iss_off,
+                          hs + cert_offs[i + 1u] + next_sub_off, iss_len))
+        return 0;
+      if (!verify_chain_link_sig(hs + cert_offs[i], cert_parse_buf[i],
+                                 cert_parse_buf[i + 1u]))
+        return 0;
+    }
+  }
+  if (!anchored) return 0;
+
+  copy_bytes(leaf_pub, cert_parse_buf[0], 64u);
+  have_leaf_pub = 1;
+  return 1;
 }
 
 static int parse_certificate(const uint8_t *hs, uint32_t n) {
-  if (n < 8 || hs[0] != 0x0b) return 0;
-  if (be24(hs + 1) + 4 != n) return 0;
-  if (!find_p256_point(hs, n, leaf_pub)) return 0;
-  have_leaf_pub = 1;
-  return 1;
+  return aiueos_tls13_verify_cert_message(hs, n);
 }
 
 static int verify_certificate_verify(const uint8_t *hs, uint32_t n) {
@@ -387,8 +646,8 @@ int aiueos_tls13_run_certverify(void) {
      TCG; doing it inside feed delayed the ACK until the peer had moved on,
      so HTTP GET never got a body (app=0 after get=1). */
   if (!certverify_parsed || !have_leaf_pub) return 0;
-  if (!kotoba_aiueos_ecdsa_p256_sha256_verify(cv_rs, 64, cv_digest, 32, leaf_pub, 64,
-                                              ecdsa_ws, 2048))
+  if (!aiueos_tls13_ecdsa_verify_checked(cv_rs, 64u, cv_digest, 32u, leaf_pub, 64u,
+                                         ecdsa_ws, sizeof(ecdsa_ws)))
     return 0;
   certverify_ok = 1;
   return 1;
@@ -663,12 +922,15 @@ int aiueos_tls13_ecdsa_selftest(void) {
     0xf2,0xf1,0xb2,0x0c,0x2d,0x7e,0x9f,0x51,0x77,0xa3,0xc2,0x94,0xd4,0x46,0x22,0x99};
   uint8_t bad[64];
   uint32_t i;
-  static uint8_t ws[2048] AIUEOS_TLS_HIGH_BSS;
-  if (!kotoba_aiueos_ecdsa_p256_sha256_verify(sig, 64, digest, 32, pub, 64, ws, 2048)) return 0;
+  static uint8_t ws[AIUEOS_ECDSA_P256_WS_MIN] AIUEOS_TLS_HIGH_BSS;
+  _Static_assert(sizeof(ws) >= AIUEOS_ECDSA_P256_WS_MIN, "ecdsa selftest ws too small");
+  if (!aiueos_tls13_ecdsa_verify_checked(sig, 64u, digest, 32u, pub, 64u, ws, sizeof(ws))) return 0;
   copy_bytes(bad, sig, 64);
   bad[63] = (uint8_t)(bad[63] + 1);
-  if (kotoba_aiueos_ecdsa_p256_sha256_verify(bad, 64, digest, 32, pub, 64, ws, 2048)) return 0;
-  for (i = 0; i < 2048; i++) ws[i] = 0;
+  if (aiueos_tls13_ecdsa_verify_checked(bad, 64u, digest, 32u, pub, 64u, ws, sizeof(ws))) return 0;
+  if (aiueos_tls13_ecdsa_verify_checked(sig, 64u, digest, 32u, pub, 64u, ws, sizeof(ws) - 1u)) return 0;
+  if (kotoba_aiueos_ecdsa_p256_sha256_verify(sig, 64u, digest, 32u, pub, 64u, ws, sizeof(ws) - 1u)) return 0;
+  for (i = 0; i < sizeof(ws); i++) ws[i] = 0;
   return 1;
 }
 

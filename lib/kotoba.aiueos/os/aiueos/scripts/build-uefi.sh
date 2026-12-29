@@ -1469,16 +1469,23 @@ kotoba_tls13_keyschedule_object=${AIUEOS_KOTOBA_TLS13_KEYSCHEDULE_OBJECT:-"$aiue
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_tls13_keyschedule_object" \
   0fb41bf15a05533aafdc25b76ab87e3148fd964306fd17a697a48fe060c6d526 \
   kotoba_aiueos_tls13_hmac,kotoba_aiueos_tls13_hkdf_expand_label kotoba_aiueos_sha256
-# JUN-553: tls13.c's certificate parsers (find_p256_point, parse_ecdsa_der) are kotoba/tls13-cert.o (fuel 4194304: the scan
-# walks up to 12 KiB).
+# VULN-001/002/006: strict ASN.1 DER / TLS 1.3 CertificateEntry / X.509 / SAN parsers in Kotoba (fuel 4194304).
 kotoba_tls13_cert_object=${AIUEOS_KOTOBA_TLS13_CERT_OBJECT:-"$aiueos/kotoba/tls13-cert.o"}
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_tls13_cert_object" \
-  b756f603d6331cf96a9f7acbffaaa86777483f6985cd4a43630caeee600abb89 \
-  kotoba_aiueos_tls13_find_p256_point,kotoba_aiueos_tls13_parse_ecdsa_der
-# JUN-553: tls13.c's ClientHello record and ServerHello validation are kotoba/tls13-hello.o (fuel 4194304).
+  0c2dff50384e443be8b3ba3ae8cc12af5cf98968d147db07de54c982d59924c4 \
+  kotoba_aiueos_tls13_find_p256_point,kotoba_aiueos_tls13_parse_ecdsa_der,kotoba_aiueos_tls13_parse_cert_entry
+kotoba_tls13_x509_object=${AIUEOS_KOTOBA_TLS13_X509_OBJECT:-"$aiueos/kotoba/tls13-x509.o"}
+python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_tls13_x509_object" \
+  964554dc3ca31851b111fb9efc29b6e5f009fd04db615368f287d3d6492fedd9 \
+  kotoba_aiueos_tls13_parse_x509
+kotoba_tls13_san_object=${AIUEOS_KOTOBA_TLS13_SAN_OBJECT:-"$aiueos/kotoba/tls13-san.o"}
+python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_tls13_san_object" \
+  b63b42d2cd1ddd3cafab781d76cb424a8a6088fdc7934eb282a7aae5f04847b4 \
+  kotoba_aiueos_tls13_match_san
+# JUN-553/VULN-006: tls13.c's ClientHello record (empty SNI refused) and ServerHello validation are kotoba/tls13-hello.o (fuel 4194304).
 kotoba_tls13_hello_object=${AIUEOS_KOTOBA_TLS13_HELLO_OBJECT:-"$aiueos/kotoba/tls13-hello.o"}
 python3 "$aiueos/scripts/verify-kotoba-kernel-object.py" "$kotoba_tls13_hello_object" \
-  de0e7b0332eec62d8a97148940c6e449fcee1e642d62a1ceb92ff9c2be514ff3 \
+  c773ee6725b852b285eec2f02594497798cbba16a3c7c843c3584f4ec4ff14a2 \
   kotoba_aiueos_tls13_clienthello,kotoba_aiueos_tls13_serverhello_parse
 # JUN-553: tls13.c's Finished check and CertificateVerify parse-and-digest are kotoba/tls13-verify.o (fuel 4194304); it calls
 # the SHA-256, key-schedule and certificate objects through externs.
@@ -1679,7 +1686,7 @@ zig ld.lld -nostdlib -static --strip-all $qualification_gc_link -z max-page-size
   "$kernel_inference_status_object" "$kotoba_dns_query_object" \
   $device_result_link $cpu_reads_link $ssh_userauth_link $poll_sched_link $model_handoff_link "$kernel_kototama_runtime_object" "$kotoba_kototama_management_object" \
   "$kotoba_job_protocol_glue_object" \
-  "$kotoba_tls_aes_object" "$kotoba_bytes_object" "$kotoba_tls13_keyschedule_object" "$kotoba_tls13_cert_object" "$kotoba_tls13_hello_object" "$kotoba_tls13_verify_object" "$kotoba_tls13_keys_object" "$kotoba_tls13_hs_object" "$kernel_tls13_object" \
+  "$kotoba_tls_aes_object" "$kotoba_bytes_object" "$kotoba_tls13_keyschedule_object" "$kotoba_tls13_cert_object" "$kotoba_tls13_x509_object" "$kotoba_tls13_san_object" "$kotoba_tls13_hello_object" "$kotoba_tls13_verify_object" "$kotoba_tls13_keys_object" "$kotoba_tls13_hs_object" "$kernel_tls13_object" \
   "$kernel_scheduler_object" "$kernel_syscall_object" "$kotoba_arp_icmp_build_object" \
   "$kernel_process_object" "$kernel_loader_object" "$kotoba_dhcp_build_object" \
   "$kernel_smp_object" "$kernel_trampoline_object" \

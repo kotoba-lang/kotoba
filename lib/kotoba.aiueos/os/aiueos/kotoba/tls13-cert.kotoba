@@ -1,56 +1,240 @@
-;; The certificate parsers of kernel/tls13.c in Kotoba (JUN-553): find_p256_point (the leaf key behind the 27-byte P-256 SPKI
-;; prefix) and parse_ecdsa_der (a DER ECDSA-Sig-Value into r || s, 32 bytes each), byte for byte the C's, including what the C
-;; leaves written when it fails (r is written before s is parsed).
+;; Strict ASN.1 DER / TLS 1.3 Certificate message parser in pure Kotoba (VULN-001, VULN-002).
+;; Replaces the raw 27-byte P-256 SPKI byte scan with strict canonical definite-length DER TLV parsing,
+;; TLS 1.3 CertificateEntry framing (RFC 8446 4.4.2), and strict canonical ECDSA-Sig-Value parsing.
 ;;
-;; Every input is a (base, length) region: the record buffers the C hands in are at most 12288 bytes, so the accesses use the
-;; 16 KiB window tier and a region longer than 16384 bytes is refused (0) up front rather than trapping. The outputs are regions
-;; too and must be at least 64 bytes, as the C's out[64] / rs[64] are. A uint32_t length with a non-zero upper half is refused.
-;; Private helpers take at most five values, so der-int's copy packs (last source index, count, step) into one integer.
-;; Built by the Amu aiueos kernel object route at amu 65359a09 (ADR 0387 array windows), fuel 4194304: a Mac root
-;; built at that commit reproduces kotoba/tls13-cert.o byte for byte.
+;; Single-module, zero .bss, 16 KiB window tier, compatible with pinned Amu ce982703 (--fuel 4194304).
+;; Private helpers take at most 5 parameters; (off, end) ranges pack as (off << 32) | end.
+;; Companion parsers: tls13-x509.kotoba (full X.509 metadata) and tls13-san.kotoba (RFC 6125 SAN matching).
 (ns aiueos.tls13-cert
-  (:export [kotoba_aiueos_tls13_find_p256_point kotoba_aiueos_tls13_parse_ecdsa_der]))
+  (:export [kotoba_aiueos_tls13_find_p256_point
+            kotoba_aiueos_tls13_parse_ecdsa_der
+            kotoba_aiueos_tls13_parse_cert_entry]))
+
 (defn- canonical? [x :i64] :bool (= (u64-shift-right x 32) 0))
-(defn- b [p :i64 n :i64 i :i64] :i64 (kernel-load-u8-16k p n i))
-(defn- prefix-at? [p :i64 n :i64 i :i64] :bool
-  ;; nested pairwise: `and` takes two operands
-  (and (= (b p n (+ i 0)) 48) (and (= (b p n (+ i 1)) 89) (and (= (b p n (+ i 2)) 48) (and (= (b p n (+ i 3)) 19) (and (= (b p n (+ i 4)) 6) (and (= (b p n (+ i 5)) 7) (and (= (b p n (+ i 6)) 42) (and (= (b p n (+ i 7)) 134) (and (= (b p n (+ i 8)) 72) (and (= (b p n (+ i 9)) 206) (and (= (b p n (+ i 10)) 61) (and (= (b p n (+ i 11)) 2) (and (= (b p n (+ i 12)) 1) (and (= (b p n (+ i 13)) 6) (and (= (b p n (+ i 14)) 8) (and (= (b p n (+ i 15)) 42) (and (= (b p n (+ i 16)) 134) (and (= (b p n (+ i 17)) 72) (and (= (b p n (+ i 18)) 206) (and (= (b p n (+ i 19)) 61) (and (= (b p n (+ i 20)) 3) (and (= (b p n (+ i 21)) 1) (and (= (b p n (+ i 22)) 7) (and (= (b p n (+ i 23)) 3) (and (= (b p n (+ i 24)) 66) (and (= (b p n (+ i 25)) 0) (= (b p n (+ i 26)) 4))))))))))))))))))))))))))))
-;; the first i with i + 27 + 64 <= n where the prefix starts, or -1
-(defn- scan [p :i64 n :i64 i :i64] :i64
-  (if (> (+ i 91) n) -1 (if (prefix-at? p n i) i (scan p n (+ i 1)))))
-(defn- copy64 [s :i64 sn :i64 o :i64 on :i64 k :i64] :i64
-  (if (>= k 64) 0 (let [w (kernel-store-u8 o on k (kernel-load-u8 s sn k))] (copy64 s sn o on (+ (+ k 1) (* 0 w))))))
-(defn kotoba_aiueos_tls13_find_p256_point [p :i64 n :i64 out :i64 out-len :i64] :i64
-  (if (or (not (canonical? n)) (not (canonical? out-len)) (< n 91) (> n 16384) (< out-len 64)) 0
-    (let [at (scan p n 0)]
-      (if (< at 0) 0
-        (let [s (kernel-subregion p n (+ at 27) 64)] (+ 1 (* 0 (copy64 s 64 out out-len 0))))))))
-;; while skip + 1 < len and p[at + skip] = 0: skip + 1
-(defn- skip-zeros [p :i64 n :i64 at :i64 len :i64 skip :i64] :i64
-  (if (and (< (+ skip 1) len) (= (b p n (+ at skip)) 0)) (skip-zeros p n at len (+ skip 1)) skip))
-(defn- zero32 [r :i64 rn :i64 k :i64] :i64
-  (if (>= k 32) 0 (let [w (kernel-store-u8 r rn k 0)] (zero32 r rn (+ (+ k 1) (* 0 w))))))
-;; q = last << 32 | count << 16 | k: r[31 - k] = p[last - k] for k < count (the integer right-aligned, as the C's copy)
-(defn- copy-int [p :i64 n :i64 r :i64 rn :i64 q :i64] :i64
-  (let [last (u64-shift-right q 32) count (bit-and (u64-shift-right q 16) 65535) k (bit-and q 65535)]
-    (if (>= k count) 0
-      (let [w (kernel-store-u8 r rn (- 31 k) (b p n (- last k)))] (copy-int p n r rn (+ (+ q 1) (* 0 w)))))))
-;; der_int_be32 over p[off..n): the bytes used (2 + len), or 0
-(defn- der-int [p :i64 n :i64 off :i64 r :i64 rn :i64] :i64
-  (if (or (< (- n off) 2) (not= (b p n off) 2)) 0
-    (let [len (b p n (+ off 1))]
-      (if (or (not= (bit-and len 128) 0) (= len 0) (> (+ (+ off 2) len) n)) 0
-        (let [skip (skip-zeros p n (+ off 2) len 0) count (- len skip)]
-          (if (> count 32) 0
-            (let [z (zero32 r rn 0)
-                  c (copy-int p n r rn (+ (* (+ (+ off 1) len) 4294967296) (* count 65536)))]
-              (+ (+ 2 len) (* 0 (+ z c))))))))))
+(defn- pk [hi :i64 lo :i64] :i64 (+ (* hi 4294967296) lo))
+(defn- hi [q :i64] :i64 (u64-shift-right q 32))
+(defn- lo [q :i64] :i64 (bit-and q 4294967295))
+
+(defn- put-u32-12 [o :i64 at :i64 v :i64] :i64
+  (loop [i 0 x v]
+    (if (= i 4) 0
+      (let [w (kernel-store-u8-16k o 12 (+ at i) (bit-and x 255))]
+        (recur (+ (+ i 1) (* 0 w)) (u64-shift-right x 8))))))
+
+(defn- be-n [p :i64 n :i64 off :i64 len :i64] :i64
+  (let [end (+ off len)]
+    (loop [i off acc 0]
+      (if (= i end) acc
+        (recur (+ i 1) (+ (* acc 256) (kernel-load-u8-16k p n i)))))))
+
+(defn- zero-range [o :i64 on :i64 off-end :i64] :i64
+  (let [end (lo off-end)]
+    (loop [i (hi off-end)]
+      (if (>= i end) 0
+        (let [w (kernel-store-u8-16k o on i 0)]
+          (recur (+ (+ i 1) (* 0 w))))))))
+
+(defn- copy-bytes [s :i64 sn :i64 o :i64 on :i64 q :i64] :i64
+  (let [from0 (hi q) to0 (bit-and (u64-shift-right q 16) 65535) left0 (bit-and q 65535)]
+    (loop [from from0 to to0 left left0]
+      (if (= left 0) 0
+        (let [w (kernel-store-u8-16k o on to (kernel-load-u8-16k s sn from))]
+          (recur (+ from 1) (+ to 1) (+ (- left 1) (* 0 w))))))))
+
+;; Strict canonical DER TLV decoder over [off..end).
+(defn- der-tlv [p :i64 n :i64 oe :i64] :i64
+  (let [off (hi oe) end (lo oe)]
+    (if (> (+ off 2) end) -1
+      (let [tag (kernel-load-u8-16k p n off) l0 (kernel-load-u8-16k p n (+ off 1))]
+        (if (= (bit-and tag 31) 31) -1
+          (cond
+            (< l0 128)
+              (let [co (+ off 2) ce (+ co l0)]
+                (if (> ce end) -1 (pk co ce)))
+            (= l0 128) -1
+            (= l0 129)
+              (if (> (+ off 3) end) -1
+                (let [lv (kernel-load-u8-16k p n (+ off 2)) co (+ off 3) ce (+ co lv)]
+                  (if (or (< lv 128) (> ce end)) -1 (pk co ce))))
+            (= l0 130)
+              (if (> (+ off 4) end) -1
+                (let [lv (be-n p n (+ off 2) 2)
+                      co (+ off 4) ce (+ co lv)]
+                  (if (or (< lv 256) (> ce end)) -1 (pk co ce))))
+            :else -1))))))
+
+(defn- der-tlv-tag [p :i64 n :i64 oe :i64 tag :i64] :i64
+  (let [off (hi oe) end (lo oe)]
+    (if (or (> (+ off 2) end) (not= (kernel-load-u8-16k p n off) tag)) -1
+      (der-tlv p n oe))))
+
+;; Strict canonical DER INTEGER in [1..2^256-1], right-aligned into r[0..32).
+(defn- der-int-ecdsa [p :i64 n :i64 oe :i64 r :i64 rn :i64] :i64
+  (let [t (der-tlv-tag p n oe 2)]
+    (if (< t 0) 0
+      (let [co (hi t) ce (lo t) len (- ce co)]
+        (if (or (< len 1) (> len 33)) 0
+          (let [b0 (kernel-load-u8-16k p n co)]
+            (if (or (not= (bit-and b0 128) 0)
+                    (and (= len 1) (= b0 0))
+                    (and (= b0 0) (= (bit-and (kernel-load-u8-16k p n (+ co 1)) 128) 0))) 0
+              (let [skip (if (= b0 0) 1 0) count (- len skip)]
+                (if (or (< count 1) (> count 32)) 0
+                  (let [z (zero-range r rn 32)
+                        c (copy-bytes p n r rn (+ (* (+ co skip) 4294967296) (+ (* (- 32 count) 65536) count)))]
+                    (+ ce (* 0 (+ z c)))))))))))))
+
 (defn kotoba_aiueos_tls13_parse_ecdsa_der [p :i64 n :i64 rs :i64 rs-len :i64] :i64
   (if (or (not (canonical? n)) (not (canonical? rs-len)) (> n 16384) (< rs-len 64) (< n 8)) 0
-    (if (not= (b p n 0) 48) 0
-      (let [l1 (b p n 1)]
-        (if (or (not= (bit-and l1 128) 0) (not= (+ 2 l1) n)) 0
-          (let [r0 (kernel-subregion rs rs-len 0 32) u1 (der-int p n 2 r0 32)]
-            (if (= u1 0) 0
-              (let [inner (+ 2 u1) r1 (kernel-subregion rs rs-len 32 32) u2 (der-int p n inner r1 32)]
-                (if (= u2 0) 0 (if (= (+ inner u2) n) 1 0))))))))))
+    (let [seq (der-tlv-tag p n n 48)]
+      (if (or (< seq 0) (not= (lo seq) n)) 0
+        (let [co (hi seq) ce (lo seq)
+              r0 (kernel-subregion rs rs-len 0 32)
+              n1 (der-int-ecdsa p n (pk co ce) r0 32)]
+          (if (= n1 0) 0
+            (let [r1 (kernel-subregion rs rs-len 32 32)
+                  n2 (der-int-ecdsa p n (pk n1 ce) r1 32)]
+              (if (= n2 ce) 1 0))))))))
+
+;; Strict TLS 1.3 Certificate message entry walker (RFC 8446 4.4.2).
+(defn- walk-cert-entries [msg :i64 msg-len :i64 pos-end :i64 idx-cnt :i64 out :i64] :i64
+  (let [end (lo pos-end) idx (hi idx-cnt)]
+    (loop [pos (hi pos-end) cnt (lo idx-cnt)]
+      (if (= pos end)
+        (if (or (= cnt 0) (> cnt 8)) 0
+          (let [w (put-u32-12 out 0 cnt)]
+            (+ (if (< idx cnt) 1 0) (* 0 w))))
+        (if (or (>= cnt 8) (> (+ pos 3) end)) 0
+          (let [clen (be-n msg msg-len pos 3)
+                coff (+ pos 3) epos (+ coff clen)]
+            (if (or (= clen 0) (> (+ epos 2) end)) 0
+              (let [elen (be-n msg msg-len epos 2)
+                    npos (+ (+ epos 2) elen)]
+                (if (> npos end) 0
+                  (let [w (if (= cnt idx) (+ (put-u32-12 out 4 coff) (put-u32-12 out 8 clen)) 0)]
+                    (recur (+ npos (* 0 w)) (+ cnt 1))))))))))))
+
+(defn kotoba_aiueos_tls13_parse_cert_entry [msg :i64 msg-len :i64 idx :i64 out :i64 out-len :i64] :i64
+  (if (or (not (canonical? msg-len)) (not (canonical? idx)) (not (canonical? out-len))
+          (< msg-len 8) (> msg-len 16384) (< out-len 12)) 0
+    (let [mlen (be-n msg msg-len 1 3)
+          llen (be-n msg msg-len 5 3)]
+      (if (or (not= (kernel-load-u8-16k msg msg-len 0) 11)
+              (not= (+ mlen 4) msg-len)
+              (not= (kernel-load-u8-16k msg msg-len 4) 0)
+              (= llen 0)
+              (not= (+ 8 llen) msg-len)) 0
+        (let [z (zero-range out out-len 12)
+              o12 (kernel-subregion out out-len 0 12)]
+          (walk-cert-entries msg msg-len (pk (+ 8 (* 0 z)) msg-len) (pk idx 0) o12))))))
+
+;; Exact 12-byte AlgorithmIdentifier for ecdsa-with-SHA256: 30 0a 06 08 2a 86 48 ce 3d 04 03 02
+(defn- is-ecdsa-sha256-alg? [p :i64 n :i64 off :i64 end :i64] :bool
+  (and (<= (+ off 12) end)
+       (= (be-n p n off 6) 52819609004678)
+       (= (be-n p n (+ off 6) 6) 80050624135938)))
+
+;; Exact 27-byte P-256 SubjectPublicKeyInfo prefix: 30 59 30 13 06 07 ... 03 42 00 04
+(defn- is-p256-spki-prefix? [p :i64 n :i64 off :i64 end :i64] :bool
+  (and (<= (+ off 91) end)
+       (= (be-n p n off 7) 13608861894575914)
+       (= (be-n p n (+ off 7) 7) 37797697503232262)
+       (= (be-n p n (+ off 14) 7) 2298556049145091)
+       (= (be-n p n (+ off 21) 6) 1129631055876)))
+
+(defn- check-serial [p :i64 n :i64 oe :i64] :i64
+  (let [t (der-tlv-tag p n oe 2)]
+    (if (< t 0) 0
+      (let [co (hi t) ce (lo t) len (- ce co)]
+        (if (or (< len 1) (> len 21)) 0
+          (let [b0 (kernel-load-u8-16k p n co)]
+            (if (or (not= (bit-and b0 128) 0)
+                    (and (= len 1) (= b0 0))
+                    (and (= b0 0) (= (bit-and (kernel-load-u8-16k p n (+ co 1)) 128) 0))) 0
+              ce)))))))
+
+(defn- check-validity-ro [p :i64 n :i64 oe :i64] :i64
+  (let [end (lo oe)
+        t1 (der-tlv p n oe)]
+    (if (< t1 0) 0
+      (let [tag1 (kernel-load-u8-16k p n (hi oe))
+            len1 (- (lo t1) (hi t1))]
+        (if (not (or (and (= tag1 23) (= len1 13)) (and (= tag1 24) (= len1 15)))) 0
+          (let [off2 (lo t1)
+                t2 (der-tlv p n (pk off2 end))]
+            (if (or (< t2 0) (not= (lo t2) end)) 0
+              (let [tag2 (kernel-load-u8-16k p n off2)
+                    len2 (- (lo t2) (hi t2))]
+                (if (or (and (= tag2 23) (= len2 13)) (and (= tag2 24) (= len2 15))) 1 0)))))))))
+
+(defn- check-all-cert-entries [msg :i64 msg-len :i64 oe :i64 cnt-start :i64] :i64
+  (let [end (lo oe)]
+    (loop [pos (hi oe) cnt cnt-start]
+      (if (= pos end)
+        (if (or (= cnt 0) (> cnt 8)) 0 1)
+        (if (or (>= cnt 8) (> (+ pos 3) end)) 0
+          (let [clen (be-n msg msg-len pos 3)
+                coff (+ pos 3) epos (+ coff clen)]
+            (if (or (= clen 0) (> (+ epos 2) end)) 0
+              (let [elen (be-n msg msg-len epos 2)
+                    npos (+ (+ epos 2) elen)]
+                (if (> npos end) 0
+                  (recur npos (+ cnt 1)))))))))))
+
+(defn- skip-der-tlvs [p :i64 n :i64 oe :i64] :i64
+  (let [end (lo oe)]
+    (loop [pos (hi oe)]
+      (if (= pos end) 1
+        (let [t (der-tlv p n (pk pos end))]
+          (if (< t 0) 0
+            (recur (lo t))))))))
+
+;; Export: strict TLS 1.3 Certificate -> full list check -> leaf entry 0 -> strict canonical DER X.509 SPKI extraction.
+;; Full RFC 5280 RDN/epoch/BC/KU/SAN/ECDSA validation lives in tls13-x509.kotoba (called by tls13.c).
+(defn kotoba_aiueos_tls13_find_p256_point [p :i64 n :i64 out :i64 out-len :i64] :i64
+  (if (or (not (canonical? n)) (not (canonical? out-len)) (< n 128) (> n 16384) (< out-len 64)) 0
+    (let [o64 (kernel-subregion out out-len 0 64)
+          mlen (be-n p n 1 3)
+          llen (be-n p n 5 3)]
+      (if (or (not= (kernel-load-u8-16k p n 0) 11) (not= (+ mlen 4) n) (not= (kernel-load-u8-16k p n 4) 0)
+              (= llen 0) (not= (+ 8 llen) n) (= (check-all-cert-entries p n (pk 8 n) 0) 0)) 0
+        (let [clen (be-n p n 8 3)
+              cend (+ 11 clen)]
+          (if (or (< clen 120) (> cend n)) 0
+            (let [outer (der-tlv-tag p n (pk 11 cend) 48)]
+              (if (or (< outer 0) (not= (lo outer) cend)) 0
+                (let [tbs (der-tlv-tag p n outer 48)]
+                  (if (< tbs 0) 0
+                    (let [t0 (hi tbs) tend (lo tbs)
+                          has-ver (and (< t0 tend) (= (kernel-load-u8-16k p n t0) 160))
+                          vok (if has-ver
+                                (let [vt (der-tlv-tag p n tbs 160)]
+                                  (if (< vt 0) -1
+                                    (let [vi (der-tlv-tag p n vt 2)]
+                                      (if (or (< vi 0) (not= (lo vi) (lo vt))
+                                              (not= (- (lo vi) (hi vi)) 1)
+                                              (not= (kernel-load-u8-16k p n (hi vi)) 2)) -1 (lo vt)))))
+                                t0)]
+                      (if (< vok 0) 0
+                        (let [as (check-serial p n (pk vok tend))]
+                          (if (or (= as 0) (not (is-ecdsa-sha256-alg? p n as tend))) 0
+                            (let [iss (der-tlv-tag p n (pk (+ as 12) tend) 48)]
+                              (if (or (< iss 0) (= (hi iss) (lo iss))) 0
+                                (let [val (der-tlv-tag p n (pk (lo iss) tend) 48)]
+                                  (if (or (< val 0) (= (check-validity-ro p n val) 0)) 0
+                                    (let [sub (der-tlv-tag p n (pk (lo val) tend) 48)]
+                                      (if (< sub 0) 0
+                                        (let [spki (lo sub)]
+                                          (if (not (is-p256-spki-prefix? p n spki tend)) 0
+                                            (let [tail-ok (if has-ver
+                                                            (skip-der-tlvs p n (pk (+ spki 91) tend))
+                                                            (if (= (+ spki 91) tend) 1 0))]
+                                              (if (= tail-ok 0) 0
+                                                (if (not (is-ecdsa-sha256-alg? p n tend cend)) 0
+                                                  (let [sig-bs (der-tlv-tag p n (pk (+ tend 12) cend) 3)]
+                                                    (if (or (< sig-bs 0) (not= (lo sig-bs) cend)
+                                                            (>= (hi sig-bs) (lo sig-bs))
+                                                            (not= (kernel-load-u8-16k p n (hi sig-bs)) 0)) 0
+                                                      (let [sig-seq (der-tlv-tag p n (pk (+ (hi sig-bs) 1) cend) 48)]
+                                                        (if (or (< sig-seq 0) (not= (lo sig-seq) cend)) 0
+                                                          (+ 1 (* 0 (copy-bytes p n o64 64 (+ (* (+ spki 27) 4294967296) 64)))))))))))))))))))))))))))))))))
