@@ -1,0 +1,765 @@
+(ns aiueos.native.o1-binder-ashmem-live
+  ;; KOTOBA-1045 / KOTOBA-1048 gap node os-binder-ashmem
+  ;; (surfaces l4-binder-ipc-driver + l4-ashmem-dmabuf-shared-mem):
+  ;; Live .bss-backed C-free in-kernel Binder IPC transaction queue, per-process
+  ;; handle/object translation, Grant-gated transaction admission/refusal,
+  ;; death-notification delivery, and Ashmem/DMA-Buf shared-memory allocation,
+  ;; pin/unpin, refcounting, ACL transfer, sealing, resize, and purge checks.
+  ;; Zero C, zero assembly, zero heap allocation.
+  ;;
+  ;; Static kernel memory (3 x 4096 B = 12 KiB .bss, Amu ADR 0385 / 0387):
+  ;;   bss-addr-0-4096:
+  ;;     0..255    : 16 Binder processes (16 B each, slot 0..15):
+  ;;                   +0  proc_hdr (0=empty):
+  ;;                         bits  0..7  : pid (1..255)
+  ;;                         bits  8..27 : uid (0..1048575)
+  ;;                         bits 28..31 : domain (1..6)
+  ;;                         bits 32..48 : grant_mask (0..131071)
+  ;;                         bit  49     : revoked (0 or 1)
+  ;;                         bit  50     : alive (0 or 1)
+  ;;                   +8  proc_stats: tx_sent(0..15) | tx_recv(16..31) | death_notifs(32..47)
+  ;;     256..511  : 16 Service nodes (16 B each, valid node_id 1..15):
+  ;;                   +0  node_hdr: owner_pid(0..7) | svc_class(8..11) | service_tag(12..27) |
+  ;;                                 strong_refs(28..35) | alive(36)
+  ;;                   +8  node_cookie
+  ;;     512..1023 : 32 Handle translation refs (16 B each, idx 0..31):
+  ;;                   +0  ref_hdr: holder_pid(0..7) | local_handle(8..15) | node_id(16..19) |
+  ;;                                ref_count(20..27) | death_link(28) | handle_gen(29..44)
+  ;;                   +8  ref_rights
+  ;;     1024..1087: atomic SMP state & counters:
+  ;;                   1024 bnd_spinlock      1032 initialized        1040 next_tx_id
+  ;;                   1048 next_handle_seq   1056 tx_enqueued_count  1064 tx_completed_count
+  ;;                   1072 grant_denials     1080 next_ashmem_gen
+  ;;   bss-addr-1-4096:
+  ;;     0..1023   : 32 Binder transaction queue slots (32 B each, q 0..31):
+  ;;                   +0  tx_hdr: tx_id(0..15) | sender_pid(16..23) | target_pid(24..31) |
+  ;;                               target_node(32..35) | tx_state(36..38: 1=Q,2=INFL,3=REP,4=OW) |
+  ;;                               flags(39..46: 1=ONE_WAY, 16=ACCEPT_FDS)
+  ;;                   +8  tx_code_obj: code(0..15) | attach_rid(16..23) | translated_handle(24..31)
+  ;;                   +16 tx_payload
+  ;;                   +24 tx_reply
+  ;;   bss-addr-2-4096:
+  ;;     0..511    : 16 Ashmem/DMA-Buf regions (32 B each, valid rid 1..15):
+  ;;                   +0  ash_hdr: owner_pid(0..7) | state(8..10: 1=PIN,2=UNPIN,3=PURGE) |
+  ;;                                prot(11..13) | refcount(14..21) | seals(22..25) |
+  ;;                                is_dmabuf(26) | pin_count(27..34) | gen(35..50)
+  ;;                   +8  ash_size
+  ;;                   +16 ash_acl (16-bit bitmask of process slots 0..15)
+  ;;                   +24 ash_fences
+  ;;     1024..2047: 16 x 64 B backing shared-memory buffers (8 qwords each)
+  ;;
+  ;; Errors (negative :i64):
+  ;;   -201 bad tx header/flags          -214 invalid ashmem state/op
+  ;;   -203 bad handle / not found       -215 purged ashmem region
+  ;;   -204 UID spoof / domain isolation -216 cannot purge pinned region
+  ;;   -210 bad size / align / bounds    -217 sealed region violation
+  ;;   -212 W^X / prot refusal           -222 grant missing or revoked
+  ;;   -213 ACL / capability denied      -951 bad arg / not initialized
+  ;;   -952 table full / duplicate       -953 spinlock timeout
+  (:export [o1_bnd_init
+            o1_bnd_proc_reg
+            o1_bnd_service
+            o1_bnd_tx
+            o1_bnd_ashmem_create
+            o1_bnd_ashmem_op
+            o1_bnd_shm_rw
+            o1_bnd_query]))
+
+(defn- bss-addr-0-4096 [] 0)
+(defn- bss-addr-1-4096 [] 0)
+(defn- bss-addr-2-4096 [] 0)
+
+;; ---- Low-level table accessors ----
+(defn- b0-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-0-4096) 4096 off))
+(defn- b0-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-0-4096) 4096 off v))
+(defn- b1-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-1-4096) 4096 off))
+(defn- b1-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-1-4096) 4096 off v))
+(defn- b2-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-2-4096) 4096 off))
+(defn- b2-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-2-4096) 4096 off v))
+
+(defn- proc-hdr-get [slot :i64] :i64 (b0-get (* slot 16)))
+(defn- proc-hdr-set [slot :i64 w :i64] :i64 (b0-set (* slot 16) w))
+(defn- proc-stat-get [slot :i64] :i64 (b0-get (+ (* slot 16) 8)))
+(defn- proc-stat-set [slot :i64 w :i64] :i64 (b0-set (+ (* slot 16) 8) w))
+
+(defn- node-hdr-get [nid :i64] :i64 (b0-get (+ 256 (* nid 16))))
+(defn- node-hdr-set [nid :i64 w :i64] :i64 (b0-set (+ 256 (* nid 16)) w))
+(defn- node-ck-set [nid :i64 v :i64] :i64 (b0-set (+ 264 (* nid 16)) v))
+
+(defn- ref-hdr-get [idx :i64] :i64 (b0-get (+ 512 (* idx 16))))
+(defn- ref-hdr-set [idx :i64 w :i64] :i64 (b0-set (+ 512 (* idx 16)) w))
+(defn- ref-rgt-set [idx :i64 v :i64] :i64 (b0-set (+ 520 (* idx 16)) v))
+
+(defn- tx-hdr-get [q :i64] :i64 (b1-get (* q 32)))
+(defn- tx-hdr-set [q :i64 w :i64] :i64 (b1-set (* q 32) w))
+(defn- tx-co-get [q :i64] :i64 (b1-get (+ (* q 32) 8)))
+(defn- tx-co-set [q :i64 w :i64] :i64 (b1-set (+ (* q 32) 8) w))
+(defn- tx-pl-get [q :i64] :i64 (b1-get (+ (* q 32) 16)))
+(defn- tx-pl-set [q :i64 v :i64] :i64 (b1-set (+ (* q 32) 16) v))
+(defn- tx-rp-get [q :i64] :i64 (b1-get (+ (* q 32) 24)))
+(defn- tx-rp-set [q :i64 v :i64] :i64 (b1-set (+ (* q 32) 24) v))
+
+(defn- ash-hdr-get [rid :i64] :i64 (b2-get (* rid 32)))
+(defn- ash-hdr-set [rid :i64 w :i64] :i64 (b2-set (* rid 32) w))
+(defn- ash-sz-get [rid :i64] :i64 (b2-get (+ (* rid 32) 8)))
+(defn- ash-sz-set [rid :i64 v :i64] :i64 (b2-set (+ (* rid 32) 8) v))
+(defn- ash-acl-get [rid :i64] :i64 (b2-get (+ (* rid 32) 16)))
+(defn- ash-acl-set [rid :i64 v :i64] :i64 (b2-set (+ (* rid 32) 16) v))
+(defn- ash-fnc-set [rid :i64 v :i64] :i64 (b2-set (+ (* rid 32) 24) v))
+
+(defn- shm-get [rid :i64 qi :i64] :i64 (b2-get (+ 1024 (+ (* rid 64) (* qi 8)))))
+(defn- shm-set [rid :i64 qi :i64 v :i64] :i64 (b2-set (+ 1024 (+ (* rid 64) (* qi 8))) v))
+
+;; ---- Atomic SMP helpers ----
+(defn- spin-lock [rem :i64] :i64
+  (cond
+    (<= rem 0) -953
+    (= (kernel-atomic-cas64 (+ (bss-addr-0-4096) 1024) 0 1) 0) 0
+    :else (spin-lock (- rem 1))))
+
+(defn- spin-unlock [] :i64
+  (kernel-atomic-store-rel (+ (bss-addr-0-4096) 1024) 0))
+
+(defn- bump-atomic [off :i64] :i64
+  (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) 1))
+
+(defn- init-ok? [] :bool
+  (= (kernel-atomic-load-acq (+ (bss-addr-0-4096) 1032)) 1))
+
+;; ---- Bit helpers ----
+(defn- proc-bit [slot :i64] :i64
+  (cond
+    (= slot 0) 1 (= slot 1) 2 (= slot 2) 4 (= slot 3) 8
+    (= slot 4) 16 (= slot 5) 32 (= slot 6) 64 (= slot 7) 128
+    (= slot 8) 256 (= slot 9) 512 (= slot 10) 1024 (= slot 11) 2048
+    (= slot 12) 4096 (= slot 13) 8192 (= slot 14) 16384 (= slot 15) 32768
+    :else 0))
+
+(defn- uid-matches-domain? [uid :i64 dom :i64] :bool
+  (cond
+    (= dom 1) (and (>= uid 10000) (<= uid 89999))
+    (= dom 2) (and (>= uid 90000) (<= uid 99999))
+    (= dom 3) (and (>= uid 10000) (<= uid 19999))
+    (= dom 4) (and (>= uid 1000) (<= uid 9999))
+    (= dom 5) (= uid 1000)
+    (= dom 6) (= uid 1017)
+    :else false))
+
+(defn- proc-pack [pid :i64 uid :i64 dom :i64 grant :i64 rev :i64] :i64
+  (bit-or pid
+    (bit-or (* uid 256)
+      (bit-or (* dom 268435456)
+        (bit-or (* grant 4294967296)
+          (bit-or (* rev 562949953421312) 1125899906842624))))))
+
+(defn- proc-pid [w :i64] :i64 (bit-and w 255))
+(defn- proc-uid [w :i64] :i64 (bit-and (u64-shift-right w 8) 1048575))
+(defn- proc-dom [w :i64] :i64 (bit-and (u64-shift-right w 28) 15))
+(defn- proc-grant [w :i64] :i64 (bit-and (u64-shift-right w 32) 131071))
+(defn- proc-revoked [w :i64] :i64 (bit-and (u64-shift-right w 49) 1))
+(defn- proc-alive [w :i64] :i64 (bit-and (u64-shift-right w 50) 1))
+
+(defn- stat-sent [w :i64] :i64 (bit-and w 65535))
+(defn- stat-recv [w :i64] :i64 (bit-and (u64-shift-right w 16) 65535))
+(defn- stat-dth [w :i64] :i64 (bit-and (u64-shift-right w 32) 65535))
+(defn- stat-pack [s :i64 r :i64 d :i64] :i64
+  (bit-or s (bit-or (* r 65536) (* d 4294967296))))
+
+(defn- node-pack [opid :i64 scls :i64 tag :i64 refs :i64 alive :i64] :i64
+  (bit-or opid
+    (bit-or (* scls 256)
+      (bit-or (* tag 4096)
+        (bit-or (* refs 268435456)
+                (* alive 68719476736))))))
+
+(defn- node-opid [w :i64] :i64 (bit-and w 255))
+(defn- node-cls [w :i64] :i64 (bit-and (u64-shift-right w 8) 15))
+(defn- node-tag [w :i64] :i64 (bit-and (u64-shift-right w 12) 65535))
+(defn- node-refs [w :i64] :i64 (bit-and (u64-shift-right w 28) 255))
+(defn- node-alive [w :i64] :i64 (bit-and (u64-shift-right w 36) 1))
+
+(defn- ref-pack-lo [hpid :i64 lhdl :i64 nid :i64 rcnt :i64] :i64
+  (bit-or hpid
+    (bit-or (* lhdl 256)
+      (bit-or (* nid 65536)
+              (* rcnt 1048576)))))
+
+(defn- ref-pack [hpid :i64 lhdl :i64 nid :i64 rcnt :i64 dlnk :i64] :i64
+  (bit-or (ref-pack-lo hpid lhdl nid rcnt)
+          (* dlnk 268435456)))
+
+(defn- ref-hpid [w :i64] :i64 (bit-and w 255))
+(defn- ref-lhdl [w :i64] :i64 (bit-and (u64-shift-right w 8) 255))
+(defn- ref-nid [w :i64] :i64 (bit-and (u64-shift-right w 16) 15))
+(defn- ref-rcnt [w :i64] :i64 (bit-and (u64-shift-right w 20) 255))
+(defn- ref-dlnk [w :i64] :i64 (bit-and (u64-shift-right w 28) 1))
+(defn- ref-gen [w :i64] :i64 (bit-and (u64-shift-right w 29) 65535))
+
+(defn- tx-pack-lo [tid :i64 spid :i64 tpid :i64 tnid :i64] :i64
+  (bit-or tid
+    (bit-or (* spid 65536)
+      (bit-or (* tpid 16777216)
+              (* tnid 4294967296)))))
+
+(defn- tx-pack [tid :i64 spid :i64 tpid :i64 tnid :i64 st :i64] :i64
+  (bit-or (tx-pack-lo tid spid tpid tnid)
+          (* st 68719476736)))
+
+(defn- tx-id [w :i64] :i64 (bit-and w 65535))
+(defn- tx-spid [w :i64] :i64 (bit-and (u64-shift-right w 16) 255))
+(defn- tx-tpid [w :i64] :i64 (bit-and (u64-shift-right w 24) 255))
+(defn- tx-tnid [w :i64] :i64 (bit-and (u64-shift-right w 32) 15))
+(defn- tx-state [w :i64] :i64 (bit-and (u64-shift-right w 36) 7))
+(defn- tx-flags [w :i64] :i64 (bit-and (u64-shift-right w 39) 255))
+
+(defn- co-pack [code :i64 rid :i64 thdl :i64] :i64
+  (bit-or code (bit-or (* rid 65536) (* thdl 16777216))))
+(defn- co-rid [w :i64] :i64 (bit-and (u64-shift-right w 16) 255))
+
+(defn- ash-pack-lo [opid :i64 st :i64 prot :i64 rcnt :i64 seals :i64] :i64
+  (bit-or opid
+    (bit-or (* st 256)
+      (bit-or (* prot 2048)
+        (bit-or (* rcnt 16384)
+                (* seals 4194304))))))
+
+(defn- ash-pack-hi [dmabuf :i64 pins :i64 gen :i64] :i64
+  (bit-or (* dmabuf 67108864)
+    (bit-or (* pins 134217728)
+            (* gen 34359738368))))
+
+(defn- ash-opid [w :i64] :i64 (bit-and w 255))
+(defn- ash-state [w :i64] :i64 (bit-and (u64-shift-right w 8) 7))
+(defn- ash-prot [w :i64] :i64 (bit-and (u64-shift-right w 11) 7))
+(defn- ash-rcnt [w :i64] :i64 (bit-and (u64-shift-right w 14) 255))
+(defn- ash-seals [w :i64] :i64 (bit-and (u64-shift-right w 22) 15))
+(defn- ash-dma [w :i64] :i64 (bit-and (u64-shift-right w 26) 1))
+(defn- ash-pins [w :i64] :i64 (bit-and (u64-shift-right w 27) 255))
+(defn- ash-gen [w :i64] :i64 (bit-and (u64-shift-right w 35) 65535))
+
+(defn- ash-rebuild [aw :i64 st :i64 rcnt :i64 seals :i64 pins :i64] :i64
+  (bit-or (ash-pack-lo (ash-opid aw) st (ash-prot aw) rcnt seals)
+          (ash-pack-hi (ash-dma aw) pins (ash-gen aw))))
+
+;; ---- Zero / Scan helpers ----
+(defn- zero-u64-arr [base :i64 i :i64 n :i64] :i64
+  (if (>= i n)
+    0
+    (let [w (kernel-store-u64-4k base 4096 (* i 8) 0)]
+      (zero-u64-arr base (+ i 1) n))))
+
+(defn- zero-shm [rid :i64 qi :i64] :i64
+  (if (>= qi 8)
+    0
+    (let [w (shm-set rid qi 0)]
+      (zero-shm rid (+ qi 1)))))
+
+(defn- find-proc [slot :i64 pid :i64] :i64
+  (if (>= slot 16)
+    -204
+    (let [w (proc-hdr-get slot)]
+      (if (and (not (= w 0)) (= (proc-pid w) pid))
+        slot
+        (find-proc (+ slot 1) pid)))))
+
+(defn- find-free-proc [slot :i64] :i64
+  (cond
+    (>= slot 16) -952
+    (= (proc-hdr-get slot) 0) slot
+    :else (find-free-proc (+ slot 1))))
+
+(defn- find-free-node [nid :i64] :i64
+  (cond
+    (>= nid 16) -952
+    (= (node-hdr-get nid) 0) nid
+    :else (find-free-node (+ nid 1))))
+
+(defn- find-node-by-tag [nid :i64 tag :i64] :i64
+  (if (>= nid 16)
+    -203
+    (let [w (node-hdr-get nid)]
+      (if (and (not (= w 0)) (= (node-alive w) 1) (= (node-tag w) tag))
+        nid
+        (find-node-by-tag (+ nid 1) tag)))))
+
+(defn- find-free-ref [idx :i64] :i64
+  (cond
+    (>= idx 32) -952
+    (= (ref-hdr-get idx) 0) idx
+    :else (find-free-ref (+ idx 1))))
+
+(defn- find-ref [idx :i64 hpid :i64 lhdl :i64] :i64
+  (if (>= idx 32)
+    -203
+    (let [w (ref-hdr-get idx)]
+      (if (and (not (= w 0)) (= (ref-hpid w) hpid) (= (ref-lhdl w) lhdl))
+        idx
+        (find-ref (+ idx 1) hpid lhdl)))))
+
+(defn- find-free-tx [q :i64] :i64
+  (cond
+    (>= q 32) -952
+    (= (tx-hdr-get q) 0) q
+    :else (find-free-tx (+ q 1))))
+
+(defn- find-queued-tx [q :i64 tpid :i64] :i64
+  (if (>= q 32)
+    -203
+    (let [w (tx-hdr-get q)]
+      (if (and (not (= w 0)) (= (tx-tpid w) tpid) (= (tx-state w) 1))
+        q
+        (find-queued-tx (+ q 1) tpid)))))
+
+(defn- find-tx-by-id [q :i64 tid :i64] :i64
+  (if (>= q 32)
+    -203
+    (let [w (tx-hdr-get q)]
+      (if (and (not (= w 0)) (= (tx-id w) tid))
+        q
+        (find-tx-by-id (+ q 1) tid)))))
+
+(defn- find-free-ash [rid :i64] :i64
+  (cond
+    (>= rid 16) -952
+    (= (ash-hdr-get rid) 0) rid
+    :else (find-free-ash (+ rid 1))))
+
+(defn- bump-death-holder [hpid :i64] :i64
+  (let [s (find-proc 0 hpid)]
+    (if (< s 0)
+      0
+      (let [sw (proc-stat-get s)]
+        (proc-stat-set s (stat-pack (stat-sent sw) (stat-recv sw) (+ (stat-dth sw) 1)))))))
+
+(defn- notify-refs-dead-node [idx :i64 nid :i64 cnt :i64] :i64
+  (if (>= idx 32)
+    cnt
+    (let [rw (ref-hdr-get idx)]
+      (if (and (not (= rw 0)) (= (ref-nid rw) nid) (= (ref-dlnk rw) 1))
+        (let [bd (bump-death-holder (ref-hpid rw))
+              clr (ref-hdr-set idx (bit-or (ref-pack (ref-hpid rw) (ref-lhdl rw) nid (ref-rcnt rw) 0)
+                                           (* (ref-gen rw) 536870912)))]
+          (notify-refs-dead-node (+ idx 1) nid (+ cnt 1)))
+        (notify-refs-dead-node (+ idx 1) nid cnt)))))
+
+(defn- kill-owned-nodes [nid :i64 pid :i64 cnt :i64] :i64
+  (if (>= nid 16)
+    cnt
+    (let [nw (node-hdr-get nid)]
+      (if (and (not (= nw 0)) (= (node-alive nw) 1) (= (node-opid nw) pid))
+        (let [kn (node-hdr-set nid (node-pack pid (node-cls nw) (node-tag nw) (node-refs nw) 0))
+              nc (notify-refs-dead-node 0 nid 0)]
+          (kill-owned-nodes (+ nid 1) pid (+ cnt nc)))
+        (kill-owned-nodes (+ nid 1) pid cnt)))))
+
+(defn- binder-call-admitted? [cdom :i64 tdom :i64 scls :i64 flags :i64] :bool
+  (let [accept-fds (not (= (bit-and flags 16) 0))]
+    (cond
+      (and accept-fds (= tdom 6)) false
+      (= cdom 2) (and (= scls 1) (or (= tdom 1) (= tdom 5)))
+      (= scls 2) (and (>= cdom 3) (<= cdom 5))
+      (= scls 3) (and (= tdom 6) (not (= cdom 2)))
+      (= scls 1) (and (>= cdom 1) (<= cdom 6) (>= tdom 1) (<= tdom 6))
+      :else false)))
+
+;; ---- Locked operation cores ----
+(defn- proc-reg-locked [pid :i64 uid :i64 dom :i64 grant :i64 flags :i64] :i64
+  (cond
+    (= flags 0)
+      (cond
+        (or (< pid 1) (> pid 255) (< dom 1) (> dom 6) (< grant 0) (> grant 131071)) -951
+        (not (uid-matches-domain? uid dom)) -204
+        (>= (find-proc 0 pid) 0) -952
+        :else
+          (let [slot (find-free-proc 0)]
+            (if (< slot 0)
+              slot
+              (let [p0 (proc-hdr-set slot (proc-pack pid uid dom grant 0))
+                    s0 (proc-stat-set slot 0)]
+                slot))))
+    (= flags 1)
+      (let [slot (find-proc 0 pid)]
+        (if (< slot 0)
+          -204
+          (let [w (proc-hdr-get slot)
+                rv (proc-hdr-set slot (proc-pack pid (proc-uid w) (proc-dom w) (proc-grant w) 1))]
+            1)))
+    (= flags 2)
+      (let [slot (find-proc 0 pid)]
+        (if (< slot 0)
+          -204
+          (let [w (proc-hdr-get slot)
+                dead (proc-hdr-set slot (bit-and (proc-pack pid (proc-uid w) (proc-dom w) (proc-grant w) 1)
+                                                 1125899906842623))]
+            (kill-owned-nodes 1 pid 0))))
+    :else -951))
+
+(defn- service-locked [op :i64 pid :i64 a0 :i64 a1 :i64 a2 :i64] :i64
+  (let [slot (find-proc 0 pid)]
+    (if (or (< slot 0) (= (proc-alive (proc-hdr-get slot)) 0))
+      -204
+      (let [pw (proc-hdr-get slot)
+            dom (proc-dom pw)
+            grant (proc-grant pw)]
+        (cond
+          (= op 1)
+            (cond
+              (or (< a0 1) (> a0 65535) (< a1 1) (> a1 3)) -951
+              (or (and (not (= dom 4)) (not (= dom 5)))
+                  (= (proc-revoked pw) 1)
+                  (= (bit-and grant 4) 0)) -204
+              (>= (find-node-by-tag 1 a0) 0) -952
+              :else
+                (let [nid (find-free-node 1)]
+                  (if (< nid 0)
+                    nid
+                    (let [n0 (node-hdr-set nid (node-pack pid a1 a0 0 1))
+                          c0 (node-ck-set nid a2)]
+                      nid))))
+          (= op 2)
+            (let [nid (find-node-by-tag 1 a0)]
+              (cond
+                (< nid 0) -203
+                (and (= dom 2) (= (node-cls (node-hdr-get nid)) 3)) -204
+                :else
+                  (let [ridx (find-free-ref 0)]
+                    (if (< ridx 0)
+                      ridx
+                      (let [lhdl (bump-atomic 1048)
+                            nw (node-hdr-get nid)
+                            ns (node-hdr-set nid (node-pack (node-opid nw) (node-cls nw) (node-tag nw) (+ (node-refs nw) 1) 1))
+                            rs (ref-hdr-set ridx (bit-or (ref-pack pid lhdl nid 1 0) (* lhdl 536870912)))
+                            rg (ref-rgt-set ridx a1)]
+                        lhdl)))))
+          (= op 3)
+            (let [ridx (find-ref 0 pid a0)]
+              (if (< ridx 0)
+                -203
+                (let [rw (ref-hdr-get ridx)
+                      u0 (ref-hdr-set ridx (bit-or (ref-pack pid a0 (ref-nid rw) (ref-rcnt rw) 1)
+                                                   (* (ref-gen rw) 536870912)))]
+                  0)))
+          (= op 4)
+            (let [ridx (find-ref 0 pid a0)]
+              (if (< ridx 0)
+                -203
+                (let [rw (ref-hdr-get ridx)
+                      nid (ref-nid rw)
+                      nw (node-hdr-get nid)
+                      nref (if (> (node-refs nw) 0) (- (node-refs nw) 1) 0)
+                      ns (node-hdr-set nid (node-pack (node-opid nw) (node-cls nw) (node-tag nw) nref (node-alive nw)))
+                      rc (ref-hdr-set ridx 0)
+                      rg (ref-rgt-set ridx 0)]
+                  0)))
+          :else -951)))))
+
+(defn- attach-ashmem-for-tx [sslot :i64 tslot :i64 rid :i64] :i64
+  (cond
+    (or (< rid 1) (> rid 15)) -210
+    :else
+      (let [aw (ash-hdr-get rid)]
+        (cond
+          (= aw 0) -214
+          (= (ash-state aw) 3) -215
+          (= (bit-and (ash-acl-get rid) (proc-bit sslot)) 0) -213
+          :else
+            (let [nacl (bit-or (ash-acl-get rid) (proc-bit tslot))
+                  a1 (ash-acl-set rid nacl)
+                  nrc (+ (ash-rcnt aw) 1)
+                  h1 (ash-hdr-set rid (ash-rebuild aw (ash-state aw) nrc (ash-seals aw) (ash-pins aw)))]
+              nrc)))))
+
+(defn- tx-send-locked [pid :i64 lhdl :i64 code-flags :i64 payload-obj :i64] :i64
+  (let [sslot (find-proc 0 pid)]
+    (if (or (< sslot 0) (= (proc-alive (proc-hdr-get sslot)) 0))
+      -204
+      (let [cw (proc-hdr-get sslot)
+            code (bit-and code-flags 65535)
+            flags (bit-and (u64-shift-right code-flags 16) 255)
+            payload (bit-and payload-obj 4294967295)
+            rid (bit-and (u64-shift-right payload-obj 32) 255)]
+        (cond
+          (or (< code 1) (not (= (bit-and flags 238) 0))) -201
+          (or (= (proc-revoked cw) 1) (= (bit-and (proc-grant cw) 1) 0))
+            (let [bd (bump-atomic 1072)] -222)
+          :else
+            (let [ridx (find-ref 0 pid lhdl)]
+              (if (< ridx 0)
+                -203
+                (let [nid (ref-nid (ref-hdr-get ridx))
+                      nw (node-hdr-get nid)]
+                  (if (or (= nw 0) (= (node-alive nw) 0))
+                    -203
+                    (let [tpid (node-opid nw)
+                          tslot (find-proc 0 tpid)]
+                      (if (< tslot 0)
+                        -204
+                        (let [tw (proc-hdr-get tslot)]
+                          (cond
+                            (not (binder-call-admitted? (proc-dom cw) (proc-dom tw) (node-cls nw) flags)) -204
+                            (and (> rid 0) (or (= (bit-and flags 16) 0) (= (bit-and (proc-grant cw) 24) 0))) -213
+                            :else
+                              (let [att (if (> rid 0) (attach-ashmem-for-tx sslot tslot rid) 0)]
+                                (if (< att 0)
+                                  att
+                                  (let [q (find-free-tx 0)]
+                                    (if (< q 0)
+                                      q
+                                      (let [tid (bump-atomic 1040)
+                                            st (if (not (= (bit-and flags 1) 0)) 4 1)
+                                            h0 (tx-hdr-set q (bit-or (tx-pack tid pid tpid nid st)
+                                                                     (* flags 549755813888)))
+                                            c0 (tx-co-set q (co-pack code rid lhdl))
+                                            p0 (tx-pl-set q payload)
+                                            r0 (tx-rp-set q 0)
+                                            sw (proc-stat-get sslot)
+                                            ss (proc-stat-set sslot (stat-pack (+ (stat-sent sw) 1) (stat-recv sw) (stat-dth sw)))
+                                            enq (bump-atomic 1056)]
+                                        tid))))))))))))))))))
+
+(defn- tx-locked [op :i64 pid :i64 target :i64 cf :i64 po :i64] :i64
+  (cond
+    (= op 1) (tx-send-locked pid target cf po)
+    (= op 2)
+      (let [tslot (find-proc 0 pid)]
+        (if (< tslot 0)
+          -204
+          (let [q (find-queued-tx 0 pid)]
+            (if (< q 0)
+              q
+              (let [hw (tx-hdr-get q)
+                    tid (tx-id hw)
+                    pl (tx-pl-get q)
+                    u0 (tx-hdr-set q (bit-or (tx-pack tid (tx-spid hw) pid (tx-tnid hw) 2)
+                                             (* (tx-flags hw) 549755813888)))
+                    rw (proc-stat-get tslot)
+                    rs (proc-stat-set tslot (stat-pack (stat-sent rw) (+ (stat-recv rw) 1) (stat-dth rw)))]
+                (+ tid (* pl 65536)))))))
+    (= op 3)
+      (let [q (find-tx-by-id 0 target)]
+        (if (< q 0)
+          -203
+          (let [hw (tx-hdr-get q)]
+            (cond
+              (not (= (tx-tpid hw) pid)) -204
+              (not (= (tx-state hw) 2)) -201
+              :else
+                (let [u0 (tx-hdr-set q (bit-or (tx-pack target (tx-spid hw) pid (tx-tnid hw) 3)
+                                               (* (tx-flags hw) 549755813888)))
+                      r0 (tx-rp-set q cf)
+                      cm (bump-atomic 1064)]
+                  cf)))))
+    (= op 4)
+      (let [q (find-tx-by-id 0 target)]
+        (if (< q 0)
+          -203
+          (let [hw (tx-hdr-get q)]
+            (cond
+              (not (= (tx-spid hw) pid)) -204
+              (not (= (tx-state hw) 3)) -201
+              :else
+                (let [rep (tx-rp-get q)
+                      z0 (tx-hdr-set q 0)
+                      z1 (tx-co-set q 0)
+                      z2 (tx-pl-set q 0)
+                      z3 (tx-rp-set q 0)]
+                  rep)))))
+    :else -951))
+
+(defn- ashmem-create-locked [pid :i64 size :i64 prot :i64 is-dmabuf :i64] :i64
+  (let [slot (find-proc 0 pid)]
+    (cond
+      (or (< slot 0) (= (proc-alive (proc-hdr-get slot)) 0)) -204
+      (= (proc-revoked (proc-hdr-get slot)) 1) -222
+      (= (bit-and (proc-grant (proc-hdr-get slot)) 16) 0) -213
+      (and (= is-dmabuf 1) (= (bit-and (proc-grant (proc-hdr-get slot)) 32) 0)) -213
+      :else
+        (let [rid (find-free-ash 1)]
+          (if (< rid 0)
+            rid
+            (let [gen (bump-atomic 1080)
+                  h0 (ash-hdr-set rid (bit-or (ash-pack-lo pid 1 prot 1 0)
+                                              (ash-pack-hi is-dmabuf 1 gen)))
+                  s0 (ash-sz-set rid size)
+                  a0 (ash-acl-set rid (proc-bit slot))
+                  f0 (ash-fnc-set rid 0)
+                  z0 (zero-shm rid 0)]
+              rid))))))
+
+(defn- ashmem-op-locked [op :i64 pid :i64 rid :i64 arg :i64] :i64
+  (let [slot (find-proc 0 pid)]
+    (cond
+      (or (< slot 0) (= (proc-alive (proc-hdr-get slot)) 0)) -204
+      (or (< rid 1) (> rid 15) (= (ash-hdr-get rid) 0)) -214
+      (= (bit-and (ash-acl-get rid) (proc-bit slot)) 0) -213
+      :else
+        (let [aw (ash-hdr-get rid)
+              st (ash-state aw)
+              pins (ash-pins aw)
+              seals (ash-seals aw)
+              rcnt (ash-rcnt aw)]
+          (cond
+            (= op 1)
+              (if (= st 3)
+                -215
+                (let [np (+ pins 1)
+                      h0 (ash-hdr-set rid (ash-rebuild aw 1 rcnt seals np))]
+                  np))
+            (= op 2)
+              (cond
+                (= st 3) -215
+                (<= pins 0) -214
+                :else
+                  (let [np (- pins 1)
+                        nst (if (= np 0) 2 1)
+                        h0 (ash-hdr-set rid (ash-rebuild aw nst rcnt seals np))]
+                    np))
+            (= op 3)
+              (if (or (= (ash-state aw) 1) (> (ash-pins aw) 0))
+                -216
+                (let [z0 (zero-shm rid 0)
+                      h0 (ash-hdr-set rid (ash-rebuild aw 3 rcnt seals 0))]
+                  3))
+            (= op 4)
+              (cond
+                (= st 3) -215
+                (not (= (ash-opid aw) pid)) -213
+                (= (bit-and (proc-grant (proc-hdr-get slot)) 64) 0) -213
+                (not (= (bit-and seals 8) 0)) -217
+                (or (< arg 1) (> arg 15)) -951
+                :else
+                  (let [ns (bit-or seals arg)
+                        h0 (ash-hdr-set rid (ash-rebuild aw st rcnt ns pins))]
+                    ns))
+            (= op 5)
+              (let [cur-sz (ash-sz-get rid)]
+                (cond
+                  (= st 3) -215
+                  (<= arg 0) -210
+                  (and (< arg cur-sz) (not (= (bit-and seals 1) 0))) -217
+                  (and (> arg cur-sz) (not (= (bit-and seals 2) 0))) -217
+                  (or (> arg 67108864) (not (= (bit-and arg 4095) 0))) -210
+                  :else
+                    (let [s0 (ash-sz-set rid arg)] arg)))
+            (= op 6)
+              (let [nr (if (> rcnt 0) (- rcnt 1) 0)
+                    h0 (ash-hdr-set rid (ash-rebuild aw st nr seals pins))]
+                nr)
+            :else -951)))))
+
+(defn- shm-rw-locked [pid :i64 rid :i64 qi :i64 is-write :i64 val :i64] :i64
+  (let [slot (find-proc 0 pid)]
+    (cond
+      (or (< slot 0) (= (proc-alive (proc-hdr-get slot)) 0)) -204
+      (or (< rid 1) (> rid 15) (= (ash-hdr-get rid) 0)) -214
+      (= (bit-and (ash-acl-get rid) (proc-bit slot)) 0) -213
+      :else
+        (let [aw (ash-hdr-get rid)]
+          (cond
+            (= (ash-state aw) 3) -215
+            (= is-write 1)
+              (cond
+                (= (bit-and (ash-prot aw) 2) 0) -212
+                (not (= (bit-and (ash-seals aw) 4) 0)) -217
+                :else
+                  (let [w0 (shm-set rid qi val)] val))
+            :else (shm-get rid qi))))))
+
+;; ---- Exported C-ABI Kernel Functions (8 exports, <= 5 :i64 params each) ----
+
+(defn o1_bnd_init [max-procs :i64] :i64
+  (if (or (< max-procs 1) (> max-procs 16))
+    -951
+    (let [z0 (zero-u64-arr (bss-addr-0-4096) 0 512)
+          z1 (zero-u64-arr (bss-addr-1-4096) 0 512)
+          z2 (zero-u64-arr (bss-addr-2-4096) 0 512)
+          n0 (b0-set 1040 1)
+          n1 (b0-set 1048 1)
+          n2 (b0-set 1080 1)
+          lk (kernel-atomic-store-rel (+ (bss-addr-0-4096) 1024) 0)
+          in (kernel-atomic-store-rel (+ (bss-addr-0-4096) 1032) 1)]
+      max-procs)))
+
+(defn o1_bnd_proc_reg [pid :i64 uid :i64 domain :i64 grant-mask :i64 flags :i64] :i64
+  (if (not (init-ok?))
+    -951
+    (let [lk (spin-lock 64)]
+      (if (< lk 0)
+        lk
+        (let [res (proc-reg-locked pid uid domain grant-mask flags)
+              ul (spin-unlock)]
+          res)))))
+
+(defn o1_bnd_service [op :i64 pid :i64 arg0 :i64 arg1 :i64 arg2 :i64] :i64
+  (if (not (init-ok?))
+    -951
+    (let [lk (spin-lock 64)]
+      (if (< lk 0)
+        lk
+        (let [res (service-locked op pid arg0 arg1 arg2)
+              ul (spin-unlock)]
+          res)))))
+
+(defn o1_bnd_tx [op :i64 pid :i64 target :i64 code-flags :i64 payload-obj :i64] :i64
+  (if (not (init-ok?))
+    -951
+    (let [lk (spin-lock 64)]
+      (if (< lk 0)
+        lk
+        (let [res (tx-locked op pid target code-flags payload-obj)
+              ul (spin-unlock)]
+          res)))))
+
+(defn o1_bnd_ashmem_create [pid :i64 size :i64 prot :i64 is-dmabuf :i64] :i64
+  (cond
+    (not (init-ok?)) -951
+    (or (<= size 0) (> size 67108864) (not (= (bit-and size 4095) 0))) -210
+    (or (< prot 0) (> prot 7) (= (bit-and prot 6) 6)) -212
+    (and (not (= is-dmabuf 0)) (not (= is-dmabuf 1))) -951
+    :else
+      (let [lk (spin-lock 64)]
+        (if (< lk 0)
+          lk
+          (let [res (ashmem-create-locked pid size prot is-dmabuf)
+                ul (spin-unlock)]
+            res)))))
+
+(defn o1_bnd_ashmem_op [op :i64 pid :i64 rid :i64 arg :i64] :i64
+  (if (not (init-ok?))
+    -951
+    (let [lk (spin-lock 64)]
+      (if (< lk 0)
+        lk
+        (let [res (ashmem-op-locked op pid rid arg)
+              ul (spin-unlock)]
+          res)))))
+
+(defn o1_bnd_shm_rw [pid :i64 rid :i64 qword-idx :i64 is-write :i64 val :i64] :i64
+  (cond
+    (not (init-ok?)) -951
+    (or (< qword-idx 0) (> qword-idx 7)) -210
+    (and (not (= is-write 0)) (not (= is-write 1))) -951
+    :else
+      (let [lk (spin-lock 64)]
+        (if (< lk 0)
+          lk
+          (let [res (shm-rw-locked pid rid qword-idx is-write val)
+                ul (spin-unlock)]
+            res)))))
+
+(defn o1_bnd_query [kind :i64 arg :i64] :i64
+  (cond
+    (= kind 0) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 1056))
+    (= kind 1) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 1064))
+    (= kind 2) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 1072))
+    (= kind 3) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 1024))
+    (= kind 4)
+      (let [s (find-proc 0 arg)]
+        (if (< s 0) -204 (stat-dth (proc-stat-get s))))
+    (= kind 5)
+      (if (or (< arg 1) (> arg 15)) -214 (ash-rcnt (ash-hdr-get arg)))
+    (= kind 6)
+      (if (or (< arg 1) (> arg 15)) -214 (ash-state (ash-hdr-get arg)))
+    (= kind 7)
+      (if (or (< arg 1) (> arg 15)) -203 (node-refs (node-hdr-get arg)))
+    :else -951))

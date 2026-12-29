@@ -174,6 +174,51 @@ All `16 / 16` mutant SHA-256 digests (`gad` KVM):
 
 Boundary note: `scripts/native-ci-inputs.json` stays pinned at `ce982703` (`KOTOBA-1088` unchanged). Local macOS TCG hits the pre-existing environmental `AIUEOS_M3_EXCEPTION vec=14` after `o1` before `drv`/`pml`/`sxs` (same as `#1451` and `#1485`); `gad` KVM is the counted evidence. Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`).
 
+### 0.5 KOTOBA-1045 gap node `os-binder-ashmem`: live `.bss`-backed Binder IPC queue, handle translation, Grant-gated dispatch & Ashmem/DMA-Buf engine (2026-12-29)
+
+`native/o1_binder_ashmem_live.kotoba` (`65,978 B`, `64,130 B` `.text`, `8` exports, `3 x 4096 B = 12 KiB` static `.bss` via Amu ADR 0385/0387) adds a stateful pure-Kotoba in-kernel Binder IPC and Ashmem/DMA-Buf engine on the M3 boot path with zero C and zero assembly (`m3_entry.S` unchanged at `210` / `220` code lines):
+
+- `bss-addr-0-4096`: 16 Binder processes (with UID<->domain anti-spoofing, grant mask, revocation, alive bit, and tx/death stats), 16 service nodes (`PUBLIC`, `SYSTEM_ONLY`, `TEE_KEYMINT`), 32 per-process handle translations (with monotonic handles, refcounts, and death links), and atomic SMP state/counters (`bnd_spinlock`, `initialized`, `next_tx_id`, `next_handle_seq`, `tx_enqueued_count`, `tx_completed_count`, `grant_denials`, `next_ashmem_gen`).
+- `bss-addr-1-4096`: 32 live Binder transaction queue slots supporting `SEND_TX` (with Grant/revocation gating, domain isolation, and ACL-transferred `attach_rid`), `RECV_TX`, `REPLY_TX`, and `WAIT_REPLY`.
+- `bss-addr-2-4096`: 16 Ashmem/DMA-Buf region descriptors (4 KiB alignment, W^X `-212`, pin/unpin/refcount, monotonic seals `SHRINK`/`GROW`/`WRITE`/`SEAL`, resize, purge refusal on pinned `-216`, purged refusal `-215`, ACL `-213`) plus `16 x 64 B` backing shared-memory buffers.
+
+Stage `bnd` (`harness/m3_harness_bnd_a.kotoba`, `17,375 B`, `15,236 B` `.text`, bit 14, required mask `32767`, `40` sequential checks) brings the total to `checks=287` and prints `AIUEOS_M3_BINDER_ASHMEM_OK exports=8`. `sonzai-aiueos-driver` is synced to all `18` mutants (`bnd-grant-bypass`, `bnd-ashmem-purge-pinned` added; `ontologyCid`: `bafyreihm4wdtadnjb35qsiwsmeybvk6qcc4f5pj2pvtivrj2eatvjllfly`, `moduleCount=17`, `totalExports=133`, `mutantCount=18`, `drifted=[]`).
+
+**Runs (2026-12-29, `gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `e7d3786b` `sha256=5595cb7128b18f2463544ba9551eb63519dfd0d8556416691af72ee93a62ee81`).**
+
+| Metric | Value |
+|---|---|
+| ELF size / `.bss` end | `759,432 B` / `aiueos_m3_bss_end = 0x1cfb00` (`<= 0x200000`, `193.25 KiB` headroom) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `3d48fb13e0a67c4fd9b4d82863cb06cd20dcd3c256c48c7e2fe57a46f51b99da` |
+| Amu `.text` / entry `.text` | `333,740 + 390,587 B` (`99.86%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=287` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`, regenerated `generated_contract.kotoba` compiles on both ISAs; `o1_binder_ashmem_live.kotoba` itself is x86_64-only on Amu `e7d3786b`, which reports `E7102 unsupported object profile or code limit; detail 1` on `aarch64-aiueos-kernel-v1`) |
+| Mutants trapped on `gad` KVM | `18 / 18` (`10m49s` sweep; `elf-wx-rwx` rejected pre-boot with `W^X VIOLATION`) |
+
+All `18 / 18` mutant SHA-256 digests (`gad` KVM):
+- `zygote-uid-priv`: `dafc63f30e6ee7bbebfa8d6a14b2f74bef7123127396dcbed015388632a75cb7` (`exit=87`, `zyg.uid_deny got=0 want=-1205`)
+- `dex-unknown-op`: `509cf12674d8e385bbd0c1a125817ea72fde85f1b6198b3628d1eeea6551ab33` (`exit=87`, `dex.bad_op got=0 want=-2109`)
+- `dex-fuel-exhaust`: `e91650662d07b5c5a007fbfb9755f9fdae1d7550d38db1fe41c5726d190ccbf` (`exit=87`, `dex.fuel_out got=0 want=-2104`)
+- `apk-v1-only`: `17931d30c5b73a1033fbd9c7b929e982f2157f62e5a25e033f098522bc82639a` (`exit=87`, `apk.v1_deny got=2 want=-3010`)
+- `treble-vintf-domain`: `9828f9c3db00fb20b474d5ec8c925684dac4d14dfa4a50f32c36c27dd46b7c32` (`exit=87`, `vn.dom_deny got=1024 want=-502`)
+- `elf-wx-rwx`: `d85423d09e88fa4542b06db7506db603e25eb4134de84aae7d776475a3a42111` (pre-boot W^X reject, `wxOk=false`)
+- `gpt-crc32`: `7c701e794020df831121fab62e8c668b825a0003fec5874409770f2aa364178f` (`exit=87`, `gpt.crc_deny got=14 want=-324`)
+- `amdgpu-bar-wx`: `8b980c1998a28d7ad7602398caa0abed28d1b708f3e660853844d02eae4383c8` (`exit=87`, `amd.bar_wx got=0 want=-520`)
+- `o1-pte-wx`: `f4653e054df09cbcccfefc518f14e7eca0f1dc9ed8b9247aaa8f0f58bbd00bdc` (`exit=87`, `o1.pwx_deny got=0 want=-603`)
+- `o1-irq-spurious`: `78cdd93fc277dd832fd36176f00959a0a5bea538d0fbf7ed389e3c4c87e0f683` (`exit=87`, `o1.irq_spur got=0 want=-701`)
+- `o1-binder-wildcard`: `d1b2b25b33f6a961253f3d7a0f9c14437c83399329bb3057da047125e8e5edda` (`exit=87`, `o1.bnd_wc got=1 want=-220`)
+- `pmw-overlap-accept`: `f1680545184c87f9caf0205897b2f32f3660cea593b0b04505ca2b3908ee9603` (`exit=87`, `pmw.map_overlap got=68719476753 want=-705`)
+- `pml-sticky-w2x`: `f553d7491536cedc25b19de612c3a9ffa6c41b06e0f181e2ffb6007586c09b64` (`exit=87`, `pml.sticky_wx got=0 want=-809`)
+- `pml-cow-no-split`: `05cd41c884ca71d986d7cfad6460c7135a0e0789f484cf5bcb990decde60acb2` (`exit=87`, `pml.cow_flt got=260 want=263`, `pml.cow_iso got=999999 want=424242`, `pml.um_ok got=6 want=7`)
+- `sxs-preempt-lock-holder`: `2b36ba7b2362719934583ba334310b2487ec2187bacd0b0ad5e3668dbceff6cd` (`exit=87`, `sxs.lock_hold got=20 want=10`, `sxs.q_def got=0 want=1`)
+- `sxs-fd-aba-reuse`: `ed79ae66334625ca11262303fdc237084dc4f4f6fd44ea5ad4e18b214a3944be` (`exit=87`, `sxs.fd_aba got=777 want=-9`)
+- `bnd-grant-bypass`: `2f3bc900a25dad8096c5ae3d263dcdcd4c5ebfd805c1c2d299c29f850f4d9f20` (`exit=87`, `bnd.grant_dn got=1 want=-222`, `bnd.q_den got=0 want=1`, `AIUEOS_M3_BINDER_ASHMEM_FAIL`)
+- `bnd-ashmem-purge-pinned`: `528775512cf8a3656aac0ed03179a97ea0a6f60baf8526cd4f320f76104d4754` (`exit=87`, `bnd.ash_prgp got=3 want=-216`, `bnd.ash_seal got=-215 want=13`, `AIUEOS_M3_BINDER_ASHMEM_FAIL`)
+
+Boundary note: `scripts/native-ci-inputs.json` stays pinned at `ce982703` (`KOTOBA-1088` unchanged). Local macOS TCG retains the pre-existing environmental `AIUEOS_M3_EXCEPTION vec=14` after `o1` before `drv`/`pml`/`sxs`/`bnd`; `gad` KVM is the counted evidence. Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`).
+
 ---
 
 ## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)

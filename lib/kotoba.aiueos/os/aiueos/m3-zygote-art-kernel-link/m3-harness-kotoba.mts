@@ -80,6 +80,7 @@ export const DRIVEN_EXPORTS: readonly string[] = [
   "o1_vma_pack", "o1_vma_admit_map", "o1_vma_admit_fault", "o1_vma_admit_mprotect", "o1_vma_admit_unmap", "o1_pmm_vmm_cfree_selftest",
   "o1_pml_init", "o1_pml_mmap", "o1_pml_mprotect", "o1_pml_cow_share", "o1_pml_fault", "o1_pml_unmap", "o1_pml_page_rw", "o1_pml_query",
   "o1_sxs_init", "o1_sxs_spawn", "o1_sxs_tick", "o1_sxs_ctl", "o1_sxs_syscall", "o1_sxs_futex", "o1_sxs_epoll", "o1_sxs_query",
+  "o1_bnd_init", "o1_bnd_proc_reg", "o1_bnd_service", "o1_bnd_tx", "o1_bnd_ashmem_create", "o1_bnd_ashmem_op", "o1_bnd_shm_rw", "o1_bnd_query",
 ];
 
 /** Linker alias for a Kotoba export: `-` becomes `_`, a trailing `?` becomes `_p`. */
@@ -537,6 +538,60 @@ export const HARNESS_STAGES: readonly HarnessStage[] = [
       c("sxs.q_pre", "(o1_sxs_query 0 0)", 2),
     ],
   },
+  {
+    // os-binder-ashmem live .bss-backed engine
+    // (l4-binder-ipc-driver + l4-ashmem-dmabuf-shared-mem):
+    // In-kernel Binder transaction queue, handle translation, Grant-gated
+    // admission/refusal, death notifications, and Ashmem/DMA-Buf shared
+    // memory allocation, ACL transfer, pin/unpin, seals, resize, and purge.
+    id: "bnd",
+    bit: 14,
+    okLine: "AIUEOS_M3_BINDER_ASHMEM_OK exports=8\n",
+    failLine: "AIUEOS_M3_BINDER_ASHMEM_FAIL\n",
+    temps: [],
+    checks: [
+      c("bnd.init_bad", "(o1_bnd_init 0)", -951),
+      c("bnd.init", "(o1_bnd_init 16)", 16),
+      c("bnd.spoof", "(o1_bnd_proc_reg 10 1000 1 127 0)", -204),
+      c("bnd.reg_sys", "(o1_bnd_proc_reg 1 1000 5 127 0)", 0),
+      c("bnd.reg_app", "(o1_bnd_proc_reg 10 10042 1 127 0)", 1),
+      c("bnd.reg_iso", "(o1_bnd_proc_reg 20 90001 2 127 0)", 2),
+      c("bnd.reg_tee", "(o1_bnd_proc_reg 30 1017 6 127 0)", 3),
+      c("bnd.reg_rev", "(o1_bnd_proc_reg 40 10043 1 127 0)", 4),
+      c("bnd.svc_deny", "(o1_bnd_service 1 10 101 1 0)", -204),
+      c("bnd.svc_pub", "(o1_bnd_service 1 1 101 1 0)", 1),
+      c("bnd.svc_sys", "(o1_bnd_service 1 1 202 2 0)", 2),
+      c("bnd.lkp_app", "(o1_bnd_service 2 10 101 0 0)", 1),
+      c("bnd.lkp_sys", "(o1_bnd_service 2 20 202 0 0)", 2),
+      c("bnd.lkp_rev", "(o1_bnd_service 2 40 101 0 0)", 3),
+      c("bnd.rev_set", "(o1_bnd_proc_reg 40 0 0 0 1)", 1),
+      c("bnd.grant_dn", "(o1_bnd_tx 1 40 3 7 0)", -222),
+      c("bnd.dom_dn", "(o1_bnd_tx 1 20 2 7 0)", -204),
+      c("bnd.ash_wx", "(o1_bnd_ashmem_create 10 4096 6 0)", -212),
+      c("bnd.ash_ua", "(o1_bnd_ashmem_create 10 4097 3 0)", -210),
+      c("bnd.ash_cr", "(o1_bnd_ashmem_create 10 4096 3 1)", 1),
+      c("bnd.shm_wr", "(o1_bnd_shm_rw 10 1 0 1 314159)", 314159),
+      c("bnd.shm_acl", "(o1_bnd_shm_rw 1 1 0 0 0)", -213),
+      c("bnd.tx_send", "(o1_bnd_tx 1 10 1 1048583 4294967419)", 1),
+      c("bnd.tx_recv", "(o1_bnd_tx 2 1 0 0 0)", 8060929),
+      c("bnd.shm_rd", "(o1_bnd_shm_rw 1 1 0 0 0)", 314159),
+      c("bnd.tx_rep", "(o1_bnd_tx 3 1 1 9001 0)", 9001),
+      c("bnd.tx_wait", "(o1_bnd_tx 4 10 1 0 0)", 9001),
+      c("bnd.ash_prgp", "(o1_bnd_ashmem_op 3 10 1 0)", -216),
+      c("bnd.ash_seal", "(o1_bnd_ashmem_op 4 10 1 13)", 13),
+      c("bnd.shm_slw", "(o1_bnd_shm_rw 10 1 0 1 999)", -217),
+      c("bnd.ash_res", "(o1_bnd_ashmem_op 5 10 1 2048)", -217),
+      c("bnd.ash_sl2", "(o1_bnd_ashmem_op 4 10 1 2)", -217),
+      c("bnd.ash_unp", "(o1_bnd_ashmem_op 2 10 1 0)", 0),
+      c("bnd.ash_prg", "(o1_bnd_ashmem_op 3 10 1 0)", 3),
+      c("bnd.shm_prg", "(o1_bnd_shm_rw 10 1 0 0 0)", -215),
+      c("bnd.dth_lnk", "(o1_bnd_service 3 10 1 0 0)", 0),
+      c("bnd.dth_kil", "(o1_bnd_proc_reg 1 0 0 0 2)", 1),
+      c("bnd.q_dth", "(o1_bnd_query 4 10)", 1),
+      c("bnd.q_den", "(o1_bnd_query 2 0)", 1),
+      c("bnd.q_lck", "(o1_bnd_query 3 0)", 0),
+    ],
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -576,6 +631,12 @@ export const DRIVER_SOURCES: ReadonlyArray<{ name: string; relPath: string; expo
     name: "o1_smp_sched_live",
     relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_smp_sched_live.kotoba",
     exports: ["o1_sxs_init", "o1_sxs_spawn", "o1_sxs_tick", "o1_sxs_ctl", "o1_sxs_syscall", "o1_sxs_futex", "o1_sxs_epoll", "o1_sxs_query"],
+  },
+  {
+    // Not a driver: live .bss-backed Binder IPC + Ashmem/DMA-Buf engine (os-binder-ashmem).
+    name: "o1_binder_ashmem_live",
+    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_binder_ashmem_live.kotoba",
+    exports: ["o1_bnd_init", "o1_bnd_proc_reg", "o1_bnd_service", "o1_bnd_tx", "o1_bnd_ashmem_create", "o1_bnd_ashmem_op", "o1_bnd_shm_rw", "o1_bnd_query"],
   },
 ];
 /** Fuel for the driver objects: the reset, DD and RX polls are bounded loops of up to 5,000,000 rounds. */
