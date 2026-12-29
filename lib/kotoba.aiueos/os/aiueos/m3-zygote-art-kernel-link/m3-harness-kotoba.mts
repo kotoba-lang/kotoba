@@ -82,6 +82,7 @@ export const DRIVEN_EXPORTS: readonly string[] = [
   "o1_sxs_init", "o1_sxs_spawn", "o1_sxs_tick", "o1_sxs_ctl", "o1_sxs_syscall", "o1_sxs_futex", "o1_sxs_epoll", "o1_sxs_query",
   "o1_bnd_init", "o1_bnd_proc_reg", "o1_bnd_service", "o1_bnd_tx", "o1_bnd_ashmem_create", "o1_bnd_ashmem_op", "o1_bnd_shm_rw", "o1_bnd_query",
   "o1_skm_init", "o1_skm_policy", "o1_skm_check", "o1_skm_transition", "o1_skm_key_gen", "o1_skm_key_op", "o1_skm_tamper_or_clock", "o1_skm_query",
+  "o1_vfs_init", "o1_vfs_mount", "o1_vfs_resolve", "o1_vfs_open", "o1_vfs_read", "o1_vfs_write", "o1_vfs_close", "o1_vfs_query",
 ];
 
 /** Linker alias for a Kotoba export: `-` becomes `_`, a trailing `?` becomes `_p`. */
@@ -650,6 +651,68 @@ export const HARNESS_STAGES: readonly HarnessStage[] = [
       c("skm.q_enf", "(o1_skm_query 4 0)", 1),
     ],
   },
+  {
+    // os-vfs-proc-sys-dev live .bss-backed engine (l3-vfs-proc-sys-dev-fs):
+    // Mount table, inode/dentry/FD dispatch, /proc, /sys (RO), /dev (null/zero/
+    // urandom/kmem), path-traversal / .. / symlink-escape refusal, O_RDONLY /
+    // EACCES / EROFS / ENOENT / EBADF / EMFILE / EBUSY controls, and atomic
+    // spinlock / open-fd counter accounting.
+    id: "vfs",
+    bit: 16,
+    okLine: "AIUEOS_M3_VFS_PROC_SYS_DEV_OK exports=8\n",
+    failLine: "AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL\n",
+    temps: [],
+    checks: [
+      c("vfs.init_bad", "(o1_vfs_init 0 1000 777)", -22),
+      c("vfs.init", "(o1_vfs_init 4 1000 777)", 5),
+      c("vfs.mnt_dup", "(o1_vfs_mount 1 2 2 1 0)", -17),
+      c("vfs.mnt_perm", "(o1_vfs_mount 1 6 5 0 10042)", -1),
+      c("vfs.mnt_rosys", "(o1_vfs_mount 1 6 3 0 0)", -30),
+      c("vfs.mnt_new", "(o1_vfs_mount 1 6 5 6 0)", 6),
+      c("vfs.umnt_ok", "(o1_vfs_mount 2 6 0 0 0)", 0),
+      c("vfs.res_stat", "(o1_vfs_resolve 2 1 101 0 10042)", 3),
+      c("vfs.res_cls", "(o1_vfs_resolve 7 1 201 0 10042)", 8),
+      c("vfs.res_dot", "(o1_vfs_resolve 8 1 1 0 10042)", 8),
+      c("vfs.res_up", "(o1_vfs_resolve 8 1 2 0 10042)", 7),
+      c("vfs.res_noent", "(o1_vfs_resolve 1 1 999 0 10042)", -2),
+      c("vfs.esc_root", "(o1_vfs_resolve 17 17 2 0 10042)", -18),
+      c("vfs.esc_flag", "(o1_vfs_resolve 8 1 2 1 10042)", -18),
+      c("vfs.sym_nofol", "(o1_vfs_resolve 17 1 402 2 10042)", -40),
+      c("vfs.sym_esc", "(o1_vfs_resolve 17 1 402 0 10042)", -18),
+      c("vfs.ro_wr", "(o1_vfs_open 20 2 10 10042)", -30),
+      c("vfs.sys_wr", "(o1_vfs_open 10 2 10 0)", -30),
+      c("vfs.dir_wr", "(o1_vfs_open 17 2 10 0)", -21),
+      c("vfs.kmem_deny", "(o1_vfs_open 16 1 10 10042)", -13),
+      c("vfs.kmem_rwr", "(o1_vfs_open 16 2 10 0)", -1),
+      c("vfs.uran_wr", "(o1_vfs_open 15 2 10 10042)", -13),
+      c("vfs.op_stat", "(o1_vfs_open 3 1 10 10042)", 65),
+      c("vfs.op_mem", "(o1_vfs_open 4 1 10 10042)", 130),
+      c("vfs.op_mnt", "(o1_vfs_open 5 1 10 10042)", 195),
+      c("vfs.op_tmp", "(o1_vfs_open 18 3 10 10042)", 260),
+      c("vfs.emfile", "(o1_vfs_open 13 1 10 10042)", -24),
+      c("vfs.umnt_busy", "(o1_vfs_mount 2 5 0 0 0)", -16),
+      c("vfs.rd_stat", "(o1_vfs_read 65 10 0)", 655364),
+      c("vfs.rd_mem", "(o1_vfs_read 130 10 0)", 262148),
+      c("vfs.rd_mnt", "(o1_vfs_read 195 10 0)", 31),
+      c("vfs.wr_tmp", "(o1_vfs_write 260 10 0 987654321)", 8),
+      c("vfs.rd_tmp", "(o1_vfs_read 260 10 0)", 987654321),
+      c("vfs.ro_fd_wr", "(o1_vfs_write 65 10 0 42)", -9),
+      c("vfs.cls_stat", "(o1_vfs_close 65 10)", 0),
+      c("vfs.stale_rd", "(o1_vfs_read 65 10 0)", -9),
+      c("vfs.op_up", "(o1_vfs_open 6 1 10 10042)", 321),
+      c("vfs.rd_up", "(o1_vfs_read 321 10 0)", 1000),
+      c("vfs.cls_up", "(o1_vfs_close 321 10)", 0),
+      c("vfs.op_net", "(o1_vfs_open 10 1 10 10042)", 385),
+      c("vfs.rd_net", "(o1_vfs_read 385 10 0)", 1500),
+      c("vfs.cls_net", "(o1_vfs_close 385 10)", 0),
+      c("vfs.op_uran", "(o1_vfs_open 15 1 10 10042)", 449),
+      c("vfs.rd_uran1", "(o1_vfs_read 449 10 0)", 585382158),
+      c("vfs.rd_uran2", "(o1_vfs_read 449 10 0)", 1688897403),
+      c("vfs.q_fds", "(o1_vfs_query 0 0)", 4),
+      c("vfs.q_lck", "(o1_vfs_query 3 0)", 0),
+      c("vfs.q_mnts", "(o1_vfs_query 4 0)", 31),
+    ],
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -701,6 +764,12 @@ export const DRIVER_SOURCES: ReadonlyArray<{ name: string; relPath: string; expo
     name: "o1_selinux_keymint_live",
     relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_selinux_keymint_live.kotoba",
     exports: ["o1_skm_init", "o1_skm_policy", "o1_skm_check", "o1_skm_transition", "o1_skm_key_gen", "o1_skm_key_op", "o1_skm_tamper_or_clock", "o1_skm_query"],
+  },
+  {
+    // Not a driver: live .bss-backed VFS mount/inode/FD + /proc /sys /dev engine (os-vfs-proc-sys-dev).
+    name: "o1_vfs_proc_sys_dev_live",
+    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_vfs_proc_sys_dev_live.kotoba",
+    exports: ["o1_vfs_init", "o1_vfs_mount", "o1_vfs_resolve", "o1_vfs_open", "o1_vfs_read", "o1_vfs_write", "o1_vfs_close", "o1_vfs_query"],
   },
 ];
 /** Fuel for the driver objects: the reset, DD and RX polls are bounded loops of up to 5,000,000 rounds. */

@@ -112,6 +112,9 @@ export const EXPECTED_BND_MARKERS = ["AIUEOS_M3_BINDER_ASHMEM_OK"] as const;
 /** os-selinux-keymint live .bss-backed engine marker. */
 export const EXPECTED_SKM_MARKERS = ["AIUEOS_M3_SELINUX_KEYMINT_OK"] as const;
 
+/** os-vfs-proc-sys-dev live .bss-backed engine marker. */
+export const EXPECTED_VFS_MARKERS = ["AIUEOS_M3_VFS_PROC_SYS_DEV_OK"] as const;
+
 export interface M3ModuleSpec {
   name: string;
   relPath: string;
@@ -379,7 +382,9 @@ export type M3MutationName =
   | "bnd-grant-bypass"
   | "bnd-ashmem-purge-pinned"
   | "skm-neverallow-bypass"
-  | "skm-keymint-export-raw";
+  | "skm-keymint-export-raw"
+  | "vfs-ro-write-bypass"
+  | "vfs-path-escape-bypass";
 
 export interface SourceMutationSpec {
   moduleName: string;
@@ -523,6 +528,20 @@ export const M3_SOURCE_MUTATIONS: Record<Exclude<M3MutationName, "none" | "elf-w
     expectedFailMarker: "AIUEOS_M3_SELINUX_KEYMINT_FAIL",
     description: "Weaken ADR-0093 KeyMint raw key-material export refusal (-230)",
   },
+  "vfs-ro-write-bypass": {
+    moduleName: "o1_vfs_proc_sys_dev_live",
+    oldSnippet: "(or (= (mnt-ro mw) 1) (= (ino-ro iw) 1))",
+    newSnippet: "false",
+    expectedFailMarker: "AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL",
+    description: "Weaken VFS read-only mount and immutable inode write refusal (-30 -EROFS)",
+  },
+  "vfs-path-escape-bypass": {
+    moduleName: "o1_vfs_proc_sys_dev_live",
+    oldSnippet: "(or (not (= (bit-and flags 1) 0)) (= dir-ino root-ino))",
+    newSnippet: "false",
+    expectedFailMarker: "AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL",
+    description: "Weaken VFS parent-traversal jail-root and NO_DOTDOT escape refusal (-18 -EXDEV)",
+  },
 };
 
 export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
@@ -546,6 +565,8 @@ export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
   "bnd-ashmem-purge-pinned",
   "skm-neverallow-bypass",
   "skm-keymint-export-raw",
+  "vfs-ro-write-bypass",
+  "vfs-path-escape-bypass",
 ];
 
 export interface ElfSegmentInfo {
@@ -1034,7 +1055,7 @@ export function evaluateBootOutput(exitCode: number, serialText: string): { pass
       reason: `unexpected QEMU exit code ${exitCode} (expected 85 from isa-debug-exit 0x2a)`,
     };
   }
-  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS].filter((m) => !serialText.includes(m));
+  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS, ...EXPECTED_VFS_MARKERS].filter((m) => !serialText.includes(m));
   if (missing.length > 0) {
     return {
       passed: false,
@@ -1244,6 +1265,39 @@ function runChecked(cmd: string, args: string[], opts: { timeout?: number; env?:
     );
   }
   return proc.stdout ?? "";
+}
+
+function runGadChecked(
+  cmd: "ssh" | "scp",
+  args: string[],
+  opts: { timeout?: number; attempts?: number } = {},
+): string {
+  const attempts = opts.attempts ?? 3;
+  const fullArgs = ["-o", "ConnectTimeout=30", ...args];
+  let lastErr: Error | null = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const proc = spawnSync(cmd, fullArgs, {
+      encoding: "utf8",
+      timeout: opts.timeout ?? 180_000,
+      shell: false,
+    });
+    const isTimeout = Boolean(proc.error && proc.error.message.includes("ETIMEDOUT"));
+    const isSshTransport = proc.status === 255;
+    if (!proc.error && (proc.status ?? 1) === 0) {
+      return proc.stdout ?? "";
+    }
+    if (proc.error) {
+      lastErr = new Error(`Command failed to spawn (${cmd} ${args.join(" ")}): ${proc.error.message}`);
+    } else {
+      lastErr = new Error(
+        `Command exited ${proc.status ?? -1}: ${cmd} ${args.join(" ")}\nstdout: ${proc.stdout ?? ""}\nstderr: ${proc.stderr ?? ""}`,
+      );
+    }
+    if (!(isTimeout || isSshTransport) || attempt === attempts) {
+      throw lastErr;
+    }
+  }
+  throw lastErr ?? new Error(`gad command failed: ${cmd}`);
 }
 
 export function compileKotobaObject(
@@ -1496,7 +1550,7 @@ export function buildAndBootGad(
   const remoteDir = `/tmp/w6-m3-${process.pid}-${Date.now()}-${mutation}${nic ? "" : "-nonic"}`;
 
   try {
-    runChecked("ssh", [sshHost, "mkdir", "-p", remoteDir]);
+    runGadChecked("ssh", [sshHost, "mkdir", "-p", remoteDir]);
     const filesToCopy = [
       join(linkDir, "m3_kernel.ld"),
       join(linkDir, ALIAS_LD_NAME),
@@ -1513,59 +1567,39 @@ export function buildAndBootGad(
     runChecked("tar", ["-czf", bundleTgz, "-C", stageDir, "."], {
       env: { ...process.env, COPYFILE_DISABLE: "1" },
     });
-    runChecked("scp", ["-q", bundleTgz, `${sshHost}:${remoteDir}/inputs.tgz`], { timeout: 120_000 });
-    runChecked("ssh", [sshHost, "tar", "-xzf", `${remoteDir}/inputs.tgz`, "-C", remoteDir]);
+    runGadChecked("scp", ["-q", bundleTgz, `${sshHost}:${remoteDir}/inputs.tgz`]);
 
-    runChecked("ssh", [
-      sshHost,
-      "clang",
-      "-target",
-      "x86_64-unknown-none-elf",
-      "-c",
-      `${remoteDir}/m3_entry.S`,
-      "-o",
-      `${remoteDir}/m3_entry.o`,
-    ]);
+    const remoteObjs = objPaths.map((p) => `${remoteDir}/${basename(p)}`);
+    const remoteHarnessObjs = harness.objPaths.map((p) => `${remoteDir}/${basename(p)}`);
+    const remoteBuildCmd = [
+      `tar -xzf ${remoteDir}/inputs.tgz -C ${remoteDir}`,
+      `clang -target x86_64-unknown-none-elf -c ${remoteDir}/m3_entry.S -o ${remoteDir}/m3_entry.o`,
+      `x86_64-linux-gnu-ld -z max-page-size=0x1000 -z noexecstack -T ${remoteDir}/m3_kernel.ld -o ${remoteDir}/KERNEL_M3_7735HS.ELF ${remoteDir}/m3_entry.o ${remoteHarnessObjs.join(" ")} ${remoteObjs.join(" ")} ${remoteDir}/${ALIAS_LD_NAME}`,
+      `readelf -Wl ${remoteDir}/KERNEL_M3_7735HS.ELF > ${remoteDir}/readelf_l.txt`,
+      `readelf -WS ${remoteDir}/KERNEL_M3_7735HS.ELF > ${remoteDir}/readelf_s.txt`,
+      `tar -czf ${remoteDir}/outputs.tgz -C ${remoteDir} m3_entry.o KERNEL_M3_7735HS.ELF readelf_l.txt readelf_s.txt`,
+    ].join(" && ");
+    runGadChecked("ssh", [sshHost, remoteBuildCmd]);
 
-    const localEntryO = join(buildDir, "m3_entry.gad.o");
-    runChecked("scp", [
-      "-q",
-      `${sshHost}:${remoteDir}/m3_entry.o`,
-      localEntryO,
-    ]);
+    const localOutputsTgz = join(buildDir, "outputs.tgz");
+    runGadChecked("scp", ["-q", `${sshHost}:${remoteDir}/outputs.tgz`, localOutputsTgz]);
+    runChecked("tar", ["-xzf", localOutputsTgz, "-C", buildDir]);
+
+    const localEntryO = join(buildDir, "m3_entry.o");
     const entryTextBytes = inspectElf64ObjectBuffer(readFileSync(localEntryO)).textBytes;
     const harnessTextBytes = harness.textBytes;
     const kotobaTextSharePct = computeTextSharePct(kotobaTextBytes, harnessTextBytes, entryTextBytes);
 
-    const remoteObjs = objPaths.map((p) => `${remoteDir}/${basename(p)}`);
-    const remoteHarnessObjs = harness.objPaths.map((p) => `${remoteDir}/${basename(p)}`);
-    runChecked("ssh", [
-      sshHost,
-      "x86_64-linux-gnu-ld",
-      "-z",
-      "max-page-size=0x1000",
-      "-z",
-      "noexecstack",
-      "-T",
-      `${remoteDir}/m3_kernel.ld`,
-      "-o",
-      `${remoteDir}/KERNEL_M3_7735HS.ELF`,
-      `${remoteDir}/m3_entry.o`,
-      ...remoteHarnessObjs,
-      ...remoteObjs,
-      `${remoteDir}/${ALIAS_LD_NAME}`,
-    ]);
-
-    const localKernel = join(buildDir, "KERNEL_M3_7735HS.gad.ELF");
-    runChecked("scp", ["-q", `${sshHost}:${remoteDir}/KERNEL_M3_7735HS.ELF`, localKernel]);
+    const localKernel = join(buildDir, "KERNEL_M3_7735HS.ELF");
+    let readelfL = readFileSync(join(buildDir, "readelf_l.txt"), "utf8");
+    let readelfS = readFileSync(join(buildDir, "readelf_s.txt"), "utf8");
 
     if (mutation === "elf-wx-rwx") {
       injectElfWxMutation(localKernel);
-      runChecked("scp", ["-q", localKernel, `${sshHost}:${remoteDir}/KERNEL_M3_7735HS.ELF`]);
+      runGadChecked("scp", ["-q", localKernel, `${sshHost}:${remoteDir}/KERNEL_M3_7735HS.ELF`]);
+      readelfL = runGadChecked("ssh", [sshHost, "readelf", "-Wl", `${remoteDir}/KERNEL_M3_7735HS.ELF`]);
+      readelfS = runGadChecked("ssh", [sshHost, "readelf", "-WS", `${remoteDir}/KERNEL_M3_7735HS.ELF`]);
     }
-
-    const readelfL = runChecked("ssh", [sshHost, "readelf", "-Wl", `${remoteDir}/KERNEL_M3_7735HS.ELF`]);
-    const readelfS = runChecked("ssh", [sshHost, "readelf", "-WS", `${remoteDir}/KERNEL_M3_7735HS.ELF`]);
 
     const audit = auditElf64Wx(localKernel);
     const kernelBytes = statSync(localKernel).size;
@@ -1593,46 +1627,55 @@ export function buildAndBootGad(
       };
     }
 
-    const proc = spawnSync(
-      "ssh",
-      [
-        sshHost,
-        "timeout",
-        String(timeoutSec),
-        "qemu-system-x86_64",
-        "-enable-kvm",
-        "-machine",
-        "q35,accel=kvm",
-        "-cpu",
-        "host",
-        "-m",
-        "128M",
-        "-kernel",
-        `${remoteDir}/KERNEL_M3_7735HS.ELF`,
-        "-device",
-        "isa-debug-exit,iobase=0xf4,iosize=0x04",
-        ...(nic ? DRIVER_QEMU_ARGS : NO_NIC_QEMU_ARGS),
-        "-display",
-        "none",
-        "-serial",
-        `file:${remoteDir}/serial.log`,
-        "-monitor",
-        "none",
-        "-no-reboot",
-      ],
-      {
-        encoding: "utf8",
-        timeout: (timeoutSec + 15) * 1000,
-        shell: false,
-      },
-    );
-
-    const localSerial = join(buildDir, "serial.gad.log");
-    spawnSync("scp", ["-q", `${sshHost}:${remoteDir}/serial.log`, localSerial], {
+    const qemuArgs = [
+      "-o",
+      "ConnectTimeout=30",
+      sshHost,
+      "timeout",
+      String(timeoutSec),
+      "qemu-system-x86_64",
+      "-enable-kvm",
+      "-machine",
+      "q35,accel=kvm",
+      "-cpu",
+      "host",
+      "-m",
+      "128M",
+      "-kernel",
+      `${remoteDir}/KERNEL_M3_7735HS.ELF`,
+      "-device",
+      "isa-debug-exit,iobase=0xf4,iosize=0x04",
+      ...(nic ? DRIVER_QEMU_ARGS : NO_NIC_QEMU_ARGS),
+      "-display",
+      "none",
+      "-serial",
+      `file:${remoteDir}/serial.log`,
+      "-monitor",
+      "none",
+      "-no-reboot",
+    ];
+    let proc = spawnSync("ssh", qemuArgs, {
       encoding: "utf8",
+      timeout: (timeoutSec + 30) * 1000,
       shell: false,
     });
-    const serialLog = existsSync(localSerial) ? readFileSync(localSerial, "utf8") : "";
+    for (let attempt = 2; attempt <= 3; attempt++) {
+      const isTimeout = Boolean(proc.error && proc.error.message.includes("ETIMEDOUT"));
+      const isSshTransport = proc.status === 255;
+      if (!(isTimeout || isSshTransport)) break;
+      proc = spawnSync("ssh", qemuArgs, {
+        encoding: "utf8",
+        timeout: (timeoutSec + 30) * 1000,
+        shell: false,
+      });
+    }
+
+    let serialLog = "";
+    try {
+      serialLog = runGadChecked("ssh", [sshHost, "cat", `${remoteDir}/serial.log`], { attempts: 3 });
+    } catch {
+      serialLog = "";
+    }
     const exitCode = proc.status ?? -1;
     const evalRes = evaluateBootOutput(exitCode, serialLog);
 
@@ -1656,7 +1699,11 @@ export function buildAndBootGad(
       failureReason: evalRes.reason,
     };
   } finally {
-    spawnSync("ssh", [sshHost, "rm", "-rf", remoteDir], { encoding: "utf8", shell: false });
+    spawnSync("ssh", ["-o", "ConnectTimeout=15", sshHost, "rm", "-rf", remoteDir], {
+      encoding: "utf8",
+      timeout: 30_000,
+      shell: false,
+    });
   }
 }
 

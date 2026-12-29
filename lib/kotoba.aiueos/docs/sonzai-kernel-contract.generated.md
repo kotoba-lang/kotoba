@@ -1,14 +1,14 @@
 <!-- GENERATED FILE: DO NOT EDIT BY HAND.
      Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
-     Ontology CID: bafyreif7je5ai6ag7oxm7movizeouzsxizp7nm3ksz5f6jd44exqjvne7u
+     Ontology CID: bafyreiaahab3fvqqymybge6v674lt4lggifedtwu6up3ilyg7oskrw6bj4
      Driver: tools/sonzai-aiueos-driver.mts -->
 # AIUEOS M3 Kernel Contract (OaC-Driven Design Projection)
 
 - **Ontology Module**: `aiueos.kernel.m3.contract`
 - **Schema Version**: `kotoba/oac/v1`
-- **Ontology CID (`:cid/ontology`)**: `bafyreif7je5ai6ag7oxm7movizeouzsxizp7nm3ksz5f6jd44exqjvne7u` (`24367` DAG-CBOR bytes)
-- **Canonical Source SHA-256**: `69e00b0c35c42b408b4972453be3ad0800425af8896b94189818cbab3f4e3562`
-- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `20` fail-closed negative mutation controls
+- **Ontology CID (`:cid/ontology`)**: `bafyreiaahab3fvqqymybge6v674lt4lggifedtwu6up3ilyg7oskrw6bj4` (`25051` DAG-CBOR bytes)
+- **Canonical Source SHA-256**: `8fdc5bd5b109b04791e1fa394c2fa7e7d115db96e8edd773d65287cbe5615833`
+- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `22` fail-closed negative mutation controls
 - **Harness**: Amu-compiled Kotoba (`harness/*.kotoba`); C = `0/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
 ## KOTOBA-296 Physical Claim Ceiling
@@ -62,7 +62,7 @@
 | `:aiueos/o1-smp-context-switch` | 5 | `:grant/smp-sched` | `:host-grant-intersection` | Preemptive SMP context-switch and affinity admission boundary. |
 | `:aiueos/o1-oac-stage-verdict` | 5 | `:grant/kernel-verdict` | `:host-grant-intersection` | Pure-Kotoba O1 kernel stage-verdict orchestrator replacing C verdict logic. |
 
-## 4. All 20 Mandatory Negative Mutation Controls
+## 4. All 22 Mandatory Negative Mutation Controls
 
 | # | Mutant ID | Target | Expected Fail Marker | Description |
 | ---: | --- | --- | --- | --- |
@@ -86,3 +86,5 @@
 | 18 | `bnd-ashmem-purge-pinned` | `o1_binder_ashmem_live` | `AIUEOS_M3_BINDER_ASHMEM_FAIL` | Weaken Ashmem purge refusal so a pinned shared-memory region can be purged. |
 | 19 | `skm-neverallow-bypass` | `o1_selinux_keymint_live` | `AIUEOS_M3_SELINUX_KEYMINT_FAIL` | Weaken SELinux neverallow enforcement so a pre-existing allow rule bypasses neverallow. |
 | 20 | `skm-keymint-export-raw` | `o1_selinux_keymint_live` | `AIUEOS_M3_SELINUX_KEYMINT_FAIL` | Weaken ADR-0093 KeyMint raw key-material export refusal (-230). |
+| 21 | `vfs-ro-write-bypass` | `o1_vfs_proc_sys_dev_live` | `AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL` | Weaken VFS read-only mount and immutable inode write refusal (-30 -EROFS). |
+| 22 | `vfs-path-escape-bypass` | `o1_vfs_proc_sys_dev_live` | `AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL` | Weaken VFS parent-traversal jail-root and NO_DOTDOT escape refusal (-18 -EXDEV). |
