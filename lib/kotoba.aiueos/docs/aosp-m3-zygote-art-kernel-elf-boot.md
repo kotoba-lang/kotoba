@@ -313,6 +313,60 @@ All `22 / 22` mutant SHA-256 digests (`gad` KVM):
 
 Boundary note: Amu pin bumped to `7f96480cd14804c1313c2f0710367f8f8f242323` (`amu#2057`, `KOTOBA-1088` 4/4 Done — unblocking `network_bootstrap.kotoba`, `session/live.kotoba`, and `qwen35-{detokenize,vocab-index-build,tokenize}.kotoba` with 4 TOCTOU `let`-bindings; supersedes `7f0cc5bf` / `amu#2056`; see [uefi-pe32-pure-kotoba-boot.md](./uefi-pe32-pure-kotoba-boot.md)). Local macOS TCG retains the pre-existing environmental `AIUEOS_M3_EXCEPTION vec=14` after `o1` before `drv`/`pml`/`sxs`/`bnd`/`skm`/`vfs`; `gad` KVM is the counted evidence. Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`).
 
+### 0.8 KOTOBA-1045 gap node `os-avb2-ab-kvm`: live `.bss`-backed AVB 2.0 verified boot & A/B slot rollback engine (2026-12-30)
+
+`native/o1_avb2_ab_live.kotoba` (`61,254 B` `.o`, `59,777 B` `.text`, `6` exports: `o1_avb_map_disk`, `o1_avb_parse_disk`, `o1_avb_verify_slot`, `o1_avb_boot_select`, `o1_avb_mark_slot`, `o1_avb_query`; `1 x 4096 B = 4 KiB` static `.bss`) adds a live pure-Kotoba AVB 2.0 verified-boot and A/B slot rollback engine on the M3 boot path with zero C and zero assembly (`m3_entry.S` unchanged at `210` / `220` code lines, `m3_kernel.ld` unchanged):
+
+- Maps `PD_MMIO[4]` (virtual `0xC0800000`) to physical `0x01000000` via existing `m3_mmio_pd()` with strict **RO + NX + 2 MiB PS** (`phys | 0x81 | (1<<63)`), refusing kernel RAM `< 4 MiB`, misalignment, bad `pd-len`, bad size, or slot clash (`-1410..-1413`).
+- Parses `AIUEAB01` header/partitions + `misc` AOSP `bootloader_control` with real IEEE CRC-32 (`-1420..-1423`), verifies `vbmeta` header/flags/rollback floor/SHA-256 (`-1434..-1437`), delegates RSA-2048 PKCS#1 v1.5 verification to `native/o1_avb_rsa2048.kotoba` (`31,054 B` `.o`, `30,278 B` `.text`, `0 B` `.bss`, `1` export `o1_avb_rsa2048_sha256_verify`; `-1438`), parses `AvbHashDescriptor` and verifies `SHA-256(salt || boot)` (`-1440`), and executes A/B slot selection with automatic rollback/RSA-failure fallback (`-1450`) plus `mark_successful` / `mark_unbootable` / `set_active` with CRC-32 recompute (`-1451`).
+- Key provenance boundary: `o1_avb_rsa2048.kotoba` embeds AOSP's public `testkey_rsa2048` purely for deterministic KVM verification; it is **not** a production trust anchor.
+- Fixture `fixtures/avb2-ab-disk.img` (`53,248 B`, `sha256=91184445e283371373cbd9233dc56f0ab3e182e88307dd91f4931c5d5e3a83c8`, verified by `m3-avb-fixture.mts --check`): AOSP `avbtool 1.4.0` signed `AIUEAB01` disk (`misc`, `vbmeta_a` rb=2 + `boot_a` 16 KiB, `vbmeta_b` rb=3 + `boot_b` 16 KiB, `vbmeta_x` untrusted `testkey_rsa2048_2`).
+- `harness/m3_harness_io.kotoba` (`4,438 B` `.o`, `3,400 B` `.text`, `4` exports: `m3_put`, `m3_emit_word`, `m3_emit_dec`, `m3_chk`) hoists duplicated COM1/check helpers out of stage harnesses (`~49.6 KiB` `.text` reclaimed so the full kernel fits below `0x200000`).
+
+Stage `avb` (`harness/m3_harness_avb_a.kotoba`, `10,766 B` `.o`, `8,480 B` `.text`, stage bit `17`, required mask `262143`, `21` sequential checks `avb.pdlen..avb.q_crc`) brings the total to `checks=398` and prints `AIUEOS_M3_AVB2_AB_OK`. `sonzai-aiueos-driver` is synced to all `24` mutants (`avb-sig-verify-bypass`, `avb-rollback-floor-bypass` added; `ontologyCid`: `bafyreiahf2qtqaccmu4pnmypvze4y3zg6mqdbjev7dydm6bdm77xcp4wra`, `moduleCount=17`, `totalExports=133`, `mutantCount=24`, `drifted=[]`).
+
+**Runs (2026-12-30, `gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `7f96480cd14804c1313c2f0710367f8f8f242323` `sha256=f1356065da72e372581d2596aab72a005ab154d7341d9054a2b231a572b71764`).**
+
+| Metric | Value |
+|---|---|
+| ELF size / `.bss` end | `929,712 B` / `aiueos_m3_bss_end = 0x1ff000` (`0x1de000 + 0x20b00`, 4 KiB-aligned, `4.00 KiB` headroom below `0x200000`); `KERNEL.ELF` untouched (`2,093,360 B < 2 MiB`) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `685e29136fc225cf0e2309d361e5c60b49092102ff912de19ef909cd44d0078b` |
+| Amu `.text` / entry `.text` | `333,740 + 559,238 B` (`99.89%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=398` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| Tampered/missing AVB2 disk controls (`tools/aiueos-avb2-ab-kvm.test.mts`) | `6 / 6` TRAPPED (`exit=87`): `corrupt-vbmeta-a-sig` (`-1438`), `corrupt-boot-a-byte` (`-1440`), `corrupt-vbmeta-a-flags-disabled` (`-1434`), `corrupt-vbmeta-a-auth-hash` (`-1437`), `corrupt-misc-crc32` (`-1423`), `missing-disk` (`-1420`) |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`; `o1_avb2_ab_live.kotoba` itself is x86_64-only under Amu `7f96480c`, reporting `E7102 detail 1` on `aarch64-aiueos-kernel-v1`) |
+| Mutants trapped on `gad` KVM | `24 / 24` (`elf-wx-rwx` rejected pre-boot with `wxOk=false`; remaining `23` `exit=87`) |
+
+All `24 / 24` mutant SHA-256 digests (`gad` KVM):
+- `zygote-uid-priv`: `41f724ccfa3948529021f98b6e938152b9def414aeaaa08dda6e2798f74aae5d` (`exit=87`)
+- `dex-unknown-op`: `5b7c04c555bfc82c59d95fa0775847a9183d0f3414b8cbed423b5aa9a8a61155` (`exit=87`)
+- `dex-fuel-exhaust`: `f6fec7d41739125f8719b2d671c3b2942d5e678ebe775e8f61d47fe0ec8999d0` (`exit=87`)
+- `apk-v1-only`: `0983d5f06a7e9c7775c504026c37cd132fc692842fd3c90f596867a6f6a8ff82` (`exit=87`)
+- `treble-vintf-domain`: `3343f3b8d84b781deb500fd137b8ac315d3c566b5a20f93bc4d4e03f0a14efea` (`exit=87`)
+- `elf-wx-rwx`: `c45ccb8a3680d278e7ec2450c1c32d70b5cd47ad650b5a9a9f5d4073e2a1946b` (pre-boot W^X reject, `wxOk=false`)
+- `gpt-crc32`: `d6ef680069fe84b911759a2a7c2ba19a07c1a52a1630c68631eea9bc27498a24` (`exit=87`)
+- `amdgpu-bar-wx`: `93b35d2f1ed774988c50836ec31fbe531a47ec428f3abeb69dcc0a20ce9f860e` (`exit=87`)
+- `o1-pte-wx`: `62ecdfa4d020f9fc528fa8a7f68b942cd250f0b1c7413e4d7614a917cab11789` (`exit=87`)
+- `o1-irq-spurious`: `468468542b8b111e0fc0d445232cfec20a877c2137336defeae99d9755979c97` (`exit=87`)
+- `o1-binder-wildcard`: `6b0f28b8cfb2ffcc058a0bd6173b6509e99855bfc0a85b09826e137799a731be` (`exit=87`)
+- `pmw-overlap-accept`: `846beaa2e19fd6e9cf1043a45cd93c2fbaf3c33d5c70835ad980b819f5bc270a` (`exit=87`)
+- `pml-sticky-w2x`: `e04c10689e58196524db32684d7ed89532d3957a8a4a05f3337fecbc2093cf2c` (`exit=87`)
+- `pml-cow-no-split`: `97603167deba51856396b98e9152591445cb7d0fb9955d59ad5ac27eafa3d8db` (`exit=87`)
+- `sxs-preempt-lock-holder`: `d21eb21fa54fb48667185765b4a39351e851adc19b499d259c6c2715ff8b1acb` (`exit=87`)
+- `sxs-fd-aba-reuse`: `d289ed35d1b8838bb899386d755dcf465e45e9aeb3d65a96c402b07f72b8eab6` (`exit=87`)
+- `bnd-grant-bypass`: `c3d4b8b5e92f4611241fd9cc6cf44bcced1c8405bfd21d975850c79c3440ab92` (`exit=87`)
+- `bnd-ashmem-purge-pinned`: `c90e1d5a4a5f87f3639ab1c87763d40f26ea93460ca500e80f0631675204f324` (`exit=87`)
+- `skm-neverallow-bypass`: `d5dc636cc684bf599a346e4fa2d27bbca2831b07417b1bc5cc80db05075f2bc5` (`exit=87`)
+- `skm-keymint-export-raw`: `7c10f4481641450482f30336923a4b2348f7f1a049116b1ecac491dbbf6fd9cb` (`exit=87`)
+- `vfs-ro-write-bypass`: `1c1dcca32f55477cf3fcc819ed5e5eb7fba70c8c06203edb3e5b1d9fbb96729d` (`exit=87`)
+- `vfs-path-escape-bypass`: `92c8262e42874bdbdfe263251fe19c08ef13a140170bcb6dbb76687ef73837f0` (`exit=87`)
+- `avb-sig-verify-bypass`: `ba06f40daedc6c8a5d0ea414702170bc0fb4518154fe1ac1dc0eabaddf75d73a` (`exit=87`, `avb.untrusted got=3 want=-1438`, `avb.fb_sig got=768 want=66305`, `avb.q_fb got=0 want=1`, `AIUEOS_M3_AVB2_AB_FAIL`)
+- `avb-rollback-floor-bypass`: `d6b58a8634a9b3431a6ef46ae8300c5de64893eb9109109571ae8cd21b9e82ff` (`exit=87`, `avb.rb_refuse got=2 want=-1435`, `avb.fb_rb got=512 want=66305`, `avb.both_fail got=769 want=-1450`, `AIUEOS_M3_AVB2_AB_FAIL`)
+
+Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; local macOS TCG retains pre-existing `AIUEOS_M3_EXCEPTION vec=14` after `o1` (`gad` KVM is the counted evidence); physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
+
 ---
 
 ## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)

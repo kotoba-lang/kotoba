@@ -1,14 +1,14 @@
 <!-- GENERATED FILE: DO NOT EDIT BY HAND.
      Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
-     Ontology CID: bafyreiaahab3fvqqymybge6v674lt4lggifedtwu6up3ilyg7oskrw6bj4
+     Ontology CID: bafyreiahf2qtqaccmu4pnmypvze4y3zg6mqdbjev7dydm6bdm77xcp4wra
      Driver: tools/sonzai-aiueos-driver.mts -->
 # AIUEOS M3 Kernel Contract (OaC-Driven Design Projection)
 
 - **Ontology Module**: `aiueos.kernel.m3.contract`
 - **Schema Version**: `kotoba/oac/v1`
-- **Ontology CID (`:cid/ontology`)**: `bafyreiaahab3fvqqymybge6v674lt4lggifedtwu6up3ilyg7oskrw6bj4` (`25051` DAG-CBOR bytes)
-- **Canonical Source SHA-256**: `8fdc5bd5b109b04791e1fa394c2fa7e7d115db96e8edd773d65287cbe5615833`
-- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `22` fail-closed negative mutation controls
+- **Ontology CID (`:cid/ontology`)**: `bafyreiahf2qtqaccmu4pnmypvze4y3zg6mqdbjev7dydm6bdm77xcp4wra` (`25714` DAG-CBOR bytes)
+- **Canonical Source SHA-256**: `994c1478c7db7dfa43eb56fdf03585e2610666a96a8753d7cf933131aa20022a`
+- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `24` fail-closed negative mutation controls
 - **Harness**: Amu-compiled Kotoba (`harness/*.kotoba`); C = `0/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
 ## KOTOBA-296 Physical Claim Ceiling
@@ -62,7 +62,7 @@
 | `:aiueos/o1-smp-context-switch` | 5 | `:grant/smp-sched` | `:host-grant-intersection` | Preemptive SMP context-switch and affinity admission boundary. |
 | `:aiueos/o1-oac-stage-verdict` | 5 | `:grant/kernel-verdict` | `:host-grant-intersection` | Pure-Kotoba O1 kernel stage-verdict orchestrator replacing C verdict logic. |
 
-## 4. All 22 Mandatory Negative Mutation Controls
+## 4. All 24 Mandatory Negative Mutation Controls
 
 | # | Mutant ID | Target | Expected Fail Marker | Description |
 | ---: | --- | --- | --- | --- |
@@ -88,3 +88,5 @@
 | 20 | `skm-keymint-export-raw` | `o1_selinux_keymint_live` | `AIUEOS_M3_SELINUX_KEYMINT_FAIL` | Weaken ADR-0093 KeyMint raw key-material export refusal (-230). |
 | 21 | `vfs-ro-write-bypass` | `o1_vfs_proc_sys_dev_live` | `AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL` | Weaken VFS read-only mount and immutable inode write refusal (-30 -EROFS). |
 | 22 | `vfs-path-escape-bypass` | `o1_vfs_proc_sys_dev_live` | `AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL` | Weaken VFS parent-traversal jail-root and NO_DOTDOT escape refusal (-18 -EXDEV). |
+| 23 | `avb-sig-verify-bypass` | `o1_avb2_ab_live` | `AIUEOS_M3_AVB2_AB_FAIL` | Weaken AVB2 RSA-2048 signature verification gate so untrusted vbmeta_x is admitted. |
+| 24 | `avb-rollback-floor-bypass` | `o1_avb2_ab_live` | `AIUEOS_M3_AVB2_AB_FAIL` | Weaken AVB2 anti-rollback floor enforcement so rollback index 2 passes floor 3. |

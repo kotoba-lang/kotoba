@@ -83,6 +83,8 @@ export const DRIVEN_EXPORTS: readonly string[] = [
   "o1_bnd_init", "o1_bnd_proc_reg", "o1_bnd_service", "o1_bnd_tx", "o1_bnd_ashmem_create", "o1_bnd_ashmem_op", "o1_bnd_shm_rw", "o1_bnd_query",
   "o1_skm_init", "o1_skm_policy", "o1_skm_check", "o1_skm_transition", "o1_skm_key_gen", "o1_skm_key_op", "o1_skm_tamper_or_clock", "o1_skm_query",
   "o1_vfs_init", "o1_vfs_mount", "o1_vfs_resolve", "o1_vfs_open", "o1_vfs_read", "o1_vfs_write", "o1_vfs_close", "o1_vfs_query",
+  "o1_avb_rsa2048_sha256_verify",
+  "o1_avb_map_disk", "o1_avb_parse_disk", "o1_avb_verify_slot", "o1_avb_boot_select", "o1_avb_mark_slot", "o1_avb_query",
 ];
 
 /** Linker alias for a Kotoba export: `-` becomes `_`, a trailing `?` becomes `_p`. */
@@ -771,6 +773,18 @@ export const DRIVER_SOURCES: ReadonlyArray<{ name: string; relPath: string; expo
     relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_vfs_proc_sys_dev_live.kotoba",
     exports: ["o1_vfs_init", "o1_vfs_mount", "o1_vfs_resolve", "o1_vfs_open", "o1_vfs_read", "o1_vfs_write", "o1_vfs_close", "o1_vfs_query"],
   },
+  {
+    // Pinned public AOSP testkey_rsa2048 verifier for AVB 2.0 (os-avb2-ab-kvm).
+    name: "o1_avb_rsa2048",
+    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_avb_rsa2048.kotoba",
+    exports: ["o1_avb_rsa2048_sha256_verify"],
+  },
+  {
+    // Live .bss-backed AVB 2.0 verified-boot & A/B slot engine (os-avb2-ab-kvm).
+    name: "o1_avb2_ab_live",
+    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_avb2_ab_live.kotoba",
+    exports: ["o1_avb_map_disk", "o1_avb_parse_disk", "o1_avb_verify_slot", "o1_avb_boot_select", "o1_avb_mark_slot", "o1_avb_query"],
+  },
 ];
 /** Fuel for the driver objects: the reset, DD and RX polls are bounded loops of up to 5,000,000 rounds. */
 export const DRIVER_FUEL = 1073741824;
@@ -819,7 +833,10 @@ function generateDriverSource(): string {
   lines.push(`  ;; e1000e driver (native/o1_e1000e_driver.kotoba) on the QEMU 82574L.`);
   lines.push(`  (:export [${fn}]))`);
   lines.push("");
-  lines.push(`(defn- extern-m3_com1_put [ch] 0)`);
+  lines.push(`(defn- extern-m3_put [ch] 0)`);
+  lines.push(`(defn- extern-m3_emit_word [w] 0)`);
+  lines.push(`(defn- extern-m3_emit_dec [v] 0)`);
+  lines.push(`(defn- extern-m3_chk [t0 t1 got want] 0)`);
   lines.push(`(defn- extern-m3_mmio_pd [] 0)`);
   lines.push(`(defn- extern-o1_e1000e_probe [] 0)`);
   lines.push(`(defn- extern-o1_mmio_map_bar [pd pd-len bar size] 0)`);
@@ -827,34 +844,32 @@ function generateDriverSource(): string {
   lines.push(`(defn- extern-o1_e1000e_link [bar bar-len] 0)`);
   lines.push(`(defn- extern-o1_e1000e_arp [bar bar-len mac] 0)`);
   lines.push("");
-  lines.push(PUT_FN);
-  lines.push("");
-  lines.push(EMIT_FNS);
-  lines.push("");
-  lines.push(chkFn());
-  lines.push("");
   lines.push(`(defn- one-or [ok v] (if (= ok 1) 1 v))`);
   lines.push("");
   const n = DRIVER_CHECK_TAGS.length;
+  const sumText = (t: string): string => {
+    const calls = packWords(t).map((w) => `(extern-m3_emit_word ${w})`);
+    return calls.length === 1 ? calls[0] : `(+ ${calls.join(" ")})`;
+  };
   const binds = [
     `acc 0`,
     `pd (extern-m3_mmio_pd)`,
     `bar (extern-o1_e1000e_probe)`,
-    `k0 (chk ${tag("drv.probe")} (one-or (if (> bar 0) 1 0) bar) 1)`,
-    `k1 (chk ${tag("drv.pdlen")} (extern-o1_mmio_map_bar pd 2048 bar ${L}) -1113)`,
-    `k2 (chk ${tag("drv.ram")} (extern-o1_mmio_map_bar pd 4096 1048576 ${L}) -1110)`,
-    `k3 (chk ${tag("drv.cross")} (extern-o1_mmio_map_bar pd 4096 ${0xc01ff000} 8192) -1111)`,
+    `k0 (extern-m3_chk ${tag("drv.probe")} (one-or (if (> bar 0) 1 0) bar) 1)`,
+    `k1 (extern-m3_chk ${tag("drv.pdlen")} (extern-o1_mmio_map_bar pd 2048 bar ${L}) -1113)`,
+    `k2 (extern-m3_chk ${tag("drv.ram")} (extern-o1_mmio_map_bar pd 4096 1048576 ${L}) -1110)`,
+    `k3 (extern-m3_chk ${tag("drv.cross")} (extern-o1_mmio_map_bar pd 4096 ${0xc01ff000} 8192) -1111)`,
     `slot (if (> bar 0) (extern-o1_mmio_map_bar pd 4096 bar ${L}) -1)`,
-    `k4 (chk ${tag("drv.map")} (one-or (if (>= slot 0) 1 0) slot) 1)`,
-    `k5 (chk ${tag("drv.remap")} (if (>= slot 0) (extern-o1_mmio_map_bar pd 4096 bar ${L}) -1) slot)`,
+    `k4 (extern-m3_chk ${tag("drv.map")} (one-or (if (>= slot 0) 1 0) slot) 1)`,
+    `k5 (extern-m3_chk ${tag("drv.remap")} (if (>= slot 0) (extern-o1_mmio_map_bar pd 4096 bar ${L}) -1) slot)`,
     `mac (if (>= slot 0) (extern-o1_e1000e_init bar ${L}) -1)`,
-    `k6 (chk ${tag("drv.mac")} mac ${macWord(DRIVER_NIC_MAC)})`,
+    `k6 (extern-m3_chk ${tag("drv.mac")} mac ${macWord(DRIVER_NIC_MAC)})`,
     `peer (if (> mac 0) (extern-o1_e1000e_arp bar ${L} mac) -1)`,
-    `k7 (chk ${tag("drv.arp")} peer ${macWord(DRIVER_PEER_MAC)})`,
-    `k8 (chk ${tag("drv.link")} (if (> mac 0) (extern-o1_e1000e_link bar ${L}) -1) 1)`,
+    `k7 (extern-m3_chk ${tag("drv.arp")} peer ${macWord(DRIVER_PEER_MAC)})`,
+    `k8 (extern-m3_chk ${tag("drv.link")} (if (> mac 0) (extern-o1_e1000e_link bar ${L}) -1) 1)`,
     `ok (+ ${Array.from({ length: n }, (_, i) => `k${i}`).join(" ")})`,
     `res (+ acc ${n} (* ${FAIL_SCALE} (- ${n} ok)))`,
-    `line (if (< res ${FAIL_SCALE}) (+ ${emitSum(okHead)} (emit-dec mac) ${emitSum(" peer=")} (emit-dec peer) (put 10)) ${emitSum(DRIVER_STAGE.failLine)})`,
+    `line (if (< res ${FAIL_SCALE}) (+ ${sumText(okHead)} (extern-m3_emit_dec mac) ${sumText(" peer=")} (extern-m3_emit_dec peer) (extern-m3_put 10)) ${sumText(DRIVER_STAGE.failLine)})`,
   ];
   lines.push(`(defn ${fn} [chain]`);
   lines.push(`  ;; chain: 0 from the caller. Every step after a refusal is skipped, and its check fails.`);
@@ -923,7 +938,8 @@ function generateKcgSource(): string {
   lines.push(`  ;; o1_tsc_ns is called as an :f64 extern (amu ADR 0424).`);
   lines.push(`  (:export [${fn}]))`);
   lines.push("");
-  lines.push(`(defn- extern-m3_com1_put [ch] 0)`);
+  lines.push(`(defn- extern-m3_emit_word [w] 0)`);
+  lines.push(`(defn- extern-m3_chk [t0 t1 got want] 0)`);
   lines.push(`(defn- extern-o1_kcg_ident_len [sel] 0)`);
   lines.push(`(defn- extern-o1_tsc_ns_bits [ticks khz] 0)`);
   lines.push(`(defn- extern-o1_tsc_ns [ticks :f64 khz :f64] :f64 0.0)`);
@@ -932,16 +948,12 @@ function generateKcgSource(): string {
   lines.push(`  ;; f64 bit patterns in and out; the call itself passes and returns :f64 (amu ADR 0424).`);
   lines.push(`  (f64-to-bits (extern-o1_tsc_ns (f64-from-bits t) (f64-from-bits k))))`);
   lines.push("");
-  lines.push(PUT_FN);
-  lines.push("");
-  lines.push(EMIT_FNS);
-  lines.push("");
-  lines.push(chkFn());
-  lines.push("");
-  const binds = [`acc 0`, ...KCG_CHECKS.map(([t, got, want], i) => `k${i} (chk ${tag(t)} ${got} ${want})`)];
+  const kcgOkSum = packWords(KCG_STAGE.okLine).map((w) => `(extern-m3_emit_word ${w})`);
+  const kcgFailSum = packWords(KCG_STAGE.failLine).map((w) => `(extern-m3_emit_word ${w})`);
+  const binds = [`acc 0`, ...KCG_CHECKS.map(([t, got, want], i) => `k${i} (extern-m3_chk ${tag(t)} ${got} ${want})`)];
   binds.push(`ok (+ ${Array.from({ length: n }, (_, i) => `k${i}`).join(" ")})`);
   binds.push(`res (+ acc ${n} (* ${FAIL_SCALE} (- ${n} ok)))`);
-  binds.push(`line (if (< res ${FAIL_SCALE}) ${emitSum(KCG_STAGE.okLine)} ${emitSum(KCG_STAGE.failLine)})`);
+  binds.push(`line (if (< res ${FAIL_SCALE}) (+ ${kcgOkSum.join(" ")}) (+ ${kcgFailSum.join(" ")}))`);
   lines.push(`(defn ${fn} [chain]`);
   lines.push(`  ;; chain: 0 from the caller.`);
   lines.push(`  (let [${binds.join("\n        ")}]`);
@@ -978,6 +990,123 @@ export function packWords(text: string): bigint[] {
 export function emitSum(text: string): string {
   const calls = packWords(text).map((w) => `(emit-word ${w})`);
   return calls.length === 1 ? calls[0] : `(+ ${calls.join(" ")})`;
+}
+
+/** Same using the shared m3_harness_io object's extern-m3_emit_word. */
+function extEmitSum(text: string): string {
+  const calls = packWords(text).map((w) => `(extern-m3_emit_word ${w})`);
+  return calls.length === 1 ? calls[0] : `(+ ${calls.join(" ")})`;
+}
+
+export const AVB_STAGE: HarnessStage = {
+  id: "avb",
+  bit: 17,
+  okLine: "AIUEOS_M3_AVB2_AB_OK\n",
+  failLine: "AIUEOS_M3_AVB2_AB_FAIL\n",
+  temps: [],
+  checks: [],
+};
+export const AVB_CHECK_TAGS = [
+  "avb.pdlen", "avb.ram", "avb.align", "avb.size", "avb.map", "avb.remap", "avb.clash",
+  "avb.disk", "avb.slot_a", "avb.slot_b", "avb.untrusted", "avb.rb_refuse", "avb.rb_admit_b",
+  "avb.boot_a", "avb.fb_rb", "avb.reparse", "avb.fb_sig", "avb.q_fb", "avb.mark_ok",
+  "avb.both_fail", "avb.q_crc",
+] as const;
+
+function generateIoSource(): string {
+  const [m0, m1, m2] = packWords(MISMATCH_PREFIX);
+  const [g] = packWords(" got=");
+  const [w] = packWords(" want=");
+  return [
+    `(ns aiueos.m3-harness.io`,
+    `  ;; GENERATED by m3-harness-kotoba.mts (KOTOBA-1045). Do not edit by hand.`,
+    `  ;; Shared COM1 formatting and check reporter (reclaims ~49 KiB across stages).`,
+    `  (:export [m3_put m3_emit_word m3_emit_dec m3_chk]))`,
+    ``,
+    `(defn- extern-m3_com1_put [ch] 0)`,
+    ``,
+    PUT_FN,
+    ``,
+    EMIT_FNS,
+    ``,
+    `(defn m3_put [ch] (put ch))`,
+    `(defn m3_emit_word [w] (emit-word w))`,
+    `(defn m3_emit_dec [v] (emit-dec v))`,
+    `(defn m3_chk [t0 t1 got want]`,
+    `  (if (= got want)`,
+    `    1`,
+    `    (let [a (emit-word ${m0})`,
+    `          b (emit-word ${m1})`,
+    `          c (emit-word ${m2})`,
+    `          d (emit-word t0)`,
+    `          e (emit-word t1)`,
+    `          f (emit-word ${g})`,
+    `          g (emit-dec got)`,
+    `          h (emit-word ${w})`,
+    `          i (emit-dec want)`,
+    `          j (put 10)]`,
+    `      0)))`,
+    ``,
+  ].join("\n");
+}
+
+function generateAvbSource(): string {
+  const fn = partExportName(AVB_STAGE, 0);
+  const tag = (t: string): string => stringLiteralWords(t).join(" ");
+  const n = AVB_CHECK_TAGS.length;
+  const va = 3229614080; // 0xC0800000 (PD_MMIO[4])
+  const phys = 16777216; // 0x01000000
+  const dlen = 53248;
+  const lines: string[] = [
+    `(ns aiueos.m3-harness.avb-a`,
+    `  ;; GENERATED by m3-harness-kotoba.mts (KOTOBA-1045). Do not edit by hand.`,
+    `  ;; AVB 2.0 verified-boot & A/B slot recovery stage (stage bit 17).`,
+    `  (:export [${fn}]))`,
+    ``,
+    `(defn- extern-m3_emit_word [w] 0)`,
+    `(defn- extern-m3_chk [t0 t1 got want] 0)`,
+    `(defn- extern-m3_mmio_pd [] 0)`,
+    `(defn- extern-o1_avb_map_disk [pd pd-len phys-addr size] 0)`,
+    `(defn- extern-o1_avb_parse_disk [disk disk-len] 0)`,
+    `(defn- extern-o1_avb_verify_slot [disk disk-len slot-id floor] 0)`,
+    `(defn- extern-o1_avb_boot_select [disk disk-len floor force-a-untrusted] 0)`,
+    `(defn- extern-o1_avb_mark_slot [slot-id op] 0)`,
+    `(defn- extern-o1_avb_query [sel] 0)`,
+    ``,
+    `(defn ${fn} [chain]`,
+    `  (let [acc 0`,
+    `        pd (extern-m3_mmio_pd)`,
+    `        k0 (extern-m3_chk ${tag("avb.pdlen")} (extern-o1_avb_map_disk pd 2048 ${phys} ${dlen}) -1413)`,
+    `        k1 (extern-m3_chk ${tag("avb.ram")} (extern-o1_avb_map_disk pd 4096 1048576 ${dlen}) -1410)`,
+    `        k2 (extern-m3_chk ${tag("avb.align")} (extern-o1_avb_map_disk pd 4096 ${phys + 4096} ${dlen}) -1410)`,
+    `        k3 (extern-m3_chk ${tag("avb.size")} (extern-o1_avb_map_disk pd 4096 ${phys} 4194304) -1411)`,
+    `        disk (extern-o1_avb_map_disk pd 4096 ${phys} ${dlen})`,
+    `        k4 (extern-m3_chk ${tag("avb.map")} disk ${va})`,
+    `        k5 (extern-m3_chk ${tag("avb.remap")} (if (= disk ${va}) (extern-o1_avb_map_disk pd 4096 ${phys} ${dlen}) -1) ${va})`,
+    `        k6 (extern-m3_chk ${tag("avb.clash")} (if (= disk ${va}) (extern-o1_avb_map_disk pd 4096 ${phys + 2097152} ${dlen}) -1) -1412)`,
+    `        p0 (if (= disk ${va}) (extern-o1_avb_parse_disk disk ${dlen}) -1)`,
+    `        k7 (extern-m3_chk ${tag("avb.disk")} p0 6)`,
+    `        k8 (extern-m3_chk ${tag("avb.slot_a")} (if (= p0 6) (extern-o1_avb_verify_slot disk ${dlen} 0 0) -1) 2)`,
+    `        k9 (extern-m3_chk ${tag("avb.slot_b")} (if (= p0 6) (extern-o1_avb_verify_slot disk ${dlen} 1 0) -1) 3)`,
+    `        k10 (extern-m3_chk ${tag("avb.untrusted")} (if (= p0 6) (extern-o1_avb_verify_slot disk ${dlen} 2 0) -1) -1438)`,
+    `        k11 (extern-m3_chk ${tag("avb.rb_refuse")} (if (= p0 6) (extern-o1_avb_verify_slot disk ${dlen} 0 3) -1) -1435)`,
+    `        k12 (extern-m3_chk ${tag("avb.rb_admit_b")} (if (= p0 6) (extern-o1_avb_verify_slot disk ${dlen} 1 3) -1) 3)`,
+    `        k13 (extern-m3_chk ${tag("avb.boot_a")} (if (= p0 6) (extern-o1_avb_boot_select disk ${dlen} 2 0) -1) 512)`,
+    `        k14 (extern-m3_chk ${tag("avb.fb_rb")} (if (= p0 6) (extern-o1_avb_boot_select disk ${dlen} 3 0) -1) 66305)`,
+    `        p2 (if (= disk ${va}) (extern-o1_avb_parse_disk disk ${dlen}) -1)`,
+    `        k15 (extern-m3_chk ${tag("avb.reparse")} p2 6)`,
+    `        k16 (extern-m3_chk ${tag("avb.fb_sig")} (if (= p2 6) (extern-o1_avb_boot_select disk ${dlen} 2 1) -1) 66305)`,
+    `        k17 (extern-m3_chk ${tag("avb.q_fb")} (if (= p2 6) (extern-o1_avb_query 1) -1) 1)`,
+    `        k18 (extern-m3_chk ${tag("avb.mark_ok")} (if (= p2 6) (extern-o1_avb_mark_slot 1 1) -1) 398)`,
+    `        k19 (extern-m3_chk ${tag("avb.both_fail")} (if (= p2 6) (extern-o1_avb_boot_select disk ${dlen} 4 0) -1) -1450)`,
+    `        k20 (extern-m3_chk ${tag("avb.q_crc")} (if (= p2 6) (extern-o1_avb_query 5) -1) 1)`,
+    `        ok (+ ${Array.from({ length: n }, (_, i) => `k${i}`).join(" ")})`,
+    `        res (+ acc ${n} (* ${FAIL_SCALE} (- ${n} ok)))`,
+    `        line (if (< res ${FAIL_SCALE}) ${extEmitSum(AVB_STAGE.okLine)} ${extEmitSum(AVB_STAGE.failLine)})]`,
+    `    res))`,
+    ``,
+  ];
+  return lines.join("\n");
 }
 
 function emitText(text: string, prefix: string): string[] {
@@ -1100,7 +1229,7 @@ function checkNeeds(stage: HarnessStage, chk: HarnessCheck): { temps: string[]; 
 export function splitStage(stage: HarnessStage): Part[] {
   const parts: Part[] = [];
   let cur: Part = { stage, index: 0, checks: [], temps: [], exports: [] };
-  const budget = (p: Part): number => MAX_EXTERNS_PER_OBJECT - 1 /* m3_com1_put */ - (p.index > 0 ? 1 : 0);
+  const budget = (p: Part): number => MAX_EXTERNS_PER_OBJECT - 2 /* m3_emit_word, m3_chk */ - (p.index > 0 ? 1 : 0);
   for (const chk of stage.checks) {
     const need = checkNeeds(stage, chk);
     const merged = [...cur.exports, ...need.exports.filter((e) => !cur.exports.includes(e))];
@@ -1145,7 +1274,8 @@ function generatePartSource(part: Part, isLast: boolean): string {
   lines.push(`  ;; Stage ${stage.id}, part ${part.index + 1}: ${part.checks.length} checks of the former m3_harness.c.`);
   lines.push(`  (:export [${fn}]))`);
   lines.push("");
-  lines.push(`(defn- extern-m3_com1_put [ch] 0)`);
+  lines.push(`(defn- extern-m3_emit_word [w] 0)`);
+  lines.push(`(defn- extern-m3_chk [t0 t1 got want] 0)`);
   if (prev) lines.push(`(defn- extern-${prev} [acc] 0)`);
   for (const e of part.exports) {
     const arity = EXPORT_ARITY[e];
@@ -1153,16 +1283,10 @@ function generatePartSource(part: Part, isLast: boolean): string {
     const params = Array.from({ length: arity }, (_, i) => `p${i}`).join(" ");
     lines.push(`(defn- extern-${externAlias(e)} [${params}] 0)`);
   }
-  lines.push("");
-  lines.push(PUT_FN);
-  lines.push("");
-  lines.push(EMIT_FNS);
   if (needsAsr) {
     lines.push("");
     lines.push(ASR_FN);
   }
-  lines.push("");
-  lines.push(chkFn());
   lines.push("");
 
   const n = part.checks.length;
@@ -1172,18 +1296,18 @@ function generatePartSource(part: Part, isLast: boolean): string {
   for (const t of part.temps) binds.push(`${t} ${rewriteCalls(stage.temps.find(([n]) => n === t)![1])}`);
   part.checks.forEach((ch, i) => {
     const [t0, t1] = stringLiteralWords(ch.tag);
-    binds.push(`k${i} (chk ${t0} ${t1} ${rewriteCalls(ch.got)} ${rewriteCalls(ch.want)})`);
+    binds.push(`k${i} (extern-m3_chk ${t0} ${t1} ${rewriteCalls(ch.got)} ${rewriteCalls(ch.want)})`);
   });
   for (const g of groups) {
     const idx = part.checks.map((ch, i) => (ch.group === g ? i : -1)).filter((i) => i >= 0);
     const line = stage.groupFailLines?.[g];
     if (!line) throw new Error(`group ${g} has no fail line`);
-    binds.push(`g-${g} (if (= (+ ${idx.map((i) => `k${i}`).join(" ")}) ${idx.length}) 0 ${emitSum(line)})`);
+    binds.push(`g-${g} (if (= (+ ${idx.map((i) => `k${i}`).join(" ")}) ${idx.length}) 0 ${extEmitSum(line)})`);
   }
   binds.push(n === 1 ? `ok k0` : `ok (+ ${part.checks.map((_, i) => `k${i}`).join(" ")})`);
   binds.push(`res (+ acc ${n} (* ${FAIL_SCALE} (- ${n} ok)))`);
   if (isLast) {
-    binds.push(`line (if (< res ${FAIL_SCALE}) ${emitSum(stage.okLine)} ${emitSum(stage.failLine)})`);
+    binds.push(`line (if (< res ${FAIL_SCALE}) ${extEmitSum(stage.okLine)} ${extEmitSum(stage.failLine)})`);
   }
 
   lines.push(`(defn ${fn} [chain]`);
@@ -1356,6 +1480,12 @@ export function generateHarness(opts: {
   const entryAsmCodeLines = countAsmCodeLines(readFileSync(join(opts.linkDir, ENTRY_ASM_NAME), "utf8"));
   const sources: GeneratedHarness["sources"] = [];
   const lastParts: Array<{ stage: HarnessStage; fn: string }> = [];
+  sources.push({
+    name: "m3_harness_io",
+    file: "m3_harness_io.kotoba",
+    source: generateIoSource(),
+    exports: ["m3_put", "m3_emit_word", "m3_emit_dec", "m3_chk"],
+  });
   for (const st of HARNESS_STAGES) {
     const parts = splitStage(st);
     parts.forEach((p, i) => {
@@ -1379,6 +1509,13 @@ export function generateHarness(opts: {
     exports: [partExportName(KCG_STAGE, 0)],
   });
   lastParts.push({ stage: KCG_STAGE, fn: partExportName(KCG_STAGE, 0) });
+  sources.push({
+    name: "m3_harness_avb_a",
+    file: "m3_harness_avb_a.kotoba",
+    source: generateAvbSource(),
+    exports: [partExportName(AVB_STAGE, 0)],
+  });
+  lastParts.push({ stage: AVB_STAGE, fn: partExportName(AVB_STAGE, 0) });
   sources.push({
     name: "m3_harness_chain_a",
     file: "m3_harness_chain_a.kotoba",
