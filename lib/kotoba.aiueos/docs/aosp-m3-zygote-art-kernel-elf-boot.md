@@ -128,6 +128,52 @@ Note on prior 12 mutants (all re-run and trapped on `602,512 B` image in `w6-m3-
 
 Note on Amu pin (`KOTOBA-1088`): `scripts/native-ci-inputs.json` stays pinned at `ce982703` (not bumped in this PR). Newer Amu preview.4+ (`14b125ad`, `bf3a44ef`) injects `(defn- __nm-even [x :i64 w :any] :bool ...)` in `seed/21-check.kotoba:8925`, which `x86_64-aiueos-kernel-v1` rejects with `E7102 detail 35` when compiling `aosp_avb2_ab.kotoba`. Local macOS TCG still hits the pre-existing environmental `vec=14` before `drv`/`pml` (same as `#1451`); `gad` KVM is the counted evidence. Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`).
 
+### 0.4 KOTOBA-1045 gap node `os-smp-sched-syscall`: live `.bss`-backed SMP scheduler, `#1466` lock-holder guard, dual-ISA syscall, monotonic FD, futex & epoll engine (2026-12-29)
+
+`native/o1_smp_sched_live.kotoba` (`61,271 B`, `59,367 B` `.text`, `8` exports, `3 x 4096 B = 12 KiB` static `.bss` via Amu ADR 0385/0387) adds a stateful pure-Kotoba preemptive SMP scheduler and Linux/GKI syscall engine on the M3 boot path with zero C and zero assembly (`m3_entry.S` unchanged at `210` / `220` code lines):
+
+- `bss-addr-0-4096`: 16 task slots (`tid`, `state`, `base_prio`, `eff_prio`, `cpu_id`, `aff_mask`, `pinned`, `grant_mask`, `quantum_rem`, `wait_addr`, monotonic 20-bit `seccomp_mask`), 4 per-CPU blocks (`current_slot`, `timer_masked`, `lock_held`, `ipi_pending_mask`), and atomic SMP state/counters (`rq_spinlock`, `online_mask`, `preempt_count`, `lock_defer_count`, `syscall_count`, `ipi_delivered_count`, `initialized`, `default_quantum`, `next_fd_gen`) exercised via `kernel-atomic-cas64`, `kernel-atomic-store-rel`, `kernel-atomic-fetch-add64`, and `kernel-atomic-load-acq`.
+- `bss-addr-1-4096`: 32 FD slots (`1..31`, slot `0` reserved) with strictly monotonic generations preventing ABA stale-FD reuse (`-9` `-EBADF`).
+- `bss-addr-2-4096`: 16 futex word cells (`FUTEX_WAIT` `-11` lost-wakeup guard + block, `FUTEX_WAKE`) and 16 epoll interest/ready entries (`ADD` / `-17` duplicate / `DEL` / `SIGNAL` / `WAIT`).
+- Enforces the `kotoba#1466` invariant: while the APIC LVT timer is masked and the current task holds a lock, `o1_sxs_tick` keeps the lock holder running and increments `lock_defer_count` instead of stranding it.
+
+Stage `sxs` (`harness/m3_harness_sxs_a.kotoba`, `17,800 B`, `15,653 B` `.text`, bit 13, required mask `16383`, `41` sequential checks) brings the total to `checks=247` and prints `AIUEOS_M3_SMP_SYSCALL_OK exports=8`. In `verify-m3-zygote-art-kernel-elf.mts`, `buildAndBootGad` now bundles all 46 build inputs into one compressed `inputs.tgz` upload (with `COPYFILE_DISABLE=1`) instead of 46 serial SFTP round-trips, avoiding 60 s `scp` timeouts over the Tailscale relay (`gad`).
+
+`sonzai-aiueos-driver` mutant drift from `#1451` and `#1485` is also resolved: `lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba` now declares all `16` negative mutants (`pmw-overlap-accept`, `pml-sticky-w2x`, `pml-cow-no-split`, `sxs-preempt-lock-holder`, `sxs-fd-aba-reuse` added), all 4 generated outputs were refreshed (`ontologyCid`: `bafyreibuclenytn3goofrqhdalvdbijttkytpc5hhxry3ceyllawjwibku`, `moduleCount=17`, `totalExports=133`, `mutantCount=16`, `drifted=[]`), and `tools/sonzai-aiueos-driver.test.mts` asserts `mutantCount === 16`.
+
+**Runs (2026-12-29, `gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `e7d3786b` `sha256=5595cb7128b18f2463544ba9551eb63519dfd0d8556416691af72ee93a62ee81`).**
+
+| Metric | Value |
+|---|---|
+| ELF size / `.bss` end | `676,864 B` / `aiueos_m3_bss_end = 0x1b8b00` (`<= 0x200000`, `285.25 KiB` headroom) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `8f88ed50848c63c3988549627b4cf50a39e102c0271b3975848773d4e943f868` |
+| Amu `.text` / entry `.text` | `333,740 + 310,890 B` (`99.85%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=247` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`, regenerated `generated_contract.kotoba` compiles on both ISAs; `o1_smp_sched_live.kotoba` itself is x86_64-only on Amu `e7d3786b`, which reports `E7102 unsupported object profile or code limit; detail 1` on `aarch64-aiueos-kernel-v1`) |
+| Mutants trapped on `gad` KVM | `16 / 16` (`9m27s` sweep; `elf-wx-rwx` rejected pre-boot with `W^X VIOLATION`) |
+
+All `16 / 16` mutant SHA-256 digests (`gad` KVM):
+- `zygote-uid-priv`: `d1a2aec4dbbcb40a6c6b20f32ae7b8554bc7667c877ad74175f93377553cf0c9` (`exit=87`, `zyg.uid_deny got=0 want=-1205`)
+- `dex-unknown-op`: `53567df989e8953bfa3a062be415824dd7115abc7ab8b1456731548eb4cb0059` (`exit=87`, `dex.bad_op got=0 want=-2109`)
+- `dex-fuel-exhaust`: `81f94a0f8ef756d8009ef79996d43ada7dc0a3e87cbb28a56f48d56ac190af39` (`exit=87`, `dex.fuel_out got=0 want=-2104`)
+- `apk-v1-only`: `95704c588d549d7e26cbb8e1b08a23402025665e5e8e3131f7f4a01c9c821b7a` (`exit=87`, `apk.v1_deny got=2 want=-3010`)
+- `treble-vintf-domain`: `3466b6751cb0eadb98b9dcb246017a0c9124c43bc601d6ebbd5f70209ace9106` (`exit=87`, `vn.dom_deny got=1024 want=-502`)
+- `elf-wx-rwx`: `dd952018a5d1c91ae11b2683aedf4c84a235b1662828bc6e7ed9bf5885d929db` (pre-boot W^X reject, `wxOk=false`)
+- `gpt-crc32`: `ab63bfacb4e4385c43da01a3ab88a8be0b98d80b30004c3ad1b9271f25ed63a9` (`exit=87`, `gpt.crc_deny got=14 want=-324`)
+- `amdgpu-bar-wx`: `b084d2831f96bf440d9bedd9309027defb1d50e549d5b949c11e5fc606ddad1c` (`exit=87`, `amd.bar_wx got=0 want=-520`)
+- `o1-pte-wx`: `394654e1b77ef58a6ee9232a91a88d4465928e7fc4af76f28264a1d0527cd6c3` (`exit=87`, `o1.pwx_deny got=0 want=-603`)
+- `o1-irq-spurious`: `e02eae7cd7a77ea62d1e869a7535c076ea986ca9ba18700d75ffc0778f09b42e` (`exit=87`, `o1.irq_spur got=0 want=-701`)
+- `o1-binder-wildcard`: `619733c7648ff0c3eb1c7a3dc3606780407b2c6fbe091c6e6ed9ecd64658b8a1` (`exit=87`, `o1.bnd_wc got=1 want=-220`)
+- `pmw-overlap-accept`: `8d7a792292212030eea8f8e16e314149209aea93592cd84e88c26e7a2613d911` (`exit=87`, `pmw.map_overlap got=68719476753 want=-705`)
+- `pml-sticky-w2x`: `ae6295f5465e57ba5a939009abaeef4833b612b0d296118d750484d1e4dae00e` (`exit=87`, `pml.sticky_wx got=0 want=-809`)
+- `pml-cow-no-split`: `1602a696ef6e5c23e8f3d3d416bfc6572806befb31e012f04f81062ddc8d6f3e` (`exit=87`, `pml.cow_flt got=260 want=263`, `pml.cow_iso got=999999 want=424242`, `pml.um_ok got=6 want=7`)
+- `sxs-preempt-lock-holder`: `02f0f15e52229b1b2c1000d685bdde7d7a7b02569f5094680c0dbb4f01253843` (`exit=87`, `sxs.lock_hold got=20 want=10`, `sxs.q_def got=0 want=1`, `AIUEOS_M3_SMP_SYSCALL_FAIL`)
+- `sxs-fd-aba-reuse`: `7d6a56408af28d6a90276e52b95241d02f627f42fee0862f31156511f291f8e5` (`exit=87`, `sxs.fd_aba got=777 want=-9`, `AIUEOS_M3_SMP_SYSCALL_FAIL`)
+
+Boundary note: `scripts/native-ci-inputs.json` stays pinned at `ce982703` (`KOTOBA-1088` unchanged). Local macOS TCG hits the pre-existing environmental `AIUEOS_M3_EXCEPTION vec=14` after `o1` before `drv`/`pml`/`sxs` (same as `#1451` and `#1485`); `gad` KVM is the counted evidence. Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`).
+
 ---
 
 ## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)

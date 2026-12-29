@@ -1,0 +1,737 @@
+(ns aiueos.native.o1-smp-sched-live
+  ;; KOTOBA-1045 / KOTOBA-1048 gap node os-smp-sched-syscall
+  ;; (surfaces l2-preemptive-sched-smp-irq + l3-linux-syscall-compat):
+  ;; Live .bss-backed C-free preemptive SMP scheduler, #1466 lock-holder guard,
+  ;; priority inheritance, affinity/pinning, SMP IPI delivery/ack, dual-ISA
+  ;; Linux/GKI syscall routing, monotonic FD generation table (ABA-safe),
+  ;; monotonic Seccomp-BPF narrowing, futex wait/wake, and epoll interest/ready.
+  ;; Zero C, zero assembly, zero heap allocation.
+  ;;
+  ;; Static kernel memory (3 x 4096 B = 12 KiB .bss, Amu ADR 0385 / 0387):
+  ;;   bss-addr-0-4096:
+  ;;     0..511   : 16 task slots (32 B = 4 qwords each):
+  ;;                  +0  hdr (0=empty):
+  ;;                        bits  0..7  : tid (1..255)
+  ;;                        bits  8..10 : state (0=RUNNABLE,1=RUNNING,2=BLOCKED,3=EXITED)
+  ;;                        bits 11..18 : base_prio (0..139)
+  ;;                        bits 19..26 : eff_prio (0..139)
+  ;;                        bits 27..29 : cpu_id (0..3)
+  ;;                        bits 30..33 : aff_mask (1..15)
+  ;;                        bit  34     : pinned (0..1)
+  ;;                        bits 35..51 : grant_mask (0..131071)
+  ;;                  +8  quantum_rem
+  ;;                  +16 wait_addr (futex key 1..15 or 0)
+  ;;                  +24 seccomp_mask (20-bit monotonic allow mask, init 1048575)
+  ;;     512..639 : 4 per-CPU blocks (32 B each):
+  ;;                  +0  current_slot (-1=idle, 0..15=active slot)
+  ;;                  +8  timer_masked (0 or 1)
+  ;;                  +16 lock_held (0 or lock id >0)
+  ;;                  +24 ipi_pending_mask (1=RESCHED, 2=TLBI, 4=HALT)
+  ;;     640..711 : atomic SMP state & counters:
+  ;;                  640 rq_spinlock      648 online_mask      656 preempt_count
+  ;;                  664 lock_defer_count 672 syscall_count    680 ipi_delivered_count
+  ;;                  688 initialized      696 default_quantum  704 next_fd_gen
+  ;;   bss-addr-1-4096:
+  ;;     0..511   : 32 FD slots (16 B each, valid fd 1..31, slot 0 reserved):
+  ;;                  +0  fd_hdr (0=empty):
+  ;;                        bits  0..7  : owner_tid (1..255)
+  ;;                        bits  8..11 : kind (1=MEM, 2=EPOLL)
+  ;;                        bit  12     : open (0 or 1)
+  ;;                        bits 13..20 : rights (1=R, 2=W, 3=RW)
+  ;;                        bits 21..44 : gen (monotonic generation >= 1)
+  ;;                  +8  fd_val
+  ;;   bss-addr-2-4096:
+  ;;     0..127   : 16 futex cells (8 B each, valid keys 1..15)
+  ;;     256..511 : 16 epoll interest slots (16 B each):
+  ;;                  +0  ep_hdr (0=empty):
+  ;;                        bits  0..5  : epfd (1..31)
+  ;;                        bits  6..11 : target_fd (1..31)
+  ;;                        bits 12..19 : events_mask (0..255)
+  ;;                        bits 20..27 : ready_mask (0..255)
+  ;;                  +8  ep_data
+  ;;
+  ;; Errors (negative :i64):
+  ;;   -1   -EPERM (cap/seccomp/Green-Cross)   -704 IPI not pending
+  ;;   -2   -ENOENT (epoll entry missing)      -720 bad src CPU
+  ;;   -9   -EBADF (stale/ABA/bad FD)          -721 offline CPU target
+  ;;   -11  -EAGAIN (futex value mismatch)     -722 bad IPI kind
+  ;;   -13  -EACCES (W^X or FD rights)         -730 missing/exited task
+  ;;   -17  -EEXIST (duplicate epoll entry)    -731 pinned task migration
+  ;;   -22  -EINVAL (bad ISA/prot/align/arg)   -732 CPU outside affinity
+  ;;   -38  -ENOSYS (unknown syscall nr)       -733 PI priority inversion
+  ;;   -901 bad arg / not initialized          -902 table full / duplicate TID
+  ;;   -903 spinlock timeout
+  (:export [o1_sxs_init
+            o1_sxs_spawn
+            o1_sxs_tick
+            o1_sxs_ctl
+            o1_sxs_syscall
+            o1_sxs_futex
+            o1_sxs_epoll
+            o1_sxs_query]))
+
+(defn- bss-addr-0-4096 [] 0)
+(defn- bss-addr-1-4096 [] 0)
+(defn- bss-addr-2-4096 [] 0)
+
+;; ---- Low-level table accessors ----
+(defn- s0-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-0-4096) 4096 off))
+(defn- s0-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-0-4096) 4096 off v))
+(defn- s1-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-1-4096) 4096 off))
+(defn- s1-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-1-4096) 4096 off v))
+(defn- s2-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-2-4096) 4096 off))
+(defn- s2-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-2-4096) 4096 off v))
+
+(defn- task-hdr-get [slot :i64] :i64 (s0-get (* slot 32)))
+(defn- task-hdr-set [slot :i64 w :i64] :i64 (s0-set (* slot 32) w))
+(defn- task-qrem-get [slot :i64] :i64 (s0-get (+ (* slot 32) 8)))
+(defn- task-qrem-set [slot :i64 v :i64] :i64 (s0-set (+ (* slot 32) 8) v))
+(defn- task-wait-get [slot :i64] :i64 (s0-get (+ (* slot 32) 16)))
+(defn- task-wait-set [slot :i64 v :i64] :i64 (s0-set (+ (* slot 32) 16) v))
+(defn- task-sec-get [slot :i64] :i64 (s0-get (+ (* slot 32) 24)))
+(defn- task-sec-set [slot :i64 v :i64] :i64 (s0-set (+ (* slot 32) 24) v))
+
+(defn- cpu-cur-get [cpu :i64] :i64 (s0-get (+ 512 (* cpu 32))))
+(defn- cpu-cur-set [cpu :i64 slot :i64] :i64 (s0-set (+ 512 (* cpu 32)) slot))
+(defn- cpu-mask-set [cpu :i64 v :i64] :i64 (s0-set (+ 520 (* cpu 32)) v))
+(defn- cpu-lock-set [cpu :i64 v :i64] :i64 (s0-set (+ 528 (* cpu 32)) v))
+(defn- cpu-ipi-get [cpu :i64] :i64 (s0-get (+ 536 (* cpu 32))))
+(defn- cpu-ipi-set [cpu :i64 v :i64] :i64 (s0-set (+ 536 (* cpu 32)) v))
+
+(defn- fd-hdr-get [fd :i64] :i64 (s1-get (* fd 16)))
+(defn- fd-hdr-set [fd :i64 w :i64] :i64 (s1-set (* fd 16) w))
+(defn- fd-val-get [fd :i64] :i64 (s1-get (+ (* fd 16) 8)))
+(defn- fd-val-set [fd :i64 v :i64] :i64 (s1-set (+ (* fd 16) 8) v))
+
+(defn- ftx-get [key :i64] :i64 (s2-get (* key 8)))
+(defn- ftx-set [key :i64 v :i64] :i64 (s2-set (* key 8) v))
+(defn- ep-hdr-get [idx :i64] :i64 (s2-get (+ 256 (* idx 16))))
+(defn- ep-hdr-set [idx :i64 w :i64] :i64 (s2-set (+ 256 (* idx 16)) w))
+(defn- ep-data-set [idx :i64 v :i64] :i64 (s2-set (+ 264 (* idx 16)) v))
+
+;; ---- Atomic SMP helpers ----
+(defn- spin-lock [rem :i64] :i64
+  (cond
+    (<= rem 0) -903
+    (= (kernel-atomic-cas64 (+ (bss-addr-0-4096) 640) 0 1) 0) 0
+    :else (spin-lock (- rem 1))))
+
+(defn- spin-unlock [] :i64
+  (kernel-atomic-store-rel (+ (bss-addr-0-4096) 640) 0))
+
+(defn- bump-atomic [off :i64] :i64
+  (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) 1))
+
+(defn- init-ok? [] :bool
+  (= (kernel-atomic-load-acq (+ (bss-addr-0-4096) 688)) 1))
+
+;; ---- Bit-packing helpers ----
+(defn- cpu-bit [cpu :i64] :i64
+  (cond
+    (= cpu 0) 1
+    (= cpu 1) 2
+    (= cpu 2) 4
+    (= cpu 3) 8
+    :else 0))
+
+(defn- ipi-bit [kind :i64] :i64
+  (cond
+    (= kind 1) 1
+    (= kind 2) 2
+    (= kind 3) 4
+    :else 0))
+
+(defn- popcount4 [m :i64] :i64
+  (+ (bit-and m 1)
+     (+ (bit-and (u64-shift-right m 1) 1)
+        (+ (bit-and (u64-shift-right m 2) 1)
+           (bit-and (u64-shift-right m 3) 1)))))
+
+(defn- task-pack [tid :i64 st :i64 bprio :i64 eprio :i64 cpu :i64] :i64
+  (bit-or tid
+    (bit-or (* st 256)
+      (bit-or (* bprio 2048)
+        (bit-or (* eprio 524288)
+                (* cpu 134217728))))))
+
+(defn- task-pack-full [tid :i64 st :i64 bprio :i64 eprio :i64 cpu :i64] :i64
+  (task-pack tid st bprio eprio cpu))
+
+(defn- task-pack-meta [aff :i64 pin :i64 grant :i64] :i64
+  (bit-or (* aff 1073741824)
+    (bit-or (* pin 17179869184)
+            (* grant 34359738368))))
+
+(defn- task-tid [w :i64] :i64 (bit-and w 255))
+(defn- task-state [w :i64] :i64 (bit-and (u64-shift-right w 8) 7))
+(defn- task-bprio [w :i64] :i64 (bit-and (u64-shift-right w 11) 255))
+(defn- task-eprio [w :i64] :i64 (bit-and (u64-shift-right w 19) 255))
+(defn- task-cpu [w :i64] :i64 (bit-and (u64-shift-right w 27) 7))
+(defn- task-aff [w :i64] :i64 (bit-and (u64-shift-right w 30) 15))
+(defn- task-pin [w :i64] :i64 (bit-and (u64-shift-right w 34) 1))
+(defn- task-grant [w :i64] :i64 (bit-and (u64-shift-right w 35) 131071))
+
+(defn- task-with-st-cpu [w :i64 st :i64 cpu :i64] :i64
+  (bit-or (task-pack-full (task-tid w) st (task-bprio w) (task-eprio w) cpu)
+          (task-pack-meta (task-aff w) (task-pin w) (task-grant w))))
+
+(defn- task-with-eprio [w :i64 eprio :i64] :i64
+  (bit-or (task-pack-full (task-tid w) (task-state w) (task-bprio w) eprio (task-cpu w))
+          (task-pack-meta (task-aff w) (task-pin w) (task-grant w))))
+
+(defn- fd-pack [owner :i64 kind :i64 open :i64 rights :i64 gen :i64] :i64
+  (bit-or owner
+    (bit-or (* kind 256)
+      (bit-or (* open 4096)
+        (bit-or (* rights 8192)
+                (* gen 2097152))))))
+
+(defn- fd-owner [w :i64] :i64 (bit-and w 255))
+(defn- fd-kind [w :i64] :i64 (bit-and (u64-shift-right w 8) 15))
+(defn- fd-open [w :i64] :i64 (bit-and (u64-shift-right w 12) 1))
+(defn- fd-rights [w :i64] :i64 (bit-and (u64-shift-right w 13) 255))
+(defn- fd-gen [w :i64] :i64 (bit-and (u64-shift-right w 21) 16777215))
+
+(defn- ep-pack [epfd :i64 tfd :i64 ev :i64 rdy :i64] :i64
+  (bit-or epfd
+    (bit-or (* tfd 64)
+      (bit-or (* ev 4096)
+              (* rdy 1048576)))))
+
+(defn- ep-epfd [w :i64] :i64 (bit-and w 63))
+(defn- ep-tfd [w :i64] :i64 (bit-and (u64-shift-right w 6) 63))
+(defn- ep-ev [w :i64] :i64 (bit-and (u64-shift-right w 12) 255))
+(defn- ep-rdy [w :i64] :i64 (bit-and (u64-shift-right w 20) 255))
+
+;; ---- Zero / Scan helpers ----
+(defn- zero-u64-arr [base :i64 i :i64 n :i64] :i64
+  (if (>= i n)
+    0
+    (let [w (kernel-store-u64-4k base 4096 (* i 8) 0)]
+      (zero-u64-arr base (+ i 1) n))))
+
+(defn- init-cpus-idle [cpu :i64] :i64
+  (if (>= cpu 4)
+    0
+    (let [w (cpu-cur-set cpu -1)]
+      (init-cpus-idle (+ cpu 1)))))
+
+(defn- find-free-task [slot :i64] :i64
+  (cond
+    (>= slot 16) -902
+    (= (task-hdr-get slot) 0) slot
+    :else (find-free-task (+ slot 1))))
+
+(defn- find-task-by-tid [slot :i64 tid :i64] :i64
+  (cond
+    (>= slot 16) -730
+    (and (not (= (task-hdr-get slot) 0)) (= (task-tid (task-hdr-get slot)) tid)) slot
+    :else (find-task-by-tid (+ slot 1) tid)))
+
+(defn- find-free-fd [fd :i64] :i64
+  (cond
+    (>= fd 32) -902
+    (= (fd-open (fd-hdr-get fd)) 0) fd
+    :else (find-free-fd (+ fd 1))))
+
+(defn- fd-check-handle [tid :i64 handle :i64] :i64
+  (if (<= handle 0)
+    -9
+    (let [fd (bit-and handle 63)
+          hgen (u64-shift-right handle 6)
+          w (if (and (>= fd 1) (<= fd 31)) (fd-hdr-get fd) 0)]
+      (if (or (< fd 1) (> fd 31) (= (fd-open w) 0) (not (= (fd-owner w) tid)) (not (= (fd-gen w) hgen)))
+        -9
+        fd))))
+
+(defn- pick-best-runnable [slot :i64 cpu :i64 cbit :i64 best-slot :i64 best-prio :i64] :i64
+  (if (>= slot 16)
+    best-slot
+    (let [w (task-hdr-get slot)]
+      (if (and (not (= w 0))
+               (= (task-state w) 0)
+               (not (= (bit-and (task-aff w) cbit) 0))
+               (or (= (task-pin w) 0) (= (task-cpu w) cpu)))
+        (let [ep (task-eprio w)]
+          (if (< ep best-prio)
+            (pick-best-runnable (+ slot 1) cpu cbit slot ep)
+            (pick-best-runnable (+ slot 1) cpu cbit best-slot best-prio)))
+        (pick-best-runnable (+ slot 1) cpu cbit best-slot best-prio)))))
+
+(defn- send-ipi-loop [cpu :i64 dst-mask :i64 bit :i64] :i64
+  (if (>= cpu 4)
+    0
+    (let [hit (if (not (= (bit-and dst-mask (cpu-bit cpu)) 0))
+                (cpu-ipi-set cpu (bit-or (cpu-ipi-get cpu) bit))
+                0)]
+      (send-ipi-loop (+ cpu 1) dst-mask bit))))
+
+(defn- clear-ep-for-fd [idx :i64 fd :i64] :i64
+  (if (>= idx 16)
+    0
+    (let [w (ep-hdr-get idx)
+          clr (if (and (not (= w 0)) (or (= (ep-epfd w) fd) (= (ep-tfd w) fd)))
+                (let [a (ep-hdr-set idx 0)]
+                  (ep-data-set idx 0))
+                0)]
+      (clear-ep-for-fd (+ idx 1) fd))))
+
+(defn- find-ep-entry [idx :i64 epfd :i64 tfd :i64] :i64
+  (if (>= idx 16)
+    -2
+    (let [w (ep-hdr-get idx)]
+      (if (and (not (= w 0)) (= (ep-epfd w) epfd) (= (ep-tfd w) tfd))
+        idx
+        (find-ep-entry (+ idx 1) epfd tfd)))))
+
+(defn- find-free-ep [idx :i64] :i64
+  (cond
+    (>= idx 16) -902
+    (= (ep-hdr-get idx) 0) idx
+    :else (find-free-ep (+ idx 1))))
+
+(defn- wake-futex-loop [slot :i64 key :i64 rem :i64 woken :i64] :i64
+  (if (or (>= slot 16) (<= rem 0))
+    woken
+    (let [w (task-hdr-get slot)]
+      (if (and (not (= w 0)) (= (task-state w) 2) (= (task-wait-get slot) key))
+        (let [s1 (task-hdr-set slot (task-with-st-cpu w 0 (task-cpu w)))
+              w1 (task-wait-set slot 0)]
+          (wake-futex-loop (+ slot 1) key (- rem 1) (+ woken 1)))
+        (wake-futex-loop (+ slot 1) key rem woken)))))
+
+(defn- ep-signal-loop [idx :i64 tfd :i64 events :i64 armed :i64] :i64
+  (if (>= idx 16)
+    armed
+    (let [w (ep-hdr-get idx)]
+      (if (and (not (= w 0)) (= (ep-tfd w) tfd))
+        (let [hit (bit-and events (ep-ev w))]
+          (if (not (= hit 0))
+            (let [s1 (ep-hdr-set idx (ep-pack (ep-epfd w) tfd (ep-ev w) (bit-or (ep-rdy w) hit)))]
+              (ep-signal-loop (+ idx 1) tfd events (+ armed 1)))
+            (ep-signal-loop (+ idx 1) tfd events armed)))
+        (ep-signal-loop (+ idx 1) tfd events armed)))))
+
+(defn- ep-wait-loop [idx :i64 epfd :i64 ready :i64] :i64
+  (if (>= idx 16)
+    ready
+    (let [w (ep-hdr-get idx)]
+      (if (and (not (= w 0)) (= (ep-epfd w) epfd) (not (= (ep-rdy w) 0)))
+        (let [s1 (ep-hdr-set idx (ep-pack epfd (ep-tfd w) (ep-ev w) 0))]
+          (ep-wait-loop (+ idx 1) epfd (+ ready 1)))
+        (ep-wait-loop (+ idx 1) epfd ready)))))
+
+;; ---- Dual-ISA syscall tables ----
+(defn- gki-canon [isa :i64 nr :i64] :i64
+  (cond
+    (= isa 1)
+      (cond
+        (= nr 63) 1 (= nr 64) 2 (= nr 56) 3 (= nr 57) 4 (= nr 222) 5
+        (= nr 226) 6 (= nr 172) 8 (= nr 277) 9 (= nr 94) 15 (= nr 198) 19
+        :else -38)
+    (= isa 2)
+      (cond
+        (= nr 0) 1 (= nr 1) 2 (= nr 257) 3 (= nr 3) 4 (= nr 9) 5
+        (= nr 10) 6 (= nr 39) 8 (= nr 317) 9 (= nr 231) 15 (= nr 41) 19
+        :else -38)
+    :else -22))
+
+(defn- gki-req-cap [cid :i64] :i64
+  (cond
+    (= cid 1) 1
+    (= cid 2) 2
+    (= cid 3) 4
+    (= cid 4) 8
+    (= cid 5) 16
+    (= cid 6) 32
+    (= cid 8) 0
+    (= cid 9) 0
+    (= cid 15) 2048
+    (= cid 19) 81920
+    :else -1))
+
+(defn- gki-sec-bit [cid :i64] :i64
+  (cond
+    (= cid 1) 2
+    (= cid 2) 4
+    (= cid 3) 8
+    (= cid 4) 16
+    (= cid 5) 32
+    (= cid 6) 64
+    (= cid 8) 256
+    (= cid 9) 512
+    (= cid 15) 32768
+    (= cid 19) 524288
+    :else 0))
+
+;; ---- Locked operation cores ----
+(defn- spawn-locked [tid :i64 prio :i64 cpu :i64 aff :i64 grant :i64] :i64
+  (let [pin (bit-and (u64-shift-right aff 4) 1)
+        amask (bit-and aff 15)
+        dup (find-task-by-tid 0 tid)]
+    (if (>= dup 0)
+      -902
+      (let [slot (find-free-task 0)]
+        (if (< slot 0)
+          slot
+          (let [cur (cpu-cur-get cpu)
+                st (if (< cur 0) 1 0)
+                hdr (bit-or (task-pack-full tid st prio prio cpu)
+                            (task-pack-meta amask pin grant))
+                w0 (task-hdr-set slot hdr)
+                w1 (task-qrem-set slot (s0-get 696))
+                w2 (task-wait-set slot 0)
+                w3 (task-sec-set slot 1048575)
+                c0 (if (< cur 0) (cpu-cur-set cpu slot) 0)]
+            slot))))))
+
+(defn- tick-locked [cpu :i64 timer-masked :i64 lock-held :i64 force-preempt :i64] :i64
+  (let [m0 (cpu-mask-set cpu timer-masked)
+        m1 (cpu-lock-set cpu lock-held)
+        cur-slot (cpu-cur-get cpu)]
+    ;; kotoba#1466 invariant: while APIC LVT timer is masked and current task
+    ;; holds a lock, keep the lock holder running instead of stranding it.
+    (if (and (>= cur-slot 0) (= timer-masked 1) (> lock-held 0))
+      (let [d (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) 664) 1)]
+        (task-tid (task-hdr-get cur-slot)))
+      (let [cbit (cpu-bit cpu)
+            defq (s0-get 696)
+            best-slot (pick-best-runnable 0 cpu cbit -1 999)]
+        (if (< cur-slot 0)
+          (if (< best-slot 0)
+            0
+            (let [bw (task-hdr-get best-slot)
+                  s1 (task-hdr-set best-slot (task-with-st-cpu bw 1 cpu))
+                  q1 (task-qrem-set best-slot defq)
+                  c1 (cpu-cur-set cpu best-slot)]
+              (task-tid bw)))
+          (let [cw (task-hdr-get cur-slot)
+                cprio (task-eprio cw)
+                new-q (- (task-qrem-get cur-slot) 1)
+                bprio (if (>= best-slot 0) (task-eprio (task-hdr-get best-slot)) 999)
+                do-sw (and (>= best-slot 0)
+                           (or (< bprio cprio)
+                               (and (<= bprio cprio)
+                                    (or (<= new-q 0) (= force-preempt 1)))))]
+            (if do-sw
+              (let [bw (task-hdr-get best-slot)
+                    s0 (task-hdr-set cur-slot (task-with-st-cpu cw 0 (task-cpu cw)))
+                    q0 (task-qrem-set cur-slot (if (<= new-q 0) defq new-q))
+                    s1 (task-hdr-set best-slot (task-with-st-cpu bw 1 cpu))
+                    q1 (task-qrem-set best-slot defq)
+                    c1 (cpu-cur-set cpu best-slot)
+                    bp (bump-atomic 656)]
+                (task-tid bw))
+              (let [q0 (task-qrem-set cur-slot (if (<= new-q 0) defq new-q))]
+                (task-tid cw)))))))))
+
+(defn- ctl-locked [op :i64 a0 :i64 a1 :i64 a2 :i64 a3 :i64] :i64
+  (cond
+    (= op 1)
+      (let [slot (find-task-by-tid 0 a0)]
+        (cond
+          (< slot 0) -730
+          (= (task-state (task-hdr-get slot)) 3) -730
+          (or (< a1 0) (> a1 139)) -901
+          (> a1 (task-eprio (task-hdr-get slot))) -733
+          :else
+            (let [s1 (task-hdr-set slot (task-with-eprio (task-hdr-get slot) a1))]
+              a1)))
+    (= op 2)
+      (let [slot (find-task-by-tid 0 a0)]
+        (cond
+          (< slot 0) -730
+          (= (task-state (task-hdr-get slot)) 3) -730
+          :else
+            (let [w (task-hdr-get slot)
+                  bp (task-bprio w)
+                  s1 (task-hdr-set slot (task-with-eprio w bp))]
+              bp)))
+    (= op 3)
+      (let [slot (find-task-by-tid 0 a0)]
+        (cond
+          (< slot 0) -730
+          (or (< a1 0) (> a1 3)) -901
+          :else
+            (let [w (task-hdr-get slot)
+                  omask (s0-get 648)
+                  cur-cpu (task-cpu w)
+                  tbit (cpu-bit a1)]
+              (cond
+                (= (task-state w) 3) -730
+                (= (bit-and omask tbit) 0) -721
+                (and (= (task-pin w) 1) (not (= cur-cpu a1))) -731
+                (= (bit-and (task-aff w) tbit) 0) -732
+                (= cur-cpu a1) a1
+                :else
+                  (let [rel (if (= (cpu-cur-get cur-cpu) slot)
+                              (let [c0 (cpu-cur-set cur-cpu -1)]
+                                (task-hdr-set slot (task-with-st-cpu w 0 a1)))
+                              (task-hdr-set slot (task-with-st-cpu w (task-state w) a1)))]
+                    a1)))))
+    (= op 4)
+      (let [omask (s0-get 648)
+            bit (ipi-bit a2)]
+        (cond
+          (or (< a0 0) (> a0 3)) -720
+          (= bit 0) -722
+          (or (<= a1 0) (> a1 15) (not (= (bit-and a1 omask) a1))) -721
+          :else
+            (let [s1 (send-ipi-loop 0 a1 bit)
+                  bp (bump-atomic 680)]
+              a1)))
+    (= op 5)
+      (let [bit (ipi-bit a1)]
+        (cond
+          (or (< a0 0) (> a0 3) (= bit 0)) -901
+          (= (bit-and (cpu-ipi-get a0) bit) 0) -704
+          :else
+            (let [rem (bit-and (cpu-ipi-get a0) (bit-xor 7 bit))
+                  s1 (cpu-ipi-set a0 rem)]
+              rem)))
+    :else -901))
+
+(defn- syscall-locked [isa :i64 nr :i64 tid :i64 a0 :i64 a1 :i64] :i64
+  (let [cid (gki-canon isa nr)]
+    (if (< cid 0)
+      cid
+      (let [slot (find-task-by-tid 0 tid)]
+        (if (< slot 0)
+          -730
+          (let [w (task-hdr-get slot)
+                st (task-state w)
+                grant (task-grant w)
+                sec (task-sec-get slot)
+                req (gki-req-cap cid)
+                sbit (gki-sec-bit cid)]
+            (cond
+              (= st 3) -730
+              (or (< req 0) (= (bit-and sec sbit) 0)) -1
+              (not (= (bit-and grant req) req)) -1
+              :else
+                (let [bc (bump-atomic 672)]
+                  (cond
+                    (= cid 1)
+                      (let [fd (fd-check-handle tid a0)]
+                        (cond
+                          (< fd 0) fd
+                          (= (bit-and (fd-rights (fd-hdr-get fd)) 1) 0) -13
+                          :else (fd-val-get fd)))
+                    (= cid 2)
+                      (let [fd (fd-check-handle tid a0)]
+                        (cond
+                          (< fd 0) fd
+                          (= (bit-and (fd-rights (fd-hdr-get fd)) 2) 0) -13
+                          :else
+                            (let [sv (fd-val-set fd a1)] 8)))
+                    (= cid 3)
+                      (cond
+                        (or (and (not (= a0 1)) (not (= a0 2))) (< a1 1) (> a1 3)) -22
+                        :else
+                          (let [fd (find-free-fd 1)]
+                            (if (< fd 0)
+                              fd
+                              (let [gen (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) 704) 1)
+                                    h1 (fd-hdr-set fd (fd-pack tid a0 1 a1 gen))
+                                    v1 (fd-val-set fd 0)]
+                                (+ fd (* gen 64))))))
+                    (= cid 4)
+                      (let [fd (fd-check-handle tid a0)]
+                        (if (< fd 0)
+                          fd
+                          (let [c1 (fd-hdr-set fd 0)
+                                c2 (fd-val-set fd 0)
+                                c3 (clear-ep-for-fd 0 fd)]
+                            0)))
+                    (= cid 5)
+                      (cond
+                        (or (< a0 0) (> a0 7) (<= a1 0) (not (= (bit-and a1 4095) 0))) -22
+                        (= (bit-and a0 6) 6) -13
+                        :else 5)
+                    (= cid 6)
+                      (cond
+                        (or (< a0 0) (> a0 7) (<= a1 0) (not (= (bit-and a1 4095) 0))) -22
+                        (= (bit-and a0 6) 6) -13
+                        :else 6)
+                    (= cid 8) tid
+                    (= cid 9)
+                      (cond
+                        (or (< a0 0) (> a0 1048575)) -22
+                        (not (= (bit-and a0 sec) a0)) -1
+                        :else
+                          (let [ns (task-sec-set slot a0)] a0))
+                    (= cid 15)
+                      (let [cpu (task-cpu w)
+                            rel (if (= (cpu-cur-get cpu) slot) (cpu-cur-set cpu -1) 0)
+                            ex (task-hdr-set slot (task-with-st-cpu w 3 cpu))]
+                        a0)
+                    (= cid 19) 19
+                    :else -38)))))))))
+
+(defn- futex-locked [op :i64 key :i64 tid :i64 val :i64 max-wake :i64] :i64
+  (let [slot (find-task-by-tid 0 tid)]
+    (cond
+      (< slot 0) -730
+      (= (task-state (task-hdr-get slot)) 3) -730
+      (= op 0)
+        (let [sv (ftx-set key val)] val)
+      (= op 1)
+        (if (not (= (ftx-get key) val))
+          -11
+          (let [w (task-hdr-get slot)
+                cpu (task-cpu w)
+                rel (if (= (cpu-cur-get cpu) slot) (cpu-cur-set cpu -1) 0)
+                s1 (task-hdr-set slot (task-with-st-cpu w 2 cpu))
+                w1 (task-wait-set slot key)]
+            0))
+      (= op 2)
+        (if (<= max-wake 0)
+          -901
+          (wake-futex-loop 0 key max-wake 0))
+      :else -901)))
+
+(defn- epoll-locked [op :i64 tid :i64 ep-handle :i64 fd-handle :i64 events :i64] :i64
+  (let [epfd (fd-check-handle tid ep-handle)]
+    (cond
+      (< epfd 0) epfd
+      (not (= (fd-kind (fd-hdr-get epfd)) 2)) -22
+      (= op 1)
+        (let [tfd (fd-check-handle tid fd-handle)]
+          (cond
+            (< tfd 0) tfd
+            (or (<= events 0) (> events 255)) -22
+            (>= (find-ep-entry 0 epfd tfd) 0) -17
+            :else
+              (let [idx (find-free-ep 0)]
+                (if (< idx 0)
+                  idx
+                  (let [s1 (ep-hdr-set idx (ep-pack epfd tfd events 0))
+                        d1 (ep-data-set idx 0)]
+                    idx)))))
+      (= op 2)
+        (let [tfd (fd-check-handle tid fd-handle)]
+          (if (< tfd 0)
+            tfd
+            (let [idx (find-ep-entry 0 epfd tfd)]
+              (if (< idx 0)
+                -2
+                (let [c1 (ep-hdr-set idx 0)
+                      c2 (ep-data-set idx 0)]
+                  0)))))
+      (= op 3)
+        (let [tfd (fd-check-handle tid fd-handle)]
+          (cond
+            (< tfd 0) tfd
+            (or (<= events 0) (> events 255)) -22
+            :else (ep-signal-loop 0 tfd events 0)))
+      (= op 4) (ep-wait-loop 0 epfd 0)
+      :else -901)))
+
+;; ---- Exported C-ABI Kernel Functions (8 exports, <= 5 :i64 params each) ----
+
+(defn o1_sxs_init [online-mask :i64 default-quantum :i64] :i64
+  (if (or (< online-mask 1) (> online-mask 15) (< default-quantum 1) (> default-quantum 1024))
+    -901
+    (let [z0 (zero-u64-arr (bss-addr-0-4096) 0 512)
+          z1 (zero-u64-arr (bss-addr-1-4096) 0 512)
+          z2 (zero-u64-arr (bss-addr-2-4096) 0 512)
+          ci (init-cpus-idle 0)
+          om (s0-set 648 online-mask)
+          dq (s0-set 696 default-quantum)
+          fg (s0-set 704 1)
+          lk (kernel-atomic-store-rel (+ (bss-addr-0-4096) 640) 0)
+          in (kernel-atomic-store-rel (+ (bss-addr-0-4096) 688) 1)]
+      (popcount4 online-mask))))
+
+(defn o1_sxs_spawn [tid :i64 prio :i64 cpu-id :i64 aff-pin :i64 grant-mask :i64] :i64
+  (cond
+    (not (init-ok?)) -901
+    (or (< tid 1) (> tid 255) (< prio 0) (> prio 139) (< cpu-id 0) (> cpu-id 3)
+        (< aff-pin 0) (> aff-pin 31) (< grant-mask 0) (> grant-mask 131071)) -901
+    (= (bit-and (s0-get 648) (cpu-bit cpu-id)) 0) -721
+    (= (bit-and (bit-and aff-pin 15) (cpu-bit cpu-id)) 0) -732
+    :else
+      (let [lk (spin-lock 64)]
+        (if (< lk 0)
+          lk
+          (let [res (spawn-locked tid prio cpu-id aff-pin grant-mask)
+                ul (spin-unlock)]
+            res)))))
+
+(defn o1_sxs_tick [cpu-id :i64 timer-masked :i64 lock-held :i64 force-preempt :i64] :i64
+  (cond
+    (not (init-ok?)) -901
+    (or (< cpu-id 0) (> cpu-id 3)
+        (and (not (= timer-masked 0)) (not (= timer-masked 1)))
+        (< lock-held 0)
+        (and (not (= force-preempt 0)) (not (= force-preempt 1)))) -901
+    (= (bit-and (s0-get 648) (cpu-bit cpu-id)) 0) -721
+    :else
+      (let [lk (spin-lock 64)]
+        (if (< lk 0)
+          lk
+          (let [res (tick-locked cpu-id timer-masked lock-held force-preempt)
+                ul (spin-unlock)]
+            res)))))
+
+(defn o1_sxs_ctl [op :i64 a0 :i64 a1 :i64 a2 :i64 a3 :i64] :i64
+  (if (not (init-ok?))
+    -901
+    (let [lk (spin-lock 64)]
+      (if (< lk 0)
+        lk
+        (let [res (ctl-locked op a0 a1 a2 a3)
+              ul (spin-unlock)]
+          res)))))
+
+(defn o1_sxs_syscall [isa :i64 nr :i64 tid :i64 a0 :i64 a1 :i64] :i64
+  (if (not (init-ok?))
+    -901
+    (let [lk (spin-lock 64)]
+      (if (< lk 0)
+        lk
+        (let [res (syscall-locked isa nr tid a0 a1)
+              ul (spin-unlock)]
+          res)))))
+
+(defn o1_sxs_futex [op :i64 key :i64 tid :i64 val :i64 max-wake :i64] :i64
+  (cond
+    (not (init-ok?)) -901
+    (or (< key 1) (> key 15)) -901
+    :else
+      (let [lk (spin-lock 64)]
+        (if (< lk 0)
+          lk
+          (let [res (futex-locked op key tid val max-wake)
+                ul (spin-unlock)]
+            res)))))
+
+(defn o1_sxs_epoll [op :i64 tid :i64 ep-handle :i64 fd-handle :i64 events :i64] :i64
+  (if (not (init-ok?))
+    -901
+    (let [lk (spin-lock 64)]
+      (if (< lk 0)
+        lk
+        (let [res (epoll-locked op tid ep-handle fd-handle events)
+              ul (spin-unlock)]
+          res)))))
+
+(defn o1_sxs_query [kind :i64 arg :i64] :i64
+  (cond
+    (= kind 0) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 656))
+    (= kind 1) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 664))
+    (= kind 2) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 672))
+    (= kind 3) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 680))
+    (= kind 4)
+      (if (or (< arg 0) (> arg 3))
+        -901
+        (let [slot (cpu-cur-get arg)]
+          (if (< slot 0) 0 (task-tid (task-hdr-get slot)))))
+    (= kind 5)
+      (let [slot (find-task-by-tid 0 arg)]
+        (if (< slot 0) -730 (task-eprio (task-hdr-get slot))))
+    (= kind 6)
+      (let [slot (find-task-by-tid 0 arg)]
+        (if (< slot 0) -730 (task-state (task-hdr-get slot))))
+    (= kind 7) (kernel-atomic-load-acq (+ (bss-addr-0-4096) 640))
+    :else -901))
