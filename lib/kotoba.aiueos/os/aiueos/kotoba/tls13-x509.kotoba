@@ -1,0 +1,391 @@
+;; Strict canonical DER X.509 v3 certificate metadata parser in pure Kotoba (VULN-001, VULN-002).
+;; Companion object to tls13-cert.kotoba and tls13-san.kotoba so each module stays compact for pinned
+;; Amu ce982703 (--fuel 4194304). Zero .bss, 16 KiB window tier.
+;; Output layout in out[0..192):
+;;   [0..64)   pubkey (Qx || Qy)          [64..128)  sig (r || s)
+;;   [128..136) not_before (u64 LE)       [136..144) not_after (u64 LE)
+;;   [144..148) tbs_off    [148..152) tbs_len
+;;   [152..156) issuer_off [156..160) issuer_len
+;;   [160..164) subject_off [164..168) subject_len
+;;   [168..172) spki_off   [172..176) spki_len
+;;   [176..180) san_off    [180..184) san_len
+;;   [184..188) flags (bit0 has_bc, bit1 is_ca, bit2 has_pathlen, bit3 has_ku,
+;;                     bit4 ku_digital_sig, bit5 ku_key_cert_sign, bit6 has_san, bit7 is_v3)
+;;   [188..192) pathlen (u32 LE)
+(ns aiueos.tls13-x509
+  (:export [kotoba_aiueos_tls13_parse_x509]))
+
+(defn- canonical? [x :i64] :bool (= (u64-shift-right x 32) 0))
+(defn- pk [hi :i64 lo :i64] :i64 (+ (* hi 4294967296) lo))
+(defn- hi [q :i64] :i64 (u64-shift-right q 32))
+(defn- lo [q :i64] :i64 (bit-and q 4294967295))
+
+(defn- put-u32-192 [o :i64 at :i64 v :i64] :i64
+  (loop [i 0 x v]
+    (if (= i 4) 0
+      (let [w (kernel-store-u8-16k o 192 (+ at i) (bit-and x 255))]
+        (recur (+ (+ i 1) (* 0 w)) (u64-shift-right x 8))))))
+
+(defn- be-n [p :i64 n :i64 off :i64 len :i64] :i64
+  (let [end (+ off len)]
+    (loop [i off acc 0]
+      (if (= i end) acc
+        (recur (+ i 1) (+ (* acc 256) (kernel-load-u8-16k p n i)))))))
+
+(defn- put-u64-192 [o :i64 at :i64 v :i64] :i64
+  (+ (put-u32-192 o at (bit-and v 4294967295))
+     (put-u32-192 o (+ at 4) (u64-shift-right v 32))))
+
+(defn- read-u64-192 [o :i64 at :i64] :i64
+  (loop [i 7 acc 0]
+    (let [v (+ (* acc 256) (kernel-load-u8-16k o 192 (+ at i)))]
+      (if (= i 0) v (recur (- i 1) v)))))
+
+(defn- set-flag-192 [o :i64 bit :i64] :i64
+  (kernel-store-u8-16k o 192 184 (bit-and (bit-or (kernel-load-u8-16k o 192 184) bit) 255)))
+
+(defn- zero-range [o :i64 on :i64 off-end :i64] :i64
+  (let [end (lo off-end)]
+    (loop [i (hi off-end)]
+      (if (>= i end) 0
+        (let [w (kernel-store-u8-16k o on i 0)]
+          (recur (+ (+ i 1) (* 0 w))))))))
+
+(defn- copy-bytes [s :i64 sn :i64 o :i64 on :i64 q :i64] :i64
+  (let [from0 (hi q) to0 (bit-and (u64-shift-right q 16) 65535) left0 (bit-and q 65535)]
+    (loop [from from0 to to0 left left0]
+      (if (= left 0) 0
+        (let [w (kernel-store-u8-16k o on to (kernel-load-u8-16k s sn from))]
+          (recur (+ from 1) (+ to 1) (+ (- left 1) (* 0 w))))))))
+
+;; Strict canonical DER TLV decoder over [off..end).
+(defn- der-tlv [p :i64 n :i64 oe :i64] :i64
+  (let [off (hi oe) end (lo oe)]
+    (if (> (+ off 2) end) -1
+      (let [tag (kernel-load-u8-16k p n off) l0 (kernel-load-u8-16k p n (+ off 1))]
+        (if (= (bit-and tag 31) 31) -1
+          (cond
+            (< l0 128)
+              (let [co (+ off 2) ce (+ co l0)]
+                (if (> ce end) -1 (pk co ce)))
+            (= l0 128) -1
+            (= l0 129)
+              (if (> (+ off 3) end) -1
+                (let [lv (kernel-load-u8-16k p n (+ off 2)) co (+ off 3) ce (+ co lv)]
+                  (if (or (< lv 128) (> ce end)) -1 (pk co ce))))
+            (= l0 130)
+              (if (> (+ off 4) end) -1
+                (let [lv (be-n p n (+ off 2) 2)
+                      co (+ off 4) ce (+ co lv)]
+                  (if (or (< lv 256) (> ce end)) -1 (pk co ce))))
+            :else -1))))))
+
+(defn- der-tlv-tag [p :i64 n :i64 oe :i64 tag :i64] :i64
+  (let [off (hi oe) end (lo oe)]
+    (if (or (> (+ off 2) end) (not= (kernel-load-u8-16k p n off) tag)) -1
+      (der-tlv p n oe))))
+
+(defn- der-int-ecdsa [p :i64 n :i64 oe :i64 r :i64 rn :i64] :i64
+  (let [t (der-tlv-tag p n oe 2)]
+    (if (< t 0) 0
+      (let [co (hi t) ce (lo t) len (- ce co)]
+        (if (or (< len 1) (> len 33)) 0
+          (let [b0 (kernel-load-u8-16k p n co)]
+            (if (or (not= (bit-and b0 128) 0)
+                    (and (= len 1) (= b0 0))
+                    (and (= b0 0) (= (bit-and (kernel-load-u8-16k p n (+ co 1)) 128) 0))) 0
+              (let [skip (if (= b0 0) 1 0) count (- len skip)]
+                (if (or (< count 1) (> count 32)) 0
+                  (let [z (zero-range r rn 32)
+                        c (copy-bytes p n r rn (+ (* (+ co skip) 4294967296) (+ (* (- 32 count) 65536) count)))]
+                    (+ ce (* 0 (+ z c)))))))))))))
+
+(defn- parse-ecdsa-der-range [p :i64 n :i64 oe :i64 rs :i64 rs-len :i64] :i64
+  (let [off (hi oe) end (lo oe)]
+    (if (or (< (- end off) 8) (< rs-len 64)) 0
+      (let [seq (der-tlv-tag p n oe 48)]
+        (if (or (< seq 0) (not= (lo seq) end)) 0
+          (let [co (hi seq) ce (lo seq)
+                r0 (kernel-subregion rs rs-len 0 32)
+                n1 (der-int-ecdsa p n (pk co ce) r0 32)]
+            (if (= n1 0) 0
+              (let [r1 (kernel-subregion rs rs-len 32 32)
+                    n2 (der-int-ecdsa p n (pk n1 ce) r1 32)]
+                (if (= n2 ce) 1 0)))))))))
+
+(defn- is-ecdsa-sha256-alg? [p :i64 n :i64 off :i64 end :i64] :bool
+  (and (<= (+ off 12) end)
+       (= (be-n p n off 6) 52819609004678)
+       (= (be-n p n (+ off 6) 6) 80050624135938)))
+
+(defn- is-p256-spki-prefix? [p :i64 n :i64 off :i64 end :i64] :bool
+  (and (<= (+ off 91) end)
+       (= (be-n p n off 7) 13608861894575914)
+       (= (be-n p n (+ off 7) 7) 37797697503232262)
+       (= (be-n p n (+ off 14) 7) 2298556049145091)
+       (= (be-n p n (+ off 21) 6) 1129631055876)))
+
+(defn- check-serial [p :i64 n :i64 oe :i64] :i64
+  (let [t (der-tlv-tag p n oe 2)]
+    (if (< t 0) 0
+      (let [co (hi t) ce (lo t) len (- ce co)]
+        (if (or (< len 1) (> len 21)) 0
+          (let [b0 (kernel-load-u8-16k p n co)]
+            (if (or (not= (bit-and b0 128) 0)
+                    (and (= len 1) (= b0 0))
+                    (and (= b0 0) (= (bit-and (kernel-load-u8-16k p n (+ co 1)) 128) 0))) 0
+              ce)))))))
+
+(defn- check-atvs [p :i64 n :i64 oe :i64] :i64
+  (let [end (lo oe)]
+    (loop [pos (hi oe)]
+      (if (= pos end) 1
+        (let [seq (der-tlv-tag p n (pk pos end) 48)]
+          (if (< seq 0) 0
+            (let [oid (der-tlv-tag p n seq 6)]
+              (if (or (< oid 0) (= (hi oid) (lo oid))) 0
+                (let [val (der-tlv p n (pk (lo oid) (lo seq)))]
+                  (if (or (< val 0) (not= (lo val) (lo seq))) 0
+                    (recur (lo seq))))))))))))
+
+(defn- check-rdns [p :i64 n :i64 oe :i64] :i64
+  (let [end (lo oe)]
+    (loop [pos (hi oe)]
+      (if (= pos end) 1
+        (let [st (der-tlv-tag p n (pk pos end) 49)]
+          (if (or (< st 0) (= (hi st) (lo st))) 0
+            (if (= (check-atvs p n st) 0) 0
+              (recur (lo st)))))))))
+
+(defn- dig [p :i64 n :i64 i :i64] :i64
+  (let [c (kernel-load-u8-16k p n i)] (if (and (>= c 48) (<= c 57)) (- c 48) -1)))
+
+(defn- d2 [p :i64 n :i64 i :i64] :i64
+  (let [a (dig p n i) c (dig p n (+ i 1))]
+    (if (or (< a 0) (< c 0)) -1 (+ (* a 10) c))))
+
+(defn- rem-loop [x :i64 m :i64] :i64
+  (loop [v x] (if (< v m) v (recur (- v m)))))
+
+(defn- leap? [y :i64] :bool
+  (if (not= (bit-and y 3) 0) false
+    (let [r400 (rem-loop y 400)]
+      (if (= r400 0) true (not= (rem-loop r400 100) 0)))))
+
+(defn- days-in-month [y :i64 m :i64] :i64
+  (cond
+    (or (= m 1) (= m 3) (= m 5) (= m 7) (= m 8) (= m 10) (= m 12)) 31
+    (or (= m 4) (= m 6) (= m 9) (= m 11)) 30
+    (= m 2) (if (leap? y) 29 28)
+    :else 0))
+
+(defn- days-before-month [y :i64 m :i64] :i64
+  (let [base (cond
+               (= m 1) 0 (= m 2) 31 (= m 3) 59 (= m 4) 90 (= m 5) 120 (= m 6) 151
+               (= m 7) 181 (= m 8) 212 (= m 9) 243 (= m 10) 273 (= m 11) 304 :else 334)]
+    (if (and (> m 2) (leap? y)) (+ base 1) base)))
+
+(defn- days-before-year [target :i64] :i64
+  (loop [cur 1970 acc 0]
+    (if (>= cur target) acc
+      (if (>= (- target cur) 400)
+        (recur (+ cur 400) (+ acc 146097))
+        (recur (+ cur 1) (+ acc (if (leap? cur) 366 365)))))))
+
+(defn- time-to-epoch [p :i64 n :i64 off :i64 y :i64] :i64
+  (let [mo (d2 p n off) da (d2 p n (+ off 2)) hh (d2 p n (+ off 4))
+        mi (d2 p n (+ off 6)) se (d2 p n (+ off 8)) z (kernel-load-u8-16k p n (+ off 10))]
+    (if (or (< y 1970) (> y 9999) (not= z 90)
+            (< mo 1) (> mo 12) (< da 1) (> da (days-in-month y mo))
+            (< hh 0) (> hh 23) (< mi 0) (> mi 59) (< se 0) (> se 59)) -1
+      (let [days (+ (+ (days-before-year y) (days-before-month y mo)) (- da 1))]
+        (+ (* days 86400) (+ (* hh 3600) (+ (* mi 60) se)))))))
+
+(defn- parse-time [p :i64 n :i64 oe :i64 out :i64 slot :i64] :i64
+  (let [off (hi oe) end (lo oe)]
+    (if (> (+ off 2) end) 0
+      (let [tag (kernel-load-u8-16k p n off) t (der-tlv p n oe)]
+        (if (< t 0) 0
+          (let [co (hi t) ce (lo t) len (- ce co)]
+            (cond
+              (and (= tag 23) (= len 13))
+                (let [yy (d2 p n co)]
+                  (if (< yy 0) 0
+                    (let [y (if (>= yy 50) (+ 1900 yy) (+ 2000 yy))
+                          ep (time-to-epoch p n (+ co 2) y)]
+                      (if (< ep 0) 0 (+ ce (* 0 (put-u64-192 out slot ep)))))))
+              (and (= tag 24) (= len 15))
+                (let [cc (d2 p n co) yy (d2 p n (+ co 2))]
+                  (if (or (< cc 0) (< yy 0)) 0
+                    (let [ep (time-to-epoch p n (+ co 4) (+ (* cc 100) yy))]
+                      (if (< ep 0) 0 (+ ce (* 0 (put-u64-192 out slot ep)))))))
+              :else 0)))))))
+
+(defn- valid-gn-tag? [tag :i64] :bool
+  (or (= tag 160) (= tag 129) (= tag 130) (= tag 163) (= tag 164)
+      (= tag 165) (= tag 134) (= tag 135) (= tag 136)))
+
+(defn- check-san-tlvs [p :i64 n :i64 oe :i64] :i64
+  (let [end (lo oe)]
+    (loop [pos (hi oe)]
+      (if (= pos end) 1
+        (if (or (>= pos end) (not (valid-gn-tag? (kernel-load-u8-16k p n pos)))) 0
+          (let [t (der-tlv p n (pk pos end))]
+            (if (< t 0) 0
+              (recur (lo t)))))))))
+
+(defn- is-ext-oid? [p :i64 n :i64 oid-oe :i64 last-byte :i64] :bool
+  (let [co (hi oid-oe) ce (lo oid-oe)]
+    (and (= (- ce co) 3)
+         (= (kernel-load-u8-16k p n co) 85)
+         (= (kernel-load-u8-16k p n (+ co 1)) 29)
+         (= (kernel-load-u8-16k p n (+ co 2)) last-byte))))
+
+(defn- pow2 [k :i64] :i64
+  (cond (= k 0) 1 (= k 1) 2 (= k 2) 4 (= k 3) 8 (= k 4) 16 (= k 5) 32 (= k 6) 64 :else 128))
+
+(defn- parse-bc [p :i64 n :i64 val-oe :i64 out :i64] :i64
+  (if (not= (bit-and (kernel-load-u8-16k out 192 184) 1) 0) 0
+    (let [seq (der-tlv-tag p n val-oe 48)]
+      (if (or (< seq 0) (not= (lo seq) (lo val-oe))) 0
+        (let [co (hi seq) ce (lo seq) f0 (set-flag-192 out 1)]
+          (if (= co ce) (+ 1 (* 0 f0))
+            (let [t0 (der-tlv p n seq)]
+              (if (< t0 0) 0
+                (let [next-off (if (= (kernel-load-u8-16k p n co) 1)
+                                 (if (or (not= (- (lo t0) (hi t0)) 1) (not= (kernel-load-u8-16k p n (hi t0)) 255)) -1
+                                   (+ (lo t0) (* 0 (set-flag-192 out 2))))
+                                 co)
+                      is-ca (not= (bit-and (kernel-load-u8-16k out 192 184) 2) 0)]
+                  (if (< next-off 0) 0
+                    (if (= next-off ce) (+ 1 (* 0 f0))
+                      (if (not is-ca) 0
+                        (let [pl (der-tlv-tag p n (pk next-off ce) 2)]
+                          (if (or (< pl 0) (not= (lo pl) ce) (not= (- (lo pl) (hi pl)) 1)) 0
+                            (let [v (kernel-load-u8-16k p n (hi pl))]
+                              (if (> v 15) 0
+                                (+ 1 (* 0 (+ (set-flag-192 out 4) (put-u32-192 out 188 v))))))))))))))))))))
+
+(defn- parse-ku [p :i64 n :i64 val-oe :i64 out :i64] :i64
+  (if (not= (bit-and (kernel-load-u8-16k out 192 184) 8) 0) 0
+    (let [bs (der-tlv-tag p n val-oe 3)]
+      (if (or (< bs 0) (not= (lo bs) (lo val-oe))) 0
+        (let [co (hi bs) ce (lo bs) len (- ce co)]
+          (if (< len 2) 0
+            (let [unused (kernel-load-u8-16k p n co)
+                  lastb (kernel-load-u8-16k p n (- ce 1))
+                  ku0 (kernel-load-u8-16k p n (+ co 1))]
+              (if (or (> unused 7) (not= (bit-and lastb (- (pow2 unused) 1)) 0)) 0
+                (let [fl (bit-or 8 (bit-or (if (not= (bit-and ku0 128) 0) 16 0)
+                                           (if (not= (bit-and ku0 4) 0) 32 0)))]
+                  (+ 1 (* 0 (set-flag-192 out fl))))))))))))
+
+(defn- parse-san-ext [p :i64 n :i64 val-oe :i64 out :i64] :i64
+  (if (not= (bit-and (kernel-load-u8-16k out 192 184) 64) 0) 0
+    (let [seq (der-tlv-tag p n val-oe 48)]
+      (if (or (< seq 0) (not= (lo seq) (lo val-oe)) (= (hi seq) (lo seq))) 0
+        (if (= (check-san-tlvs p n seq) 0) 0
+          (let [w (+ (put-u32-192 out 176 (hi seq))
+                     (+ (put-u32-192 out 180 (- (lo seq) (hi seq)))
+                        (set-flag-192 out 64)))]
+            (+ 1 (* 0 w))))))))
+
+(defn- parse-extensions [p :i64 n :i64 oe :i64 out :i64] :i64
+  (let [end (lo oe)]
+    (loop [pos (hi oe)]
+      (if (= pos end) 1
+        (let [ext (der-tlv-tag p n (pk pos end) 48)]
+          (if (< ext 0) 0
+            (let [oid (der-tlv-tag p n ext 6)]
+              (if (or (< oid 0) (= (hi oid) (lo oid))) 0
+                (let [after-oid (lo oid) ext-end (lo ext)
+                      has-crit (and (< after-oid ext-end) (= (kernel-load-u8-16k p n after-oid) 1))
+                      crit-tlv (if has-crit (der-tlv-tag p n (pk after-oid ext-end) 1) -2)]
+                  (if (= crit-tlv -1) 0
+                    (if (and has-crit (or (not= (- (lo crit-tlv) (hi crit-tlv)) 1) (not= (kernel-load-u8-16k p n (hi crit-tlv)) 255))) 0
+                      (let [val-off (if has-crit (lo crit-tlv) after-oid)
+                            val (der-tlv-tag p n (pk val-off ext-end) 4)]
+                        (if (or (< val 0) (not= (lo val) ext-end)) 0
+                          (let [ok (cond
+                                     (is-ext-oid? p n oid 19) (parse-bc p n val out)
+                                     (is-ext-oid? p n oid 15) (parse-ku p n val out)
+                                     (is-ext-oid? p n oid 17) (parse-san-ext p n val out)
+                                     has-crit 0
+                                     :else 1)]
+                            (if (= ok 0) 0
+                              (recur ext-end))))))))))))))))
+
+(defn- parse-tbs-tail [p :i64 n :i64 oe :i64 out :i64] :i64
+  (let [pos (hi oe) end (lo oe) is-v3 (not= (bit-and (kernel-load-u8-16k out 192 184) 128) 0)]
+    (if (= pos end) 1
+      (if (not is-v3) 0
+        (let [p1 (if (and (< pos end) (= (kernel-load-u8-16k p n pos) 129))
+                   (let [t (der-tlv p n (pk pos end))] (if (< t 0) -1 (lo t)))
+                   pos)]
+          (if (< p1 0) 0
+            (let [p2 (if (and (< p1 end) (= (kernel-load-u8-16k p n p1) 130))
+                       (let [t (der-tlv p n (pk p1 end))] (if (< t 0) -1 (lo t)))
+                       p1)]
+              (if (< p2 0) 0
+                (if (= p2 end) 1
+                  (let [ext-ctx (der-tlv-tag p n (pk p2 end) 163)]
+                    (if (or (< ext-ctx 0) (not= (lo ext-ctx) end)) 0
+                      (let [ext-seq (der-tlv-tag p n ext-ctx 48)]
+                        (if (or (< ext-seq 0) (not= (lo ext-seq) (lo ext-ctx)) (= (hi ext-seq) (lo ext-seq))) 0
+                          (parse-extensions p n ext-seq out))))))))))))))
+
+(defn- parse-tbs-body [p :i64 n :i64 tbs-oe :i64 out :i64] :i64
+  (let [t0 (hi tbs-oe) tend (lo tbs-oe)
+        has-ver (and (< t0 tend) (= (kernel-load-u8-16k p n t0) 160))
+        ver-ok (if has-ver
+                 (let [vt (der-tlv-tag p n tbs-oe 160)]
+                   (if (< vt 0) -1
+                     (let [vi (der-tlv-tag p n vt 2)]
+                       (if (or (< vi 0) (not= (lo vi) (lo vt)) (not= (- (lo vi) (hi vi)) 1) (not= (kernel-load-u8-16k p n (hi vi)) 2)) -1
+                         (+ (lo vt) (* 0 (set-flag-192 out 128)))))))
+                 t0)]
+    (if (< ver-ok 0) 0
+      (let [after-ser (check-serial p n (pk ver-ok tend))]
+        (if (or (= after-ser 0) (not (is-ecdsa-sha256-alg? p n after-ser tend))) 0
+          (let [iss (der-tlv-tag p n (pk (+ after-ser 12) tend) 48)]
+            (if (or (< iss 0) (= (hi iss) (lo iss)) (= (check-rdns p n iss) 0)) 0
+              (let [wi (+ (put-u32-192 out 152 (+ after-ser 12))
+                          (put-u32-192 out 156 (- (lo iss) (+ after-ser 12))))
+                    val (der-tlv-tag p n (pk (lo iss) tend) 48)]
+                (if (< val 0) 0
+                  (let [t1 (parse-time p n (pk (+ (hi val) (* 0 wi)) (lo val)) out 128)]
+                    (if (= t1 0) 0
+                      (let [t2 (parse-time p n (pk t1 (lo val)) out 136)]
+                        (if (or (not= t2 (lo val)) (> (read-u64-192 out 128) (read-u64-192 out 136))) 0
+                          (let [sub (der-tlv-tag p n (pk (lo val) tend) 48)]
+                            (if (or (< sub 0) (= (check-rdns p n sub) 0)) 0
+                              (let [ws (+ (put-u32-192 out 160 (lo val))
+                                          (put-u32-192 out 164 (- (lo sub) (lo val))))
+                                    spki-off (lo sub)]
+                                (if (not (is-p256-spki-prefix? p n (+ spki-off (* 0 ws)) tend)) 0
+                                  (let [wp (+ (copy-bytes p n out 192 (+ (* (+ spki-off 27) 4294967296) 64))
+                                              (+ (put-u32-192 out 168 spki-off)
+                                                 (put-u32-192 out 172 91)))]
+                                    (parse-tbs-tail p n (pk (+ spki-off (+ 91 (* 0 wp))) tend) out)))))))))))))))))))
+
+(defn kotoba_aiueos_tls13_parse_x509 [cert :i64 cert-len :i64 out :i64 out-len :i64] :i64
+  (if (or (not (canonical? cert-len)) (not (canonical? out-len))
+          (< cert-len 120) (> cert-len 16384) (< out-len 192)) 0
+    (let [z (zero-range out out-len 192)
+          o192 (kernel-subregion out out-len 0 192)
+          outer (der-tlv-tag cert cert-len (+ (* 0 z) cert-len) 48)]
+      (if (or (< outer 0) (not= (lo outer) cert-len)) 0
+        (let [tbs-off (hi outer)
+              tbs (der-tlv-tag cert cert-len outer 48)]
+          (if (< tbs 0) 0
+            (let [tbs-end (lo tbs)
+                  wt (+ (put-u32-192 o192 144 tbs-off)
+                        (put-u32-192 o192 148 (- tbs-end tbs-off)))]
+              (if (= (parse-tbs-body cert cert-len (pk (hi tbs) (+ tbs-end (* 0 wt))) o192) 0) 0
+                (if (not (is-ecdsa-sha256-alg? cert cert-len tbs-end cert-len)) 0
+                  (let [sig-bs (der-tlv-tag cert cert-len (pk (+ tbs-end 12) cert-len) 3)]
+                    (if (or (< sig-bs 0) (not= (lo sig-bs) cert-len)
+                            (>= (hi sig-bs) (lo sig-bs)) (not= (kernel-load-u8-16k cert cert-len (hi sig-bs)) 0)) 0
+                      (let [sig-off (+ (hi sig-bs) 1)
+                            rs-sub (kernel-subregion o192 192 64 64)]
+                        (parse-ecdsa-der-range cert cert-len (pk sig-off cert-len) rs-sub 64)))))))))))))
