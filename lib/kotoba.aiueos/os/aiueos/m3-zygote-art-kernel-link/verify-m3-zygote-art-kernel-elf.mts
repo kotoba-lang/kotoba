@@ -109,6 +109,9 @@ export const EXPECTED_SXS_MARKERS = ["AIUEOS_M3_SMP_SYSCALL_OK"] as const;
 /** os-binder-ashmem live .bss-backed engine marker. */
 export const EXPECTED_BND_MARKERS = ["AIUEOS_M3_BINDER_ASHMEM_OK"] as const;
 
+/** os-selinux-keymint live .bss-backed engine marker. */
+export const EXPECTED_SKM_MARKERS = ["AIUEOS_M3_SELINUX_KEYMINT_OK"] as const;
+
 export interface M3ModuleSpec {
   name: string;
   relPath: string;
@@ -374,7 +377,9 @@ export type M3MutationName =
   | "sxs-preempt-lock-holder"
   | "sxs-fd-aba-reuse"
   | "bnd-grant-bypass"
-  | "bnd-ashmem-purge-pinned";
+  | "bnd-ashmem-purge-pinned"
+  | "skm-neverallow-bypass"
+  | "skm-keymint-export-raw";
 
 export interface SourceMutationSpec {
   moduleName: string;
@@ -504,6 +509,20 @@ export const M3_SOURCE_MUTATIONS: Record<Exclude<M3MutationName, "none" | "elf-w
     expectedFailMarker: "AIUEOS_M3_BINDER_ASHMEM_FAIL",
     description: "Weaken Ashmem purge refusal so a pinned shared-memory region can be purged",
   },
+  "skm-neverallow-bypass": {
+    moduleName: "o1_selinux_keymint_live",
+    oldSnippet: "(not (= (check-neverallow 0 sdom tdom tcls perm) 0))",
+    newSnippet: "false",
+    expectedFailMarker: "AIUEOS_M3_SELINUX_KEYMINT_FAIL",
+    description: "Weaken SELinux neverallow enforcement so a pre-existing allow rule bypasses neverallow",
+  },
+  "skm-keymint-export-raw": {
+    moduleName: "o1_selinux_keymint_live",
+    oldSnippet: "(or (= op 5) (not (= (bit-and msg-or-flag 1) 0)))",
+    newSnippet: "false",
+    expectedFailMarker: "AIUEOS_M3_SELINUX_KEYMINT_FAIL",
+    description: "Weaken ADR-0093 KeyMint raw key-material export refusal (-230)",
+  },
 };
 
 export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
@@ -525,6 +544,8 @@ export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
   "sxs-fd-aba-reuse",
   "bnd-grant-bypass",
   "bnd-ashmem-purge-pinned",
+  "skm-neverallow-bypass",
+  "skm-keymint-export-raw",
 ];
 
 export interface ElfSegmentInfo {
@@ -1013,7 +1034,7 @@ export function evaluateBootOutput(exitCode: number, serialText: string): { pass
       reason: `unexpected QEMU exit code ${exitCode} (expected 85 from isa-debug-exit 0x2a)`,
     };
   }
-  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS].filter((m) => !serialText.includes(m));
+  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS].filter((m) => !serialText.includes(m));
   if (missing.length > 0) {
     return {
       passed: false,

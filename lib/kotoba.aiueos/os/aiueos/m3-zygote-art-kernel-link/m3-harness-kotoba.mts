@@ -81,6 +81,7 @@ export const DRIVEN_EXPORTS: readonly string[] = [
   "o1_pml_init", "o1_pml_mmap", "o1_pml_mprotect", "o1_pml_cow_share", "o1_pml_fault", "o1_pml_unmap", "o1_pml_page_rw", "o1_pml_query",
   "o1_sxs_init", "o1_sxs_spawn", "o1_sxs_tick", "o1_sxs_ctl", "o1_sxs_syscall", "o1_sxs_futex", "o1_sxs_epoll", "o1_sxs_query",
   "o1_bnd_init", "o1_bnd_proc_reg", "o1_bnd_service", "o1_bnd_tx", "o1_bnd_ashmem_create", "o1_bnd_ashmem_op", "o1_bnd_shm_rw", "o1_bnd_query",
+  "o1_skm_init", "o1_skm_policy", "o1_skm_check", "o1_skm_transition", "o1_skm_key_gen", "o1_skm_key_op", "o1_skm_tamper_or_clock", "o1_skm_query",
 ];
 
 /** Linker alias for a Kotoba export: `-` becomes `_`, a trailing `?` becomes `_p`. */
@@ -592,6 +593,63 @@ export const HARNESS_STAGES: readonly HarnessStage[] = [
       c("bnd.q_lck", "(o1_bnd_query 3 0)", 0),
     ],
   },
+  {
+    // os-selinux-keymint live .bss-backed engine
+    // (l4-selinux-grant-bridge + l4-keystore-keymint-trusty):
+    // Enforcing-only 5-way SELinux <-> kotoba.grant intersection, neverallow,
+    // domain transitions with grant attenuation, and software Keystore2/KeyMint
+    // lifecycle (PQ-floor alg check, purpose/quota/expiry/revoke, secret zero,
+    // ADR-0093 export refusal, and tamper-seal verification).
+    id: "skm",
+    bit: 15,
+    okLine: "AIUEOS_M3_SELINUX_KEYMINT_OK exports=8\n",
+    failLine: "AIUEOS_M3_SELINUX_KEYMINT_FAIL\n",
+    temps: [],
+    checks: [
+      c("skm.init_perm", "(o1_skm_init 0 1 100)", -224),
+      c("skm.init", "(o1_skm_init 1 1 100)", 1),
+      c("skm.no_perm", "(o1_skm_policy 5 0 0 0 0)", -224),
+      c("skm.reg_app", "(o1_skm_policy 4 10 1 127 0)", 0),
+      c("skm.reg_iso", "(o1_skm_policy 4 20 2 127 0)", 1),
+      c("skm.reg_sys", "(o1_skm_policy 4 1 5 127 0)", 2),
+      c("skm.reg_rev", "(o1_skm_policy 4 40 1 127 1)", 3),
+      c("skm.alw_pre", "(o1_skm_policy 2 2 2 4 4)", 0),
+      c("skm.nv_net", "(o1_skm_policy 1 2 2 4 28)", 0),
+      c("skm.nv_add", "(o1_skm_policy 2 2 2 4 16)", -225),
+      c("skm.alw_bnd", "(o1_skm_policy 2 1 5 1 1)", 1),
+      c("skm.alw_fil", "(o1_skm_policy 2 3 3 2 12)", 2),
+      c("skm.alw_iso", "(o1_skm_policy 2 2 5 1 1)", 3),
+      c("skm.alw_raw", "(o1_skm_policy 2 5 6 5 64)", -221),
+      c("skm.tr_add", "(o1_skm_policy 3 1 2 3 15)", 0),
+      c("skm.se_ok", "(o1_skm_check 10 5 1 1 0)", 1),
+      c("skm.se_dflt", "(o1_skm_check 10 6 2 4 0)", -221),
+      c("skm.se_never", "(o1_skm_check 20 2 4 4 0)", -225),
+      c("skm.se_wc", "(o1_skm_check 10 0 1 1 0)", -220),
+      c("skm.se_rev", "(o1_skm_check 40 5 1 1 0)", -222),
+      c("skm.se_raw", "(o1_skm_check 10 6 5 64 0)", -221),
+      c("skm.tr_esc", "(o1_skm_transition 10 2 31)", -226),
+      c("skm.tr_ok", "(o1_skm_transition 10 2 13)", 211),
+      c("skm.km_iso", "(o1_skm_key_gen 2 3 9 200 2)", -232),
+      c("skm.km_weak", "(o1_skm_key_gen 3 1 9 200 2)", -233),
+      c("skm.km_gen1", "(o1_skm_key_gen 3 3 9 200 2)", 1),
+      c("skm.km_gen2", "(o1_skm_key_gen 5 4 4 120 1)", 2),
+      c("skm.km_exp", "(o1_skm_key_op 5 1 3 0 100)", -230),
+      c("skm.km_eflg", "(o1_skm_key_op 1 1 3 1 100)", -230),
+      c("skm.km_xdom", "(o1_skm_key_op 1 1 5 42 100)", -232),
+      c("skm.km_sign", "(o1_skm_key_op 1 1 3 42 100)", 67343),
+      c("skm.km_att", "(o1_skm_key_op 2 1 3 0 100)", 3342337),
+      c("skm.km_use2", "(o1_skm_key_op 1 1 3 44 100)", 67345),
+      c("skm.km_qta", "(o1_skm_key_op 1 1 3 46 100)", -236),
+      c("skm.km_rev", "(o1_skm_key_op 3 1 3 0 100)", 2),
+      c("skm.km_zero", "(o1_skm_tamper_or_clock 3 1 0)", 1),
+      c("skm.km_revd", "(o1_skm_key_op 1 1 3 42 100)", -238),
+      c("skm.km_expt", "(o1_skm_key_op 2 2 5 0 120)", -235),
+      c("skm.km_tmpi", "(o1_skm_tamper_or_clock 2 2 0)", 1),
+      c("skm.km_tmpd", "(o1_skm_key_op 2 2 5 0 100)", -237),
+      c("skm.q_lck", "(o1_skm_query 3 0)", 0),
+      c("skm.q_enf", "(o1_skm_query 4 0)", 1),
+    ],
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -637,6 +695,12 @@ export const DRIVER_SOURCES: ReadonlyArray<{ name: string; relPath: string; expo
     name: "o1_binder_ashmem_live",
     relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_binder_ashmem_live.kotoba",
     exports: ["o1_bnd_init", "o1_bnd_proc_reg", "o1_bnd_service", "o1_bnd_tx", "o1_bnd_ashmem_create", "o1_bnd_ashmem_op", "o1_bnd_shm_rw", "o1_bnd_query"],
+  },
+  {
+    // Not a driver: live .bss-backed SELinux grant bridge + software Keystore2/KeyMint engine (os-selinux-keymint).
+    name: "o1_selinux_keymint_live",
+    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_selinux_keymint_live.kotoba",
+    exports: ["o1_skm_init", "o1_skm_policy", "o1_skm_check", "o1_skm_transition", "o1_skm_key_gen", "o1_skm_key_op", "o1_skm_tamper_or_clock", "o1_skm_query"],
   },
 ];
 /** Fuel for the driver objects: the reset, DD and RX polls are bounded loops of up to 5,000,000 rounds. */

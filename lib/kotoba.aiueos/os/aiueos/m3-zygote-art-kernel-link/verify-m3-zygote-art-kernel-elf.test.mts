@@ -37,6 +37,7 @@ import {
   EXPECTED_PML_MARKERS,
   EXPECTED_PMW_MARKERS,
   EXPECTED_SERIAL_MARKERS,
+  EXPECTED_SKM_MARKERS,
   EXPECTED_SXS_MARKERS,
   M3_CLAIM_CEILING,
   M3_MODULES,
@@ -109,18 +110,19 @@ test("M3+O1 dry-run contract: 17 Kotoba modules, 133 exports, zero C, Kotoba har
   assert.equal(MAX_ALLOWED_C_LINES, 0);
   assert.equal(report.harnessCLines, 0);
   assert.deepEqual(report.nonKotobaSourcesFound, []);
-  assert.equal(report.harnessKotobaObjects, 22);
+  assert.equal(report.harnessKotobaObjects, 23);
   assert.ok(report.entryAsmCodeLines > 0 && report.entryAsmCodeLines <= report.maxEntryAsmCodeLines);
-  assert.equal(report.mutantCount, 18);
+  assert.equal(report.mutantCount, 20);
   assert.deepEqual(report.forbiddenScriptsFound, []);
   assert.equal(M3_MODULES.length, 17);
   assert.equal(O1_MODULES.length, 3);
-  assert.equal(ALL_MUTANT_NAMES.length, 18);
+  assert.equal(ALL_MUTANT_NAMES.length, 20);
   assert.equal(EXPECTED_SERIAL_MARKERS.length, 12);
   assert.equal(EXPECTED_PMW_MARKERS.length, 1);
   assert.equal(EXPECTED_PML_MARKERS.length, 1);
   assert.equal(EXPECTED_SXS_MARKERS.length, 1);
   assert.equal(EXPECTED_BND_MARKERS.length, 1);
+  assert.equal(EXPECTED_SKM_MARKERS.length, 1);
   assert.equal(M3_CLAIM_CEILING.physicalScorePct, 0);
   assert.equal(M3_CLAIM_CEILING.strictHardwareVerified, false);
   assert.equal(M3_CLAIM_CEILING.requiresOwnerPhysicalGate, true);
@@ -154,7 +156,7 @@ test("M3 ELF64 W^X auditor and duplicate-symbol pre-check fail closed on violati
 });
 
 test("M3+O1 boot evaluator enforces exit 85, all 12 serial markers plus the driver and PMW markers, and rejects FAIL/MISMATCH/EXCEPTION", () => {
-  const goodLog = `${[...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS].join("\n")}\n`;
+  const goodLog = `${[...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS].join("\n")}\n`;
   assert.equal(evaluateBootOutput(85, goodLog).passed, true);
   // KOTOBA-1045 lever 1: a boot without the e1000e driver stage's OK line does not pass.
   assert.equal(evaluateBootOutput(85, `${EXPECTED_SERIAL_MARKERS.join("\n")}\n`).passed, false);
@@ -251,8 +253,8 @@ test("M3+O1 live local build + QEMU boot + all 12 negative mutants when Amu, Zig
   assert.equal(report.claimCeiling.requiresOwnerPhysicalGate, true);
   assert.equal(report.noNicControl?.trapped, true, "boot without the e1000e passed the driver stage");
   assert.ok(report.positiveRuns[0].serialLog.includes("AIUEOS_M3_E1000E_DRIVER_OK mac=92699537462354 peer=2207613867346"));
-  assert.equal(report.trappedMutantCount, 18);
-  assert.equal(report.totalMutantCount, 18);
+  assert.equal(report.trappedMutantCount, 20);
+  assert.equal(report.totalMutantCount, 20);
   for (const name of ALL_MUTANT_NAMES) {
     assert.equal(report.mutants[name]?.trapped, true, `Mutant ${name} was not trapped`);
   }
@@ -286,8 +288,8 @@ test("KOTOBA-1045 Kotoba harness: every export driven, parts within the extern c
   const linkDir = discoverLinkDir();
   const repoRoot = discoverRepoRoot(linkDir);
   const gen = generateHarness({ repoRoot, linkDir, modules: M3_MODULES });
-  assert.equal(DRIVEN_EXPORTS.length, 171);
-  assert.equal(HARNESS_STAGES.reduce((n, st) => n + st.checks.length, 0), 145 + 19 + 24 + 41 + 40);
+  assert.equal(DRIVEN_EXPORTS.length, 179);
+  assert.equal(HARNESS_STAGES.reduce((n, st) => n + st.checks.length, 0), 145 + 19 + 24 + 41 + 40 + 42);
   for (const st of HARNESS_STAGES) {
     for (const part of splitStage(st)) {
       const externs = part.exports.length + 1 + (part.index > 0 ? 1 : 0);
@@ -322,9 +324,9 @@ test("KOTOBA-1045 lever 1: the e1000e driver stage is generated, required by the
   assert.equal(macWord(DRIVER_NIC_MAC), 92699537462354n);
   assert.equal(macWord(DRIVER_PEER_MAC), 2207613867346n);
   assert.ok(DRIVER_QEMU_ARGS.includes("user,id=n0,restrict=on"), "the NIC must not reach the host network");
-  // The verdict requires all fifteen stage bits (0..14), so a missing stage fails the boot.
+  // The verdict requires all sixteen stage bits (0..15), so a missing stage fails the boot.
   const main = gen.sources.find((s) => s.name === "m3_harness_main");
-  assert.ok(main?.source.includes(" sm 32767 fails "));
+  assert.ok(main?.source.includes(" sm 65535 fails "));
   // Chain shim aggregates checks + 4096*fails + 16777216*sm without 64-bit overflow.
   const chain = gen.sources.find((s) => s.name === "m3_harness_chain_a");
   assert.ok(chain?.source.includes("(+ checks (* fails 4096) (* sm 16777216))"));

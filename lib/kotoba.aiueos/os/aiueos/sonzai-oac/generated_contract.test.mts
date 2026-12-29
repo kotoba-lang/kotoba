@@ -1,7 +1,7 @@
 /**
  * GENERATED FILE: DO NOT EDIT BY HAND.
  * Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
- * Ontology CID: bafyreihm4wdtadnjb35qsiwsmeybvk6qcc4f5pj2pvtivrj2eatvjllfly
+ * Ontology CID: bafyreif7je5ai6ag7oxm7movizeouzsxizp7nm3ksz5f6jd44exqjvne7u
  * Driver: tools/sonzai-aiueos-driver.mts
  */
 
@@ -19,10 +19,10 @@ import {
   validateL1Ontology,
 } from "../../../../../tools/sonzai-aiueos-driver.mts";
 
-const EXPECTED_ONTOLOGY_CID = "bafyreihm4wdtadnjb35qsiwsmeybvk6qcc4f5pj2pvtivrj2eatvjllfly";
+const EXPECTED_ONTOLOGY_CID = "bafyreif7je5ai6ag7oxm7movizeouzsxizp7nm3ksz5f6jd44exqjvne7u";
 const EXPECTED_MODULE_COUNT = 17;
 const EXPECTED_EXPORT_COUNT = 133;
-const EXPECTED_MUTANT_COUNT = 18;
+const EXPECTED_MUTANT_COUNT = 20;
 const EXPECTED_QEMU_EXIT = 85;
 
 test("Generated AIUEOS M3 contract passes L0 purity, L1 OaC, Ontology CID, and live cross-check", () => {

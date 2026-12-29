@@ -1,14 +1,14 @@
 <!-- GENERATED FILE: DO NOT EDIT BY HAND.
      Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
-     Ontology CID: bafyreihm4wdtadnjb35qsiwsmeybvk6qcc4f5pj2pvtivrj2eatvjllfly
+     Ontology CID: bafyreif7je5ai6ag7oxm7movizeouzsxizp7nm3ksz5f6jd44exqjvne7u
      Driver: tools/sonzai-aiueos-driver.mts -->
 # AIUEOS M3 Kernel Contract (OaC-Driven Design Projection)
 
 - **Ontology Module**: `aiueos.kernel.m3.contract`
 - **Schema Version**: `kotoba/oac/v1`
-- **Ontology CID (`:cid/ontology`)**: `bafyreihm4wdtadnjb35qsiwsmeybvk6qcc4f5pj2pvtivrj2eatvjllfly` (`23689` DAG-CBOR bytes)
-- **Canonical Source SHA-256**: `383b96c7d9a8c15d1f56bd89c3af6c574da407e5413b5c21ed763f2da908a77d`
-- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `18` fail-closed negative mutation controls
+- **Ontology CID (`:cid/ontology`)**: `bafyreif7je5ai6ag7oxm7movizeouzsxizp7nm3ksz5f6jd44exqjvne7u` (`24367` DAG-CBOR bytes)
+- **Canonical Source SHA-256**: `69e00b0c35c42b408b4972453be3ad0800425af8896b94189818cbab3f4e3562`
+- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `20` fail-closed negative mutation controls
 - **Harness**: Amu-compiled Kotoba (`harness/*.kotoba`); C = `0/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
 ## KOTOBA-296 Physical Claim Ceiling
@@ -62,7 +62,7 @@
 | `:aiueos/o1-smp-context-switch` | 5 | `:grant/smp-sched` | `:host-grant-intersection` | Preemptive SMP context-switch and affinity admission boundary. |
 | `:aiueos/o1-oac-stage-verdict` | 5 | `:grant/kernel-verdict` | `:host-grant-intersection` | Pure-Kotoba O1 kernel stage-verdict orchestrator replacing C verdict logic. |
 
-## 4. All 18 Mandatory Negative Mutation Controls
+## 4. All 20 Mandatory Negative Mutation Controls
 
 | # | Mutant ID | Target | Expected Fail Marker | Description |
 | ---: | --- | --- | --- | --- |
@@ -84,3 +84,5 @@
 | 16 | `sxs-fd-aba-reuse` | `o1_smp_sched_live` | `AIUEOS_M3_SMP_SYSCALL_FAIL` | Weaken monotonic FD generation check to allow stale ABA handle reuse. |
 | 17 | `bnd-grant-bypass` | `o1_binder_ashmem_live` | `AIUEOS_M3_BINDER_ASHMEM_FAIL` | Weaken Binder Grant/revocation gate so a revoked process can send transactions. |
 | 18 | `bnd-ashmem-purge-pinned` | `o1_binder_ashmem_live` | `AIUEOS_M3_BINDER_ASHMEM_FAIL` | Weaken Ashmem purge refusal so a pinned shared-memory region can be purged. |
+| 19 | `skm-neverallow-bypass` | `o1_selinux_keymint_live` | `AIUEOS_M3_SELINUX_KEYMINT_FAIL` | Weaken SELinux neverallow enforcement so a pre-existing allow rule bypasses neverallow. |
+| 20 | `skm-keymint-export-raw` | `o1_selinux_keymint_live` | `AIUEOS_M3_SELINUX_KEYMINT_FAIL` | Weaken ADR-0093 KeyMint raw key-material export refusal (-230). |

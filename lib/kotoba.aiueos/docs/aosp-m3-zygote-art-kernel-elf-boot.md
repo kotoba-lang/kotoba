@@ -219,6 +219,52 @@ All `18 / 18` mutant SHA-256 digests (`gad` KVM):
 
 Boundary note: `scripts/native-ci-inputs.json` stays pinned at `ce982703` (`KOTOBA-1088` unchanged). Local macOS TCG retains the pre-existing environmental `AIUEOS_M3_EXCEPTION vec=14` after `o1` before `drv`/`pml`/`sxs`/`bnd`; `gad` KVM is the counted evidence. Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`).
 
+### 0.6 KOTOBA-1045 gap node `os-selinux-keymint`: live `.bss`-backed SELinux grant bridge & software Keystore2/KeyMint engine (2026-12-29)
+
+`native/o1_selinux_keymint_live.kotoba` (`45,827 B`, `44,023 B` `.text`, `8` exports, `2 x 4096 B = 8 KiB` static `.bss` via Amu ADR 0385/0387) adds a stateful pure-Kotoba SELinux <-> `kotoba.grant` 5-way policy engine and software Keystore2/KeyMint state machine on the M3 boot path with zero C and zero assembly (`m3_entry.S` unchanged at `210` / `220` code lines):
+
+- `bss-addr-0-4096`: 32 allow rules, 16 `neverallow` rules, 16 domain transition rules with grant attenuation ceilings, 16 subject grant contexts, and atomic SMP state/counters (`skm_spinlock`, `enforcing`, `initialized`, `se_denials`, `km_ops`, `km_denials`, `now_tick`, `next_key_gen`, `profile`). Enforcing-only (`-224` on permissive), prod wildcard refusal (`-220`), `export_raw` refusal (`-221`), `neverallow` refusal (`-225`), revoked grant refusal (`-222`), and widening refusal (`-226`).
+- `bss-addr-1-4096`: 32 software Keystore2/KeyMint key slots (domain-bound custody `-232`, PQ-floor algorithms `2=ED25519`/`3=ML_DSA_65`/`4=HYBRID_X25519_MLKEM768` `-233`, purpose/quota `-234`/`-236`, expiry `-235`, revocation/destroy zeroing `km_secret_opaque` `-238`, deterministic tamper-detection seal checked before state/expiry `-237`, and unconditional ADR-0093 raw key export refusal `-230`). Hardware TEE on 7735HS stays owner/P5 gated.
+
+Stage `skm` (`harness/m3_harness_skm_a.kotoba`, `18,185 B`, `15,994 B` `.text`, bit 15, required mask `65535`, `42` sequential checks) brings the total to `checks=329` and prints `AIUEOS_M3_SELINUX_KEYMINT_OK exports=8`. `sonzai-aiueos-driver` is synced to all `20` mutants (`skm-neverallow-bypass`, `skm-keymint-export-raw` added; `ontologyCid`: `bafyreif7je5ai6ag7oxm7movizeouzsxizp7nm3ksz5f6jd44exqjvne7u`, `moduleCount=17`, `totalExports=133`, `mutantCount=20`, `drifted=[]`).
+
+**Runs (2026-12-29, `gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `e7d3786b` `sha256=5595cb7128b18f2463544ba9551eb63519dfd0d8556416691af72ee93a62ee81`).**
+
+| Metric | Value |
+|---|---|
+| ELF size / `.bss` end | `817,432 B` / `aiueos_m3_bss_end = 0x1dfb00` (`<= 0x200000`, `129.25 KiB` headroom) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `c4221f33e76bb8c2b003a564f3636687d3afc73bcbf930385ec89c44e82dba55` |
+| Amu `.text` / entry `.text` | `333,740 + 450,935 B` (`99.88%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=329` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`, regenerated `generated_contract.kotoba` compiles on both ISAs; `o1_selinux_keymint_live.kotoba` itself is x86_64-only on Amu `e7d3786b`, which reports `E7102 unsupported object profile or code limit; detail 1` on `aarch64-aiueos-kernel-v1`) |
+| Mutants trapped on `gad` KVM | `20 / 20` (`33m35s` sweep; `elf-wx-rwx` rejected pre-boot with `W^X VIOLATION`) |
+
+All `20 / 20` mutant SHA-256 digests (`gad` KVM):
+- `zygote-uid-priv`: `5422ba1593395e11c644797f30c4047ddaa9982ae77ef656fb1a7c9798652a89` (`exit=87`)
+- `dex-unknown-op`: `5eff2b2ca1f7b1a8e74f52bf3b0177c7b21bf6e70f1f66a9ece78985002ad638` (`exit=87`)
+- `dex-fuel-exhaust`: `5c41ee3c9919c3929a143af8ade583baa92d26868e5642b6312ba4d27bcbeff1` (`exit=87`)
+- `apk-v1-only`: `21561306ef8de3c79346586f5c2211247ab194c1752c2147626674f31756fb3c` (`exit=87`)
+- `treble-vintf-domain`: `79718c8892b9d60b8ca4c12609f291268be685be9eff8b5d440decfa8bf4bb5c` (`exit=87`)
+- `elf-wx-rwx`: `4bb1a213f4f138300ce94eddf5d485339acb2d95c92f5ffe3a7f8e0486ef2d75` (pre-boot W^X reject, `wxOk=false`)
+- `gpt-crc32`: `19755c427fa780d705d67d8dfca2cd98e750e5ff313ef1cbb9238b08c9e0b060` (`exit=87`)
+- `amdgpu-bar-wx`: `3c6d02c6b0d387b08f091ba1e496cda86ff6ee9c42c75993910b51d3c2e1d3e4` (`exit=87`)
+- `o1-pte-wx`: `8ccfdb5ae9a6ee8159c6cdda463d0494a0329dd4903dd645da3c94e6ba904d49` (`exit=87`)
+- `o1-irq-spurious`: `0a829cd5e937d8b23877af506efc1cb7353dca54bb6c1ce2d4a5973ae1256bb8` (`exit=87`)
+- `o1-binder-wildcard`: `14e184d8848ec829a0fc89833eada2a4e3df73d24715b71ad2ca08fe12faa0a2` (`exit=87`)
+- `pmw-overlap-accept`: `426cb0506576ac120b3c140c8d70d12d7ffa7827bfb8a9cf29034bb86c1fc03c` (`exit=87`)
+- `pml-sticky-w2x`: `fb2f762a74b90f57b16ad4d4d9907399492d7cb53ca31001a94ab9f7c1469e84` (`exit=87`)
+- `pml-cow-no-split`: `a43e45e7e55ef3a3f3c7737f4f369cda0f44b6ad87d934d7ab60a556726a2fe6` (`exit=87`)
+- `sxs-preempt-lock-holder`: `745f316bc09496491907ffc90dd2f4a48cfbe8eb9e0c1d5fb99bd0722bb449ad` (`exit=87`)
+- `sxs-fd-aba-reuse`: `abd70223ad84dfc1f7a48629a1d45a861959f5d5fd4d180f77f4a107d756a462` (`exit=87`)
+- `bnd-grant-bypass`: `723f3e4dacdc441ecdece3717b9177322f471a9ff2462ae52f3509b3fb1837e1` (`exit=87`)
+- `bnd-ashmem-purge-pinned`: `8a0275887b63572e8fb434164dcc377fb4e4970c2e1a4bedcff29959461f511f` (`exit=87`)
+- `skm-neverallow-bypass`: `d6291c4afad3eb8dd759f40c78be9c0c9fb56b8c44b52589821401cb2e4baccc` (`exit=87`, `skm.se_never got=1 want=-225`, `AIUEOS_M3_SELINUX_KEYMINT_FAIL`)
+- `skm-keymint-export-raw`: `0079f6b6c0744f9a46e9e667075af732ba5a1c3ccf82e238b67e80e9f9a4954c` (`exit=87`, `skm.km_exp got=-234 want=-230`, `skm.km_eflg got=67302 want=-230`, `skm.km_use2 got=-236 want=67345`, `AIUEOS_M3_SELINUX_KEYMINT_FAIL`)
+
+Boundary note: `scripts/native-ci-inputs.json` stays pinned at `ce982703` (`KOTOBA-1088` unchanged). Local macOS TCG retains the pre-existing environmental `AIUEOS_M3_EXCEPTION vec=14` after `o1` before `drv`/`pml`/`sxs`/`bnd`/`skm`; `gad` KVM is the counted evidence. Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`).
+
 ---
 
 ## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)
