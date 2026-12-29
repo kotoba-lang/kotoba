@@ -1028,6 +1028,41 @@ Vectors: `test/vectors/desktop-host-launch-delegation-v1.json` (`test/desktop-ho
 checked by `test/verify-client-desktop-launch-delegation.mts` against the dango oracle's
 `launch-delegation-chain-v1.json`).
 
+## Standing consent for the host's update check (AWAI-4815)
+
+Owner request 2026-12-29 (Itonami AWAI-4815, parent AWAI-4805): an installed host looks for a newer version by
+itself, shortly after launch and once a day, until the person turns that off. Source: `src/kotoba-client-runtime.js`,
+section "AWAI-4815". Vectors: `test/vectors/desktop-host-update-check-consent-v1.json`, built by
+`test/desktop-host-update-check-consent-vectors.mts`. Tests: `node test/verify-client-desktop-update-check-consent.mts`.
+
+**Why a named consent and not a wider JUN-1602.** A check sends the same small, fixed data (address, User-Agent,
+version, platform) to the same declared release service each time, and it downloads and installs nothing. A
+standing, revocable consent to exactly that check matches what the person decides. The descriptor stays
+`consent: 'each-operation'` with `frequency: 'one-time'` (the JUN-1602 descriptor rule is unchanged), every JUN-1602
+vector keeps its bytes, and the download and install remain a fresh each-operation approval on the card.
+
+- **Issue.** The app window's switch builds an ordinary `app-update-check` plan whose requester is
+  `{ channel: 'ui', label: CLIENT_UPDATE_CHECK_CONSENT_ENABLE_LABEL }`. Its card (`clientDesktopConsentCard`) adds
+  three paragraphs: the check is remembered and runs after launch and once a day; a change of recipient, address,
+  data or key asks again; the permission is saved and the Settings switch revokes it at once. After Allow and the
+  ledger's consume, `clientUpdateCheckConsentIssue(planJson, { at })` returns the consent record
+  (`kotoba.desktop-consent.update-check-consent.v1`): `issued-at`, `issued-from` (the plan digest), `min-interval-ms`,
+  `revoked-at: null`, `scope` and `scope-digest`.
+- **Scope.** `clientUpdateCheckConsentScope(plan)`: selector, transport, action, package id, platform, manifest,
+  redirect origins, publisher key id, limits, data categories and disclosure. Not the current version (so the
+  consent survives an update), the request id, the time or the requester.
+- **Run.** A scheduled check is an ordinary plan with the requester label `CLIENT_UPDATE_CHECK_CONSENT_RUN_LABEL`.
+  `clientUpdateCheckConsentApproval(consent, planJson, { at, lastRunAt })` returns the decision for the unchanged
+  `createClientDesktopApprovalLedger().decide` (it carries `standing-consent: <scope digest>`), or the first error of
+  `CLIENT_UPDATE_CHECK_CONSENT_ERRORS`: `invalid-plan`, `action-not-grantable` (anything but a check, install
+  included), `requester-not-grantable`, `consent-invalid`, `consent-revoked`, `scope-changed`, `clock-invalid`,
+  `stale-plan` (more than 60 s old) and `too-soon` (less than one hour after the last run under the consent). On an
+  error the host runs nothing; it never shows a card unprompted.
+- **Revoke.** `clientUpdateCheckConsentRevoke(consent, { at })` sets `revoked-at`. The host keeps the record and the
+  last-run time beside its settings.
+- **Install.** A newer version found by a scheduled check opens the ledger's check slot like any consumed check. The
+  install plan still needs the person's own Allow on its card (vector `standing-check-then-install-on-card`).
+
 ## Contract
 
 Owner decision 1 chose this route. The proposed contract wording that names host-executed desktop operations is a
@@ -1035,6 +1070,6 @@ separate pull request for the owner; it is not merged without his approval.
 
 ## Not covered
 
-SFTP rename, delete, chmod and recursive transfer, ProxyJump, automatic host self-update (see "Host self-update"),
+SFTP rename, delete, chmod and recursive transfer, ProxyJump, automatic host self-update install (see "Host self-update"; the standing consent above covers the check only),
 bounded batch consent for repeated reads (AWAI-3276), and any Windows or Linux desktop host. The wording is the
 draft `CLIENT_CONSENT_TEXT` and needs Legal like the rest of it.
