@@ -265,6 +265,54 @@ All `20 / 20` mutant SHA-256 digests (`gad` KVM):
 
 Boundary note: `scripts/native-ci-inputs.json` stays pinned at `ce982703` (`KOTOBA-1088` unchanged). Local macOS TCG retains the pre-existing environmental `AIUEOS_M3_EXCEPTION vec=14` after `o1` before `drv`/`pml`/`sxs`/`bnd`/`skm`; `gad` KVM is the counted evidence. Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`).
 
+### 0.7 KOTOBA-1045 gap node `os-vfs-proc-sys-dev`: live `.bss`-backed VFS mount/inode/FD + `/proc` `/sys` `/dev` engine (2026-12-29)
+
+`native/o1_vfs_proc_sys_dev_live.kotoba` (`46,291 B`, `44,482 B` `.text`, `8` exports, `2 x 4096 B = 8 KiB` static `.bss` via Amu ADR 0385/0387) adds a stateful pure-Kotoba VFS layer on the M3 boot path with zero C and zero assembly (`m3_entry.S` unchanged at `210` / `220` code lines):
+
+- `bss-addr-0-4096`: 8 mount slots (`1..7`, seeded `/` RO, `/proc` RO/nosuid/noexec, `/sys` RO/nosuid/noexec, `/dev` RW/nosuid/noexec, `/tmp` RW/nosuid/noexec), 32 inode descriptors (`1..31`, seeded `1..20` covering `/proc/{self/status,meminfo,mounts,uptime}`, `/sys/{class/net_state,devices/cpu_online}`, `/dev/{null,zero,urandom,kmem}`, `/tmp/{app_file,escape_link}`, `/ro_file` with `R|W|IMMUTABLE_RO`), inode extra words (`owner_uid`, symlink escape flag), and atomic SMP state/counters (`vfs_spinlock`, `initialized`, `open_fd_count`, `denial_count`, `op_count`, `max_fds`, `next_fd_gen`, `uptime_ticks`, `urandom_seq`).
+- `bss-addr-1-4096`: 16 monotonic-generation FD slots (`1..16`, `handle = slot + gen * 64`) and 16 regular-file backing blocks (`64 B` = 8 qwords each). Enforces `-EPERM` (`-1`), `-ENOENT` (`-2`), `-EBADF` (`-9`), `-EACCES` (`-13`), `-EBUSY` (`-16`), `-EEXIST` (`-17`), `-EXDEV` (`-18` on jail-root `..`, `NO_DOTDOT`, and escape symlinks), `-EISDIR` (`-21`), `-EINVAL` (`-22`), `-EMFILE` (`-24`), `-EROFS` (`-30` on RO mounts and immutable inodes), and `-ELOOP` (`-40` on `O_NOFOLLOW`).
+
+Stage `vfs` (`harness/m3_harness_vfs_a.kotoba`, `19,075 B`, `16,759 B` `.text`, bit 16, required mask `131071`, `48` sequential checks) brings the total to `checks=377` and prints `AIUEOS_M3_VFS_PROC_SYS_DEV_OK exports=8`. In `verify-m3-zygote-art-kernel-elf.mts`, `buildAndBootGad` now also batches build outputs (`m3_entry.o`, `KERNEL_M3_7735HS.ELF`, `readelf_l.txt`, `readelf_s.txt`) into one compressed `outputs.tgz` download with `ConnectTimeout=30` and 3-attempt transient SSH/SCP retry so 22-mutant sweeps survive Tailscale relay latency. `sonzai-aiueos-driver` is synced to all `22` mutants (`vfs-ro-write-bypass`, `vfs-path-escape-bypass` added; `ontologyCid`: `bafyreiaahab3fvqqymybge6v674lt4lggifedtwu6up3ilyg7oskrw6bj4`, `moduleCount=17`, `totalExports=133`, `mutantCount=22`, `drifted=[]`).
+
+**Runs (2026-12-29, `gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `e7d3786b` `sha256=5595cb7128b18f2463544ba9551eb63519dfd0d8556416691af72ee93a62ee81`).**
+
+| Metric | Value |
+|---|---|
+| ELF size / `.bss` end | `879,504 B` / `aiueos_m3_bss_end = 0x1f1000` (`0x1d1000 + 0x01fb00`, 4 KiB-aligned, `60.00 KiB` headroom below `0x200000`) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `64ab759c3312d6e755a15b68b8951bc04c53e38f17f1f14aeb3a5bfbf4a14e93` |
+| Amu `.text` / entry `.text` | `333,740 + 512,507 B` (`99.88%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=377` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`, regenerated `generated_contract.kotoba` compiles on both ISAs; `o1_vfs_proc_sys_dev_live.kotoba` itself is x86_64-only on Amu `e7d3786b`, which reports `E7102 unsupported object profile or code limit; detail 1` on `aarch64-aiueos-kernel-v1`) |
+| Mutants trapped on `gad` KVM | `22 / 22` (`42m45s` sweep; `elf-wx-rwx` rejected pre-boot with `W^X VIOLATION`) |
+
+All `22 / 22` mutant SHA-256 digests (`gad` KVM):
+- `zygote-uid-priv`: `6e774d41a0ccd5e151a682e3d6bc015ddddee702c2a3c45390e1e22b5ef26dae` (`exit=87`)
+- `dex-unknown-op`: `8b538f9b3f7401e59c1f93e2c4d1ac572049c0f595f76813bcc57ef1e4fe0d73` (`exit=87`)
+- `dex-fuel-exhaust`: `4916f2e103c1f614579949ec1075650861522c6539146e92e93067730a77c7f2` (`exit=87`)
+- `apk-v1-only`: `e18ddbb4610723221b6486dfed0d0a98d1f822af5d5f917735b7c2479e228e63` (`exit=87`)
+- `treble-vintf-domain`: `e1df87150e48f2270b1c4439e18dd9dd5f6e1d90c206534ff89ea7ae304455c9` (`exit=87`)
+- `elf-wx-rwx`: `3b039b8672d07c9e1e339d4e9045d4a90c9a3337ee4a7f71116b0ebc0320ca93` (pre-boot W^X reject, `wxOk=false`)
+- `gpt-crc32`: `8cbdf4df2f52d01f4ef006b1d36ddf6edd0a054dffae1b609a864bad705bd097` (`exit=87`)
+- `amdgpu-bar-wx`: `83678c6c38f9eabdc161e8754faee13ef0288cefdf108285036952be0f154368` (`exit=87`)
+- `o1-pte-wx`: `6c0fa3eeb60147afc5e258bd4c145b6f1888ad767bc41d2c9e8264536efc9e94` (`exit=87`)
+- `o1-irq-spurious`: `abc6f855e985d009870898a9358ce9883ad56d83f68ea667e4589aed405110a8` (`exit=87`)
+- `o1-binder-wildcard`: `c9731041f1a76808d932659f42b8666c443f8cda4bc80b5ece150746aba6b600` (`exit=87`)
+- `pmw-overlap-accept`: `aee26877b37a659590400447734738539197d0d845a44d8bd1c34f175cad6401` (`exit=87`)
+- `pml-sticky-w2x`: `07f6c2ce435feddd5ea19e67645d51c5d541fc8cdc1d4b090ad7195b55722d46` (`exit=87`)
+- `pml-cow-no-split`: `52a3abf5dc3c21e200c5847b71629b4adeb3193e1dda9ff9fcd4cb67c3bc34cf` (`exit=87`)
+- `sxs-preempt-lock-holder`: `fe7a383db37c8cdad7a325a1a64f6efed03e8060d29381505790dbe7ea10dd29` (`exit=87`)
+- `sxs-fd-aba-reuse`: `66313e4073cf1f6944fcb934976d75632ee64299455ca507fb3bd15a2b9371ca` (`exit=87`)
+- `bnd-grant-bypass`: `d1dafbf912b72f8377338673bf6cfdb67757d4eb36fa0d4c64a08873c587c135` (`exit=87`)
+- `bnd-ashmem-purge-pinned`: `b6e0e8630618367a07586025db93a997f1392a1df83d24435b8394c874c3a8e3` (`exit=87`)
+- `skm-neverallow-bypass`: `916df9fd9382b6b6b3c296570eae5998540b7eaf048200fecde5d22cfd04fa87` (`exit=87`)
+- `skm-keymint-export-raw`: `1b74ab6ee6937dfaf0f8200f1c5c37184201a58c91e6217c79b226de35ef9bb1` (`exit=87`)
+- `vfs-ro-write-bypass`: `25514ab7eee23d38d958a3447c3569172166d5769dd85b9f8490d0c67e110ccb` (`exit=87`, `vfs.ro_wr got=65 want=-30`, `vfs.sys_wr got=-13 want=-30`, `AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL`)
+- `vfs-path-escape-bypass`: `2e50c8d2dd6cf3d31eb9547cba4f78ae1acf154662889e59b97dcf760bd57dec` (`exit=87`, `vfs.esc_root got=1 want=-18`, `vfs.esc_flag got=7 want=-18`, `AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL`)
+
+Boundary note: `scripts/native-ci-inputs.json` stays pinned at `ce982703` (`KOTOBA-1088` unchanged). Local macOS TCG retains the pre-existing environmental `AIUEOS_M3_EXCEPTION vec=14` after `o1` before `drv`/`pml`/`sxs`/`bnd`/`skm`/`vfs`; `gad` KVM is the counted evidence. Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`).
+
 ---
 
 ## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)
