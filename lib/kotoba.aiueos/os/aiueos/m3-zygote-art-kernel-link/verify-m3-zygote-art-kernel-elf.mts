@@ -106,6 +106,9 @@ export const EXPECTED_PML_MARKERS = ["AIUEOS_M3_PMM_VMM_LIVE_OK"] as const;
 /** os-smp-sched-syscall live .bss-backed engine marker. */
 export const EXPECTED_SXS_MARKERS = ["AIUEOS_M3_SMP_SYSCALL_OK"] as const;
 
+/** os-binder-ashmem live .bss-backed engine marker. */
+export const EXPECTED_BND_MARKERS = ["AIUEOS_M3_BINDER_ASHMEM_OK"] as const;
+
 export interface M3ModuleSpec {
   name: string;
   relPath: string;
@@ -369,7 +372,9 @@ export type M3MutationName =
   | "pml-sticky-w2x"
   | "pml-cow-no-split"
   | "sxs-preempt-lock-holder"
-  | "sxs-fd-aba-reuse";
+  | "sxs-fd-aba-reuse"
+  | "bnd-grant-bypass"
+  | "bnd-ashmem-purge-pinned";
 
 export interface SourceMutationSpec {
   moduleName: string;
@@ -485,6 +490,20 @@ export const M3_SOURCE_MUTATIONS: Record<Exclude<M3MutationName, "none" | "elf-w
     expectedFailMarker: "AIUEOS_M3_SMP_SYSCALL_FAIL",
     description: "Weaken monotonic FD generation check to allow stale ABA handle reuse",
   },
+  "bnd-grant-bypass": {
+    moduleName: "o1_binder_ashmem_live",
+    oldSnippet: "(or (= (proc-revoked cw) 1) (= (bit-and (proc-grant cw) 1) 0))",
+    newSnippet: "false",
+    expectedFailMarker: "AIUEOS_M3_BINDER_ASHMEM_FAIL",
+    description: "Weaken Binder Grant/revocation gate so a revoked process can send transactions",
+  },
+  "bnd-ashmem-purge-pinned": {
+    moduleName: "o1_binder_ashmem_live",
+    oldSnippet: "(or (= (ash-state aw) 1) (> (ash-pins aw) 0))",
+    newSnippet: "false",
+    expectedFailMarker: "AIUEOS_M3_BINDER_ASHMEM_FAIL",
+    description: "Weaken Ashmem purge refusal so a pinned shared-memory region can be purged",
+  },
 };
 
 export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
@@ -504,6 +523,8 @@ export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
   "pml-cow-no-split",
   "sxs-preempt-lock-holder",
   "sxs-fd-aba-reuse",
+  "bnd-grant-bypass",
+  "bnd-ashmem-purge-pinned",
 ];
 
 export interface ElfSegmentInfo {
@@ -992,7 +1013,7 @@ export function evaluateBootOutput(exitCode: number, serialText: string): { pass
       reason: `unexpected QEMU exit code ${exitCode} (expected 85 from isa-debug-exit 0x2a)`,
     };
   }
-  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS].filter((m) => !serialText.includes(m));
+  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS].filter((m) => !serialText.includes(m));
   if (missing.length > 0) {
     return {
       passed: false,

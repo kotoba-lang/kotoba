@@ -1,14 +1,14 @@
 <!-- GENERATED FILE: DO NOT EDIT BY HAND.
      Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
-     Ontology CID: bafyreibuclenytn3goofrqhdalvdbijttkytpc5hhxry3ceyllawjwibku
+     Ontology CID: bafyreihm4wdtadnjb35qsiwsmeybvk6qcc4f5pj2pvtivrj2eatvjllfly
      Driver: tools/sonzai-aiueos-driver.mts -->
 # AIUEOS M3 Kernel Contract (OaC-Driven Design Projection)
 
 - **Ontology Module**: `aiueos.kernel.m3.contract`
 - **Schema Version**: `kotoba/oac/v1`
-- **Ontology CID (`:cid/ontology`)**: `bafyreibuclenytn3goofrqhdalvdbijttkytpc5hhxry3ceyllawjwibku` (`23023` DAG-CBOR bytes)
-- **Canonical Source SHA-256**: `bdbc09b8310d185175b9286c63f117dbbc6820a5f9ea52860cfc6874365d2d69`
-- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `16` fail-closed negative mutation controls
+- **Ontology CID (`:cid/ontology`)**: `bafyreihm4wdtadnjb35qsiwsmeybvk6qcc4f5pj2pvtivrj2eatvjllfly` (`23689` DAG-CBOR bytes)
+- **Canonical Source SHA-256**: `383b96c7d9a8c15d1f56bd89c3af6c574da407e5413b5c21ed763f2da908a77d`
+- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `18` fail-closed negative mutation controls
 - **Harness**: Amu-compiled Kotoba (`harness/*.kotoba`); C = `0/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
 ## KOTOBA-296 Physical Claim Ceiling
@@ -62,7 +62,7 @@
 | `:aiueos/o1-smp-context-switch` | 5 | `:grant/smp-sched` | `:host-grant-intersection` | Preemptive SMP context-switch and affinity admission boundary. |
 | `:aiueos/o1-oac-stage-verdict` | 5 | `:grant/kernel-verdict` | `:host-grant-intersection` | Pure-Kotoba O1 kernel stage-verdict orchestrator replacing C verdict logic. |
 
-## 4. All 16 Mandatory Negative Mutation Controls
+## 4. All 18 Mandatory Negative Mutation Controls
 
 | # | Mutant ID | Target | Expected Fail Marker | Description |
 | ---: | --- | --- | --- | --- |
@@ -82,3 +82,5 @@
 | 14 | `pml-cow-no-split` | `o1_pmm_vmm_live` | `AIUEOS_M3_PMM_VMM_LIVE_FAIL` | Weaken live CoW write-fault clone to overwrite parent frame in place without splitting. |
 | 15 | `sxs-preempt-lock-holder` | `o1_smp_sched_live` | `AIUEOS_M3_SMP_SYSCALL_FAIL` | Weaken #1466 lock-holder-while-timer-masked guard so tick preempts a lock holder. |
 | 16 | `sxs-fd-aba-reuse` | `o1_smp_sched_live` | `AIUEOS_M3_SMP_SYSCALL_FAIL` | Weaken monotonic FD generation check to allow stale ABA handle reuse. |
+| 17 | `bnd-grant-bypass` | `o1_binder_ashmem_live` | `AIUEOS_M3_BINDER_ASHMEM_FAIL` | Weaken Binder Grant/revocation gate so a revoked process can send transactions. |
+| 18 | `bnd-ashmem-purge-pinned` | `o1_binder_ashmem_live` | `AIUEOS_M3_BINDER_ASHMEM_FAIL` | Weaken Ashmem purge refusal so a pinned shared-memory region can be purged. |
