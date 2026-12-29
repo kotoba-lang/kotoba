@@ -1,14 +1,14 @@
 <!-- GENERATED FILE: DO NOT EDIT BY HAND.
      Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
-     Ontology CID: bafyreid6hkit6o7zx3ql65zbrwqgyq2u56kn4qe32j5trwyajfaw323lai
+     Ontology CID: bafyreibuclenytn3goofrqhdalvdbijttkytpc5hhxry3ceyllawjwibku
      Driver: tools/sonzai-aiueos-driver.mts -->
 # AIUEOS M3 Kernel Contract (OaC-Driven Design Projection)
 
 - **Ontology Module**: `aiueos.kernel.m3.contract`
 - **Schema Version**: `kotoba/oac/v1`
-- **Ontology CID (`:cid/ontology`)**: `bafyreid6hkit6o7zx3ql65zbrwqgyq2u56kn4qe32j5trwyajfaw323lai` (`21404` DAG-CBOR bytes)
-- **Canonical Source SHA-256**: `c9a9aae9116b57b5eb0c7750b0f029a120a95a58fbcdd365ec7263358c34b1bc`
-- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `11` fail-closed negative mutation controls
+- **Ontology CID (`:cid/ontology`)**: `bafyreibuclenytn3goofrqhdalvdbijttkytpc5hhxry3ceyllawjwibku` (`23023` DAG-CBOR bytes)
+- **Canonical Source SHA-256**: `bdbc09b8310d185175b9286c63f117dbbc6820a5f9ea52860cfc6874365d2d69`
+- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `16` fail-closed negative mutation controls
 - **Harness**: Amu-compiled Kotoba (`harness/*.kotoba`); C = `0/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
 ## KOTOBA-296 Physical Claim Ceiling
@@ -62,7 +62,7 @@
 | `:aiueos/o1-smp-context-switch` | 5 | `:grant/smp-sched` | `:host-grant-intersection` | Preemptive SMP context-switch and affinity admission boundary. |
 | `:aiueos/o1-oac-stage-verdict` | 5 | `:grant/kernel-verdict` | `:host-grant-intersection` | Pure-Kotoba O1 kernel stage-verdict orchestrator replacing C verdict logic. |
 
-## 4. All 11 Mandatory Negative Mutation Controls
+## 4. All 16 Mandatory Negative Mutation Controls
 
 | # | Mutant ID | Target | Expected Fail Marker | Description |
 | ---: | --- | --- | --- | --- |
@@ -77,3 +77,8 @@
 | 9 | `o1-pte-wx` | `o1_pmm_vmm_pt_wx` | `AIUEOS_M3_O1_BOUNDARY_FAIL` | Weaken O1 PTE W^X RWX refusal (-603) to admit writable+executable PTE. |
 | 10 | `o1-irq-spurious` | `o1_smp_irq_sched` | `AIUEOS_M3_O1_BOUNDARY_FAIL` | Weaken O1 spurious/OOB IRQ INTID refusal (-701) to admit spurious INTID 1023. |
 | 11 | `o1-binder-wildcard` | `o1_gki_binder_grant_dispatch` | `AIUEOS_M3_O1_BOUNDARY_FAIL` | Weaken O1 Binder/kotoba.grant production wildcard refusal (-220) to admit wildcard. |
+| 12 | `pmw-overlap-accept` | `o1_pmm_vmm_cfree` | `AIUEOS_M3_PMM_VMM_CF_FAIL` | Weaken PMW overlap refusal (-705) to admit a mapping over an existing VMA. |
+| 13 | `pml-sticky-w2x` | `o1_pmm_vmm_live` | `AIUEOS_M3_PMM_VMM_LIVE_FAIL` | Weaken live PMM/VMM sticky W->X refusal (-809) to admit RO->RX upgrade after write. |
+| 14 | `pml-cow-no-split` | `o1_pmm_vmm_live` | `AIUEOS_M3_PMM_VMM_LIVE_FAIL` | Weaken live CoW write-fault clone to overwrite parent frame in place without splitting. |
+| 15 | `sxs-preempt-lock-holder` | `o1_smp_sched_live` | `AIUEOS_M3_SMP_SYSCALL_FAIL` | Weaken #1466 lock-holder-while-timer-masked guard so tick preempts a lock holder. |
+| 16 | `sxs-fd-aba-reuse` | `o1_smp_sched_live` | `AIUEOS_M3_SMP_SYSCALL_FAIL` | Weaken monotonic FD generation check to allow stale ABA handle reuse. |

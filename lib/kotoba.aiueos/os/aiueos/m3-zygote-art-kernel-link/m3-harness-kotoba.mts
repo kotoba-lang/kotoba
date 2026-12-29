@@ -79,6 +79,7 @@ export const DRIVEN_EXPORTS: readonly string[] = [
   "o1_kcg_ident_len", "o1_tsc_ns_bits", "o1_tsc_ns",
   "o1_vma_pack", "o1_vma_admit_map", "o1_vma_admit_fault", "o1_vma_admit_mprotect", "o1_vma_admit_unmap", "o1_pmm_vmm_cfree_selftest",
   "o1_pml_init", "o1_pml_mmap", "o1_pml_mprotect", "o1_pml_cow_share", "o1_pml_fault", "o1_pml_unmap", "o1_pml_page_rw", "o1_pml_query",
+  "o1_sxs_init", "o1_sxs_spawn", "o1_sxs_tick", "o1_sxs_ctl", "o1_sxs_syscall", "o1_sxs_futex", "o1_sxs_epoll", "o1_sxs_query",
 ];
 
 /** Linker alias for a Kotoba export: `-` becomes `_`, a trailing `?` becomes `_p`. */
@@ -481,6 +482,61 @@ export const HARNESS_STAGES: readonly HarnessStage[] = [
       c("pml.wx_scan", "(o1_pml_query 5 0)", 4),
     ],
   },
+  {
+    // os-smp-sched-syscall live .bss-backed engine
+    // (l2-preemptive-sched-smp-irq + l3-linux-syscall-compat):
+    // 4-CPU runqueue, #1466 lock-holder-while-timer-masked guard, priority
+    // inheritance, pinned affinity, SMP IPIs, dual-ISA Linux/GKI syscalls,
+    // monotonic FD generations (ABA guard), Seccomp narrowing, futex, epoll.
+    id: "sxs",
+    bit: 13,
+    okLine: "AIUEOS_M3_SMP_SYSCALL_OK exports=8\n",
+    failLine: "AIUEOS_M3_SMP_SYSCALL_FAIL\n",
+    temps: [],
+    checks: [
+      c("sxs.init_bad", "(o1_sxs_init 0 4)", -901),
+      c("sxs.init", "(o1_sxs_init 15 4)", 4),
+      c("sxs.sp_t1", "(o1_sxs_spawn 10 20 0 15 4095)", 0),
+      c("sxs.sp_t2", "(o1_sxs_spawn 20 10 0 15 20479)", 1),
+      c("sxs.sp_pin", "(o1_sxs_spawn 30 15 1 18 4095)", 2),
+      c("sxs.lock_hold", "(o1_sxs_tick 0 1 77 1)", 10),
+      c("sxs.preempt", "(o1_sxs_tick 0 0 0 0)", 20),
+      c("sxs.pi_boost", "(o1_sxs_ctl 1 10 5 0 0)", 5),
+      c("sxs.pi_pre", "(o1_sxs_tick 0 0 0 0)", 10),
+      c("sxs.pi_rest", "(o1_sxs_ctl 2 10 0 0 0)", 20),
+      c("sxs.mig_pin", "(o1_sxs_ctl 3 30 2 0 0)", -731),
+      c("sxs.ipi_off", "(o1_sxs_ctl 4 0 16 1 0)", -721),
+      c("sxs.ipi_ok", "(o1_sxs_ctl 4 0 6 2 0)", 6),
+      c("sxs.ipi_ack", "(o1_sxs_ctl 5 1 2 0 0)", 0),
+      c("sxs.sys_pid", "(o1_sxs_syscall 2 39 10 0 0)", 10),
+      c("sxs.sys_gc", "(o1_sxs_syscall 1 198 20 0 0)", -1),
+      c("sxs.sys_wx", "(o1_sxs_syscall 2 9 10 6 4096)", -13),
+      c("sxs.fd_open1", "(o1_sxs_syscall 2 257 10 1 3)", 65),
+      c("sxs.fd_wr", "(o1_sxs_syscall 2 1 10 65 555)", 8),
+      c("sxs.fd_rd", "(o1_sxs_syscall 1 63 10 65 0)", 555),
+      c("sxs.fd_cls", "(o1_sxs_syscall 2 3 10 65 0)", 0),
+      c("sxs.fd_open2", "(o1_sxs_syscall 1 56 10 1 3)", 129),
+      c("sxs.fd_wr2", "(o1_sxs_syscall 2 1 10 129 777)", 8),
+      c("sxs.fd_aba", "(o1_sxs_syscall 2 0 10 65 0)", -9),
+      c("sxs.sec_nar", "(o1_sxs_syscall 2 317 10 1048573 0)", 1048573),
+      c("sxs.sec_blk", "(o1_sxs_syscall 2 0 10 129 0)", -1),
+      c("sxs.sec_wid", "(o1_sxs_syscall 2 317 10 1048575 0)", -1),
+      c("sxs.ftx_eag", "(o1_sxs_futex 1 1 10 42 0)", -11),
+      c("sxs.ftx_blk", "(o1_sxs_futex 1 1 10 0 0)", 0),
+      c("sxs.ftx_wak", "(o1_sxs_futex 2 1 20 0 2)", 1),
+      c("sxs.ep_open", "(o1_sxs_syscall 2 257 10 2 3)", 194),
+      c("sxs.ep_add", "(o1_sxs_epoll 1 10 194 129 1)", 0),
+      c("sxs.ep_dup", "(o1_sxs_epoll 1 10 194 129 1)", -17),
+      c("sxs.ep_wait0", "(o1_sxs_epoll 4 10 194 0 0)", 0),
+      c("sxs.ep_sig", "(o1_sxs_epoll 3 10 194 129 1)", 1),
+      c("sxs.ep_rdy", "(o1_sxs_epoll 4 10 194 0 0)", 1),
+      c("sxs.exit_t2", "(o1_sxs_syscall 2 231 20 0 0)", 0),
+      c("sxs.q_st", "(o1_sxs_query 6 20)", 3),
+      c("sxs.q_lck", "(o1_sxs_query 7 0)", 0),
+      c("sxs.q_def", "(o1_sxs_query 1 0)", 1),
+      c("sxs.q_pre", "(o1_sxs_query 0 0)", 2),
+    ],
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -514,6 +570,12 @@ export const DRIVER_SOURCES: ReadonlyArray<{ name: string; relPath: string; expo
     name: "o1_pmm_vmm_live",
     relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_pmm_vmm_live.kotoba",
     exports: ["o1_pml_init", "o1_pml_mmap", "o1_pml_mprotect", "o1_pml_cow_share", "o1_pml_fault", "o1_pml_unmap", "o1_pml_page_rw", "o1_pml_query"],
+  },
+  {
+    // Not a driver: live .bss-backed SMP scheduler + dual-ISA syscall/FD/futex/epoll engine (os-smp-sched-syscall).
+    name: "o1_smp_sched_live",
+    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_smp_sched_live.kotoba",
+    exports: ["o1_sxs_init", "o1_sxs_spawn", "o1_sxs_tick", "o1_sxs_ctl", "o1_sxs_syscall", "o1_sxs_futex", "o1_sxs_epoll", "o1_sxs_query"],
   },
 ];
 /** Fuel for the driver objects: the reset, DD and RX polls are bounded loops of up to 5,000,000 rounds. */

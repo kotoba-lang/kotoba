@@ -20,6 +20,7 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   constants as fsConstants,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -101,6 +102,9 @@ export const EXPECTED_PMW_MARKERS = ["AIUEOS_M3_PMM_VMM_CF_OK"] as const;
 
 /** os-cfree-pmm-vmm live .bss-backed engine marker. */
 export const EXPECTED_PML_MARKERS = ["AIUEOS_M3_PMM_VMM_LIVE_OK"] as const;
+
+/** os-smp-sched-syscall live .bss-backed engine marker. */
+export const EXPECTED_SXS_MARKERS = ["AIUEOS_M3_SMP_SYSCALL_OK"] as const;
 
 export interface M3ModuleSpec {
   name: string;
@@ -363,7 +367,9 @@ export type M3MutationName =
   | "o1-binder-wildcard"
   | "pmw-overlap-accept"
   | "pml-sticky-w2x"
-  | "pml-cow-no-split";
+  | "pml-cow-no-split"
+  | "sxs-preempt-lock-holder"
+  | "sxs-fd-aba-reuse";
 
 export interface SourceMutationSpec {
   moduleName: string;
@@ -465,6 +471,20 @@ export const M3_SOURCE_MUTATIONS: Record<Exclude<M3MutationName, "none" | "elf-w
     expectedFailMarker: "AIUEOS_M3_PMM_VMM_LIVE_FAIL",
     description: "Weaken live CoW write-fault clone to overwrite parent frame in place without splitting",
   },
+  "sxs-preempt-lock-holder": {
+    moduleName: "o1_smp_sched_live",
+    oldSnippet: "(if (and (>= cur-slot 0) (= timer-masked 1) (> lock-held 0))",
+    newSnippet: "(if (and (>= cur-slot 0) (= timer-masked 99) (> lock-held 0))",
+    expectedFailMarker: "AIUEOS_M3_SMP_SYSCALL_FAIL",
+    description: "Weaken #1466 lock-holder-while-timer-masked guard so tick preempts a lock holder",
+  },
+  "sxs-fd-aba-reuse": {
+    moduleName: "o1_smp_sched_live",
+    oldSnippet: "(not (= (fd-gen w) hgen))",
+    newSnippet: "false",
+    expectedFailMarker: "AIUEOS_M3_SMP_SYSCALL_FAIL",
+    description: "Weaken monotonic FD generation check to allow stale ABA handle reuse",
+  },
 };
 
 export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
@@ -482,6 +502,8 @@ export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
   "pmw-overlap-accept",
   "pml-sticky-w2x",
   "pml-cow-no-split",
+  "sxs-preempt-lock-holder",
+  "sxs-fd-aba-reuse",
 ];
 
 export interface ElfSegmentInfo {
@@ -970,7 +992,7 @@ export function evaluateBootOutput(exitCode: number, serialText: string): { pass
       reason: `unexpected QEMU exit code ${exitCode} (expected 85 from isa-debug-exit 0x2a)`,
     };
   }
-  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS].filter((m) => !serialText.includes(m));
+  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS].filter((m) => !serialText.includes(m));
   if (missing.length > 0) {
     return {
       passed: false,
@@ -1164,11 +1186,12 @@ export function runDryCheck(linkDir: string = discoverLinkDir()): DryRunReport {
   };
 }
 
-function runChecked(cmd: string, args: string[], opts: { timeout?: number } = {}): string {
+function runChecked(cmd: string, args: string[], opts: { timeout?: number; env?: NodeJS.ProcessEnv } = {}): string {
   const proc = spawnSync(cmd, args, {
     encoding: "utf8",
     timeout: opts.timeout ?? 60_000,
     shell: false,
+    ...(opts.env ? { env: opts.env } : {}),
   });
   if (proc.error) {
     throw new Error(`Command failed to spawn (${cmd} ${args.join(" ")}): ${proc.error.message}`);
@@ -1439,7 +1462,17 @@ export function buildAndBootGad(
       ...harness.objPaths,
       ...objPaths,
     ];
-    runChecked("scp", ["-q", ...filesToCopy, `${sshHost}:${remoteDir}/`]);
+    const stageDir = join(buildDir, "stage");
+    mkdirSync(stageDir, { recursive: true });
+    for (const f of filesToCopy) {
+      copyFileSync(f, join(stageDir, basename(f)));
+    }
+    const bundleTgz = join(buildDir, "inputs.tgz");
+    runChecked("tar", ["-czf", bundleTgz, "-C", stageDir, "."], {
+      env: { ...process.env, COPYFILE_DISABLE: "1" },
+    });
+    runChecked("scp", ["-q", bundleTgz, `${sshHost}:${remoteDir}/inputs.tgz`], { timeout: 120_000 });
+    runChecked("ssh", [sshHost, "tar", "-xzf", `${remoteDir}/inputs.tgz`, "-C", remoteDir]);
 
     runChecked("ssh", [
       sshHost,
