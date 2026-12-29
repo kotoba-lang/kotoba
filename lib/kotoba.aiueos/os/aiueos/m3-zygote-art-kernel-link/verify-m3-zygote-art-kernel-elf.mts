@@ -99,6 +99,9 @@ export const EXPECTED_DRIVER_MARKERS = ["AIUEOS_M3_E1000E_DRIVER_OK"] as const;
 /** os-cfree-pmm-vmm stage marker. */
 export const EXPECTED_PMW_MARKERS = ["AIUEOS_M3_PMM_VMM_CF_OK"] as const;
 
+/** os-cfree-pmm-vmm live .bss-backed engine marker. */
+export const EXPECTED_PML_MARKERS = ["AIUEOS_M3_PMM_VMM_LIVE_OK"] as const;
+
 export interface M3ModuleSpec {
   name: string;
   relPath: string;
@@ -358,7 +361,9 @@ export type M3MutationName =
   | "o1-pte-wx"
   | "o1-irq-spurious"
   | "o1-binder-wildcard"
-  | "pmw-overlap-accept";
+  | "pmw-overlap-accept"
+  | "pml-sticky-w2x"
+  | "pml-cow-no-split";
 
 export interface SourceMutationSpec {
   moduleName: string;
@@ -446,6 +451,20 @@ export const M3_SOURCE_MUTATIONS: Record<Exclude<M3MutationName, "none" | "elf-w
     expectedFailMarker: "AIUEOS_M3_PMM_VMM_CF_FAIL",
     description: "Weaken PMW overlap refusal (-705) to admit a mapping over an existing VMA",
   },
+  "pml-sticky-w2x": {
+    moduleName: "o1_pmm_vmm_live",
+    oldSnippet: "(and (= (vma-sticky w) 1) (not (= (bit-and new-prot 4) 0))) -809",
+    newSnippet: "(and (= (vma-sticky w) 1) (not (= (bit-and new-prot 4) 0))) 0",
+    expectedFailMarker: "AIUEOS_M3_PMM_VMM_LIVE_FAIL",
+    description: "Weaken live PMM/VMM sticky W->X refusal (-809) to admit RO->RX upgrade after write",
+  },
+  "pml-cow-no-split": {
+    moduleName: "o1_pmm_vmm_live",
+    oldSnippet: "(let [new-pfn (+ 256 new-idx)\n                              nf (fr-set new-idx (fr-pack 1 1 0))\n                              fc (meta-set 512 (- (meta-get 512) 1))\n                              cp (copy-page old-idx new-idx 0)\n                              wv (if (not (= write-val 0)) (pg-set new-idx 0 write-val) 0)\n                              rl (release-frame old-idx)\n                              up (pte-set vpn (mk-pte new-pfn 3 0))\n                              cs (bump-meta 528)\n                              tg (bump-meta 520)\n                              fn (kernel-fence-full)]\n                          new-pfn)",
+    newSnippet: "(let [wv (if (not (= write-val 0)) (pg-set old-idx 0 write-val) 0)]\n                          old-pfn)",
+    expectedFailMarker: "AIUEOS_M3_PMM_VMM_LIVE_FAIL",
+    description: "Weaken live CoW write-fault clone to overwrite parent frame in place without splitting",
+  },
 };
 
 export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
@@ -461,6 +480,8 @@ export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
   "o1-irq-spurious",
   "o1-binder-wildcard",
   "pmw-overlap-accept",
+  "pml-sticky-w2x",
+  "pml-cow-no-split",
 ];
 
 export interface ElfSegmentInfo {
@@ -949,7 +970,7 @@ export function evaluateBootOutput(exitCode: number, serialText: string): { pass
       reason: `unexpected QEMU exit code ${exitCode} (expected 85 from isa-debug-exit 0x2a)`,
     };
   }
-  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS].filter((m) => !serialText.includes(m));
+  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS].filter((m) => !serialText.includes(m));
   if (missing.length > 0) {
     return {
       passed: false,

@@ -1,0 +1,448 @@
+(ns aiueos.native.o1-pmm-vmm-live
+  ;; KOTOBA-1045 / KOTOBA-1048 gap node os-cfree-pmm-vmm (surface l2-pmm-vmm-wx-paging):
+  ;; Live .bss-backed C-free PMM, VMA table, hardware-format x86_64 4 KiB page table,
+  ;; CoW 64-byte page cloning, sticky W->X refusal, guard-page trapping, and TLB
+  ;; generation tracking. Zero C, zero assembly, zero heap allocation.
+  ;;
+  ;; Static kernel memory (4 x 4096 B = 16 KiB .bss, Amu ADR 0385 / 0387):
+  ;;   bss-addr-0-4096: 64 physical frames (idx 0..63 -> PFNs 256..319, 8 B each)
+  ;;                    plus metadata qwords at offsets 512..544:
+  ;;                      512 free_count, 520 tlb_gen, 528 cow_splits,
+  ;;                      536 guard_traps, 544 initialized.
+  ;;                    Frame word (when non-zero):
+  ;;                      bits  0..2  : state (0=FREE,1=ALLOC,2=COW_SHARED,3=RESERVED,4=PINNED)
+  ;;                      bits  3..18 : refcount (0..65535)
+  ;;                      bits 19..26 : flags
+  ;;   bss-addr-1-4096: 32 VMA slots (s = 0..31, 16 B each):
+  ;;                      +0 packed VMA (0=empty):
+  ;;                           bits  0..23 : start_vpn (16..495)
+  ;;                           bits 24..35 : npages - 1 (0..15)
+  ;;                           bits 36..38 : prot (R=1, W=2, X=4)
+  ;;                           bit  39     : guard_below
+  ;;                           bit  40     : sealed
+  ;;                           bit  41     : sticky_written
+  ;;                      +8 owner_asid (1..255)
+  ;;   bss-addr-2-4096: 512 hardware-format x86_64 4 KiB PTEs (8 B each):
+  ;;                      P=1, RW=2, US=4, AVL_COW=512, AVL_GUARD=1024,
+  ;;                      phys_addr = pfn * 4096, NX = -9223372036854775808 (bit 63).
+  ;;   bss-addr-3-4096: 64 physical frame backing pages (64 B = 8 qwords each).
+  ;;
+  ;; Errors (negative :i64):
+  ;;   -801 bad arg / not initialized    -807 sealed immutable VMA
+  ;;   -802 no free VMA slot             -808 unmapped / ASID mismatch / not found
+  ;;   -803 W^X violation                -809 sticky W->X upgrade refused
+  ;;   -804 unaligned or OOB VA/len      -810 guard page hit
+  ;;   -805 VMA overlap (incl. guard)    -811 execute on NX page
+  ;;   -806 out of physical frames       -812 write on non-CoW RO page
+  (:export [o1_pml_init
+            o1_pml_mmap
+            o1_pml_mprotect
+            o1_pml_cow_share
+            o1_pml_fault
+            o1_pml_unmap
+            o1_pml_page_rw
+            o1_pml_query]))
+
+(defn- bss-addr-0-4096 [] 0)
+(defn- bss-addr-1-4096 [] 0)
+(defn- bss-addr-2-4096 [] 0)
+(defn- bss-addr-3-4096 [] 0)
+
+;; ---- Low-level table accessors ----
+(defn- fr-get [idx :i64] :i64 (kernel-load-u64-4k (bss-addr-0-4096) 4096 (* idx 8)))
+(defn- fr-set [idx :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-0-4096) 4096 (* idx 8) v))
+(defn- meta-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-0-4096) 4096 off))
+(defn- meta-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-0-4096) 4096 off v))
+
+(defn- vma-get [slot :i64] :i64 (kernel-load-u64-4k (bss-addr-1-4096) 4096 (* slot 16)))
+(defn- vma-asid-get [slot :i64] :i64 (kernel-load-u64-4k (bss-addr-1-4096) 4096 (+ (* slot 16) 8)))
+(defn- vma-set [slot :i64 w :i64 asid :i64] :i64
+  (let [a (kernel-store-u64-4k (bss-addr-1-4096) 4096 (* slot 16) w)]
+    (kernel-store-u64-4k (bss-addr-1-4096) 4096 (+ (* slot 16) 8) asid)))
+
+(defn- pte-get [vpn :i64] :i64 (kernel-load-u64-4k (bss-addr-2-4096) 4096 (* vpn 8)))
+(defn- pte-set [vpn :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-2-4096) 4096 (* vpn 8) v))
+
+(defn- pg-get [idx :i64 qi :i64] :i64
+  (kernel-load-u64-4k (bss-addr-3-4096) 4096 (+ (* idx 64) (* qi 8))))
+(defn- pg-set [idx :i64 qi :i64 v :i64] :i64
+  (kernel-store-u64-4k (bss-addr-3-4096) 4096 (+ (* idx 64) (* qi 8)) v))
+
+;; ---- Frame word helpers ----
+(defn- fr-pack [st :i64 rc :i64 fl :i64] :i64
+  (bit-or st (bit-or (* rc 8) (* fl 524288))))
+(defn- fr-state [w :i64] :i64 (bit-and w 7))
+(defn- fr-rc [w :i64] :i64 (bit-and (u64-shift-right w 3) 65535))
+(defn- fr-flags [w :i64] :i64 (bit-and (u64-shift-right w 19) 255))
+
+;; ---- VMA word helpers ----
+(defn- vma-pack [vpn :i64 np :i64 prot :i64 guard :i64 sealed :i64 sticky :i64] :i64
+  (bit-or vpn
+    (bit-or (* (- np 1) 16777216)
+      (bit-or (* prot 68719476736)
+        (bit-or (* guard 549755813888)
+          (bit-or (* sealed 1099511627776)
+                  (* sticky 2199023255552)))))))
+(defn- vma-start [w :i64] :i64 (bit-and w 16777215))
+(defn- vma-np [w :i64] :i64 (+ 1 (bit-and (u64-shift-right w 24) 4095)))
+(defn- vma-prot [w :i64] :i64 (bit-and (u64-shift-right w 36) 7))
+(defn- vma-guard [w :i64] :i64 (bit-and (u64-shift-right w 39) 1))
+(defn- vma-sealed [w :i64] :i64 (bit-and (u64-shift-right w 40) 1))
+(defn- vma-sticky [w :i64] :i64 (bit-and (u64-shift-right w 41) 1))
+
+;; ---- PTE builders (hardware x86_64 4 KiB format) ----
+(defn- mk-pte [pfn :i64 prot :i64 cow :i64] :i64
+  (let [rw (if (not (= (bit-and prot 2) 0)) 2 0)
+        ex (if (not (= (bit-and prot 4) 0)) 1 0)
+        av (if (= cow 1) 512 0)
+        base (bit-or (* pfn 4096) (bit-or 5 (bit-or rw av)))]
+    (if (= ex 1) base (bit-or base -9223372036854775808))))
+
+(defn- pte-pfn [pte :i64] :i64 (bit-and (u64-shift-right pte 12) 1048575))
+(defn- pte-present? [pte :i64] :bool (= (bit-and pte 1) 1))
+(defn- pte-rw? [pte :i64] :bool (not (= (bit-and pte 2) 0)))
+(defn- pte-cow? [pte :i64] :bool (not (= (bit-and pte 512) 0)))
+(defn- pte-guard? [pte :i64] :bool (not (= (bit-and pte 1024) 0)))
+(defn- pte-nx? [pte :i64] :bool (not (= (bit-and pte -9223372036854775808) 0)))
+
+;; ---- Zero / Copy / Scan loops ----
+(defn- zero-u64-arr [base :i64 i :i64 n :i64] :i64
+  (if (>= i n)
+    0
+    (let [w (kernel-store-u64-4k base 4096 (* i 8) 0)]
+      (zero-u64-arr base (+ i 1) n))))
+
+(defn- mark-rsv [i :i64 n :i64] :i64
+  (if (>= i n)
+    0
+    (let [w (fr-set i (fr-pack 3 0 0))]
+      (mark-rsv (+ i 1) n))))
+
+(defn- zero-page [idx :i64 qi :i64] :i64
+  (if (>= qi 8)
+    0
+    (let [w (pg-set idx qi 0)]
+      (zero-page idx (+ qi 1)))))
+
+(defn- copy-page [src-idx :i64 dst-idx :i64 qi :i64] :i64
+  (if (>= qi 8)
+    0
+    (let [w (pg-set dst-idx qi (pg-get src-idx qi))]
+      (copy-page src-idx dst-idx (+ qi 1)))))
+
+(defn- find-free-frame [i :i64] :i64
+  (cond
+    (>= i 64) -806
+    (= (fr-state (fr-get i)) 0) i
+    :else (find-free-frame (+ i 1))))
+
+(defn- find-free-vma [s :i64] :i64
+  (cond
+    (>= s 32) -802
+    (= (vma-get s) 0) s
+    :else (find-free-vma (+ s 1))))
+
+(defn- check-vma-overlap [s :i64 nlo :i64 nhi :i64] :i64
+  (if (>= s 32)
+    0
+    (let [w (vma-get s)]
+      (if (= w 0)
+        (check-vma-overlap (+ s 1) nlo nhi)
+        (let [es (vma-start w)
+              enp (vma-np w)
+              elo (- es (vma-guard w))
+              ehi (+ es enp)]
+          (if (and (< nlo ehi) (< elo nhi))
+            -805
+            (check-vma-overlap (+ s 1) nlo nhi)))))))
+
+(defn- find-vma-exact [s :i64 asid :i64 vpn :i64 np :i64] :i64
+  (if (>= s 32)
+    -808
+    (let [w (vma-get s)]
+      (if (and (not (= w 0))
+               (= (vma-asid-get s) asid)
+               (= (vma-start w) vpn)
+               (= (vma-np w) np))
+        s
+        (find-vma-exact (+ s 1) asid vpn np)))))
+
+(defn- find-vma-containing [s :i64 vpn :i64] :i64
+  (if (>= s 32)
+    -808
+    (let [w (vma-get s)]
+      (if (= w 0)
+        (find-vma-containing (+ s 1) vpn)
+        (let [es (vma-start w)
+              ehi (+ es (vma-np w))]
+          (if (and (>= vpn es) (< vpn ehi))
+            s
+            (find-vma-containing (+ s 1) vpn)))))))
+
+(defn- find-guard-owner [s :i64 vpn :i64] :i64
+  (if (>= s 32)
+    0
+    (let [w (vma-get s)]
+      (if (and (not (= w 0)) (= (vma-guard w) 1) (= vpn (- (vma-start w) 1)))
+        1
+        (find-guard-owner (+ s 1) vpn)))))
+
+(defn- alloc-map-pages [vpn :i64 i :i64 np :i64 prot :i64] :i64
+  (if (>= i np)
+    0
+    (let [idx (find-free-frame 0)]
+      (if (< idx 0)
+        idx
+        (let [pfn (+ 256 idx)
+              f1 (fr-set idx (fr-pack 1 1 0))
+              z1 (zero-page idx 0)
+              fc (meta-set 512 (- (meta-get 512) 1))
+              p1 (pte-set (+ vpn i) (mk-pte pfn prot 0))]
+          (alloc-map-pages vpn (+ i 1) np prot))))))
+
+(defn- update-ptes [vpn :i64 i :i64 np :i64 new-prot :i64] :i64
+  (if (>= i np)
+    0
+    (let [cur (pte-get (+ vpn i))
+          pfn (pte-pfn cur)
+          cow (if (pte-cow? cur) 1 0)
+          w (pte-set (+ vpn i) (mk-pte pfn new-prot cow))]
+      (update-ptes vpn (+ i 1) np new-prot))))
+
+(defn- release-frame [idx :i64] :i64
+  (let [w (fr-get idx)
+        rc (fr-rc w)
+        fl (fr-flags w)]
+    (cond
+      (<= rc 1)
+        (let [f1 (fr-set idx 0)
+              z1 (zero-page idx 0)]
+          (meta-set 512 (+ (meta-get 512) 1)))
+      (= rc 2) (fr-set idx (fr-pack 1 1 fl))
+      :else (fr-set idx (fr-pack 2 (- rc 1) fl)))))
+
+(defn- unmap-pages [vpn :i64 i :i64 np :i64] :i64
+  (if (>= i np)
+    0
+    (let [cur (pte-get (+ vpn i))
+          pfn (pte-pfn cur)
+          rel (if (and (pte-present? cur) (>= pfn 256) (< pfn 320))
+                (release-frame (- pfn 256))
+                0)
+          clr (pte-set (+ vpn i) 0)]
+      (unmap-pages vpn (+ i 1) np))))
+
+(defn- bump-meta [off :i64] :i64
+  (let [nv (+ (meta-get off) 1)
+        w (meta-set off nv)]
+    nv))
+
+(defn- wx-scan-loop [vpn :i64 count :i64] :i64
+  (if (>= vpn 512)
+    count
+    (let [pte (pte-get vpn)]
+      (cond
+        (not (pte-present? pte)) (wx-scan-loop (+ vpn 1) count)
+        (and (pte-rw? pte) (not (pte-nx? pte))) -803
+        :else (wx-scan-loop (+ vpn 1) (+ count 1))))))
+
+;; ---- Exported C-ABI Kernel Functions (8 exports, <= 5 :i64 params each) ----
+
+(defn o1_pml_init [rsv-count :i64] :i64
+  (if (or (< rsv-count 1) (> rsv-count 16))
+    -801
+    (let [z0 (zero-u64-arr (bss-addr-0-4096) 0 512)
+          z1 (zero-u64-arr (bss-addr-1-4096) 0 512)
+          z2 (zero-u64-arr (bss-addr-2-4096) 0 512)
+          z3 (zero-u64-arr (bss-addr-3-4096) 0 512)
+          mr (mark-rsv 0 rsv-count)
+          fc (- 64 rsv-count)
+          m0 (meta-set 512 fc)
+          m1 (meta-set 520 1)
+          m2 (meta-set 528 0)
+          m3 (meta-set 536 0)
+          m4 (meta-set 544 1)
+          fn (kernel-fence-full)]
+      fc)))
+
+(defn o1_pml_mmap [asid :i64 va :i64 len :i64 prot :i64 flags :i64] :i64
+  (cond
+    (not (= (meta-get 544) 1)) -801
+    (or (< asid 1) (> asid 255) (< prot 0) (> prot 7) (< flags 0) (> flags 15)) -801
+    (= (bit-and prot 6) 6) -803
+    (or (not (= (bit-and va 4095) 0)) (not (= (bit-and len 4095) 0))
+        (<= len 0) (> len 65536) (< va 65536) (>= va 2031616) (> (+ va len) 2031616)) -804
+    :else
+      (let [vpn (u64-shift-right va 12)
+            np (u64-shift-right len 12)
+            guard (bit-and flags 1)
+            sealed (if (not (= (bit-and flags 8) 0)) 1 0)
+            sticky (if (not (= (bit-and prot 2) 0)) 1 0)
+            nlo (- vpn guard)
+            nhi (+ vpn np)
+            ovl (check-vma-overlap 0 nlo nhi)]
+        (cond
+          (< ovl 0) ovl
+          (< (meta-get 512) np) -806
+          :else
+            (let [slot (find-free-vma 0)]
+              (if (< slot 0)
+                slot
+                (let [mp (alloc-map-pages vpn 0 np prot)]
+                  (if (< mp 0)
+                    mp
+                    (let [gp (if (= guard 1) (pte-set (- vpn 1) 1024) 0)
+                          sv (vma-set slot (vma-pack vpn np prot guard sealed sticky) asid)
+                          fn (kernel-fence-full)]
+                      slot)))))))))
+
+(defn o1_pml_mprotect [asid :i64 va :i64 len :i64 new-prot :i64] :i64
+  (cond
+    (not (= (meta-get 544) 1)) -801
+    (or (< asid 1) (> asid 255) (< new-prot 0) (> new-prot 7)) -801
+    (or (not (= (bit-and va 4095) 0)) (not (= (bit-and len 4095) 0))
+        (<= len 0) (< va 65536) (>= va 2031616) (> (+ va len) 2031616)) -804
+    (= (bit-and new-prot 6) 6) -803
+    :else
+      (let [vpn (u64-shift-right va 12)
+            np (u64-shift-right len 12)
+            slot (find-vma-exact 0 asid vpn np)]
+        (if (< slot 0)
+          slot
+          (let [w (vma-get slot)]
+            (cond
+              (= (vma-sealed w) 1) -807
+              (and (= (vma-sticky w) 1) (not (= (bit-and new-prot 4) 0))) -809
+              :else
+                (let [next-sticky (if (or (= (vma-sticky w) 1) (not (= (bit-and new-prot 2) 0))) 1 0)
+                      up (update-ptes vpn 0 np new-prot)
+                      sv (vma-set slot (vma-pack vpn np new-prot (vma-guard w) 0 next-sticky) asid)
+                      fn (kernel-fence-full)]
+                  (bump-meta 520))))))))
+
+(defn o1_pml_cow_share [src-va :i64 dst-va :i64 asid :i64] :i64
+  (cond
+    (not (= (meta-get 544) 1)) -801
+    (or (< asid 1) (> asid 255)) -801
+    (or (not (= (bit-and src-va 4095) 0)) (not (= (bit-and dst-va 4095) 0))
+        (< src-va 65536) (>= src-va 2031616) (< dst-va 65536) (>= dst-va 2031616)) -804
+    :else
+      (let [svpn (u64-shift-right src-va 12)
+            dvpn (u64-shift-right dst-va 12)
+            sslot (find-vma-containing 0 svpn)]
+        (cond
+          (< sslot 0) -808
+          (not (= (vma-asid-get sslot) asid)) -808
+          (= (vma-sealed (vma-get sslot)) 1) -807
+          :else
+            (let [ovl (check-vma-overlap 0 dvpn (+ dvpn 1))]
+              (if (< ovl 0)
+                ovl
+                (let [dslot (find-free-vma 0)]
+                  (if (< dslot 0)
+                    dslot
+                    (let [spte (pte-get svpn)]
+                      (if (or (not (pte-present? spte)) (pte-guard? spte))
+                        -808
+                        (let [pfn (pte-pfn spte)
+                              idx (- pfn 256)
+                              fw (fr-get idx)
+                              nrc (+ (fr-rc fw) 1)
+                              f1 (fr-set idx (fr-pack 2 nrc (fr-flags fw)))
+                              cpte (mk-pte pfn 1 1)
+                              p1 (pte-set svpn cpte)
+                              p2 (pte-set dvpn cpte)
+                              sv (vma-set dslot (vma-pack dvpn 1 1 0 0 1) asid)
+                              tg (bump-meta 520)
+                              fn (kernel-fence-full)]
+                          pfn)))))))))))
+
+(defn o1_pml_fault [asid :i64 fault-va :i64 access :i64 write-val :i64] :i64
+  (cond
+    (not (= (meta-get 544) 1)) -801
+    (or (< asid 1) (> asid 255) (and (not (= access 1)) (not (= access 2)) (not (= access 4)))) -801
+    (or (< fault-va 4096) (>= fault-va 2031616)) -804
+    :else
+      (let [vpn (u64-shift-right fault-va 12)
+            pte (pte-get vpn)]
+        (cond
+          (or (pte-guard? pte) (= (find-guard-owner 0 vpn) 1))
+            (let [g (bump-meta 536)] -810)
+          (not (pte-present? pte)) -808
+          :else
+            (let [slot (find-vma-containing 0 vpn)]
+              (cond
+                (< slot 0) -808
+                (not (= (vma-asid-get slot) asid)) -808
+                (and (= access 4) (pte-nx? pte)) -811
+                (and (= access 2) (pte-cow? pte))
+                  (if (= (vma-sealed (vma-get slot)) 1)
+                    -807
+                    (let [old-pfn (pte-pfn pte)
+                          old-idx (- old-pfn 256)
+                          new-idx (find-free-frame 0)]
+                      (if (< new-idx 0)
+                        new-idx
+                        (let [new-pfn (+ 256 new-idx)
+                              nf (fr-set new-idx (fr-pack 1 1 0))
+                              fc (meta-set 512 (- (meta-get 512) 1))
+                              cp (copy-page old-idx new-idx 0)
+                              wv (if (not (= write-val 0)) (pg-set new-idx 0 write-val) 0)
+                              rl (release-frame old-idx)
+                              up (pte-set vpn (mk-pte new-pfn 3 0))
+                              cs (bump-meta 528)
+                              tg (bump-meta 520)
+                              fn (kernel-fence-full)]
+                          new-pfn))))
+                (and (= access 2) (not (pte-rw? pte))) -812
+                :else
+                  (let [pfn (pte-pfn pte)
+                        wv (if (and (= access 2) (not (= write-val 0))) (pg-set (- pfn 256) 0 write-val) 0)]
+                    pfn)))))))
+
+(defn o1_pml_unmap [asid :i64 va :i64 len :i64] :i64
+  (cond
+    (not (= (meta-get 544) 1)) -801
+    (or (< asid 1) (> asid 255)) -801
+    (or (not (= (bit-and va 4095) 0)) (not (= (bit-and len 4095) 0))
+        (<= len 0) (< va 65536) (>= va 2031616) (> (+ va len) 2031616)) -804
+    :else
+      (let [vpn (u64-shift-right va 12)
+            np (u64-shift-right len 12)
+            slot (find-vma-exact 0 asid vpn np)]
+        (if (< slot 0)
+          slot
+          (let [w (vma-get slot)]
+            (if (= (vma-sealed w) 1)
+              -807
+              (let [up (unmap-pages vpn 0 np)
+                    gp (if (= (vma-guard w) 1) (pte-set (- vpn 1) 0) 0)
+                    cl (vma-set slot 0 0)
+                    fn (kernel-fence-full)]
+                (bump-meta 520))))))))
+
+(defn o1_pml_page_rw [va :i64 qword-idx :i64 is-write :i64 val :i64] :i64
+  (cond
+    (not (= (meta-get 544) 1)) -801
+    (or (< qword-idx 0) (> qword-idx 7) (and (not (= is-write 0)) (not (= is-write 1)))) -801
+    (or (< va 65536) (>= va 2031616) (not (= (bit-and va 4095) 0))) -804
+    :else
+      (let [pte (pte-get (u64-shift-right va 12))]
+        (cond
+          (or (not (pte-present? pte)) (pte-guard? pte)) -808
+          (and (= is-write 1) (not (pte-rw? pte))) -812
+          (= is-write 1)
+            (let [idx (- (pte-pfn pte) 256)
+                  w (pg-set idx qword-idx val)]
+              val)
+          :else (pg-get (- (pte-pfn pte) 256) qword-idx)))))
+
+(defn o1_pml_query [kind :i64 arg :i64] :i64
+  (cond
+    (= kind 0) (meta-get 512)
+    (= kind 1) (meta-get 520)
+    (= kind 2) (meta-get 528)
+    (= kind 3) (meta-get 536)
+    (= kind 4) (if (or (< arg 0) (>= arg 512)) -804 (pte-get arg))
+    (= kind 5) (wx-scan-loop 0 0)
+    :else -801))
