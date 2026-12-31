@@ -17,7 +17,7 @@ const generateHarnessC = (specs: readonly ContractSpec[]): string => {
   for (const s of specs) {
     if (seenSyms.has(s.symbol)) continue;
     seenSyms.add(s.symbol);
-    const params = Array.from({ length: s.arity }, () => "uintptr_t").join(", ");
+    const params = s.arity === 0 ? "void" : Array.from({ length: s.arity }, () => "uintptr_t").join(", ");
     const callArgs = Array.from({ length: s.arity }, (_, i) => `a[${i}]`).join(", ");
     decls.push(`extern int64_t ${s.symbol}(${params});`);
     branches.push(
@@ -147,7 +147,7 @@ static int handle_call(char *cur) {
   char *t_nargs = next_tok(&cur);
   if (!sym || !t_nargs) { puts("ERR bad_call"); return 0; }
   int nargs = atoi(t_nargs);
-  if (nargs < 1 || nargs > 8) { puts("ERR bad_nargs"); return 0; }
+  if (nargs < 0 || nargs > 8) { puts("ERR bad_nargs"); return 0; }
   uintptr_t a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   for (int i = 0; i < nargs; i++) {
     char *ta = next_tok(&cur);
