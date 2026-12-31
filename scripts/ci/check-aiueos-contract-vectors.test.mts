@@ -6,6 +6,9 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   BLOCKED_BY_COMPILER,
+  CONTRACT_DRIFT_FROM_OBJECT,
+  MISSING_EXTERNAL_FIXTURE,
+  NOT_REPRODUCED_BYTE_DRIFT,
   NOT_STANDALONE_KERNEL_OBJECTS,
   WIRED_CONTRACTS,
   verifyContractVectors,
@@ -22,16 +25,19 @@ const stageFixture = async (): Promise<string> => {
 };
 
 describe("check-aiueos-contract-vectors (kotoba-lang/aiueos#406)", () => {
-  it("executes all 7 reproduced kernel objects against their contract vectors with zero errors", async () => {
+  it("executes all 31 standalone reproduced kernel objects with zero errors", async () => {
     const receipt = await verifyContractVectors(OS_DIR);
     assert.equal(receipt.valid, true, receipt.errors.join("\n"));
     assert.equal(receipt.executedCount, WIRED_CONTRACTS.length);
-    assert.equal(receipt.executedCount, 7);
-    assert.equal(receipt.totalVectors, 100);
-    assert.equal(receipt.totalSteps, 129);
-    assert.equal(receipt.totalMemoryAssertions, 65);
+    assert.equal(receipt.executedCount, 31);
+    assert.equal(receipt.totalVectors, 577);
+    assert.equal(receipt.totalSteps, 698);
+    assert.equal(receipt.totalMemoryAssertions, 290);
     assert.deepEqual(receipt.errors, []);
+    assert.equal(CONTRACT_DRIFT_FROM_OBJECT.length, 3);
     assert.equal(BLOCKED_BY_COMPILER.length, 3);
+    assert.equal(NOT_REPRODUCED_BYTE_DRIFT.length, 4);
+    assert.equal(MISSING_EXTERNAL_FIXTURE.length, 2);
     assert.equal(NOT_STANDALONE_KERNEL_OBJECTS.length, 3);
   });
 
@@ -59,8 +65,8 @@ describe("check-aiueos-contract-vectors (kotoba-lang/aiueos#406)", () => {
     try {
       const target = path.join(tmp, "contracts/hkdf-sha256-v1.edn");
       const text = await readFile(target, "utf8");
-      const needle = 'b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7';
-      const replacement = 'b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff6';
+      const needle = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7";
+      const replacement = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff6";
       assert.ok(text.includes(needle));
       await writeFile(target, text.replace(needle, replacement), "utf8");
       const receipt = await verifyContractVectors(tmp);
@@ -78,6 +84,54 @@ describe("check-aiueos-contract-vectors (kotoba-lang/aiueos#406)", () => {
       const receipt = await verifyContractVectors(tmp);
       assert.equal(receipt.valid, false);
       assert.ok(receipt.errors.some((e) => e.includes("sha256-region.o: missing object file")));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when an object is removed from native-reproduction.json reproduced map", async () => {
+    const tmp = await stageFixture();
+    try {
+      const reproPath = path.join(tmp, "kotoba/native-reproduction.json");
+      const repro = JSON.parse(await readFile(reproPath, "utf8")) as { reproduced: Record<string, unknown> };
+      assert.ok(repro.reproduced["qwen35-rope.o"]);
+      delete repro.reproduced["qwen35-rope.o"];
+      await writeFile(reproPath, JSON.stringify(repro, null, 1), "utf8");
+      const receipt = await verifyContractVectors(tmp);
+      assert.equal(receipt.valid, false);
+      assert.ok(receipt.errors.some((e) => e.includes("qwen35-rope.o: missing from native-reproduction.json reproduced")));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when a contract minimum-vectors floor is violated", async () => {
+    const tmp = await stageFixture();
+    try {
+      const target = path.join(tmp, "contracts/aes128-gcm-selftest-v1.edn");
+      const text = await readFile(target, "utf8");
+      const mutated = text.replace(":minimum-vectors 2", ":minimum-vectors 99");
+      assert.notEqual(mutated, text);
+      await writeFile(target, mutated, "utf8");
+      const receipt = await verifyContractVectors(tmp);
+      assert.equal(receipt.valid, false);
+      assert.ok(receipt.errors.some((e) => e.includes("aes128-gcm-selftest-v1.edn: vectors 2 < floor 99")));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when a declared reachable reason is never observed", async () => {
+    const tmp = await stageFixture();
+    try {
+      const target = path.join(tmp, "contracts/qwen35-activation-v1.edn");
+      const text = await readFile(target, "utf8");
+      const needle = "  {:name :null-a, :mode 0, :count 8, :a-base-override 0, :expected -1}\n";
+      assert.ok(text.includes(needle));
+      await writeFile(target, text.replace(needle, ""), "utf8");
+      const receipt = await verifyContractVectors(tmp);
+      assert.equal(receipt.valid, false);
+      assert.ok(receipt.errors.some((e) => e.includes("qwen35-activation-v1.edn: reason -1 declared but never observed")));
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
