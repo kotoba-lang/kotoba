@@ -1,31 +1,65 @@
 (ns kotoba.host-revalidation
-  "Runtime host revalidation gate (KOTOBA-1034 Slice S-D).
+  "Runtime host revalidation gate (KOTOBA-1034 Slice S-D) and S5 generated
+  artifact receipt + host admission validation (KOTOBA-1122 / amu#2054).
 
   The runtime boundary of the dual-boundary Capability Kit
   (lang/typed-mts-osdk.edn, kotoba-lang/kotoba-lang#1025): the host
   revalidates all six axes on every call -- :target :operation :quota
   :deadline :revocation :receipt -- before any effect runs.
 
+  For typed .mts / restricted .mts artifacts produced by kotoba-lang/amu
+  (amu#2054, schema amu.typed-mts-artifact.v1), `verify-generated-artifact`
+  and `admit-artifact` verify sourceBlockCid, generatedSha256, sourceMapSha256,
+  profile, declaredSpecifiers, exactImportsDigest, optional declaredCapabilities,
+  and manifestSha256 (matching V8 JSON.stringify insertion-ordered key hashing),
+  restricted-mts ambient-token/import rules, capability declarations, optional
+  S-C catalog classifications, all six grant axes, and S7 owned-org writes.
+
   Refusals are the named trap :capability/refused, never ordinary data:
-  `refuse!` throws, and `admit` returning a refusal map is a programming
-  error the caller must not mistake for a value. Audit receipts are handed
-  to the injected record! callback on both admission and refusal and never
-  carry secret material (ADR-0093: keystore only, references named in
-  :secret-ref only). Environmental outcomes (:timeout :unreachable
-  :reset) are a separate channel (`environmental?`, `wrap-environmental`)
-  and are never conflated with :capability/refused.
+  `refuse!` throws, and `admit` / `admit-artifact` returning a refusal map is
+  a programming error the caller must not mistake for a value. Audit receipts
+  are handed to the injected record! callback on both admission and refusal
+  and never carry secret material (ADR-0093: keystore only, references named
+  in :secret-ref only). Environmental outcomes (:timeout :unreachable :reset)
+  are a separate channel (`environmental?`, `wrap-environmental`) and are
+  never conflated with :capability/refused.
 
   Delegation is dango attenuation-only: `attenuate` can only narrow scope
   (subset of targets/operations, quota and deadline can only shrink).
-  Any widening is a refusal, not a clamp."
-  (:require [kotoba.security.information-flow :as flow]))
+  Any widening is a refusal, not a clamp.
+
+  Sandbox boundary note: OS-level enforcement against arbitrary direct
+  `node foo.mts` invocations outside the admitted host/runner remains an
+  operational/sandbox boundary (`--network=none`, read-only artifact mounts,
+  and host-enforced admission)."
+  (:require [kotoba.capability-kit :as capability-kit]
+            [kotoba.security.information-flow :as flow])
+  #?(:clj (:import [java.security MessageDigest])))
 
 (def issue "KOTOBA-1034")
+(def related-issue "KOTOBA-1122")
+(def artifact-receipt-schema "amu.typed-mts-artifact.v1")
+(def admission-envelope-schema "amu.typed-mts-admission.v1")
+(def valid-profiles #{"typed-mts" "restricted-mts"})
+(def restricted-forbidden-tokens ["globalThis" "node:" "fetch" "import("])
 (def axes [:target :operation :quota :deadline :revocation :receipt])
 (def trap :capability/refused)
 (def environmental-outcomes #{:timeout :unreachable :reset})
 (def refused-repo-prefixes ["mithril-lang" "gftd"])
 (def owned-orgs #{"kotoba-lang" "cloud-itonami" "network-awai" "com-junkawasaki"})
+(def secret-forbidden-keys
+  #{"secret" "token" "password" "private-key" "privateKey"
+    "plaintext" "value" "secret-value" "secretValue" "api-key" "apiKey"})
+
+(def ^:private cid-re #"^cidv1-sha256-[0-9a-f]{64}$")
+(def ^:private sha256-re #"^[0-9a-f]{64}$")
+(def ^:private header-source-block-cid-re
+  #"^//\s*Namespace:\s*[^\n|]+\|\s*SourceBlockCID:\s*(cidv1-sha256-[0-9a-f]{64})\s*$")
+(def ^:private import-line-re
+  #"^\s*import\s+(?:type\s+)?(?:[^'\"\n]*?\s+from\s+)?['\"]([^'\"]+)['\"]")
+(def ^:private import-type-re #"^\s*import\s+type\b")
+(def ^:private wildcard-import-re #"import\s+\*")
+(def ^:private hex-digits "0123456789abcdef")
 
 (defn environmental?
   "True for environmental outcomes. These are never :capability/refused."
@@ -41,18 +75,447 @@
   (throw (ex-info (str "capability refused: " (name reason))
                   {:kotoba.trap trap :capability/refused reason :receipt receipt})))
 
+(defn- key-name [k]
+  (if (keyword? k) (name k) (str k)))
+
+(defn- strip-forbidden-secrets [v]
+  (cond
+    (map? v)
+    (into {}
+          (keep (fn [[k val]]
+                  (when-not (contains? secret-forbidden-keys (key-name k))
+                    [k (strip-forbidden-secrets val)])))
+          v)
+    (vector? v)
+    (mapv strip-forbidden-secrets v)
+    :else v))
+
 (defn seal-receipt
-  "Build an audit receipt from RECEIPT, dropping any secret-bearing key.
-  ADR-0093: only a keystore reference (:secret-ref) may appear; values under
-  :secret :token :password :private-key :plaintext :value are stripped."
+  "Build an audit receipt from RECEIPT, recursively dropping any secret-bearing
+  key in maps and vectors. ADR-0093: only a keystore reference (:secret-ref /
+  secretRef) may appear; values under secret, token, password, private-key,
+  privateKey, plaintext, value, secret-value, secretValue, api-key, and apiKey
+  (keyword or string keys) are stripped."
   [receipt]
-  (let [forbidden #{:secret :token :password :private-key :plaintext :value :secret-value :api-key}]
-    (into {} (remove (fn [[k _]] (contains? forbidden k))) receipt)))
+  (strip-forbidden-secrets receipt))
 
 (defn- emit! [record! receipt]
   (let [sealed (seal-receipt receipt)]
     (when record! (record! sealed))
     sealed))
+
+(defn sha256-hex
+  "Lowercase 64-hex SHA-256 digest of UTF-8 string S (portable JVM + Node)."
+  [s]
+  #?(:clj
+     (let [md (MessageDigest/getInstance "SHA-256")
+           bytes (.digest md (.getBytes ^String s "UTF-8"))
+           sb (StringBuilder. 64)]
+       (dotimes [i (alength bytes)]
+         (let [b (bit-and (aget bytes i) 0xff)]
+           (.append sb (.charAt ^String hex-digits (unsigned-bit-shift-right b 4)))
+           (.append sb (.charAt ^String hex-digits (bit-and b 0x0f)))))
+       (.toString sb))
+     :cljs
+     (let [crypto (js/require "node:crypto")]
+       (.digest (.update (.createHash crypto "sha256") s "utf8") "hex"))))
+
+(defn- char-code-at [s i]
+  #?(:clj (int (.charAt ^String s i))
+     :cljs (.charCodeAt s i)))
+
+(defn- split-lines [s]
+  #?(:clj (vec (.split ^String s "\n" -1))
+     :cljs (vec (.split s "\n"))))
+
+(defn- strip-cr [line]
+  (let [n (count line)]
+    (if (and (pos? n) (= 13 (char-code-at line (dec n))))
+      (subs line 0 (dec n))
+      line)))
+
+(defn- hex-digit [n]
+  (subs hex-digits n (inc n)))
+
+(defn- json-escape-string
+  "Escape S identically to V8 JSON.stringify: `/` and non-ASCII pass through
+  unescaped; control characters below 0x20 use lowercase \\u00xx escapes."
+  [s]
+  (let [n (count s)]
+    (loop [i 0
+           parts ["\""]]
+      (if (>= i n)
+        (apply str (conj parts "\""))
+        (let [code (char-code-at s i)
+              esc (cond
+                    (= code 34) "\\\""
+                    (= code 92) "\\\\"
+                    (= code 8) "\\b"
+                    (= code 12) "\\f"
+                    (= code 10) "\\n"
+                    (= code 13) "\\r"
+                    (= code 9) "\\t"
+                    (< code 32)
+                    (str "\\u00"
+                         (hex-digit (bit-and (bit-shift-right code 4) 0x0f))
+                         (hex-digit (bit-and code 0x0f)))
+                    :else (subs s i (inc i)))]
+          (recur (inc i) (conj parts esc)))))))
+
+(defn- json-string-array [xs]
+  (str "[" (apply str (interpose "," (map json-escape-string xs))) "]"))
+
+(defn- json-object-ordered [pairs]
+  (str "{"
+       (apply str (interpose "," (map (fn [[k v-json]]
+                                        (str (json-escape-string k) ":" v-json))
+                                      pairs)))
+       "}"))
+
+(defn- receipt-has-field? [m k-str k-kw]
+  (and (map? m) (or (contains? m k-str) (contains? m k-kw))))
+
+(defn- receipt-field [m k-str k-kw]
+  (cond
+    (not (map? m)) nil
+    (contains? m k-str) (get m k-str)
+    :else (get m k-kw)))
+
+(defn- first-present [m keys-in-order]
+  (when (map? m)
+    (loop [[k & more] keys-in-order]
+      (cond
+        (nil? k) nil
+        (contains? m k) (get m k)
+        :else (recur more)))))
+
+(defn- string-seq? [v]
+  (and (sequential? v) (every? string? v)))
+
+(defn- sorted-unique-strings [xs]
+  (vec (sort (set xs))))
+
+(defn- normalize-operation [op]
+  (cond
+    (keyword? op) (name op)
+    (and (string? op) (pos? (count op)))
+    (if (.startsWith ^String op ":") (subs op 1) op)
+    :else nil))
+
+(defn- normalize-capability [cap]
+  (cond
+    (keyword? cap)
+    (if-let [ns-part (namespace cap)]
+      (str ns-part "/" (name cap))
+      (name cap))
+    (and (string? cap) (pos? (count cap)))
+    (if (.startsWith ^String cap ":") (subs cap 1) cap)
+    :else nil))
+
+(defn extract-header-source-block-cid
+  "Extract the SourceBlockCID header value from emitted .mts source, or nil."
+  [mts-source]
+  (when (string? mts-source)
+    (some (fn [raw-line]
+            (when-let [m (re-find header-source-block-cid-re (strip-cr raw-line))]
+              (nth m 1)))
+          (split-lines mts-source))))
+
+(defn scan-imports
+  "Scan import lines in MTS-SOURCE matching amu#2054 restricted.mts."
+  [mts-source]
+  (let [lines (split-lines mts-source)]
+    (loop [idx 0
+           out []]
+      (if (>= idx (count lines))
+        out
+        (let [line (strip-cr (nth lines idx))
+              m (re-find import-line-re line)]
+          (if m
+            (let [spec (nth m 1)
+                  col (inc (.indexOf ^String line ^String spec))]
+              (recur (inc idx)
+                     (conj out {:specifier spec :line (inc idx) :column col :text line})))
+            (recur (inc idx) out)))))))
+
+(defn extract-emitted-import-specifiers
+  "Sorted unique import specifiers extracted from MTS-SOURCE."
+  [mts-source]
+  (sorted-unique-strings (map :specifier (scan-imports mts-source))))
+
+(defn scan-forbidden-tokens
+  "Scan MTS-SOURCE for restricted-mts forbidden ambient tokens."
+  [mts-source]
+  (let [lines (split-lines mts-source)]
+    (loop [li 0
+           hits []]
+      (if (>= li (count lines))
+        hits
+        (let [line (strip-cr (nth lines li))
+              line-hits
+              (loop [[tok & more] restricted-forbidden-tokens
+                     acc []]
+                (if (nil? tok)
+                  acc
+                  (let [tok-hits
+                        (loop [from 0
+                               found []]
+                          (let [at (.indexOf ^String line ^String tok (int from))]
+                            (if (neg? at)
+                              found
+                              (recur (+ at (max 1 (count tok)))
+                                     (conj found {:token tok :line (inc li)
+                                                  :column (inc at) :text line})))))]
+                    (recur more (into acc tok-hits)))))]
+          (recur (inc li) (into hits line-hits)))))))
+
+(defn check-restricted-mts
+  "Check MTS-SOURCE against restricted-mts token and exact-imports rules."
+  [mts-source declared-specifiers]
+  (let [declared (set declared-specifiers)
+        token-viols
+        (mapv (fn [hit]
+                {:kind :forbidden-token
+                 :detail (str "forbidden token '" (:token hit) "' in restricted-mts output")
+                 :line (:line hit)
+                 :column (:column hit)})
+              (scan-forbidden-tokens mts-source))
+        import-viols
+        (reduce
+         (fn [acc imp]
+           (let [spec (:specifier imp)
+                 text (:text imp)
+                 acc (if (or (.endsWith ^String spec ".mjs")
+                             (>= (.indexOf ^String spec ".mjs'") 0)
+                             (= spec "@osdk/client.mjs"))
+                       (conj acc {:kind :mjs-specifier
+                                  :detail (str "import specifier '" spec "' uses .mjs; restricted-mts emits .mts only")
+                                  :line (:line imp) :column (:column imp)})
+                       acc)
+                 acc (if-not (contains? declared spec)
+                       (conj acc {:kind :undeclared-import
+                                  :detail (str "import '" spec "' is not enumerated in (:require ...)")
+                                  :line (:line imp) :column (:column imp)})
+                       acc)
+                 acc (if (and (re-find wildcard-import-re text)
+                              (not (re-find import-type-re text)))
+                       (conj acc {:kind :wildcard-import
+                                  :detail (str "wildcard import '" spec "' is not an exact enumeration")
+                                  :line (:line imp) :column (:column imp)})
+                       acc)]
+             acc))
+         []
+         (scan-imports mts-source))]
+    (into token-viols import-viols)))
+
+(defn compute-exact-imports-digest
+  "SHA-256 over canonical V8 JSON.stringify {\"declared\":[...],\"emitted\":[...]}."
+  [declared-specifiers emitted-specifiers]
+  (sha256-hex
+   (json-object-ordered
+    [["declared" (json-string-array (sorted-unique-strings declared-specifiers))]
+     ["emitted" (json-string-array (sorted-unique-strings emitted-specifiers))]])))
+
+(defn compute-manifest-sha256
+  "SHA-256 over the canonical amu#2054 GeneratedArtifactReceipt core in exact
+  field insertion order. `declaredCapabilities` is included only when present
+  and non-nil (an empty vector [] is included; omitted/nil is omitted)."
+  [core]
+  (let [schema (receipt-field core "schema" :schema)
+        source-block-cid (receipt-field core "sourceBlockCid" :sourceBlockCid)
+        definition-cid (receipt-field core "definitionCid" :definitionCid)
+        generated-sha (receipt-field core "generatedSha256" :generatedSha256)
+        sourcemap-sha (receipt-field core "sourceMapSha256" :sourceMapSha256)
+        profile (receipt-field core "profile" :profile)
+        declared-specs (receipt-field core "declaredSpecifiers" :declaredSpecifiers)
+        imports-digest (receipt-field core "exactImportsDigest" :exactImportsDigest)
+        has-caps? (and (receipt-has-field? core "declaredCapabilities" :declaredCapabilities)
+                       (some? (receipt-field core "declaredCapabilities" :declaredCapabilities)))
+        base-pairs [["schema" (json-escape-string schema)]
+                    ["sourceBlockCid" (json-escape-string source-block-cid)]
+                    ["definitionCid" (if (some? definition-cid)
+                                       (json-escape-string definition-cid)
+                                       "null")]
+                    ["generatedSha256" (json-escape-string generated-sha)]
+                    ["sourceMapSha256" (json-escape-string sourcemap-sha)]
+                    ["profile" (json-escape-string profile)]
+                    ["declaredSpecifiers" (json-string-array (sorted-unique-strings declared-specs))]
+                    ["exactImportsDigest" (json-escape-string imports-digest)]]
+        pairs (if has-caps?
+                (conj base-pairs
+                      ["declaredCapabilities"
+                       (json-string-array
+                        (sorted-unique-strings
+                         (receipt-field core "declaredCapabilities" :declaredCapabilities)))])
+                base-pairs)]
+    (sha256-hex (json-object-ordered pairs))))
+
+(defn build-artifact-receipt
+  "Build an amu#2054-format GeneratedArtifactReceipt with verbatim JSON string
+  keys. Generated hashes never serve as a Definition CID."
+  [{:keys [sourceBlockCid definitionCid mts-source map-json profile
+           declaredSpecifiers declaredCapabilities]}]
+  (let [emitted (extract-emitted-import-specifiers mts-source)
+        declared (sorted-unique-strings (if (some? declaredSpecifiers) declaredSpecifiers emitted))
+        core (cond-> {"schema" artifact-receipt-schema
+                      "sourceBlockCid" sourceBlockCid
+                      "definitionCid" definitionCid
+                      "generatedSha256" (sha256-hex mts-source)
+                      "sourceMapSha256" (sha256-hex map-json)
+                      "profile" profile
+                      "declaredSpecifiers" declared
+                      "exactImportsDigest" (compute-exact-imports-digest declared emitted)}
+               (some? declaredCapabilities)
+               (assoc "declaredCapabilities" (sorted-unique-strings declaredCapabilities)))]
+    (assoc core "manifestSha256" (compute-manifest-sha256 core))))
+
+(defn- fail-verdict [reason denied detail]
+  {:ok? false :receipt-ok? false :reason reason :denied denied :trap trap
+   :detail detail
+   :violations [{:axis :receipt :problem denied :reason reason :detail detail}]})
+
+(defn- valid-sha256? [v]
+  (and (string? v) (boolean (re-matches sha256-re v))))
+
+(defn verify-generated-artifact
+  "Deterministically verify an amu#2054 GeneratedArtifactReceipt against
+  OBSERVED bytes ({:mts-source :map-json}) and/or pre-hashed digests
+  ({:observed-generated-sha256 :observed-source-map-sha256
+    :observed-emitted-specifiers :observed-header-source-block-cid}).
+  When both raw and pre-hashed inputs are provided, both must match.
+  Returns {:ok? true :receipt-ok? true ...} or {:ok? false :denied ... :violations [...]}."
+  ([receipt observed] (verify-generated-artifact receipt observed {}))
+  ([receipt observed opts]
+   (let [require-manifest? (if (contains? opts :require-manifest-sha256?)
+                             (boolean (:require-manifest-sha256? opts))
+                             true)
+         expected-cid (:expected-source-block-cid opts)
+         obs (or observed {})
+         schema (receipt-field receipt "schema" :schema)
+         source-block-cid (receipt-field receipt "sourceBlockCid" :sourceBlockCid)
+         has-def-cid? (receipt-has-field? receipt "definitionCid" :definitionCid)
+         definition-cid (receipt-field receipt "definitionCid" :definitionCid)
+         gen-sha (receipt-field receipt "generatedSha256" :generatedSha256)
+         map-sha (receipt-field receipt "sourceMapSha256" :sourceMapSha256)
+         profile (receipt-field receipt "profile" :profile)
+         declared-specs (receipt-field receipt "declaredSpecifiers" :declaredSpecifiers)
+         imports-digest (receipt-field receipt "exactImportsDigest" :exactImportsDigest)
+         has-caps? (receipt-has-field? receipt "declaredCapabilities" :declaredCapabilities)
+         declared-caps (receipt-field receipt "declaredCapabilities" :declaredCapabilities)
+         has-manifest? (receipt-has-field? receipt "manifestSha256" :manifestSha256)
+         manifest-sha (receipt-field receipt "manifestSha256" :manifestSha256)
+         mts-source (:mts-source obs)
+         map-json (:map-json obs)
+         obs-gen-sha (:observed-generated-sha256 obs)
+         obs-map-sha (:observed-source-map-sha256 obs)
+         obs-emitted (:observed-emitted-specifiers obs)
+         obs-header-cid (:observed-header-source-block-cid obs)]
+     (cond
+       (not (map? receipt))
+       (fail-verdict :missing-receipt-field :receipt-missing "receipt is missing")
+
+       (not= schema artifact-receipt-schema)
+       (fail-verdict :missing-receipt-field :receipt-missing
+                     (str "receipt schema must be '" artifact-receipt-schema "', got '" (str schema) "'"))
+
+       (not (and (string? source-block-cid) (re-matches cid-re source-block-cid)))
+       (fail-verdict :missing-receipt-field :receipt-missing
+                     "receipt lacks valid sourceBlockCid (cidv1-sha256-<64 hex>)")
+
+       (not (valid-sha256? gen-sha))
+       (fail-verdict :missing-receipt-field :receipt-missing
+                     "receipt lacks valid 64-hex generatedSha256")
+
+       (not (valid-sha256? map-sha))
+       (fail-verdict :missing-receipt-field :receipt-missing
+                     "receipt lacks valid 64-hex sourceMapSha256")
+
+       (not (contains? valid-profiles profile))
+       (fail-verdict :missing-receipt-field :receipt-missing
+                     "receipt lacks valid profile (typed-mts | restricted-mts)")
+
+       (or (not has-def-cid?)
+           (and (some? definition-cid)
+                (not (and (string? definition-cid) (pos? (count definition-cid))))))
+       (fail-verdict :missing-receipt-field :receipt-missing
+                     "receipt definitionCid must be present and null or a non-empty string")
+
+       (not (string-seq? declared-specs))
+       (fail-verdict :missing-receipt-field :receipt-missing
+                     "receipt lacks declaredSpecifiers string array")
+
+       (not (valid-sha256? imports-digest))
+       (fail-verdict :missing-receipt-field :receipt-missing
+                     "receipt lacks valid 64-hex exactImportsDigest")
+
+       (and has-caps? (not (string-seq? declared-caps)))
+       (fail-verdict :missing-receipt-field :receipt-missing
+                     "receipt declaredCapabilities must be a string array when present")
+
+       (and (or require-manifest? has-manifest?) (not (valid-sha256? manifest-sha)))
+       (fail-verdict :missing-receipt-field :receipt-missing
+                     "receipt lacks valid 64-hex manifestSha256")
+
+       (and (some? definition-cid)
+            (or (= definition-cid gen-sha) (= definition-cid source-block-cid)))
+       (fail-verdict :not-an-identity-claim :cid-mismatch
+                     "generated .mts hash or source-block CID must never be presented as the Definition CID")
+
+       (not (or (string? mts-source) (string? obs-gen-sha)))
+       (fail-verdict :missing-receipt-field :receipt-missing
+                     "missing observed .mts source or observed-generated-sha256")
+
+       (not (or (string? map-json) (string? obs-map-sha)))
+       (fail-verdict :missing-receipt-field :receipt-missing
+                     "missing observed .mts.map JSON or observed-source-map-sha256")
+
+       (not (or (string? mts-source) (string-seq? obs-emitted)))
+       (fail-verdict :missing-receipt-field :receipt-missing
+                     "missing observed .mts source or observed-emitted-specifiers")
+
+       (and (some? expected-cid) (not= source-block-cid expected-cid))
+       (fail-verdict :source-block-cid-mismatch :cid-mismatch
+                     (str "receipt sourceBlockCid " source-block-cid " != expected " expected-cid))
+
+       (let [hdr-from-src (when (string? mts-source) (extract-header-source-block-cid mts-source))]
+         (or (and (some? hdr-from-src) (not= hdr-from-src source-block-cid))
+             (and (some? obs-header-cid) (not= obs-header-cid source-block-cid))))
+       (fail-verdict :source-block-cid-mismatch :cid-mismatch
+                     (str "generated .mts header SourceBlockCID != receipt " source-block-cid))
+
+       (or (and (string? mts-source) (not= (sha256-hex mts-source) gen-sha))
+           (and (string? obs-gen-sha) (not= obs-gen-sha gen-sha)))
+       (fail-verdict :generated-hash-mismatch :cid-mismatch
+                     (str "generated .mts hash mismatch against receipt " gen-sha))
+
+       (or (and (string? map-json) (not= (sha256-hex map-json) map-sha))
+           (and (string? obs-map-sha) (not= obs-map-sha map-sha)))
+       (fail-verdict :sourcemap-hash-mismatch :cid-mismatch
+                     (str "generated .mts.map hash mismatch against receipt " map-sha))
+
+       (or (and (string? mts-source)
+                (not= (compute-exact-imports-digest
+                       declared-specs (extract-emitted-import-specifiers mts-source))
+                      imports-digest))
+           (and (string-seq? obs-emitted)
+                (not= (compute-exact-imports-digest declared-specs obs-emitted)
+                      imports-digest)))
+       (fail-verdict :imports-digest-mismatch :undeclared-import
+                     (str "exactImportsDigest mismatch against receipt " imports-digest))
+
+       (and (or require-manifest? has-manifest?)
+            (not= (compute-manifest-sha256 receipt) manifest-sha))
+       (fail-verdict :manifest-hash-mismatch :cid-mismatch
+                     (str "manifestSha256 mismatch against receipt " manifest-sha))
+
+       :else
+       {:ok? true :receipt-ok? true
+        :sourceBlockCid source-block-cid
+        :definitionCid definition-cid
+        :generatedSha256 gen-sha
+        :sourceMapSha256 map-sha
+        :exactImportsDigest imports-digest
+        :manifestSha256 manifest-sha}))))
 
 (defn owning?
   "True when TARGET names an owned org/repo scope (owner/g... or g...).
@@ -60,20 +523,21 @@
   case, so a case variant cannot slip a forbidden scope past the gate."
   [target]
   (when (string? target)
-    (let [parts (vec (.split target "/"))
+    (let [parts (vec (.split ^String target "/"))
           org (when (seq parts) (nth parts 0))
           lowered (some-> org .toLowerCase)]
       (boolean
        (and lowered
-            (not-any? #(.startsWith lowered %) refused-repo-prefixes)
+            (not-any? #(.startsWith ^String lowered %) refused-repo-prefixes)
             (contains? owned-orgs lowered))))))
 
 (defn target-owned?
   "S7 scope guard: a WRITE whose target is not an owned scope refuses
   fail-closed. Reads are not scope-guarded here (they are still subject to
-  the six-axis check); only :write operations are write attempts."
+  the six-axis check); only write operations (:write, \"write\", \":write\")
+  are write attempts."
   [target operation]
-  (or (not= :write operation) (boolean (owning? target))))
+  (or (not= "write" (normalize-operation operation)) (boolean (owning? target))))
 
 (defn attenuate
   "Dango attenuation of GRANT toward REQUEST shape. Returns the attenuated
@@ -98,10 +562,9 @@
                            :quota-max quota :deadline-ms deadline)})))
 
 (defn- axis-violations
-  "Check all six axes of GRANT against REQUEST at NOW-MS. Returns a vector
-  of {:axis a :problem p} maps; empty means every axis passes. Each axis
-  fails closed on missing data: no grant, no target, no operation, no quota
-  budget, no deadline, or no receipt capability is a violation, not a pass."
+  "Check all six axes of GRANT against REQUEST at NOW-MS. Accepts both
+  kebab-case keyword keys and amu#2054 camelCase/string keys. Fails closed on
+  missing data and negative quota-used."
   [grant request now-ms]
   (let [v (atom [])
         add! (fn [axis problem] (swap! v conj {:axis axis :problem problem}))]
@@ -109,44 +572,179 @@
     (when (nil? request) (add! :operation :missing-request))
     (when (and grant request)
       (let [target (:target request)
-            operation (:operation request)]
-        (when-not (and (string? target) (contains? (set (:targets grant)) target))
+            operation (:operation request)
+            op-norm (normalize-operation operation)
+            allowed-targets (set (first-present grant [:targets "targets"]))
+            allowed-ops (set (keep normalize-operation (first-present grant [:operations "operations"])))]
+        (when-not (and (string? target) (contains? allowed-targets target))
           (add! :target :wrong-target))
-        (when-not (and (keyword? operation) (contains? (set (:operations grant)) operation))
+        (when-not (and op-norm (contains? allowed-ops op-norm))
           (add! :operation :wrong-operation))
         (when-not (target-owned? target operation)
           (add! :target :non-owned-scope-write))
-        (let [used (:quota-used grant 0)
-              budget (:quota-max grant)]
-          (when-not (and (integer? budget) (integer? used) (<= used budget) (< used budget))
+        (let [raw-used (first-present grant [:quota-used "quota-used" :quotaUsed "quotaUsed"])
+              used (if (some? raw-used) raw-used 0)
+              budget (first-present grant [:quota-max "quota-max" :quotaMax "quotaMax"])]
+          (when-not (and (integer? budget) (integer? used) (>= used 0) (<= used budget) (< used budget))
             (add! :quota :quota-exceeded)))
-        (let [deadline (:deadline-ms grant)]
+        (let [deadline (first-present grant [:deadline-ms "deadline-ms" :deadlineMs "deadlineMs"])]
           (when-not (and (integer? deadline) (integer? now-ms) (< now-ms deadline))
             (add! :deadline :deadline-expired)))
-        (when (:revoked? grant)
+        (when (true? (first-present grant [:revoked? "revoked?" :revoked "revoked"]))
           (add! :revocation :revoked))
-        (when-not (true? (:receipt-ok? grant))
+        (when-not (true? (first-present grant [:receipt-ok? "receipt-ok?" :receiptOk "receiptOk"]))
           (add! :receipt :receipt-missing))))
     @v))
 
+(defn- restricted-violations-for-artifact [receipt artifact]
+  (let [mts-source (:mts-source artifact)
+        declared-specs (let [ds (receipt-field receipt "declaredSpecifiers" :declaredSpecifiers)]
+                         (if (string-seq? ds) ds []))]
+    (if (string? mts-source)
+      (mapv (fn [rv]
+              (if (= :forbidden-token (:kind rv))
+                {:axis :operation :problem :ambient-forbidden :reason :ambient-forbidden
+                 :detail (str (:line rv) ":" (:column rv) ": " (:detail rv))}
+                {:axis :receipt :problem :undeclared-import :reason (:kind rv)
+                 :detail (str (:line rv) ":" (:column rv) ": " (:detail rv))}))
+            (check-restricted-mts mts-source declared-specs))
+      (let [declared (set declared-specs)
+            emitted (if (string-seq? (:observed-emitted-specifiers artifact))
+                      (:observed-emitted-specifiers artifact)
+                      [])
+            ambient (:observed-ambient-tokens artifact)
+            token-viols (if (seq ambient)
+                          (mapv (fn [tok]
+                                  {:axis :operation :problem :ambient-forbidden
+                                   :reason :ambient-forbidden
+                                   :detail (str "observed forbidden ambient token '" tok "'")})
+                                ambient)
+                          [])
+            imp-viols (reduce
+                       (fn [acc spec]
+                         (let [acc (if (or (.endsWith ^String spec ".mjs")
+                                           (= spec "@osdk/client.mjs"))
+                                     (conj acc {:axis :receipt :problem :undeclared-import
+                                                :reason :mjs-specifier
+                                                :detail (str "import specifier '" spec "' uses .mjs")})
+                                     acc)]
+                           (if-not (contains? declared spec)
+                             (conj acc {:axis :receipt :problem :undeclared-import
+                                        :reason :undeclared-import
+                                        :detail (str "import '" spec "' is not declared")})
+                             acc)))
+                       []
+                       emitted)]
+        (into token-viols imp-viols)))))
+
+(defn- capability-violations-for-artifact [receipt request artifact opts]
+  (let [has-caps? (and (receipt-has-field? receipt "declaredCapabilities" :declaredCapabilities)
+                       (string-seq? (receipt-field receipt "declaredCapabilities" :declaredCapabilities)))
+        declared-caps (if has-caps?
+                        (mapv normalize-capability (receipt-field receipt "declaredCapabilities" :declaredCapabilities))
+                        [])
+        declared-set (set (remove nil? declared-caps))
+        req-effect (normalize-capability (:effect request))
+        used-caps (keep normalize-capability (:used-capabilities artifact))
+        catalog (:catalog opts)
+        v1 (if (and req-effect (not (and has-caps? (contains? declared-set req-effect))))
+             [{:axis :operation :problem :undeclared-capability :reason :undeclared-capability
+               :detail (str "requested effect '" req-effect "' is not declared in receipt declaredCapabilities")}]
+             [])
+        v2 (into v1
+                 (keep (fn [cap]
+                         (when-not (and has-caps? (contains? declared-set cap))
+                           {:axis :operation :problem :undeclared-capability
+                            :reason :undeclared-capability
+                            :detail (str "used capability '" cap "' is not declared in receipt declaredCapabilities")})))
+                 used-caps)
+        to-check (when (some? catalog)
+                   (sorted-unique-strings
+                    (concat (when req-effect [req-effect])
+                            (remove nil? declared-caps)
+                            used-caps)))]
+    (into v2
+          (keep (fn [cap-str]
+                  (let [verdict (capability-kit/classify-effect catalog (keyword cap-str))]
+                    (when (= :refused (:status verdict))
+                      {:axis :operation :problem (:denied verdict) :reason (:denied verdict)
+                       :detail (str "catalog refused capability '" cap-str "': " (name (:denied verdict)))}))))
+          to-check)))
+
+(defn admit-artifact
+  "End-to-end S5 artifact receipt + host admission validation (KOTOBA-1122).
+  Verifies the amu#2054 GeneratedArtifactReceipt in ARTIFACT, restricted-mts
+  rules, declared capabilities (plus optional S-C :catalog in OPTS), all six
+  grant axes, and S7 owned-org writes. Emits a sealed ADR-0093 receipt via
+  RECORD! on both outcomes. Returns {:schema ... :admitted? true :receipt-ok?
+  true :axes axes :receipt sealed :manifest receipt} or throws the named
+  :capability/refused trap via `refuse!` (refusal-is-data false)."
+  ([grant request artifact now-ms record!]
+   (admit-artifact grant request artifact now-ms record! {}))
+  ([grant request artifact now-ms record! opts]
+   (let [receipt (:receipt artifact)
+         verdict (verify-generated-artifact receipt artifact opts)
+         s5-viols (if (:ok? verdict) [] (:violations verdict))
+         restr-viols (restricted-violations-for-artifact receipt artifact)
+         cap-viols (capability-violations-for-artifact receipt request artifact opts)
+         grant-viols (axis-violations grant request now-ms)
+         s7-nil-grant (if (and (nil? grant) request
+                               (not (target-owned? (:target request) (:operation request))))
+                        [{:axis :target :problem :non-owned-scope-write}]
+                        [])
+         violations (vec (concat s5-viols restr-viols cap-viols grant-viols s7-nil-grant))
+         secret-ref (first-present grant [:secret-ref "secret-ref" :secretRef "secretRef"])
+         classification (some-> (first-present grant [:classification "classification"]) flow/canonical)
+         base (cond-> {:issue issue
+                       :related-issue related-issue
+                       :target (:target request)
+                       :operation (:operation request)
+                       :effect (:effect request)
+                       :secret-ref secret-ref
+                       :classification classification}
+                (and (map? receipt) (string? (receipt-field receipt "sourceBlockCid" :sourceBlockCid)))
+                (assoc "sourceBlockCid" (receipt-field receipt "sourceBlockCid" :sourceBlockCid))
+                (and (map? receipt) (receipt-has-field? receipt "definitionCid" :definitionCid))
+                (assoc "definitionCid" (receipt-field receipt "definitionCid" :definitionCid))
+                (and (map? receipt) (string? (receipt-field receipt "generatedSha256" :generatedSha256)))
+                (assoc "generatedSha256" (receipt-field receipt "generatedSha256" :generatedSha256))
+                (and (map? receipt) (string? (receipt-field receipt "manifestSha256" :manifestSha256)))
+                (assoc "manifestSha256" (receipt-field receipt "manifestSha256" :manifestSha256)))]
+     (if (empty? violations)
+       (let [sealed (emit! record! (assoc base :admitted? true :receipt-ok? true :axes axes))]
+         {:schema admission-envelope-schema
+          :admitted? true
+          :receipt-ok? true
+          :axes axes
+          :receipt sealed
+          :manifest receipt})
+       (let [sealed (emit! record! (assoc base :admitted? false :receipt-ok? false
+                                          :trap trap :violations violations))]
+         (refuse! (first (distinct (map :problem violations))) sealed))))))
+
 (defn admit
   "Decide admission of REQUEST under GRANT at NOW-MS and emit an audit
-  receipt via RECORD! (both outcomes). Returns
-  {:admitted? true :receipt r} or throws the :capability/refused trap via
-  `refuse!` after emitting the refusal receipt. Never returns a refusal
-  as data. REQUEST keys: :target :operation :effect. GRANT keys:
-  :targets :operations :quota-max :quota-used :deadline-ms :revoked?
-  :receipt-ok? :secret-ref (optional keystore reference, never a value)."
+  receipt via RECORD! (both outcomes). When REQUEST contains :artifact,
+  delegates to `admit-artifact` for full S5 receipt + host admission
+  validation. Returns {:admitted? true :receipt r} or throws the
+  :capability/refused trap via `refuse!` after emitting the refusal receipt.
+  Never returns a refusal as data. REQUEST keys: :target :operation :effect
+  (optional :artifact, :admission-opts). GRANT keys: :targets :operations
+  :quota-max :quota-used :deadline-ms :revoked? :receipt-ok? :secret-ref
+  (optional keystore reference, never a value)."
   [grant request now-ms record!]
-  (let [violations (axis-violations grant request now-ms)
-        base {:issue issue :target (:target request) :operation (:operation request)
-              :effect (:effect request) :secret-ref (:secret-ref grant)
-              :classification (some-> (:classification grant) flow/canonical)}]
-    (if (empty? violations)
-      (let [receipt (emit! record! (assoc base :admitted? true :axes axes))]
-        {:admitted? true :receipt receipt})
-      (let [receipt (emit! record! (assoc base :admitted? false :trap trap :violations violations))]
-        (refuse! (first (distinct (map :problem violations))) receipt)))))
+  (if (contains? request :artifact)
+    (admit-artifact grant request (:artifact request) now-ms record! (or (:admission-opts request) {}))
+    (let [violations (axis-violations grant request now-ms)
+          base {:issue issue :target (:target request) :operation (:operation request)
+                :effect (:effect request)
+                :secret-ref (first-present grant [:secret-ref "secret-ref" :secretRef "secretRef"])
+                :classification (some-> (first-present grant [:classification "classification"]) flow/canonical)}]
+      (if (empty? violations)
+        (let [receipt (emit! record! (assoc base :admitted? true :axes axes))]
+          {:admitted? true :receipt receipt})
+        (let [receipt (emit! record! (assoc base :admitted? false :trap trap :violations violations))]
+          (refuse! (first (distinct (map :problem violations))) receipt))))))
 
 (defn wrap-environmental
   "Classify an EFFECT outcome: a keyword in environmental-outcomes is kept
