@@ -86,7 +86,7 @@ test("Driver --check passes on committed files and refuses 1-byte drift on any g
   assert.deepEqual(checkOk.drifted, []);
   assert.equal(checkOk.moduleCount, 17);
   assert.equal(checkOk.totalExports, 133);
-  assert.equal(checkOk.mutantCount, 30);
+  assert.equal(checkOk.mutantCount, 32);
 
   // Copy minimal files into temp workspace and inject 1-byte drift in each output
   const tmp = mkdtempSync(join(tmpdir(), "sonzai-driver-drift-"));

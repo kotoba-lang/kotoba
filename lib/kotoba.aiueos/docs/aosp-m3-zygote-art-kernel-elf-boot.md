@@ -575,6 +575,61 @@ All `30 / 30` mutant SHA-256 digests (`gad@gad` KVM):
 
 Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
 
+### 0.13 KOTOBA-1045 gap node `os-treble-hal`: live `.bss`-backed Treble AIDL/VINTF, DMA-BUF W^X, Green-Cross & kill-switch engine (2027-01-01)
+
+`native/o1_treble_hal_live.kotoba` (`458` lines, `44,283 B` `.o`, `42,602 B` `.text`, `8` exports: `o1_thl_init`, `o1_thl_svc_register`, `o1_thl_svc_ctl`, `o1_thl_gfx_alloc`, `o1_thl_conn_tx`, `o1_thl_sp_tx`, `o1_thl_policy`, `o1_thl_query`; `2 x 4096 B = 8 KiB` static `.bss` via Amu ADR 0385/0387) adds a live pure-Kotoba Treble AIDL/HIDL ServiceManager, VINTF matrix negotiator, death-recipient notification + crash circuit breaker, Gralloc DMA-BUF `W^X` allocator, Connectivity Green-Cross egress-off / ADR-0093 credential-leak broker, and Audio/Sensors/Power-Thermal hardware kill-switch + per-UID PrivacyGuard router on the M3 boot path with zero C and zero assembly (`m3_entry.S` unchanged at `214 / 220` code lines, `m3_kernel.ld` unchanged at `0x400000`).
+
+Stage `thl` (`m3-thl-stage.mts` -> `harness/m3_harness_thl_a.kotoba`, `19,229 B` `.text`, stage bit `21`, required mask `4194303`, `65` sequential checks) brings the total to `checks=641` and prints `AIUEOS_M3_TREBLE_HAL_LIVE_OK exports=8`. Execution spans `pt0 + pt1` (`aiueos_m3_bss_end = 0x244000`, `1,776.00 KiB` headroom below `0x400000`). `sonzai-aiueos-driver` is synced to all `32` mutants (`thl-dmabuf-wx-bypass`, `thl-conn-egress-bypass` added; `ontologyCid`: `bafyreidmw2zillf4ulxwokcheaebsvensq7nnskioa5bdoqadtwzv7wu2y`, `moduleCount=17`, `totalExports=133`, `mutantCount=32`, `drifted=[]`).
+
+**Runs (2027-01-01, `gad@gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `7f96480cd14804c1313c2f0710367f8f8f242323` `sha256=f1356065da72e372581d2596aab72a005ab154d7341d9054a2b231a572b71764`).**
+
+| Metric | Value |
+|---|---|
+| ELF size / `.bss` end | `1,178,128 B` / `aiueos_m3_bss_end = 0x244000` (`0x218000 + 0x2bb00`, 4 KiB-aligned, `1,776.00 KiB` headroom below `0x400000`, live across `pt1`) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `1ec8d6472c28b1d0ae6d7aa4cafa31b88025aa1af32a9982f081eb86dec1706d` |
+| Amu `.text` / entry `.text` | `333,740 + 804,905 B` (`99.91%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=641` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`; `o1_treble_hal_live.kotoba` itself is x86_64-only under Amu `7f96480c`, reporting `E7102 detail 1` on `aarch64-aiueos-kernel-v1`) |
+| Mutants trapped on `gad@gad` KVM | `32 / 32` (`elf-wx-rwx` rejected pre-boot with `wxOk=false`; remaining `31` `exit=87`) |
+
+All `32 / 32` mutant SHA-256 digests (`gad@gad` KVM):
+- `zygote-uid-priv`: `ebad8210acb3eff04732d8db2f1c78021721df4d6b2e6c632694b5cc37b05add` (`exit=87`)
+- `dex-unknown-op`: `68a53c4d306661bad57f33a3d90310b8077ab76c4eae2ea5bf614048c139ce80` (`exit=87`)
+- `dex-fuel-exhaust`: `f8d300332b0952756fbbdeda45786ded25b002d503ad8f822860d7b14b3384fb` (`exit=87`)
+- `apk-v1-only`: `13511b5fbb0812357c84e0e9c5662b475ddbf2c57845dbbec428f7cdfb7a37f0` (`exit=87`)
+- `treble-vintf-domain`: `4526bd393ef62b0eb3c2483aec7ab0e5274b1fbac2d6d03096c3431762ad330b` (`exit=87`)
+- `elf-wx-rwx`: `0ca2a1d087f5b89de95649c915009781a8cce45b6f4f675e2bb25ccb9140d5bb` (pre-boot W^X reject, `wxOk=false`)
+- `gpt-crc32`: `d76d096688af7e1b4418539ed6159245749b03ba4fbbe6e9ab6c5693d6800915` (`exit=87`)
+- `amdgpu-bar-wx`: `e2c3400ae110dd5f98174f2f52dea173576f13c96866a903b23c0c9d8dd2373b` (`exit=87`)
+- `o1-pte-wx`: `f6f3925a848b0094199930f2ce551e232897856d52630d9265428acda2bfed90` (`exit=87`)
+- `o1-irq-spurious`: `a95d8c5ce2692cc24806a55a58821ad58ac320209d4074b369c67caa4be211de` (`exit=87`)
+- `o1-binder-wildcard`: `1fc469b748546f9eb353c28fd701184d30f133124be4f8fa079aa56331246de5` (`exit=87`)
+- `pmw-overlap-accept`: `bf9e82bc59a8d7b3d51587320502264f183b5b18e2ca0f9231efa6fab4da2b20` (`exit=87`)
+- `pml-sticky-w2x`: `fa0ac74d78d58052f1018cde396ab74cab33122839ab1c954f51da4e7de457ab` (`exit=87`)
+- `pml-cow-no-split`: `9d3a3aeb70c54a8a38d3d6237ac64f16e9bd46ee229522923663c799ef28607f` (`exit=87`)
+- `sxs-preempt-lock-holder`: `7fd59c9b1d34cd936cdb189158665e879bcac463df4c7d82d6e5603642a990b8` (`exit=87`)
+- `sxs-fd-aba-reuse`: `58b65e6c21481b278b842334655c499b181d9aebf0a19528a6e129ac689d6a45` (`exit=87`)
+- `bnd-grant-bypass`: `b6cd4bcebff481c2e2edb9b9c3fda5ea185ce64d0def650709f6de51ec995a82` (`exit=87`)
+- `bnd-ashmem-purge-pinned`: `b15b85252ff41fa45859ed8319b13dc44b2034eeba7930e50d06d4779a258f0d` (`exit=87`)
+- `skm-neverallow-bypass`: `a2fba5eb83dedfd2a558c1d15fe1fe78b1451910bba072f8687fbf5a59ec3be6` (`exit=87`)
+- `skm-keymint-export-raw`: `80cc210d7bde41a2e67ee1b3cc085da1d08900589ba1584db005ca2eb8ff2f10` (`exit=87`)
+- `vfs-ro-write-bypass`: `6a77fb33d07010d2c0ac515dd6d1e7220ab56926f69e2cef4fddd66b82cf5dec` (`exit=87`)
+- `vfs-path-escape-bypass`: `749db958a6fd170f7475f78db0e5c6727edbc8058b68f9aa41e61c0e0f539098` (`exit=87`)
+- `avb-sig-verify-bypass`: `9b04008345b4b84a47abb9c4dc972cf5a1e2884bffa5759fa86e7faebd62e252` (`exit=87`)
+- `avb-rollback-floor-bypass`: `4a9aa96652897caf3766d3edf92b9838686844fa452ba676a215c2e57c2dd17d` (`exit=87`)
+- `ins-ro-prop-overwrite`: `beeefdf9805c2a1cb6cee82ae2f7b9fb9e43b8b7ab2198ed635f03cd4807d1b8` (`exit=87`)
+- `ins-egress-default-bypass`: `00a92a69f4add3003b8852f181cd04c04bbcffa4fd046e5ec62001460f9a76ae` (`exit=87`)
+- `bnk-textrel-bypass`: `b00c3199abe64a59fbbd2a43750323b2a439c9dedcded3b495847e9a59c4fec9` (`exit=87`)
+- `bnk-relro-write-bypass`: `9af0f11507567104b2ea57e5d682bdc906ad4a2d62bbdd805470ef2b9e44f936` (`exit=87`)
+- `zaa-zygote-uid-priv-bypass`: `1a563a0b9f8c50d46f39466a5c546790d08b6a4f62918f56e92ce053d0bfa508` (`exit=87`)
+- `zaa-apk-downgrade-bypass`: `7a38d6dcbc36cde9e2324ebec369b50b732eef4a877902613bf2476fbcafaf14` (`exit=87`)
+- `thl-dmabuf-wx-bypass`: `62923a6ae17d13b627ca36ffd6ad24f6476678b92a52557d811c0f460a0f13e9` (`exit=87`, `thl.gfx_wx got=65 want=-1813`, `thl.q_den got=22 want=23`, `AIUEOS_M3_TREBLE_HAL_LIVE_FAIL`)
+- `thl-conn-egress-bypass`: `b139a569e645cf030ce126e0721b00d850117f4a8c699889cd323fc227b5cecb` (`exit=87`, `thl.con_eoff got=144 want=-1820`, `thl.con_egcp got=16 want=-1820`, `AIUEOS_M3_TREBLE_HAL_LIVE_FAIL`)
+
+Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
+
 ---
 
 ## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)
