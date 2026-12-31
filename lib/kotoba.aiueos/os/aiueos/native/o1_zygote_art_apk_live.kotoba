@@ -1,0 +1,489 @@
+(ns aiueos.native.o1-zygote-art-apk-live
+  ;; KOTOBA-1045 / KOTOBA-1049 gap node os-zygote-art-apk (stage bit 20):
+  ;; Live .bss-backed pure-Kotoba Zygote process launcher, bounded 4-register
+  ;; ART DEX VM verifier/executor, and APK v2/v3 package installer with
+  ;; anti-downgrade, v3 signer rotation proof, privileged-UID drop, monotonic
+  ;; capability drop, cross-package DEX isolation, and monotonic-gen handle
+  ;; safety. Zero C, zero assembly, zero heap alloc.
+  ;;
+  ;; Static memory (2 x 4096 B = 8 KiB .bss, Amu ADR 0385 / 0387):
+  ;;   bss-addr-0-4096:
+  ;;     0..511    : 16 package slots (1..15, 32 B each:
+  ;;                 +0 hdr, +8 signer, +16 caps, +24 reserved)
+  ;;                 hdr: state(0..3)|revoked(4)|is_priv(5)|gen(8..23)|ver(32..55)
+  ;;     512..1023 : 16 app process slots (1..15, 32 B each:
+  ;;                 +0 hdr, +8 pkg_handle, +16 eff_caps, +24 cid)
+  ;;                 hdr: state(0..3)|gen(8..23)|seinfo(24..31)|uid(32..55)
+  ;;     1024..1151: atomics (1024 spinlock, 1032 init, 1040 api_level,
+  ;;                 1048 max_fuel, 1056 zygote_state, 1064 installed_pkgs,
+  ;;                 1072 next_pkg_gen, 1080 loaded_dex, 1088 next_dex_gen,
+  ;;                 1096 denial_count, 1104 live_procs, 1112 next_proc_gen,
+  ;;                 1120 fork_count, 1128 exec_count, 1136 op_count)
+  ;;     1920..1951: 4 ART VM scratch registers v0..v3 (used under spinlock)
+  ;;   bss-addr-1-4096:
+  ;;     0..511    : 16 DEX module slots (1..15, 32 B each:
+  ;;                 +0 hdr, +8 pkg_handle, +16 code_w0, +24 code_w1)
+  ;;                 hdr: active(0)|nregs(4..7)|dex_ver(8..15)|gen(16..31)
+  (:export [o1_zaa_init
+            o1_zaa_zygote_preload
+            o1_zaa_apk_install
+            o1_zaa_apk_op
+            o1_zaa_dex_load
+            o1_zaa_zygote_fork
+            o1_zaa_art_exec
+            o1_zaa_proc_or_query]))
+
+(defn- bss-addr-0-4096 [] 0)
+(defn- bss-addr-1-4096 [] 0)
+
+(defn- p0-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-0-4096) 4096 off))
+(defn- p0-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-0-4096) 4096 off v))
+(defn- p1-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-1-4096) 4096 off))
+(defn- p1-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-1-4096) 4096 off v))
+
+;; ---- Atomic SMP helpers ----
+(defn- spin-lock [rem :i64] :i64
+  (cond
+    (<= rem 0) -963
+    (= (kernel-atomic-cas64 (+ (bss-addr-0-4096) 1024) 0 1) 0) 0
+    :else (spin-lock (- rem 1))))
+
+(defn- spin-unlock [] :i64 (kernel-atomic-store-rel (+ (bss-addr-0-4096) 1024) 0))
+(defn- bump [off :i64] :i64 (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) 1))
+(defn- bump-by [off :i64 d :i64] :i64 (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) d))
+(defn- load-a [off :i64] :i64 (kernel-atomic-load-acq (+ (bss-addr-0-4096) off)))
+(defn- store-r [off :i64 v :i64] :i64 (kernel-atomic-store-rel (+ (bss-addr-0-4096) off) v))
+(defn- init-ok? [] :bool (= (load-a 1032) 1))
+
+;; ---- Generic helpers ----
+(defn- zero-u64-arr [base :i64 idx :i64 cnt :i64] :i64
+  (if (>= idx cnt) 0
+    (let [w (kernel-store-u64-4k base 4096 (* idx 8) 0)]
+      (zero-u64-arr base (+ idx 1) cnt))))
+
+(defn- valid-slot15? [s :i64] :bool (and (>= s 1) (<= s 15)))
+
+;; ---- Package slot packing (bss0 0..511) ----
+(defn- pkg-off [s :i64] :i64 (* s 32))
+(defn- pkg-hdr-get [s :i64] :i64 (p0-get (pkg-off s)))
+(defn- pkg-hdr-set [s :i64 w :i64] :i64 (p0-set (pkg-off s) w))
+(defn- pkg-signer-get [s :i64] :i64 (p0-get (+ (pkg-off s) 8)))
+(defn- pkg-signer-set [s :i64 v :i64] :i64 (p0-set (+ (pkg-off s) 8) v))
+(defn- pkg-caps-get [s :i64] :i64 (p0-get (+ (pkg-off s) 16)))
+(defn- pkg-caps-set [s :i64 v :i64] :i64 (p0-set (+ (pkg-off s) 16) v))
+(defn- pkg-state [w :i64] :i64 (bit-and w 15))
+(defn- pkg-revoked [w :i64] :i64 (bit-and (u64-shift-right w 4) 1))
+(defn- pkg-priv [w :i64] :i64 (bit-and (u64-shift-right w 5) 1))
+(defn- pkg-gen [w :i64] :i64 (bit-and (u64-shift-right w 8) 65535))
+(defn- pkg-ver [w :i64] :i64 (bit-and (u64-shift-right w 32) 16777215))
+(defn- pkg-pack [st :i64 rev :i64 priv :i64 gen :i64 ver :i64] :i64
+  (bit-or (bit-and st 15)
+    (bit-or (* (bit-and rev 1) 16)
+      (bit-or (* (bit-and priv 1) 32)
+        (bit-or (* (bit-and gen 65535) 256)
+                (* (bit-and ver 16777215) 4294967296))))))
+
+(defn- find-free-pkg [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (pkg-state (pkg-hdr-get i)) 0) i
+    :else (find-free-pkg (+ i 1))))
+
+(defn- check-pkg-handle [h :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (pkg-hdr-get slot)]
+          (cond
+            (or (= (pkg-state w) 0) (not (= (pkg-gen w) hgen))) -9
+            :else slot)))))
+
+;; ---- Process slot packing (bss0 512..1023) ----
+(defn- proc-off [s :i64] :i64 (+ 512 (* s 32)))
+(defn- proc-hdr-get [s :i64] :i64 (p0-get (proc-off s)))
+(defn- proc-hdr-set [s :i64 w :i64] :i64 (p0-set (proc-off s) w))
+(defn- proc-pkg-get [s :i64] :i64 (p0-get (+ (proc-off s) 8)))
+(defn- proc-pkg-set [s :i64 h :i64] :i64 (p0-set (+ (proc-off s) 8) h))
+(defn- proc-caps-get [s :i64] :i64 (p0-get (+ (proc-off s) 16)))
+(defn- proc-caps-set [s :i64 v :i64] :i64 (p0-set (+ (proc-off s) 16) v))
+(defn- proc-cid-set [s :i64 v :i64] :i64 (p0-set (+ (proc-off s) 24) v))
+(defn- proc-state [w :i64] :i64 (bit-and w 15))
+(defn- proc-gen [w :i64] :i64 (bit-and (u64-shift-right w 8) 65535))
+(defn- proc-seinfo [w :i64] :i64 (bit-and (u64-shift-right w 24) 255))
+(defn- proc-uid [w :i64] :i64 (bit-and (u64-shift-right w 32) 16777215))
+(defn- proc-pack [st :i64 gen :i64 seinfo :i64 uid :i64] :i64
+  (bit-or (bit-and st 15)
+    (bit-or (* (bit-and gen 65535) 256)
+      (bit-or (* (bit-and seinfo 255) 16777216)
+              (* (bit-and uid 16777215) 4294967296)))))
+
+(defn- find-free-proc [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (proc-state (proc-hdr-get i)) 0) i
+    :else (find-free-proc (+ i 1))))
+
+(defn- check-proc-handle [h :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (proc-hdr-get slot)]
+          (cond
+            (or (= (proc-state w) 0) (not (= (proc-gen w) hgen))) -9
+            :else slot)))))
+
+(defn- any-proc-uses-pkg? [i :i64 ph :i64] :bool
+  (cond
+    (> i 15) false
+    (and (> (proc-state (proc-hdr-get i)) 0) (= (proc-pkg-get i) ph)) true
+    :else (any-proc-uses-pkg? (+ i 1) ph)))
+
+;; ---- DEX module slot packing (bss1 0..511) ----
+(defn- dex-off [s :i64] :i64 (* s 32))
+(defn- dex-hdr-get [s :i64] :i64 (p1-get (dex-off s)))
+(defn- dex-hdr-set [s :i64 w :i64] :i64 (p1-set (dex-off s) w))
+(defn- dex-pkg-get [s :i64] :i64 (p1-get (+ (dex-off s) 8)))
+(defn- dex-pkg-set [s :i64 h :i64] :i64 (p1-set (+ (dex-off s) 8) h))
+(defn- dex-w0-get [s :i64] :i64 (p1-get (+ (dex-off s) 16)))
+(defn- dex-w0-set [s :i64 v :i64] :i64 (p1-set (+ (dex-off s) 16) v))
+(defn- dex-w1-get [s :i64] :i64 (p1-get (+ (dex-off s) 24)))
+(defn- dex-w1-set [s :i64 v :i64] :i64 (p1-set (+ (dex-off s) 24) v))
+(defn- dex-active [w :i64] :i64 (bit-and w 1))
+(defn- dex-nregs [w :i64] :i64 (bit-and (u64-shift-right w 4) 15))
+(defn- dex-gen [w :i64] :i64 (bit-and (u64-shift-right w 16) 65535))
+(defn- dex-pack [act :i64 nregs :i64 dver :i64 gen :i64] :i64
+  (bit-or (bit-and act 1)
+    (bit-or (* (bit-and nregs 15) 16)
+      (bit-or (* (bit-and dver 255) 256)
+              (* (bit-and gen 65535) 65536)))))
+
+(defn- find-free-dex [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (dex-active (dex-hdr-get i)) 0) i
+    :else (find-free-dex (+ i 1))))
+
+(defn- check-dex-handle [h :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (dex-hdr-get slot)]
+          (cond
+            (or (= (dex-active w) 0) (not (= (dex-gen w) hgen))) -9
+            :else slot)))))
+
+(defn- clear-dex-for-pkg [i :i64 ph :i64] :i64
+  (cond
+    (> i 15) 0
+    :else
+      (let [d (if (and (= (dex-active (dex-hdr-get i)) 1) (= (dex-pkg-get i) ph))
+                (let [a (dex-hdr-set i 0)
+                      b (dex-pkg-set i 0)
+                      c (dex-w0-set i 0)
+                      e (dex-w1-set i 0)
+                      n (bump-by 1080 -1)]
+                  1)
+                0)]
+        (clear-dex-for-pkg (+ i 1) ph))))
+
+;; ---- Bounded 4-register ART VM (bss0 1920..1951) ----
+(defn- vreg-get [r :i64] :i64 (p0-get (+ 1920 (* r 8))))
+(defn- vreg-set [r :i64 v :i64] :i64 (p0-set (+ 1920 (* r 8)) v))
+
+(defn- fetch-insn [dslot :i64 pc :i64] :i64
+  (let [w (if (< pc 4) (dex-w0-get dslot) (dex-w1-get dslot))
+        lane (bit-and pc 3)]
+    (cond
+      (= lane 0) (bit-and w 65535)
+      (= lane 1) (bit-and (u64-shift-right w 16) 65535)
+      (= lane 2) (bit-and (u64-shift-right w 32) 65535)
+      :else (bit-and (u64-shift-right w 48) 65535))))
+
+(defn- vm-step [dslot :i64 nregs :i64 pc :i64 fuel :i64] :i64
+  (cond
+    (<= fuel 0) (let [d (bump 1096)] -1722)
+    (or (< pc 0) (>= pc 8)) (let [d (bump 1096)] -1720)
+    :else
+      (let [insn (fetch-insn dslot pc)
+            op (bit-and insn 255)
+            aa (bit-and (u64-shift-right insn 8) 255)
+            lo4 (bit-and aa 15)
+            hi4 (bit-and (u64-shift-right aa 4) 15)
+            nf (- fuel 1)]
+        (cond
+          (= op 0) (vm-step dslot nregs (+ pc 1) nf)
+          (= op 14) (let [e (bump 1128) o (bump 1136)] 0)
+          (= op 15)
+            (if (>= aa nregs)
+              (let [d (bump 1096)] -1721)
+              (let [e (bump 1128) o (bump 1136)] (vreg-get aa)))
+          (= op 18)
+            (if (>= lo4 nregs)
+              (let [d (bump 1096)] -1721)
+              (let [imm (if (>= hi4 8) (- hi4 16) hi4)
+                    w (vreg-set lo4 imm)]
+                (vm-step dslot nregs (+ pc 1) nf)))
+          (= op 1)
+            (if (or (>= lo4 nregs) (>= hi4 nregs))
+              (let [d (bump 1096)] -1721)
+              (let [w (vreg-set lo4 (vreg-get hi4))]
+                (vm-step dslot nregs (+ pc 1) nf)))
+          (= op 144)
+            (if (or (>= lo4 nregs) (>= hi4 nregs))
+              (let [d (bump 1096)] -1721)
+              (let [w (vreg-set lo4 (+ (vreg-get lo4) (vreg-get hi4)))]
+                (vm-step dslot nregs (+ pc 1) nf)))
+          (= op 145)
+            (if (or (>= lo4 nregs) (>= hi4 nregs))
+              (let [d (bump 1096)] -1721)
+              (let [w (vreg-set lo4 (- (vreg-get lo4) (vreg-get hi4)))]
+                (vm-step dslot nregs (+ pc 1) nf)))
+          (= op 146)
+            (if (or (>= lo4 nregs) (>= hi4 nregs))
+              (let [d (bump 1096)] -1721)
+              (let [w (vreg-set lo4 (* (vreg-get lo4) (vreg-get hi4)))]
+                (vm-step dslot nregs (+ pc 1) nf)))
+          (= op 40)
+            (let [off (if (>= aa 128) (- aa 256) aa)]
+              (vm-step dslot nregs (+ pc off) nf))
+          :else (let [d (bump 1096)] -1720)))))
+
+;; ---- Locked operations ----
+(defn- preload-locked [caller-uid :i64 classes :i64 wx-on :i64] :i64
+  (cond
+    (not (= caller-uid 0)) -1
+    (not (= wx-on 1)) (let [d (bump 1096)] -1734)
+    (< classes 1) -22
+    (not (= (load-a 1056) 1)) (let [d (bump 1096)] -1730)
+    :else
+      (let [st (store-r 1056 3)
+            o (bump 1136)]
+        3)))
+
+(defn- apk-install-locked [ph :i64 ver-sig :i64 signer :i64 caps :i64 flags :i64] :i64
+  (let [new-ver (bit-and ver-sig 16777215)
+        scheme (bit-and (u64-shift-right ver-sig 32) 255)
+        rot (bit-and (u64-shift-right ver-sig 40) 1)
+        is-priv (bit-and (u64-shift-right ver-sig 41) 1)]
+    (cond
+      (or (<= new-ver 0) (< caps 0) (> caps 65535)) -22
+      (or (< scheme 2) (> scheme 3)) (let [d (bump 1096)] -1710)
+      (<= signer 0) (let [d (bump 1096)] -1711)
+      (and (= is-priv 0) (not (= (bit-and caps 65280) 0))) (let [d (bump 1096)] -1714)
+      (= ph 0)
+        (let [slot (find-free-pkg 1)]
+          (if (< slot 0) -1717
+            (let [gen (bump 1072)
+                  a (pkg-hdr-set slot (pkg-pack 1 0 is-priv gen new-ver))
+                  b (pkg-signer-set slot signer)
+                  c (pkg-caps-set slot caps)
+                  n (bump 1064)
+                  o (bump 1136)]
+              (+ slot (* gen 64)))))
+      :else
+        (let [slot (check-pkg-handle ph)]
+          (if (< slot 0) slot
+            (let [cur-w (pkg-hdr-get slot)
+                  old-sig (pkg-signer-get slot)]
+              (cond
+                ;; Mutant 2 (zaa-apk-downgrade-bypass) unique target: anti-downgrade gate.
+                (<= new-ver (pkg-ver cur-w)) (let [d (bump 1096)] -1712)
+                (and (not (= signer old-sig)) (not (and (= scheme 3) (= rot 1))))
+                  (let [d (bump 1096)] -1713)
+                :else
+                  (let [a (pkg-hdr-set slot (pkg-pack 1 (pkg-revoked cur-w) is-priv (pkg-gen cur-w) new-ver))
+                        b (pkg-signer-set slot signer)
+                        c (pkg-caps-set slot caps)
+                        o (bump 1136)]
+                    ph))))))))
+
+(defn- apk-op-locked [op :i64 ph :i64 arg0 :i64] :i64
+  (let [slot (check-pkg-handle ph)]
+    (cond
+      (< slot 0) slot
+      (= op 1)
+        (if (any-proc-uses-pkg? 1 ph)
+          (let [d (bump 1096)] -1715)
+          (let [a (pkg-hdr-set slot 0)
+                b (pkg-signer-set slot 0)
+                c (pkg-caps-set slot 0)
+                e (clear-dex-for-pkg 1 ph)
+                n (bump-by 1064 -1)
+                o (bump 1136)]
+            0))
+      (= op 2)
+        (let [w (pkg-hdr-get slot)
+              a (pkg-hdr-set slot (pkg-pack (pkg-state w) 1 (pkg-priv w) (pkg-gen w) (pkg-ver w)))
+              o (bump 1136)]
+          1)
+      (= op 3) (pkg-ver (pkg-hdr-get slot))
+      :else -22)))
+
+(defn- dex-load-locked [ph :i64 dver :i64 nregs :i64 w0 :i64 w1 :i64] :i64
+  (let [pslot (check-pkg-handle ph)]
+    (cond
+      (< pslot 0) pslot
+      (= (pkg-revoked (pkg-hdr-get pslot)) 1) (let [d (bump 1096)] -1716)
+      (or (< dver 35) (> dver 41)) (let [d (bump 1096)] -1723)
+      (or (< nregs 1) (> nregs 4)) (let [d (bump 1096)] -1721)
+      :else
+        (let [slot (find-free-dex 1)]
+          (if (< slot 0) -1725
+            (let [gen (bump 1088)
+                  a (dex-hdr-set slot (dex-pack 1 nregs dver gen))
+                  b (dex-pkg-set slot ph)
+                  c (dex-w0-set slot w0)
+                  e (dex-w1-set slot w1)
+                  n (bump 1080)
+                  o (bump 1136)]
+              (+ slot (* gen 64))))))))
+
+(defn- zygote-fork-locked [ph :i64 child-uid :i64 cap-mask :i64 seinfo :i64 caller-uid :i64] :i64
+  (cond
+    (not (= caller-uid 0)) -1
+    (not (= (load-a 1056) 3)) (let [d (bump 1096)] -1730)
+    :else
+      (let [pslot (check-pkg-handle ph)]
+        (cond
+          (< pslot 0) pslot
+          (= (pkg-revoked (pkg-hdr-get pslot)) 1) (let [d (bump 1096)] -1716)
+          ;; Mutant 1 (zaa-zygote-uid-priv-bypass) unique target: app UID drop gate.
+          (or (< child-uid 10000) (> child-uid 19999)) (let [d (bump 1096)] -1731)
+          (or (< cap-mask 0) (> cap-mask 65535) (< seinfo 1) (> seinfo 255)) -22
+          (not (= (bit-and cap-mask (bit-xor (pkg-caps-get pslot) 65535)) 0))
+            (let [d (bump 1096)] -1732)
+          :else
+            (let [slot (find-free-proc 1)]
+              (if (< slot 0) -1735
+                (let [gen (bump 1112)
+                      cid (+ (* gen 100000) (+ (* pslot 1000) (rem child-uid 1000)))
+                      a (proc-hdr-set slot (proc-pack 1 gen seinfo child-uid))
+                      b (proc-pkg-set slot ph)
+                      c (proc-caps-set slot cap-mask)
+                      e (proc-cid-set slot cid)
+                      n (bump 1104)
+                      f (bump 1120)
+                      o (bump 1136)]
+                  (+ slot (* gen 64)))))))))
+
+(defn- art-exec-locked [prh :i64 dxh :i64 r0 :i64 r1 :i64 budget :i64] :i64
+  (let [prslot (check-proc-handle prh)
+        dxslot (check-dex-handle dxh)]
+    (cond
+      (< prslot 0) prslot
+      (< dxslot 0) dxslot
+      (not (= (proc-pkg-get prslot) (dex-pkg-get dxslot))) (let [d (bump 1096)] -1724)
+      :else
+        (let [pslot (check-pkg-handle (proc-pkg-get prslot))]
+          (cond
+            (< pslot 0) -1716
+            (= (pkg-revoked (pkg-hdr-get pslot)) 1) (let [d (bump 1096)] -1716)
+            (or (< budget 1) (> budget (load-a 1048))) -22
+            :else
+              (let [z0 (vreg-set 0 r0)
+                    z1 (vreg-set 1 r1)
+                    z2 (vreg-set 2 0)
+                    z3 (vreg-set 3 0)]
+                (vm-step dxslot (dex-nregs (dex-hdr-get dxslot)) 0 budget)))))))
+
+(defn- proc-op-locked [op :i64 prh :i64 arg1 :i64] :i64
+  (let [slot (check-proc-handle prh)]
+    (cond
+      (< slot 0) slot
+      (= op 10)
+        (let [w (proc-hdr-get slot)]
+          (if (and (= (proc-state w) 1) (= arg1 2))
+            (let [a (proc-hdr-set slot (proc-pack 2 (proc-gen w) (proc-seinfo w) (proc-uid w)))
+                  o (bump 1136)]
+              2)
+            (let [d (bump 1096)] -1733)))
+      (= op 11)
+        (cond
+          (or (< arg1 0) (> arg1 65535)) -22
+          (not (= (bit-and arg1 (bit-xor (proc-caps-get slot) 65535)) 0))
+            (let [d (bump 1096)] -1732)
+          :else
+            (let [a (proc-caps-set slot arg1)
+                  o (bump 1136)]
+              arg1))
+      (= op 12)
+        (let [a (proc-hdr-set slot 0)
+              b (proc-pkg-set slot 0)
+              c (proc-caps-set slot 0)
+              e (proc-cid-set slot 0)
+              n (bump-by 1104 -1)
+              o (bump 1136)]
+          0)
+      :else -22)))
+
+;; ---- Exported C-ABI Kernel Functions (8 exports, <= 5 :i64 params each) ----
+(defn o1_zaa_init [api-level :i64 max-fuel :i64] :i64
+  (cond
+    (or (< api-level 29) (> api-level 36)) -22
+    (or (< max-fuel 4) (> max-fuel 64)) -22
+    :else
+      (let [z0 (zero-u64-arr (bss-addr-0-4096) 0 512)
+            z1 (zero-u64-arr (bss-addr-1-4096) 0 512)
+            ap (store-r 1040 api-level)
+            mf (store-r 1048 max-fuel)
+            zs (store-r 1056 1)
+            pg (store-r 1072 1)
+            dg (store-r 1088 1)
+            rg (store-r 1112 1)
+            lk (store-r 1024 0)
+            in (store-r 1032 1)]
+        1)))
+
+(defn o1_zaa_zygote_preload [caller-uid :i64 preload-classes :i64 wx-enforced :i64] :i64
+  (if (not (init-ok?)) -1700
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (preload-locked caller-uid preload-classes wx-enforced) u (spin-unlock)] r)))))
+
+(defn o1_zaa_apk_install [pkg-handle-or-0 :i64 ver-and-scheme :i64 signer-hash :i64 req-caps :i64 flags :i64] :i64
+  (if (not (init-ok?)) -1700
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (apk-install-locked pkg-handle-or-0 ver-and-scheme signer-hash req-caps flags) u (spin-unlock)] r)))))
+
+(defn o1_zaa_apk_op [op :i64 pkg-handle :i64 arg0 :i64] :i64
+  (if (not (init-ok?)) -1700
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (apk-op-locked op pkg-handle arg0) u (spin-unlock)] r)))))
+
+(defn o1_zaa_dex_load [pkg-handle :i64 dex-ver :i64 n-regs :i64 code-w0 :i64 code-w1 :i64] :i64
+  (if (not (init-ok?)) -1700
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (dex-load-locked pkg-handle dex-ver n-regs code-w0 code-w1) u (spin-unlock)] r)))))
+
+(defn o1_zaa_zygote_fork [pkg-handle :i64 child-uid :i64 cap-mask :i64 seinfo-dom :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -1700
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (zygote-fork-locked pkg-handle child-uid cap-mask seinfo-dom caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_zaa_art_exec [proc-handle :i64 dex-handle :i64 r0-init :i64 r1-init :i64 fuel-budget :i64] :i64
+  (if (not (init-ok?)) -1700
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (art-exec-locked proc-handle dex-handle r0-init r1-init fuel-budget) u (spin-unlock)] r)))))
+
+(defn o1_zaa_proc_or_query [op-or-sel :i64 arg0 :i64 arg1 :i64] :i64
+  (cond
+    (and (>= op-or-sel 10) (<= op-or-sel 12))
+      (if (not (init-ok?)) -1700
+        (let [lk (spin-lock 64)]
+          (if (< lk 0) lk (let [r (proc-op-locked op-or-sel arg0 arg1) u (spin-unlock)] r))))
+    (= op-or-sel 0) (load-a 1056)
+    (= op-or-sel 1) (load-a 1064)
+    (= op-or-sel 2) (load-a 1080)
+    (= op-or-sel 3) (load-a 1104)
+    (= op-or-sel 4) (load-a 1128)
+    (= op-or-sel 5) (load-a 1096)
+    (= op-or-sel 6) (load-a 1024)
+    (= op-or-sel 7) (load-a 1120)
+    (= op-or-sel 8) (let [s (bit-and arg0 63)] (if (valid-slot15? s) (proc-caps-get s) -22))
+    (= op-or-sel 9) (let [s (bit-and arg0 63)] (if (valid-slot15? s) (pkg-ver (pkg-hdr-get s)) -22))
+    :else -22))
