@@ -137,7 +137,7 @@ def dapp_sheet():
           c("background-color", GRAY50), c("border-color", GRAY300)),
         r(".window-close", c("height", "24px"), _four("border", "-width", "1px"), c("border-color", GRAY300)),                  # width 24px: not in the 16
         r(".app-window-body", _four("padding", "", "20px")),
-        r(".dds-ext-card", _four("border", "-width", "1px"), _four("padding", "", "24px"), c("background-color", WHITE), c("border-color", GRAY200)),
+        r(".ui-card", _four("border", "-width", "1px"), _four("padding", "", "24px"), c("background-color", WHITE), c("border-color", GRAY200)),
         r(".session-out", _four("border", "-width", "1px"), _four("padding", "", "12px"), c("background-color", GRAY50), c("border-color", GRAY300)),
         r(".app-return", c("margin-top", "16px")),
         r(".app-empty-state", _four("padding", "", "16px"), c("border-left-width", "1px"), c("background-color", GRAY50), c("border-color", KEY900)),

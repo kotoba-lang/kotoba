@@ -13,12 +13,12 @@
 
 (def shared-classes
   "Every CSS class token the three documents may use. All are shared
-  dds classes from the vendored stylesheet; the documents add no
+  AWAI-4144 semantic UI classes from the standalone stylesheet; the documents add no
   view-scoped rules, so `styles` stays empty and the Garden compile
   proves it."
-  #{"dds-ext-section" "session-view" "app-window" "app-window-head"
+  #{"ui-section" "session-view" "app-window" "app-window-head"
     "window-close" "app-window-title" "window-spacer" "app-window-state"
-    "app-window-body" "dads-heading" "session-lede" "session-out"
+    "app-window-body" "ui-heading" "session-lede" "session-out"
     "app-empty-state" "app-return"})
 
 (def styles
@@ -27,7 +27,7 @@
   [])
 
 (defn- window [id title state lede bind note]
-  [:section {:id id :class "dds-ext-section session-view" :data-view id :hidden true}
+  [:section {:id id :class "ui-section session-view" :data-view id :hidden true}
    [:article {:class "app-window"}
     [:header {:class "app-window-head"}
      [:a {:class "window-close" :href "#desktop" :aria-label "Close app"} "×"]
@@ -35,7 +35,7 @@
      [:span {:class "window-spacer"} ""]
      [:span {:class "app-window-state"} state]]
     [:div {:class "app-window-body"}
-     [:h1 {:class "dads-heading" :data-size "32"} title]
+     [:h1 {:class "ui-heading" :data-size "32"} title]
      [:p {:class "session-lede"} lede]
      [:pre {:class "session-out" :data-bind bind} ""]
      [:p {:class "app-empty-state"} note]
