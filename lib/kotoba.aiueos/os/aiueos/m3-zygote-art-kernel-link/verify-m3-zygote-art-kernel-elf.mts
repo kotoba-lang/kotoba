@@ -72,8 +72,7 @@ export const EM_X86_64 = 62;
 export const EM_AARCH64 = 183;
 export const STB_LOCAL = 0;
 export const STB_GLOBAL = 1;
-export const M3_MIN_LOAD_ADDR = 0x100000;
-export const M3_MAX_BSS_END = 0x400000;
+export const M3_MIN_LOAD_ADDR = 0x100000, M3_MAX_BSS_END = 0x400000;
 /** KOTOBA-1045: the O1 kernel path is C-free; the former 187-line m3_harness.c is Kotoba now. */
 export const MAX_ALLOWED_C_LINES = 0;
 export { MAX_ENTRY_ASM_CODE_LINES };
@@ -972,42 +971,14 @@ export function auditElf64WxBuffer(data: Buffer): ElfWxAuditResult {
     });
 
     if (pType === PT_LOAD) {
-      if ((pFlags & PF_W) !== 0 && (pFlags & PF_X) !== 0) {
-        return {
-          ok: false,
-          error: `W^X VIOLATION: PT_LOAD[${i}] has both PF_W and PF_X (flags=0x${pFlags.toString(16)})`,
-          segments,
-          sections: [],
-        };
-      }
-      if ((pVaddr & 0xfff) !== 0 || (pPaddr & 0xfff) !== 0) {
-        return {
-          ok: false,
-          error: `PT_LOAD[${i}] not 4 KiB page-aligned (vaddr=0x${pVaddr.toString(16)})`,
-          segments,
-          sections: [],
-        };
-      }
-      if (pVaddr < M3_MIN_LOAD_ADDR || pPaddr < M3_MIN_LOAD_ADDR) {
-        return {
-          ok: false,
-          error: `PT_LOAD[${i}] below 0x${M3_MIN_LOAD_ADDR.toString(16)} null-page guard (vaddr=0x${pVaddr.toString(16)}, paddr=0x${pPaddr.toString(16)})`,
-          segments,
-          sections: [],
-        };
-      }
-      if (
-        pMemsz > M3_MAX_BSS_END ||
-        pVaddr > M3_MAX_BSS_END - pMemsz ||
-        pPaddr > M3_MAX_BSS_END - pMemsz
-      ) {
-        return {
-          ok: false,
-          error: `PT_LOAD[${i}] exceeds 4 MiB 4 KiB W^X page-table ceiling 0x${M3_MAX_BSS_END.toString(16)} (end=0x${Math.max(pVaddr + pMemsz, pPaddr + pMemsz).toString(16)})`,
-          segments,
-          sections: [],
-        };
-      }
+      if ((pFlags & PF_W) !== 0 && (pFlags & PF_X) !== 0)
+        return { ok: false, error: `W^X VIOLATION: PT_LOAD[${i}] has both PF_W and PF_X (flags=0x${pFlags.toString(16)})`, segments, sections: [] };
+      if ((pVaddr & 0xfff) !== 0 || (pPaddr & 0xfff) !== 0)
+        return { ok: false, error: `PT_LOAD[${i}] not 4 KiB page-aligned (vaddr=0x${pVaddr.toString(16)})`, segments, sections: [] };
+      if (pVaddr < M3_MIN_LOAD_ADDR || pPaddr < M3_MIN_LOAD_ADDR)
+        return { ok: false, error: `PT_LOAD[${i}] below 0x${M3_MIN_LOAD_ADDR.toString(16)} null-page guard (vaddr=0x${pVaddr.toString(16)}, paddr=0x${pPaddr.toString(16)})`, segments, sections: [] };
+      if (pMemsz > M3_MAX_BSS_END || pVaddr > M3_MAX_BSS_END - pMemsz || pPaddr > M3_MAX_BSS_END - pMemsz)
+        return { ok: false, error: `PT_LOAD[${i}] exceeds 4 MiB 4 KiB W^X page-table ceiling 0x${M3_MAX_BSS_END.toString(16)} (end=0x${Math.max(pVaddr + pMemsz, pPaddr + pMemsz).toString(16)})`, segments, sections: [] };
       if (pFlags === (PF_R | PF_X)) hasRx = true;
       else if (pFlags === PF_R) hasRo = true;
       else if (pFlags === (PF_R | PF_W)) hasRw = true;
