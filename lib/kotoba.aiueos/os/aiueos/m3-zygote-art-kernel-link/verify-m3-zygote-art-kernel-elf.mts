@@ -126,6 +126,8 @@ export const EXPECTED_AVB_MARKERS = ["AIUEOS_M3_AVB2_AB_OK"] as const;
 export const EXPECTED_INS_MARKERS = ["AIUEOS_M3_INIT_NETSTACK_OK exports=8"] as const;
 /** os-bionic-linker live dynamic linker, NDK namespace, GOT/RELRO, and TLS/canary marker. */
 export const EXPECTED_BNK_MARKERS = ["AIUEOS_M3_BIONIC_LINKER_OK exports=8"] as const;
+/** os-zygote-art-apk live Zygote, bounded ART VM, and APK v2/v3 installer marker. */
+export const EXPECTED_ZAA_MARKERS = ["AIUEOS_M3_ZYGOTE_ART_APK_OK exports=8"] as const;
 
 export interface M3ModuleSpec {
   name: string;
@@ -402,7 +404,9 @@ export type M3MutationName =
   | "ins-ro-prop-overwrite"
   | "ins-egress-default-bypass"
   | "bnk-textrel-bypass"
-  | "bnk-relro-write-bypass";
+  | "bnk-relro-write-bypass"
+  | "zaa-zygote-uid-priv-bypass"
+  | "zaa-apk-downgrade-bypass";
 
 export interface SourceMutationSpec {
   moduleName: string;
@@ -554,6 +558,8 @@ export const M3_SOURCE_MUTATIONS: Record<Exclude<M3MutationName, "none" | "elf-w
   "ins-egress-default-bypass": { moduleName: "o1_init_netstack_live", oldSnippet: "(and (= (load-a 1096) 1) (uid-egress? uid))", newSnippet: "true", expectedFailMarker: "AIUEOS_M3_INIT_NETSTACK_FAIL", description: "Weaken Green-Cross default-egress-off gate (-1520)" },
   "bnk-textrel-bypass": { moduleName: "o1_bionic_linker_live", oldSnippet: "(not (= (bit-and dyn-fl 1) 0))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_BIONIC_LINKER_FAIL", description: "Weaken Bionic linker DT_TEXTREL/DF_TEXTREL refusal (-1612)" },
   "bnk-relro-write-bypass": { moduleName: "o1_bionic_linker_live", oldSnippet: "(= (so-relro-state sw) 2)", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_BIONIC_LINKER_FAIL", description: "Weaken Bionic linker post-RELRO seal GOT immutability refusal (-1621)" },
+  "zaa-zygote-uid-priv-bypass": { moduleName: "o1_zygote_art_apk_live", oldSnippet: "(or (< child-uid 10000) (> child-uid 19999))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_ZYGOTE_ART_APK_FAIL", description: "Weaken Zygote child UID >= 10000 privilege drop refusal (-1731)" },
+  "zaa-apk-downgrade-bypass": { moduleName: "o1_zygote_art_apk_live", oldSnippet: "(<= new-ver (pkg-ver cur-w))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_ZYGOTE_ART_APK_FAIL", description: "Weaken APK anti-downgrade version monotonicity refusal (-1712)" },
 };
 
 export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
@@ -563,7 +569,7 @@ export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
   "pml-sticky-w2x", "pml-cow-no-split", "sxs-preempt-lock-holder", "sxs-fd-aba-reuse",
   "bnd-grant-bypass", "bnd-ashmem-purge-pinned", "skm-neverallow-bypass", "skm-keymint-export-raw",
   "vfs-ro-write-bypass", "vfs-path-escape-bypass", "avb-sig-verify-bypass", "avb-rollback-floor-bypass",
-  "ins-ro-prop-overwrite", "ins-egress-default-bypass", "bnk-textrel-bypass", "bnk-relro-write-bypass",
+  "ins-ro-prop-overwrite", "ins-egress-default-bypass", "bnk-textrel-bypass", "bnk-relro-write-bypass", "zaa-zygote-uid-priv-bypass", "zaa-apk-downgrade-bypass",
 ];
 
 export interface ElfSegmentInfo {
@@ -1044,7 +1050,7 @@ export function evaluateBootOutput(exitCode: number, serialText: string): { pass
       reason: `unexpected QEMU exit code ${exitCode} (expected 85 from isa-debug-exit 0x2a)`,
     };
   }
-  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS, ...EXPECTED_VFS_MARKERS, ...EXPECTED_AVB_MARKERS, ...EXPECTED_INS_MARKERS, ...EXPECTED_BNK_MARKERS].filter((m) => !serialText.includes(m));
+  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS, ...EXPECTED_VFS_MARKERS, ...EXPECTED_AVB_MARKERS, ...EXPECTED_INS_MARKERS, ...EXPECTED_BNK_MARKERS, ...EXPECTED_ZAA_MARKERS].filter((m) => !serialText.includes(m));
   if (missing.length > 0) {
     return {
       passed: false,

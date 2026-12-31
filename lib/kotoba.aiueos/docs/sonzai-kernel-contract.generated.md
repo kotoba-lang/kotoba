@@ -1,14 +1,14 @@
 <!-- GENERATED FILE: DO NOT EDIT BY HAND.
      Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
-     Ontology CID: bafyreibkoosyksx6o6oe4s6rf5ppai5cdhsth2t3wa22ujzw5cikiwr7oi
+     Ontology CID: bafyreibthyjfdqiqxsplogg5bavu7iuh66a23ncmp6bt6w43syk2hwrvea
      Driver: tools/sonzai-aiueos-driver.mts -->
 # AIUEOS M3 Kernel Contract (OaC-Driven Design Projection)
 
 - **Ontology Module**: `aiueos.kernel.m3.contract`
 - **Schema Version**: `kotoba/oac/v1`
-- **Ontology CID (`:cid/ontology`)**: `bafyreibkoosyksx6o6oe4s6rf5ppai5cdhsth2t3wa22ujzw5cikiwr7oi` (`27052` DAG-CBOR bytes)
-- **Canonical Source SHA-256**: `921bb7bda67826d1e1d2f48aca717ce3db02f6866d044e7c6a2ccd8758f2875c`
-- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `28` fail-closed negative mutation controls
+- **Ontology CID (`:cid/ontology`)**: `bafyreibthyjfdqiqxsplogg5bavu7iuh66a23ncmp6bt6w43syk2hwrvea` (`27719` DAG-CBOR bytes)
+- **Canonical Source SHA-256**: `0c22211aa84ab03c61e5720330d4b7341f443d644ee1228eeee69040cdbdbc51`
+- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `30` fail-closed negative mutation controls
 - **Harness**: Amu-compiled Kotoba (`harness/*.kotoba`); C = `0/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
 ## KOTOBA-296 Physical Claim Ceiling
@@ -62,7 +62,7 @@
 | `:aiueos/o1-smp-context-switch` | 5 | `:grant/smp-sched` | `:host-grant-intersection` | Preemptive SMP context-switch and affinity admission boundary. |
 | `:aiueos/o1-oac-stage-verdict` | 5 | `:grant/kernel-verdict` | `:host-grant-intersection` | Pure-Kotoba O1 kernel stage-verdict orchestrator replacing C verdict logic. |
 
-## 4. All 28 Mandatory Negative Mutation Controls
+## 4. All 30 Mandatory Negative Mutation Controls
 
 | # | Mutant ID | Target | Expected Fail Marker | Description |
 | ---: | --- | --- | --- | --- |
@@ -94,3 +94,5 @@
 | 26 | `ins-egress-default-bypass` | `o1_init_netstack_live` | `AIUEOS_M3_INIT_NETSTACK_FAIL` | Weaken Green-Cross default-egress-off gate (-1520). |
 | 27 | `bnk-textrel-bypass` | `o1_bionic_linker_live` | `AIUEOS_M3_BIONIC_LINKER_FAIL` | Weaken Bionic linker DT_TEXTREL/DF_TEXTREL refusal (-1612). |
 | 28 | `bnk-relro-write-bypass` | `o1_bionic_linker_live` | `AIUEOS_M3_BIONIC_LINKER_FAIL` | Weaken Bionic linker post-RELRO seal GOT immutability refusal (-1621). |
+| 29 | `zaa-zygote-uid-priv-bypass` | `o1_zygote_art_apk_live` | `AIUEOS_M3_ZYGOTE_ART_APK_FAIL` | Weaken Zygote child UID >= 10000 privilege drop refusal (-1731). |
+| 30 | `zaa-apk-downgrade-bypass` | `o1_zygote_art_apk_live` | `AIUEOS_M3_ZYGOTE_ART_APK_FAIL` | Weaken APK anti-downgrade version monotonicity refusal (-1712). |

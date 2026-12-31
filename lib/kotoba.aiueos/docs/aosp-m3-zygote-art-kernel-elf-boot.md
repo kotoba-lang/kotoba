@@ -522,6 +522,59 @@ All `28 / 28` mutant SHA-256 digests (`gad@gad` KVM):
 
 Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
 
+### 0.12 KOTOBA-1045 gap node `os-zygote-art-apk`: live `.bss`-backed Zygote, bounded ART DEX VM & APK v2/v3 installer engine (2027-01-01)
+
+`native/o1_zygote_art_apk_live.kotoba` (`45,865 B` `.o`, `44,164 B` `.text`, `8` exports: `o1_zaa_init`, `o1_zaa_zygote_preload`, `o1_zaa_apk_install`, `o1_zaa_apk_op`, `o1_zaa_dex_load`, `o1_zaa_zygote_fork`, `o1_zaa_art_exec`, `o1_zaa_proc_or_query`; `2 x 4096 B = 8 KiB` static `.bss` via Amu ADR 0385/0387) adds a live pure-Kotoba Zygote launcher, bounded 4-register ART DEX VM verifier/executor, and APK v2/v3 package installer on the M3 boot path with zero C and zero assembly (`m3_entry.S` unchanged at `214 / 220` code lines, `m3_kernel.ld` unchanged at `0x400000`): W^X-gated preload, root-only CoW fork with UID `10000..19999` privilege drop and monotonic capability ceiling, APK v2/v3 signing (v1 refused), anti-downgrade monotonicity, v3 signer rotation proof, uninstall/revoke guards, cross-package DEX isolation, fuel-bounded opcode/register checks, and monotonic-generation handle ABA safety.
+
+Stage `zaa` (`m3-zaa-stage.mts` -> `harness/m3_harness_zaa_a.kotoba`, `18,198 B` `.text`, stage bit `20`, required mask `2097151`, `62` sequential checks) brings the total to `checks=576` and prints `AIUEOS_M3_ZYGOTE_ART_APK_OK exports=8`. Execution spans `pt0 + pt1` (`aiueos_m3_bss_end = 0x233000`, `1,844.00 KiB` headroom below `0x400000`). `sonzai-aiueos-driver` is synced to all `30` mutants (`zaa-zygote-uid-priv-bypass`, `zaa-apk-downgrade-bypass` added; `ontologyCid`: `bafyreibthyjfdqiqxsplogg5bavu7iuh66a23ncmp6bt6w43syk2hwrvea`, `moduleCount=17`, `totalExports=133`, `mutantCount=30`, `drifted=[]`).
+
+**Runs (2027-01-01, `gad@gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `7f96480cd14804c1313c2f0710367f8f8f242323` `sha256=f1356065da72e372581d2596aab72a005ab154d7341d9054a2b231a572b71764`).**
+
+| Metric | Value |
+|---|---|
+| ELF size / `.bss` end | `1,116,040 B` / `aiueos_m3_bss_end = 0x233000` (`0x209000 + 0x29b00`, 4 KiB-aligned, `1,844.00 KiB` headroom below `0x400000`, live across `pt1`) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `337d9a7783c78eace9db26dd6d0e212b5d0d565469593204dfeeb72be35d6d33` |
+| Amu `.text` / entry `.text` | `333,740 + 742,743 B` (`99.91%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=576` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`; `o1_zygote_art_apk_live.kotoba` itself is x86_64-only under Amu `7f96480c`, reporting `E7102 detail 1` on `aarch64-aiueos-kernel-v1`) |
+| Mutants trapped on `gad@gad` KVM | `30 / 30` (`elf-wx-rwx` rejected pre-boot with `wxOk=false`; remaining `29` `exit=87`) |
+
+All `30 / 30` mutant SHA-256 digests (`gad@gad` KVM):
+- `zygote-uid-priv`: `885c4c79bc7319ecc97ca1477ea118eb871aa6b974f410aee69dcc047b18f7d4` (`exit=87`)
+- `dex-unknown-op`: `9c6297651d1e17aa26e9e8b0ff1a299556cfebe1582867701371fdfe262143dd` (`exit=87`)
+- `dex-fuel-exhaust`: `5ecc2640bc84885904d264ab26b491c87a8c64707d55b242c0637e7fdbfe8906` (`exit=87`)
+- `apk-v1-only`: `c22a925f2f358be842e0fab7caa11bef1d3f87215aa19288ee7df49625a4dc52` (`exit=87`)
+- `treble-vintf-domain`: `745ce7a7981bccd5984bc70aa3f89949844b5f8568cb70a12bdfeece21fa4e02` (`exit=87`)
+- `elf-wx-rwx`: `b4e75cca34f37d8c94941ecc2578da947bca75a65ca6c4ccc7f8fcd13a9c4c3f` (pre-boot W^X reject, `wxOk=false`)
+- `gpt-crc32`: `ba49c183c2883310a82aff9175093c4afcb65d0f721c3ad634c178bed655f922` (`exit=87`)
+- `amdgpu-bar-wx`: `0a2e1f303552e63f5b2043a0c09065a616bdeb4af7205d9fbc25a8c63a72e928` (`exit=87`)
+- `o1-pte-wx`: `aa0bba211fe42457b7a91747a7088c3e54e6d951e8db6cd36f26631ae0a6ccf3` (`exit=87`)
+- `o1-irq-spurious`: `cbcd7e82d8afa6c1858d1a64a958f0cbf23ad376ccdf55852268c105bcccd634` (`exit=87`)
+- `o1-binder-wildcard`: `f7db309745f6b5a14dc32881f7325b3f0d25b6b668f95ed0075af8ce9d8b510a` (`exit=87`)
+- `pmw-overlap-accept`: `513227e3d70a05e34b95e8ca2d1431ebf3e2fc02a80beed2a5b3bf99f026ec83` (`exit=87`)
+- `pml-sticky-w2x`: `bca109ac47485b3cc71066290c122d23a088188efb89379aa3c816258ee65ccd` (`exit=87`)
+- `pml-cow-no-split`: `431ae57b0b0ec4c7104943250d35065752f2f3355c0c3dbb1939fbf39eabe333` (`exit=87`)
+- `sxs-preempt-lock-holder`: `1fde5c4711fdfb7b4717fc328dcf8cb64ef4aef82dc438008bc50391632d054d` (`exit=87`)
+- `sxs-fd-aba-reuse`: `cad2b818c38788cb263772d9f48adb8245b89167830db756c8ecad3d877dc625` (`exit=87`)
+- `bnd-grant-bypass`: `b1688f2de0e1bb99f958fb2987c9c2d11ef800f40ef283de5169a1ec23fc1942` (`exit=87`)
+- `bnd-ashmem-purge-pinned`: `5fa066b7512f38320d7f0194c31a2b474d5a22995cc7a8e04d23675b5e9380fb` (`exit=87`)
+- `skm-neverallow-bypass`: `65641ddc92bcf7654a10355f362b30e0b39b70923943cbedd66d427e02a0a8ae` (`exit=87`)
+- `skm-keymint-export-raw`: `323e3b6614539cdd5170eb688f3d79cbf62513b6c1d4067e5306762ede658b6f` (`exit=87`)
+- `vfs-ro-write-bypass`: `fbf1309a8ff44b54431bd2c5c14da5b805ba4dc5e572cd2425b6c50b9c79161d` (`exit=87`)
+- `vfs-path-escape-bypass`: `af9fa4354dcda5040b85fedec00d79a046bed129ad1d16efcc82ed33eae2610f` (`exit=87`)
+- `avb-sig-verify-bypass`: `73aa34927b7ece7d2b6341626e004eae566c935988adf810c40b36367637aa2f` (`exit=87`)
+- `avb-rollback-floor-bypass`: `c8fd59cfe319173cbd23bda58b1488b72545d3730345080bd5ce8bf4d210f5c4` (`exit=87`)
+- `ins-ro-prop-overwrite`: `91efb7b987d832173be61532835fd1ecc5097f5d8b98c04e3011a97ad3dfd13f` (`exit=87`)
+- `ins-egress-default-bypass`: `914207d0b198f8cee676543528e7786d2795b4197cea3d3026109ea578b46bae` (`exit=87`)
+- `bnk-textrel-bypass`: `d5d0f79f19a34a56889b6dccc4d2ef9762eeefe7782e3bff65cd78f3856b8d61` (`exit=87`)
+- `bnk-relro-write-bypass`: `3caaf79e5d15411f5d684061e992e1171bc8069da9f9885ebef0dc0b1b385f91` (`exit=87`)
+- `zaa-zygote-uid-priv-bypass`: `6b20f90931ddf4c1a0cffa044ea54e804dfe37a48677296dece48d3ee3865d25` (`exit=87`, `zaa.fk_u9999 got=65 want=-1731`, `zaa.fk_u0 got=130 want=-1731`, `AIUEOS_M3_ZYGOTE_ART_APK_FAIL`)
+- `zaa-apk-downgrade-bypass`: `6efc857bf5c66e08a96e5ca21188b277972e1f312e431a18ab066b988fdf7b6c` (`exit=87`, `zaa.upg_dwn got=65 want=-1712`, `zaa.upg_eq got=65 want=-1712`, `AIUEOS_M3_ZYGOTE_ART_APK_FAIL`)
+
+Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
+
 ---
 
 ## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)
