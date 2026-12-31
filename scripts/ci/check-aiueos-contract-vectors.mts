@@ -1,16 +1,19 @@
-// Native x86_64 ELF64 contract vector verifier for 31 standalone reproduced
-// AIUEOS kernel objects (kotoba-lang/aiueos#406). Three ADR-drifted browser
-// contracts, three compiler-blocked contracts, four byte-drift contracts, and
-// two external-fixture contracts are reported explicitly without weakening checks.
+// Native x86_64 ELF64 contract vector verifier for 52 standalone reproduced
+// AIUEOS kernel objects (42 existing .edn contracts + 10 standalone RFC/algo
+// objects, kotoba-lang/aiueos#406). Compiler-blocked, byte-drift, and missing
+// external-fixture contracts are reported explicitly without weakening checks.
+import { createHash } from "node:crypto";
 import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { prepareCoreVector } from "./aiueos-vectors/builders-core.mts";
+import { prepareCoreVector, resolveContractFile } from "./aiueos-vectors/builders-core.mts";
 import { prepareQwen35Vector } from "./aiueos-vectors/builders-qwen35.mts";
+import { prepareSymbolicContract, SYMBOLIC_CONTRACTS } from "./aiueos-vectors/builders-symbolic.mts";
 import {
   asBigInt,
   asMap,
   asNum,
+  asStr,
   asVec,
   type ContractSpec,
   type EdnValue,
@@ -20,13 +23,14 @@ import {
   type PreparedVector,
 } from "./aiueos-vectors/edn.mts";
 import { HarnessSession } from "./aiueos-vectors/harness.mts";
+import { STANDALONE_SUITES } from "./aiueos-vectors/standalone-vectors.mts";
 
 export { parseEdn };
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const DEFAULT_OS_DIR = path.join(REPO_ROOT, "lib/kotoba.aiueos/os/aiueos");
 
-export const WIRED_CONTRACTS: readonly ContractSpec[] = [
+export const WIRED_CONCRETE_CONTRACTS: readonly ContractSpec[] = [
   { contractFile: "sha256-region-v1.edn", objectFile: "sha256-region.o", symbol: "kotoba_aiueos_sha256_region", arity: 4, kind: "single" },
   { contractFile: "sha256-stream-v1.edn", objectFile: "sha256-stream.o", symbol: "kotoba_aiueos_sha256_stream", arity: 5, kind: "steps" },
   { contractFile: "hkdf-sha256-v1.edn", objectFile: "hkdf-sha256.o", symbol: "kotoba_aiueos_hkdf_sha256", arity: 3, kind: "single" },
@@ -47,7 +51,10 @@ export const WIRED_CONTRACTS: readonly ContractSpec[] = [
   { contractFile: "rtl8125-identify-v1.edn", objectFile: "rtl8125-identify.o", symbol: "kotoba_aiueos_rtl8125_identify", arity: 4, kind: "single" },
   { contractFile: "rtl8125-link-up-v1.edn", objectFile: "rtl8125-link-up.o", symbol: "kotoba_aiueos_rtl8125_link_up", arity: 2, kind: "single" },
   { contractFile: "browser-frame-v1.edn", objectFile: "browser-frame.o", symbol: "kotoba_aiueos_browser_frame", arity: 4, kind: "single" },
+  { contractFile: "browser-reduce-v1.edn", objectFile: "browser-reduce.o", symbol: "kotoba_aiueos_browser_reduce", arity: 5, kind: "single" },
   { contractFile: "browser-damage-v1.edn", objectFile: "browser-damage.o", symbol: "kotoba_aiueos_browser_damage", arity: 5, kind: "single" },
+  { contractFile: "browser-frame2-v1.edn", objectFile: "browser-frame2.o", symbol: "kotoba_aiueos_browser_frame2", arity: 4, kind: "single" },
+  { contractFile: "browser-ime-v2.edn", objectFile: "browser-ime.o", symbol: "kotoba_aiueos_browser_key", arity: 5, kind: "steps" },
   { contractFile: "device-worker-digest-v1.edn", objectFile: "device-worker-digest.o", symbol: "kotoba_aiueos_device_worker_digest", arity: 5, kind: "single" },
   { contractFile: "qwen35-gguf-header-valid-v1.edn", objectFile: "qwen35-gguf-header-valid.o", symbol: "kotoba_aiueos_qwen35_gguf_header_valid", arity: 3, kind: "single" },
   { contractFile: "qwen35-dot-f32-v1.edn", objectFile: "qwen35-dot-f32.o", symbol: "kotoba_aiueos_qwen35_dot_f32", arity: 5, kind: "single" },
@@ -60,11 +67,9 @@ export const WIRED_CONTRACTS: readonly ContractSpec[] = [
   { contractFile: "qwen35-attention-v1.edn", objectFile: "qwen35-attention.o", symbol: "kotoba_aiueos_qwen35_attention", arity: 4, kind: "single" },
 ];
 
-export const CONTRACT_DRIFT_FROM_OBJECT: readonly { contract: string; reason: string }[] = [
-  { contract: "browser-reduce-v1.edn", reason: "ADR-0254 expanded word 31 bits 4..7 to minimized register (>255 -> -7); vector :an-app-register-past-app-4-is-refused still seeds 0x10 expecting -7 (1/115 vectors drifted)" },
-  { contract: "browser-frame2-v1.edn", reason: "ADR-0250..0268 added window chrome/status/network/tray/notification draw ops; contract still expects pre-ADR-0250 draw lists" },
-  { contract: "browser-ime-v2.edn", reason: "ADR-0254..0267 updated editing/caret/selection model; 5/120 vectors differ from committed browser-ime.o" },
-];
+export const WIRED_CONTRACTS: readonly ContractSpec[] = [...WIRED_CONCRETE_CONTRACTS, ...SYMBOLIC_CONTRACTS];
+export const WIRED_STANDALONE_OBJECTS: readonly string[] = [...new Set(STANDALONE_SUITES.map((s) => s.spec.objectFile))];
+export const CONTRACT_DRIFT_FROM_OBJECT: readonly { contract: string; reason: string }[] = [];
 
 export const BLOCKED_BY_COMPILER: readonly { contract: string; reason: string }[] = [
   { contract: "cid-v1-admit-v1.edn", reason: "E2004: requires aiueos.sha256 (multi-module compile unsupported)" },
@@ -103,10 +108,13 @@ export type ContractResult = {
 export type Receipt = {
   valid: boolean;
   executedCount: number;
+  standaloneObjectsExecuted: number;
+  totalReproducedObjectsVerified: number;
   totalVectors: number;
   totalSteps: number;
   totalMemoryAssertions: number;
   executed: ContractResult[];
+  standaloneExecuted: ContractResult[];
   contractDriftFromObject: typeof CONTRACT_DRIFT_FROM_OBJECT;
   blockedByCompiler: typeof BLOCKED_BY_COMPILER;
   notReproducedByteDrift: typeof NOT_REPRODUCED_BYTE_DRIFT;
@@ -116,13 +124,70 @@ export type Receipt = {
   errors: string[];
 };
 
-const prepareVector = (contract: EdnValue, v: EdnValue, spec: ContractSpec): PreparedVector => {
-  const core = prepareCoreVector(contract, v, spec);
+const prepareConcreteVector = (contract: EdnValue, v: EdnValue, spec: ContractSpec, dictSlot: number): PreparedVector => {
+  const core = prepareCoreVector(contract, v, spec, dictSlot);
   if (core) return core;
   const qwen = prepareQwen35Vector(contract, v, spec);
   if (qwen) return qwen;
   throw new Error(`unsupported contract format: ${kwName(mapGet(contract, "format"))}`);
 };
+
+const verifyPinnedFile = async (osDir: string, contract: EdnValue): Promise<string | null> => {
+  const mem = mapGet(mapGet(contract, "verification"), "memory");
+  const dictFile = mapGet(mem, "dictionary-file");
+  if (typeof dictFile !== "string") return null;
+  const absPath = resolveContractFile(osDir, dictFile);
+  const expectedSha = asStr(mapGet(mem, "dictionary-sha256"));
+  const expectedBytes = asNum(mapGet(mem, "dictionary-bytes"));
+  const buf = await readFile(absPath);
+  if (buf.length !== expectedBytes) {
+    throw new Error(`${dictFile}: length ${buf.length} != pinned ${expectedBytes}`);
+  }
+  const actualSha = createHash("sha256").update(buf).digest("hex");
+  if (actualSha !== expectedSha) {
+    throw new Error(`${dictFile}: sha256 ${actualSha} != pinned ${expectedSha}`);
+  }
+  return absPath;
+};
+
+const runPrepared = async (
+  session: HarnessSession,
+  spec: ContractSpec,
+  prepared: readonly PreparedVector[],
+): Promise<{ stepsCount: number; memChecks: number; seenReasons: Set<bigint>; errors: string[] }> => {
+  const errors: string[] = [];
+  const seenReasons = new Set<bigint>();
+  let stepsCount = 0;
+  let memChecks = 0;
+  for (const pv of prepared) {
+    if (pv.steps.length === 0) {
+      errors.push(`${spec.contractFile}:${pv.vectorName}: declares no steps`);
+      continue;
+    }
+    const outputs = await session.runVector(pv);
+    for (let si = 0; si < pv.steps.length; si++) {
+      const st = pv.steps[si];
+      const out = outputs[si];
+      const label = pv.steps.length > 1 ? `${pv.vectorName}[${si}]` : pv.vectorName;
+      stepsCount++;
+      seenReasons.add(out.rc);
+      if (out.rc !== st.expected) {
+        errors.push(`${spec.contractFile}:${label}: expected rc=${st.expected}, got ${out.rc}`);
+      }
+      for (let mi = 0; mi < st.expectMemory.length; mi++) {
+        const exp = st.expectMemory[mi];
+        memChecks++;
+        if (Buffer.compare(out.reads[mi], exp.bytes) !== 0) {
+          errors.push(`${spec.contractFile}:${label}:${exp.label}: memory mismatch at offset ${exp.offset}`);
+        }
+      }
+    }
+  }
+  return { stepsCount, memChecks, seenReasons, errors };
+};
+
+const sortBigInts = (s: Set<bigint>): string[] =>
+  [...s].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map(String);
 
 export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Receipt> => {
   const contractsDir = path.join(osDir, "contracts");
@@ -132,121 +197,140 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
     reproduced: Record<string, unknown>;
   };
 
-  for (const spec of WIRED_CONTRACTS) {
+  const allSpecs = [...WIRED_CONTRACTS, ...STANDALONE_SUITES.map((s) => s.spec)];
+  const checkedObjs = new Set<string>();
+  for (const spec of allSpecs) {
+    if (checkedObjs.has(spec.objectFile)) continue;
+    checkedObjs.add(spec.objectFile);
     if (!repro.reproduced[spec.objectFile]) errors.push(`${spec.objectFile}: missing from native-reproduction.json reproduced`);
     try { await access(path.join(objectsDir, spec.objectFile)); }
     catch { errors.push(`${spec.objectFile}: missing object file`); }
   }
   if (errors.length > 0) {
     return {
-      valid: false, executedCount: 0, totalVectors: 0, totalSteps: 0, totalMemoryAssertions: 0,
-      executed: [], contractDriftFromObject: CONTRACT_DRIFT_FROM_OBJECT,
-      blockedByCompiler: BLOCKED_BY_COMPILER, notReproducedByteDrift: NOT_REPRODUCED_BYTE_DRIFT,
-      missingExternalFixture: MISSING_EXTERNAL_FIXTURE, notStandaloneKernelObjects: NOT_STANDALONE_KERNEL_OBJECTS,
-      otherReproducedObjectsNotYetWired: 0, errors,
+      valid: false, executedCount: 0, standaloneObjectsExecuted: 0, totalReproducedObjectsVerified: 0,
+      totalVectors: 0, totalSteps: 0, totalMemoryAssertions: 0, executed: [], standaloneExecuted: [],
+      contractDriftFromObject: CONTRACT_DRIFT_FROM_OBJECT, blockedByCompiler: BLOCKED_BY_COMPILER,
+      notReproducedByteDrift: NOT_REPRODUCED_BYTE_DRIFT, missingExternalFixture: MISSING_EXTERNAL_FIXTURE,
+      notStandaloneKernelObjects: NOT_STANDALONE_KERNEL_OBJECTS, otherReproducedObjectsNotYetWired: 0, errors,
     };
   }
 
   const results: ContractResult[] = [];
-  const session = await HarnessSession.open(WIRED_CONTRACTS, objectsDir);
+  const standaloneResults: ContractResult[] = [];
+  const loadedDicts = new Map<string, number>();
+  const symbolicSet = new Set(SYMBOLIC_CONTRACTS.map((s) => s.contractFile));
+  const session = await HarnessSession.open(allSpecs, objectsDir);
   try {
     for (const spec of WIRED_CONTRACTS) {
       const cErrors: string[] = [];
-      const seenReasons = new Set<bigint>();
+      let seenReasons = new Set<bigint>();
       let vectorsCount = 0;
       let stepsCount = 0;
       let memChecks = 0;
       try {
         const contract = parseEdn(await readFile(path.join(contractsDir, spec.contractFile), "utf8"));
-        const vectors = asVec(mapGet(contract, "vectors"));
-        const floors = mapGet(mapGet(contract, "verification"), "floors");
-        vectorsCount = vectors.length;
-        if (vectorsCount === 0) cErrors.push(`${spec.contractFile}: declares no vectors`);
-
-        for (const v of vectors) {
-          const pv = prepareVector(contract, v, spec);
-          if (pv.steps.length === 0) {
-            cErrors.push(`${spec.contractFile}:${pv.vectorName}: declares no steps`);
-            continue;
+        if (symbolicSet.has(spec.contractFile)) {
+          const { vectors, declaredReasons } = prepareSymbolicContract(spec, contract);
+          vectorsCount = vectors.length;
+          const run = await runPrepared(session, spec, vectors);
+          stepsCount = run.stepsCount;
+          memChecks = run.memChecks;
+          seenReasons = run.seenReasons;
+          cErrors.push(...run.errors);
+          for (const r of declaredReasons) {
+            if (!seenReasons.has(r)) cErrors.push(`${spec.contractFile}: reason ${r} declared but never observed`);
           }
-          const outputs = await session.runVector(pv);
-          for (let si = 0; si < pv.steps.length; si++) {
-            const st = pv.steps[si];
-            const out = outputs[si];
-            const label = pv.steps.length > 1 ? `${pv.vectorName}[${si}]` : pv.vectorName;
-            stepsCount++;
-            seenReasons.add(out.rc);
-            if (out.rc !== st.expected) {
-              cErrors.push(`${spec.contractFile}:${label}: expected rc=${st.expected}, got ${out.rc}`);
+        } else {
+          const dictPath = await verifyPinnedFile(osDir, contract);
+          let dictSlot = 0;
+          if (dictPath) {
+            if (loadedDicts.has(dictPath)) dictSlot = loadedDicts.get(dictPath)!;
+            else {
+              dictSlot = loadedDicts.size;
+              await session.loadFile(dictSlot, dictPath);
+              loadedDicts.set(dictPath, dictSlot);
             }
-            for (let mi = 0; mi < st.expectMemory.length; mi++) {
-              const exp = st.expectMemory[mi];
-              const actual = out.reads[mi];
-              memChecks++;
-              if (Buffer.compare(actual, exp.bytes) !== 0) {
-                cErrors.push(`${spec.contractFile}:${label}:${exp.label}: memory mismatch at offset ${exp.offset}`);
+          }
+          const vectors = asVec(mapGet(contract, "vectors"));
+          const floors = mapGet(mapGet(contract, "verification"), "floors");
+          vectorsCount = vectors.length;
+          if (vectorsCount === 0) cErrors.push(`${spec.contractFile}: declares no vectors`);
+          const prepared = vectors.map((v) => prepareConcreteVector(contract, v, spec, dictSlot));
+          const run = await runPrepared(session, spec, prepared);
+          stepsCount = run.stepsCount;
+          memChecks = run.memChecks;
+          seenReasons = run.seenReasons;
+          cErrors.push(...run.errors);
+
+          const minVec = asNum(mapGet(floors, "minimum-vectors"), 1);
+          const minSteps = asNum(mapGet(floors, "minimum-steps"), 0);
+          const minMem = asNum(mapGet(floors, "minimum-memory-assertions"), 0);
+          if (vectorsCount < minVec) cErrors.push(`${spec.contractFile}: vectors ${vectorsCount} < floor ${minVec}`);
+          if (stepsCount < minSteps) cErrors.push(`${spec.contractFile}: steps ${stepsCount} < floor ${minSteps}`);
+          if (memChecks < minMem) cErrors.push(`${spec.contractFile}: memory assertions ${memChecks} < floor ${minMem}`);
+
+          const unreachable = new Set(asVec(mapGet(contract, "unreachable-by-construction")).map((x) => asBigInt(x)));
+          for (const r of unreachable) {
+            if (seenReasons.has(r)) cErrors.push(`${spec.contractFile}: unreachable reason ${r} was produced`);
+          }
+          if (mapGet(floors, "every-reachable-reason-observed") === true) {
+            for (const [k] of asMap(mapGet(contract, "reasons")).entries) {
+              const r = asBigInt(k);
+              if (!unreachable.has(r) && !seenReasons.has(r)) {
+                cErrors.push(`${spec.contractFile}: reason ${r} declared but never observed`);
               }
             }
           }
-        }
-
-        const minVec = asNum(mapGet(floors, "minimum-vectors"), 1);
-        const minSteps = asNum(mapGet(floors, "minimum-steps"), 0);
-        const minMem = asNum(mapGet(floors, "minimum-memory-assertions"), 0);
-        if (vectorsCount < minVec) cErrors.push(`${spec.contractFile}: vectors ${vectorsCount} < floor ${minVec}`);
-        if (stepsCount < minSteps) cErrors.push(`${spec.contractFile}: steps ${stepsCount} < floor ${minSteps}`);
-        if (memChecks < minMem) cErrors.push(`${spec.contractFile}: memory assertions ${memChecks} < floor ${minMem}`);
-
-        const unreachable = new Set(asVec(mapGet(contract, "unreachable-by-construction")).map((x) => asBigInt(x)));
-        for (const r of unreachable) {
-          if (seenReasons.has(r)) cErrors.push(`${spec.contractFile}: unreachable reason ${r} was produced`);
-        }
-        if (mapGet(floors, "every-reachable-reason-observed") === true) {
-          const declared = asMap(mapGet(contract, "reasons")).entries.map(([k]) => asBigInt(k));
-          for (const r of declared) {
-            if (!unreachable.has(r) && !seenReasons.has(r)) {
-              cErrors.push(`${spec.contractFile}: reason ${r} declared but never observed`);
+          if (mapGet(floors, "both-verdicts-observed") === true) {
+            if (seenReasons.size !== 2 || !seenReasons.has(0n) || !seenReasons.has(1n)) {
+              cErrors.push(`${spec.contractFile}: both-verdicts-observed failed (got ${sortBigInts(seenReasons).join(",")})`);
             }
-          }
-        }
-        if (mapGet(floors, "both-verdicts-observed") === true) {
-          if (seenReasons.size !== 2 || !seenReasons.has(0n) || !seenReasons.has(1n)) {
-            const got = [...seenReasons].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map(String);
-            cErrors.push(`${spec.contractFile}: both-verdicts-observed failed (got ${got.join(",")})`);
           }
         }
       } catch (err) {
         cErrors.push(`${spec.contractFile}: ${err instanceof Error ? err.message : String(err)}`);
       }
       results.push({
-        contract: spec.contractFile,
-        object: spec.objectFile,
-        vectors: vectorsCount,
-        steps: stepsCount,
-        memoryAssertions: memChecks,
-        observedReasons: [...seenReasons].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map(String),
-        errors: cErrors,
+        contract: spec.contractFile, object: spec.objectFile,
+        vectors: vectorsCount, steps: stepsCount, memoryAssertions: memChecks,
+        observedReasons: sortBigInts(seenReasons), errors: cErrors,
       });
       errors.push(...cErrors);
+    }
+
+    for (const suite of STANDALONE_SUITES) {
+      const run = await runPrepared(session, suite.spec, suite.vectors);
+      standaloneResults.push({
+        contract: suite.spec.contractFile, object: suite.spec.objectFile,
+        vectors: suite.vectors.length, steps: run.stepsCount, memoryAssertions: run.memChecks,
+        observedReasons: sortBigInts(run.seenReasons), errors: run.errors,
+      });
+      errors.push(...run.errors);
     }
   } finally {
     await session.close();
   }
 
   const totalRepro = Object.keys(repro.reproduced).length;
+  const distinctVerified = checkedObjs.size;
+  const allRows = [...results, ...standaloneResults];
   return {
     valid: errors.length === 0,
     executedCount: results.length,
-    totalVectors: results.reduce((n, r) => n + r.vectors, 0),
-    totalSteps: results.reduce((n, r) => n + r.steps, 0),
-    totalMemoryAssertions: results.reduce((n, r) => n + r.memoryAssertions, 0),
+    standaloneObjectsExecuted: WIRED_STANDALONE_OBJECTS.length,
+    totalReproducedObjectsVerified: distinctVerified,
+    totalVectors: allRows.reduce((n, r) => n + r.vectors, 0),
+    totalSteps: allRows.reduce((n, r) => n + r.steps, 0),
+    totalMemoryAssertions: allRows.reduce((n, r) => n + r.memoryAssertions, 0),
     executed: results,
+    standaloneExecuted: standaloneResults,
     contractDriftFromObject: CONTRACT_DRIFT_FROM_OBJECT,
     blockedByCompiler: BLOCKED_BY_COMPILER,
     notReproducedByteDrift: NOT_REPRODUCED_BYTE_DRIFT,
     missingExternalFixture: MISSING_EXTERNAL_FIXTURE,
     notStandaloneKernelObjects: NOT_STANDALONE_KERNEL_OBJECTS,
-    otherReproducedObjectsNotYetWired: Math.max(0, totalRepro - WIRED_CONTRACTS.length),
+    otherReproducedObjectsNotYetWired: Math.max(0, totalRepro - distinctVerified),
     errors,
   };
 };

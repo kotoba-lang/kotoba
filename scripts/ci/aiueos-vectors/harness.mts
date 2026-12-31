@@ -13,7 +13,10 @@ const execFileAsync = promisify(execFile);
 const generateHarnessC = (specs: readonly ContractSpec[]): string => {
   const decls: string[] = [];
   const branches: string[] = [];
+  const seenSyms = new Set<string>();
   for (const s of specs) {
+    if (seenSyms.has(s.symbol)) continue;
+    seenSyms.add(s.symbol);
     const params = Array.from({ length: s.arity }, () => "uintptr_t").join(", ");
     const callArgs = Array.from({ length: s.arity }, (_, i) => `a[${i}]`).join(", ");
     decls.push(`extern int64_t ${s.symbol}(${params});`);
@@ -29,6 +32,8 @@ const generateHarnessC = (specs: readonly ContractSpec[]): string => {
 
 ${decls.join("\n")}
 
+typedef struct { uint8_t *data; size_t len; } FileSlot;
+static FileSlot g_slots[8];
 static uint8_t *g_buf = NULL;
 static size_t g_cap = 0;
 static size_t g_len = 0;
@@ -87,6 +92,42 @@ static int ensure_buf(size_t len) {
   return 0;
 }
 
+static int handle_load_file(char *cur) {
+  char *t_slot = next_tok(&cur);
+  char *t_path = next_tok(&cur);
+  if (!t_slot || !t_path) { puts("ERR bad_load_file"); return 0; }
+  int slot = atoi(t_slot);
+  if (slot < 0 || slot >= 8) { puts("ERR bad_slot"); return 0; }
+  FILE *fp = fopen(t_path, "rb");
+  if (!fp) { puts("ERR fopen_failed"); return 0; }
+  if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); puts("ERR fseek_failed"); return 0; }
+  long sz = ftell(fp);
+  if (sz < 0 || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); puts("ERR ftell_failed"); return 0; }
+  uint8_t *data = (uint8_t *)malloc((size_t)sz + 1);
+  if (!data) { fclose(fp); puts("ERR oom"); return 0; }
+  size_t got = (sz > 0) ? fread(data, 1, (size_t)sz, fp) : 0;
+  fclose(fp);
+  if (got != (size_t)sz) { free(data); puts("ERR short_read"); return 0; }
+  free(g_slots[slot].data);
+  g_slots[slot].data = data;
+  g_slots[slot].len = (size_t)sz;
+  printf("OK %zu\\n", (size_t)sz);
+  return 0;
+}
+
+static int handle_copy_file(char *cur) {
+  char *t_slot = next_tok(&cur);
+  char *t_off = next_tok(&cur);
+  if (!t_slot || !t_off) { puts("ERR bad_copy_file"); return 0; }
+  int slot = atoi(t_slot);
+  size_t off = (size_t)strtoull(t_off, NULL, 10);
+  if (slot < 0 || slot >= 8 || !g_slots[slot].data) { puts("ERR slot_empty"); return 0; }
+  if (off > g_len || g_slots[slot].len > g_len - off) { puts("ERR copy_oob"); return 0; }
+  memcpy(g_buf + off, g_slots[slot].data, g_slots[slot].len);
+  puts("OK");
+  return 0;
+}
+
 static int handle_patch(char *cur) {
   char *t_off = next_tok(&cur);
   char *t_hex = next_tok(&cur);
@@ -106,7 +147,7 @@ static int handle_call(char *cur) {
   char *t_nargs = next_tok(&cur);
   if (!sym || !t_nargs) { puts("ERR bad_call"); return 0; }
   int nargs = atoi(t_nargs);
-  if (nargs < 0 || nargs > 8) { puts("ERR bad_nargs"); return 0; }
+  if (nargs < 1 || nargs > 8) { puts("ERR bad_nargs"); return 0; }
   uintptr_t a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   for (int i = 0; i < nargs; i++) {
     char *ta = next_tok(&cur);
@@ -146,17 +187,20 @@ int main(void) {
     char *cmd = next_tok(&cur);
     if (!cmd) continue;
     if (strcmp(cmd, "QUIT") == 0) break;
+    else if (strcmp(cmd, "LOAD_FILE") == 0) handle_load_file(cur);
     else if (strcmp(cmd, "INIT") == 0) {
       char *tl = next_tok(&cur);
       if (!tl || ensure_buf((size_t)strtoull(tl, NULL, 10)) != 0) puts("ERR init_failed");
       else puts("OK");
-    } else if (strcmp(cmd, "PATCH") == 0) handle_patch(cur);
+    } else if (strcmp(cmd, "COPY_FILE") == 0) handle_copy_file(cur);
+    else if (strcmp(cmd, "PATCH") == 0) handle_patch(cur);
     else if (strcmp(cmd, "CALL") == 0) handle_call(cur);
     else puts("ERR unknown_cmd");
     fflush(stdout);
   }
   free(line);
   free(g_buf);
+  for (int i = 0; i < 8; i++) free(g_slots[i].data);
   return 0;
 }
 `;
@@ -202,7 +246,7 @@ export class HarnessSession {
       const src = path.join(tmpDir, "harness.c");
       const bin = path.join(tmpDir, "harness");
       await writeFile(src, generateHarnessC(specs), "utf8");
-      const objs = specs.map((s) => path.join(objectsDir, s.objectFile));
+      const objs = [...new Set(specs.map((s) => path.join(objectsDir, s.objectFile)))];
       await execFileAsync(
         "cc",
         ["-no-pie", "-Wl,-z,noexecstack", "-O2", src, ...objs, "-o", bin],
@@ -228,9 +272,19 @@ export class HarnessSession {
     });
   }
 
+  async loadFile(slot: number, absPath: string): Promise<number> {
+    const resp = await this.send(`LOAD_FILE ${slot} ${absPath}`);
+    if (!resp.startsWith("OK ")) throw new Error(`LOAD_FILE failed: ${resp}`);
+    return Number.parseInt(resp.slice(3), 10);
+  }
+
   async runVector(v: PreparedVector): Promise<StepOutput[]> {
     const initResp = await this.send(`INIT ${v.imageBytes}`);
     if (initResp !== "OK") throw new Error(`${v.vectorName}: INIT failed: ${initResp}`);
+    if (v.copyFileSlot) {
+      const cpResp = await this.send(`COPY_FILE ${v.copyFileSlot.slot} ${v.copyFileSlot.offset}`);
+      if (cpResp !== "OK") throw new Error(`${v.vectorName}: COPY_FILE failed: ${cpResp}`);
+    }
     for (const p of v.patches) {
       if (p.bytes.length === 0) continue;
       const pResp = await this.send(`PATCH ${p.offset} ${bytesToHex(p.bytes)}`);

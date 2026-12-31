@@ -1,7 +1,8 @@
-// Argument builders for core, flat-record, relay, RTL8125, and browser
-// AIUEOS contracts (matches os/aiueos/scripts/verify-admissions.cljk and
-// KOTOBA-1047 native ABI for device-worker-digest).
+// Argument builders for core, flat-record, relay, RTL8125, browser, and IME
+// AIUEOS contracts (matches os/aiueos/scripts/verify-admissions.cljk,
+// KOTOBA-1047 device-worker-digest, and JUN-708 relay-hello native ABIs).
 import { createHash } from "node:crypto";
+import path from "node:path";
 import {
   asciiBytes,
   asBigInt,
@@ -69,18 +70,87 @@ const prepareRegions = (contract: EdnValue, v: EdnValue, spec: ContractSpec): Pr
     offset: asNum(mapGet(e, "offset")),
     bytes: ednBytes(e),
   }));
+  let imageBytes = imgBytes;
+  for (const p of patches) imageBytes = Math.max(imageBytes, p.offset + p.bytes.length);
+  for (const e of expectMemory) imageBytes = Math.max(imageBytes, e.offset + e.bytes.length);
   return {
     vectorName: name,
-    imageBytes: imgBytes,
+    imageBytes,
     patches,
     steps: [{ symbol: spec.symbol, args, expected: asBigInt(mapGet(v, "expected")), expectMemory }],
   };
+};
+
+const prepareBrowserImeV2 = (
+  contract: EdnValue,
+  v: EdnValue,
+  spec: ContractSpec,
+  dictSlot: number,
+): PreparedVector => {
+  const mem = mapGet(mapGet(contract, "verification"), "memory");
+  const imgBytes = asNum(mapGet(mem, "image-bytes"));
+  const dictBytes = asNum(mapGet(mem, "dictionary-bytes"));
+  const clipOff = imgBytes + dictBytes;
+  const totalBytes = clipOff + 260;
+  const name = kwName(mapGet(v, "name")) ?? "unnamed";
+  const patches: MemoryPatch[] = [];
+  for (const s of asVec(mapGet(v, "seed"))) {
+    patches.push({ offset: asNum(mapGet(s, "offset")), bytes: hexToBytes(asStr(mapGet(s, "hex"))) });
+  }
+  for (const dp of asVec(mapGet(v, "dictionary-patch"))) {
+    const pair = asVec(dp);
+    patches.push({ offset: imgBytes + asNum(pair[0]), bytes: hexToBytes(asStr(pair[1])) });
+  }
+  const clipHex = mapGet(v, "clipboard");
+  if (typeof clipHex === "string") {
+    patches.push({ offset: clipOff, bytes: hexToBytes(clipHex) });
+  }
+  const named = (x: EdnValue): string => {
+    const kw = kwName(x);
+    if (kw === "surface") return "@0";
+    if (kw === "dictionary") return `@${imgBytes}`;
+    if (kw === "dictionary-bytes") return String(dictBytes);
+    if (kw === "clipboard") return `@${clipOff}`;
+    return String(asBigInt(x));
+  };
+  const steps = asVec(mapGet(v, "steps")).map((st) => {
+    const a = asVec(mapGet(st, "args"));
+    let args: string[];
+    if (a.length === 2) {
+      args = ["@0", "8192", `@${imgBytes}`, String(dictBytes), String(4n * asBigInt(a[0]) + asBigInt(a[1]))];
+    } else if (a.length === 4) {
+      args = [named(a[0]), named(a[1]), `@${imgBytes}`, String(dictBytes), String(4n * asBigInt(a[2]) + asBigInt(a[3]))];
+    } else if (a.length === 6) {
+      args = [named(a[0]), named(a[1]), named(a[2]), named(a[3]), String(4n * asBigInt(a[4]) + asBigInt(a[5]))];
+    } else {
+      args = a.map(named);
+    }
+    const expectMemory: MemoryExpect[] = asVec(mapGet(st, "expect-memory")).map((e) => ({
+      label: kwName(mapGet(e, "label")) ?? "mem",
+      offset: asNum(mapGet(e, "offset")),
+      bytes: hexToBytes(asStr(mapGet(e, "hex"))),
+    }));
+    return { symbol: spec.symbol, args, expected: asBigInt(mapGet(st, "expected")), expectMemory };
+  });
+  return {
+    vectorName: name,
+    imageBytes: totalBytes,
+    copyFileSlot: { slot: dictSlot, offset: imgBytes },
+    patches,
+    steps,
+  };
+};
+
+export const resolveContractFile = (osDir: string, rel: string): string => {
+  const trimmed = rel.replace(/^os\/aiueos\//, "");
+  return path.join(osDir, trimmed);
 };
 
 export const prepareCoreVector = (
   contract: EdnValue,
   v: EdnValue,
   spec: ContractSpec,
+  dictSlot = 0,
 ): PreparedVector | null => {
   const fmt = kwName(mapGet(contract, "format"));
   const mem = mapGet(mapGet(contract, "verification"), "memory");
@@ -91,9 +161,15 @@ export const prepareCoreVector = (
     fmt === "aiueos.relay-line/v1" ||
     fmt === "aiueos.rtl8125/v1" ||
     fmt === "aiueos.browser-frame/v1" ||
-    fmt === "aiueos.browser-damage/v1"
+    fmt === "aiueos.browser-reduce/v1" ||
+    fmt === "aiueos.browser-damage/v1" ||
+    fmt === "aiueos.browser-frame2/v1"
   ) {
     return prepareRegions(contract, v, spec);
+  }
+
+  if (fmt === "aiueos.browser-ime/v2") {
+    return prepareBrowserImeV2(contract, v, spec, dictSlot);
   }
 
   const imgBytes = asNum(mapGet(mem, "image-bytes"));
