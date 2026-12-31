@@ -1,14 +1,14 @@
 <!-- GENERATED FILE: DO NOT EDIT BY HAND.
      Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
-     Ontology CID: bafyreibaxkahve5wuy2ybbv3qkok2443uazwasctm7imy43udlkuqvxahe
+     Ontology CID: bafyreibkoosyksx6o6oe4s6rf5ppai5cdhsth2t3wa22ujzw5cikiwr7oi
      Driver: tools/sonzai-aiueos-driver.mts -->
 # AIUEOS M3 Kernel Contract (OaC-Driven Design Projection)
 
 - **Ontology Module**: `aiueos.kernel.m3.contract`
 - **Schema Version**: `kotoba/oac/v1`
-- **Ontology CID (`:cid/ontology`)**: `bafyreibaxkahve5wuy2ybbv3qkok2443uazwasctm7imy43udlkuqvxahe` (`26409` DAG-CBOR bytes)
-- **Canonical Source SHA-256**: `9e5d2844b0da4a4da7de0f30195bf5de93b87a4a7763f4e23164e3820cfd9839`
-- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `26` fail-closed negative mutation controls
+- **Ontology CID (`:cid/ontology`)**: `bafyreibkoosyksx6o6oe4s6rf5ppai5cdhsth2t3wa22ujzw5cikiwr7oi` (`27052` DAG-CBOR bytes)
+- **Canonical Source SHA-256**: `921bb7bda67826d1e1d2f48aca717ce3db02f6866d044e7c6a2ccd8758f2875c`
+- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `28` fail-closed negative mutation controls
 - **Harness**: Amu-compiled Kotoba (`harness/*.kotoba`); C = `0/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
 ## KOTOBA-296 Physical Claim Ceiling
@@ -62,7 +62,7 @@
 | `:aiueos/o1-smp-context-switch` | 5 | `:grant/smp-sched` | `:host-grant-intersection` | Preemptive SMP context-switch and affinity admission boundary. |
 | `:aiueos/o1-oac-stage-verdict` | 5 | `:grant/kernel-verdict` | `:host-grant-intersection` | Pure-Kotoba O1 kernel stage-verdict orchestrator replacing C verdict logic. |
 
-## 4. All 26 Mandatory Negative Mutation Controls
+## 4. All 28 Mandatory Negative Mutation Controls
 
 | # | Mutant ID | Target | Expected Fail Marker | Description |
 | ---: | --- | --- | --- | --- |
@@ -92,3 +92,5 @@
 | 24 | `avb-rollback-floor-bypass` | `o1_avb2_ab_live` | `AIUEOS_M3_AVB2_AB_FAIL` | Weaken AVB2 anti-rollback floor enforcement so rollback index 2 passes floor 3. |
 | 25 | `ins-ro-prop-overwrite` | `o1_init_netstack_live` | `AIUEOS_M3_INIT_NETSTACK_FAIL` | Weaken PID 1 ro.* write-once property immutability refusal (-1515). |
 | 26 | `ins-egress-default-bypass` | `o1_init_netstack_live` | `AIUEOS_M3_INIT_NETSTACK_FAIL` | Weaken Green-Cross default-egress-off gate (-1520). |
+| 27 | `bnk-textrel-bypass` | `o1_bionic_linker_live` | `AIUEOS_M3_BIONIC_LINKER_FAIL` | Weaken Bionic linker DT_TEXTREL/DF_TEXTREL refusal (-1612). |
+| 28 | `bnk-relro-write-bypass` | `o1_bionic_linker_live` | `AIUEOS_M3_BIONIC_LINKER_FAIL` | Weaken Bionic linker post-RELRO seal GOT immutability refusal (-1621). |

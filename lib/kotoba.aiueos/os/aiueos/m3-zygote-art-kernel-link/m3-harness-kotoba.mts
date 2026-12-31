@@ -28,6 +28,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { INS_STAGE } from "./m3-ins-stage.mts";
+import { BNK_STAGE } from "./m3-bnk-stage.mts";
 
 export const HARNESS_TARGET = "x86_64-aiueos-kernel-v1";
 export const HARNESS_DIR_NAME = "harness";
@@ -87,6 +88,7 @@ export const DRIVEN_EXPORTS: readonly string[] = [
   "o1_avb_rsa2048_sha256_verify",
   "o1_avb_map_disk", "o1_avb_parse_disk", "o1_avb_verify_slot", "o1_avb_boot_select", "o1_avb_mark_slot", "o1_avb_query",
   "o1_ins_init", "o1_ins_svc_register", "o1_ins_svc_ctl", "o1_ins_prop_set", "o1_ins_net_policy", "o1_ins_sock_open", "o1_ins_sock_op", "o1_ins_query",
+  "o1_bnk_init", "o1_bnk_ns_create", "o1_bnk_so_load", "o1_bnk_sym_op", "o1_bnk_reloc_apply", "o1_bnk_relro_seal", "o1_bnk_tls_op", "o1_bnk_query",
 ];
 
 /** Linker alias for a Kotoba export: `-` becomes `_`, a trailing `?` becomes `_p`. */
@@ -718,6 +720,7 @@ export const HARNESS_STAGES: readonly HarnessStage[] = [
     ],
   },
   INS_STAGE,
+  BNK_STAGE,
 ];
 
 // ---------------------------------------------------------------------------
@@ -740,6 +743,7 @@ export const DRIVER_SOURCES: ReadonlyArray<{ name: string; relPath: string; expo
   { name: "o1_avb_rsa2048", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_avb_rsa2048.kotoba", exports: ["o1_avb_rsa2048_sha256_verify"] },
   { name: "o1_avb2_ab_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_avb2_ab_live.kotoba", exports: ["o1_avb_map_disk", "o1_avb_parse_disk", "o1_avb_verify_slot", "o1_avb_boot_select", "o1_avb_mark_slot", "o1_avb_query"] },
   { name: "o1_init_netstack_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_init_netstack_live.kotoba", exports: ["o1_ins_init", "o1_ins_svc_register", "o1_ins_svc_ctl", "o1_ins_prop_set", "o1_ins_net_policy", "o1_ins_sock_open", "o1_ins_sock_op", "o1_ins_query"] },
+  { name: "o1_bionic_linker_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_bionic_linker_live.kotoba", exports: ["o1_bnk_init", "o1_bnk_ns_create", "o1_bnk_so_load", "o1_bnk_sym_op", "o1_bnk_reloc_apply", "o1_bnk_relro_seal", "o1_bnk_tls_op", "o1_bnk_query"] },
 ];
 /** Fuel for the driver objects: the reset, DD and RX polls are bounded loops of up to 5,000,000 rounds. */
 export const DRIVER_FUEL = 1073741824;
