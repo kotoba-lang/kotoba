@@ -1,8 +1,9 @@
-// Native x86_64 ELF64 contract vector verifier for 73 standalone reproduced
+// Native x86_64 ELF64 contract vector verifier for 126 standalone reproduced
 // AIUEOS kernel objects (44 existing .edn contracts including 2 offline
-// synthetic Qwen3.8 GGUF contracts, plus 29 standalone RFC/algo objects / 31
-// symbols, kotoba-lang/aiueos#406). Compiler-blocked and byte-drift contracts
-// are reported explicitly without weakening checks.
+// synthetic Qwen3.8 GGUF contracts, plus 82 standalone RFC/algo/subsystem
+// objects / 104 symbols) plus provenance-pinned qwen35-matvec.o (127 total,
+// kotoba-lang/aiueos#406). Compiler-blocked and byte-drift contracts remain
+// reported explicitly without weakening checks.
 import { createHash } from "node:crypto";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -15,6 +16,14 @@ import {
   prepareGgufSyntheticContract,
   type SyntheticGgufFixture,
 } from "./aiueos-vectors/builders-gguf.mts";
+import {
+  MATVEC_CHECK_SPEC,
+  MATVEC_CONTRACT_FILE,
+  MATVEC_OBJECT_FILE,
+  MATVEC_PROVENANCE_SPECS,
+  prepareMatvecContract,
+  verifyMatvecProvenance,
+} from "./aiueos-vectors/builders-matvec.mts";
 import { prepareQwen35Vector } from "./aiueos-vectors/builders-qwen35.mts";
 import { prepareSymbolicContract, SYMBOLIC_CONTRACTS } from "./aiueos-vectors/builders-symbolic.mts";
 import {
@@ -89,11 +98,14 @@ export const BLOCKED_BY_COMPILER: readonly { contract: string; reason: string }[
   { contract: "value-handle-arena-v1.edn", reason: "E2101: unknown or unsupported form kernel-try-lock-u32" },
 ];
 
-export const NOT_REPRODUCED_BYTE_DRIFT: readonly { contract: string; reason: string }[] = [
+export const PROVENANCE_PINNED_FUEL_FOLLOWUP: readonly { contract: string; reason: string }[] = [
   {
     contract: "qwen35-matvec-v1.edn",
-    reason: "Reproduces byte-identically under pinned Amu 7f96480c at fuel 16777216 (216584 B, sha256 96ba0beb...); still listed in native-reproduction.json notReproduced because check-kernel-objects-reproduce.py never probed fuel 16777216 (pending native-reproduction.json + local-changes.json follow-up)",
+    reason: "Reproduces byte-identically under pinned Amu 7f96480c at fuel 16777216 (216584 B, sha256 96ba0beb...); executed live via builders-matvec.mts with SHA-256 + provenance.edn pins while awaiting 2-file native-reproduction.json + local-changes.json update",
   },
+];
+
+export const NOT_REPRODUCED_BYTE_DRIFT: readonly { contract: string; reason: string }[] = [
   {
     contract: "qwen35-vocab-index-build-v1.edn",
     reason: "Deterministic under Amu 7f96480c (27990 B vs 10872 B committed kotoba-compiler/1 .o, +17118 B, sha256 38099c88...); source still exports aiueos-qwen35-vocab-index-build + main and is kept out for KERNEL.ELF < 2 MiB",
@@ -142,13 +154,17 @@ export type Receipt = {
   executedCount: number;
   standaloneObjectsExecuted: number;
   totalReproducedObjectsVerified: number;
+  provenancePinnedObjectsExecuted: number;
+  totalObjectsVerified: number;
   totalVectors: number;
   totalSteps: number;
   totalMemoryAssertions: number;
   executed: ContractResult[];
   standaloneExecuted: ContractResult[];
+  provenancePinnedExecuted: ContractResult[];
   contractDriftFromObject: typeof CONTRACT_DRIFT_FROM_OBJECT;
   blockedByCompiler: typeof BLOCKED_BY_COMPILER;
+  provenancePinnedFuelFollowup: typeof PROVENANCE_PINNED_FUEL_FOLLOWUP;
   notReproducedByteDrift: typeof NOT_REPRODUCED_BYTE_DRIFT;
   missingExternalFixture: typeof MISSING_EXTERNAL_FIXTURE;
   syntheticOfflineProfiles: typeof SYNTHETIC_OFFLINE_PROFILES;
@@ -203,9 +219,10 @@ const runPrepared = async (
       const out = outputs[si];
       const label = pv.steps.length > 1 ? `${pv.vectorName}[${si}]` : pv.vectorName;
       stepsCount++;
-      seenReasons.add(out.rc);
-      if (out.rc !== st.expected) {
-        errors.push(`${spec.contractFile}:${label}: expected rc=${st.expected}, got ${out.rc}`);
+      const actual = st.expectedRelToBuf ? out.rc - out.bufAddr : out.rc;
+      seenReasons.add(actual);
+      if (actual !== st.expected) {
+        errors.push(`${spec.contractFile}:${label}: expected rc=${st.expected}, got ${actual}`);
       }
       for (let mi = 0; mi < st.expectMemory.length; mi++) {
         const exp = st.expectMemory[mi];
@@ -239,11 +256,16 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
     try { await access(path.join(objectsDir, spec.objectFile)); }
     catch { errors.push(`${spec.objectFile}: missing object file`); }
   }
+  try { await verifyMatvecProvenance(objectsDir); }
+  catch (err) { errors.push(err instanceof Error ? err.message : String(err)); }
   if (errors.length > 0) {
     return {
       valid: false, executedCount: 0, standaloneObjectsExecuted: 0, totalReproducedObjectsVerified: 0,
-      totalVectors: 0, totalSteps: 0, totalMemoryAssertions: 0, executed: [], standaloneExecuted: [],
+      provenancePinnedObjectsExecuted: 0, totalObjectsVerified: 0,
+      totalVectors: 0, totalSteps: 0, totalMemoryAssertions: 0,
+      executed: [], standaloneExecuted: [], provenancePinnedExecuted: [],
       contractDriftFromObject: CONTRACT_DRIFT_FROM_OBJECT, blockedByCompiler: BLOCKED_BY_COMPILER,
+      provenancePinnedFuelFollowup: PROVENANCE_PINNED_FUEL_FOLLOWUP,
       notReproducedByteDrift: NOT_REPRODUCED_BYTE_DRIFT, missingExternalFixture: MISSING_EXTERNAL_FIXTURE,
       syntheticOfflineProfiles: SYNTHETIC_OFFLINE_PROFILES,
       notStandaloneKernelObjects: NOT_STANDALONE_KERNEL_OBJECTS, otherReproducedObjectsNotYetWired: 0, errors,
@@ -252,6 +274,7 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
 
   const results: ContractResult[] = [];
   const standaloneResults: ContractResult[] = [];
+  const provenanceResults: ContractResult[] = [];
   const loadedDicts = new Map<string, number>();
   let nextSlot = 0;
   let ggufDir: string | null = null;
@@ -260,7 +283,7 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
   let ggufTableSlot = -1;
   const symbolicSet = new Set(SYMBOLIC_CONTRACTS.map((s) => s.contractFile));
   const ggufSet = new Set(GGUF_SYNTHETIC_CONTRACTS.map((s) => s.contractFile));
-  const session = await HarnessSession.open(allSpecs, objectsDir);
+  const session = await HarnessSession.open([...allSpecs, ...MATVEC_PROVENANCE_SPECS], objectsDir);
   try {
     for (const spec of WIRED_CONTRACTS) {
       const cErrors: string[] = [];
@@ -370,6 +393,50 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
       });
       errors.push(...run.errors);
     }
+
+    const mvErrors: string[] = [];
+    const mvReasons = new Set<bigint>();
+    let mvVectors = 0;
+    let mvSteps = 0;
+    let mvRowAssertions = 0;
+    try {
+      const mvEdn = parseEdn(await readFile(path.join(contractsDir, MATVEC_CONTRACT_FILE), "utf8"));
+      const mv = prepareMatvecContract(mvEdn);
+      const runMain = await runPrepared(session, MATVEC_CHECK_SPEC, mv.vectors);
+      const runRefuse = await runPrepared(session, MATVEC_CHECK_SPEC, mv.rowRefusalVectors);
+      mvVectors = mv.vectors.length + mv.rowRefusalVectors.length;
+      mvSteps = runMain.stepsCount + runRefuse.stepsCount;
+      mvRowAssertions = mv.rowAssertionCount;
+      mvErrors.push(...runMain.errors, ...runRefuse.errors);
+      for (const r of runMain.seenReasons) mvReasons.add(r);
+      for (const r of runRefuse.seenReasons) mvReasons.add(r);
+      const checkReasons = new Set<bigint>();
+      for (const pv of mv.vectors) {
+        checkReasons.add(pv.steps[0].expected);
+      }
+      if (mv.vectors.length < mv.minVectors) {
+        mvErrors.push(`${MATVEC_CONTRACT_FILE}: vectors ${mv.vectors.length} < floor ${mv.minVectors}`);
+      }
+      if (mv.rowAssertionCount < mv.minRowAssertions) {
+        mvErrors.push(`${MATVEC_CONTRACT_FILE}: row assertions ${mv.rowAssertionCount} < floor ${mv.minRowAssertions}`);
+      }
+      for (const u of mv.unreachable) {
+        if (checkReasons.has(u)) mvErrors.push(`${MATVEC_CONTRACT_FILE}: unreachable reason ${u} was expected on _check`);
+      }
+      for (const r of mv.declaredReasons) {
+        if (!mv.unreachable.has(r) && !mvReasons.has(r)) {
+          mvErrors.push(`${MATVEC_CONTRACT_FILE}: reason ${r} declared but never observed`);
+        }
+      }
+    } catch (err) {
+      mvErrors.push(`${MATVEC_CONTRACT_FILE}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    provenanceResults.push({
+      contract: MATVEC_CONTRACT_FILE, object: MATVEC_OBJECT_FILE,
+      vectors: mvVectors, steps: mvSteps, memoryAssertions: mvRowAssertions,
+      observedReasons: sortBigInts(mvReasons), errors: mvErrors,
+    });
+    errors.push(...mvErrors);
   } finally {
     await session.close();
     if (ggufDir) await rm(ggufDir, { recursive: true, force: true });
@@ -377,19 +444,23 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
 
   const totalRepro = Object.keys(repro.reproduced).length;
   const distinctVerified = checkedObjs.size;
-  const allRows = [...results, ...standaloneResults];
+  const allRows = [...results, ...standaloneResults, ...provenanceResults];
   return {
     valid: errors.length === 0,
     executedCount: results.length,
     standaloneObjectsExecuted: WIRED_STANDALONE_OBJECTS.length,
     totalReproducedObjectsVerified: distinctVerified,
+    provenancePinnedObjectsExecuted: provenanceResults.length,
+    totalObjectsVerified: distinctVerified + provenanceResults.length,
     totalVectors: allRows.reduce((n, r) => n + r.vectors, 0),
     totalSteps: allRows.reduce((n, r) => n + r.steps, 0),
     totalMemoryAssertions: allRows.reduce((n, r) => n + r.memoryAssertions, 0),
     executed: results,
     standaloneExecuted: standaloneResults,
+    provenancePinnedExecuted: provenanceResults,
     contractDriftFromObject: CONTRACT_DRIFT_FROM_OBJECT,
     blockedByCompiler: BLOCKED_BY_COMPILER,
+    provenancePinnedFuelFollowup: PROVENANCE_PINNED_FUEL_FOLLOWUP,
     notReproducedByteDrift: NOT_REPRODUCED_BYTE_DRIFT,
     missingExternalFixture: MISSING_EXTERNAL_FIXTURE,
     syntheticOfflineProfiles: SYNTHETIC_OFFLINE_PROFILES,

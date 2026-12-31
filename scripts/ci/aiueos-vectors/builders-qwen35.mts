@@ -18,7 +18,7 @@ import {
   writeLe,
 } from "./edn.mts";
 
-const rowBytes = (qtype: number, count: number): number => {
+export const rowBytes = (qtype: number, count: number): number => {
   switch (qtype) {
     case 0: return count * 4;
     case 8: return Math.trunc(count / 32) * 34;
