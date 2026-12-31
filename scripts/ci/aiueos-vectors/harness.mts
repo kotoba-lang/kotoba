@@ -34,8 +34,10 @@ ${decls.join("\n")}
 
 typedef struct { uint8_t *data; size_t len; } FileSlot;
 static FileSlot g_slots[8];
+static uint8_t g_low_buf[65536 + 64] __attribute__((aligned(4096)));
+static uint8_t *g_heap_buf = NULL;
+static size_t g_heap_cap = 0;
 static uint8_t *g_buf = NULL;
-static size_t g_cap = 0;
 static size_t g_len = 0;
 
 static int hex_val(char c) {
@@ -80,13 +82,20 @@ static char *next_tok(char **p) {
 }
 
 static int ensure_buf(size_t len) {
-  size_t need = len + 64;
-  if (need > g_cap) {
-    uint8_t *nb = (uint8_t *)realloc(g_buf, need);
-    if (!nb) return -1;
-    g_buf = nb;
-    g_cap = need;
+  if (len <= 65536) {
+    g_buf = g_low_buf;
+    memset(g_low_buf, 0, len + 64);
+    g_len = len;
+    return 0;
   }
+  size_t need = len + 64;
+  if (need > g_heap_cap) {
+    uint8_t *nb = (uint8_t *)realloc(g_heap_buf, need);
+    if (!nb) return -1;
+    g_heap_buf = nb;
+    g_heap_cap = need;
+  }
+  g_buf = g_heap_buf;
   memset(g_buf, 0, need);
   g_len = len;
   return 0;
@@ -191,7 +200,7 @@ int main(void) {
     else if (strcmp(cmd, "INIT") == 0) {
       char *tl = next_tok(&cur);
       if (!tl || ensure_buf((size_t)strtoull(tl, NULL, 10)) != 0) puts("ERR init_failed");
-      else puts("OK");
+      else printf("OK %llu\\n", (unsigned long long)(uintptr_t)g_buf);
     } else if (strcmp(cmd, "COPY_FILE") == 0) handle_copy_file(cur);
     else if (strcmp(cmd, "PATCH") == 0) handle_patch(cur);
     else if (strcmp(cmd, "CALL") == 0) handle_call(cur);
@@ -199,14 +208,14 @@ int main(void) {
     fflush(stdout);
   }
   free(line);
-  free(g_buf);
+  free(g_heap_buf);
   for (int i = 0; i < 8; i++) free(g_slots[i].data);
   return 0;
 }
 `;
 };
 
-export type StepOutput = { rc: bigint; reads: Uint8Array[] };
+export type StepOutput = { rc: bigint; bufAddr: bigint; reads: Uint8Array[] };
 
 export class HarnessSession {
   private readonly tmpDir: string;
@@ -280,7 +289,8 @@ export class HarnessSession {
 
   async runVector(v: PreparedVector): Promise<StepOutput[]> {
     const initResp = await this.send(`INIT ${v.imageBytes}`);
-    if (initResp !== "OK") throw new Error(`${v.vectorName}: INIT failed: ${initResp}`);
+    if (!initResp.startsWith("OK ")) throw new Error(`${v.vectorName}: INIT failed: ${initResp}`);
+    const bufAddr = BigInt(initResp.slice(3));
     if (v.copyFileSlot) {
       const cpResp = await this.send(`COPY_FILE ${v.copyFileSlot.slot} ${v.copyFileSlot.offset}`);
       if (cpResp !== "OK") throw new Error(`${v.vectorName}: COPY_FILE failed: ${cpResp}`);
@@ -310,7 +320,7 @@ export class HarnessSession {
         const tok = parts[2 + i] ?? "-";
         reads.push(tok === "-" ? new Uint8Array(0) : hexToBytes(tok));
       }
-      out.push({ rc, reads });
+      out.push({ rc, bufAddr, reads });
     }
     return out;
   }
