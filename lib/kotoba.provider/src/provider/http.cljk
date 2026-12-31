@@ -8,7 +8,8 @@
   clock and ADR 0079 / provider#2 applied to log sequence). Plain cljs
   numbers fail `typed-cap-call` result validation and make range checks
   unreliable when mixed with bigint."
-  (:require [kotoba.lang.text :as string]
+  (:require [grant.net :as grant-net]
+            [kotoba.lang.text :as string]
             [kotoba.kir.value :as value]
             #?@(:cljs [[kotoba.kir.cljs-i64 :as i64]])))
 
@@ -130,46 +131,102 @@
   #?(:clj timeout-ms
      :cljs (js/Number (i64/->bigint timeout-ms))))
 
+(defn- decision->net-policy
+  "Extract a fail-closed `grant.net/allow-url?` policy map from a
+  `grant.policy/verify-component` decision carrying `:aiueos/detail :net`."
+  [decision required-cap]
+  (when-not (map? decision)
+    (throw (ex-info "HTTP decision must be a map" {:phase :http-provider})))
+  (when-not (= :grant (:aiueos/decision decision))
+    (throw (ex-info "HTTP decision is not a grant"
+                    {:phase :http-provider :decision (:aiueos/decision decision)})))
+  (when-not (contains? (set (:aiueos/capabilities decision)) required-cap)
+    (throw (ex-info "HTTP decision does not grant required capability"
+                    {:phase :http-provider :capability required-cap})))
+  (let [allow (get-in decision [:aiueos/detail :net :allow])]
+    (when-not (and (coll? allow) (seq allow) (every? string? allow))
+      (throw (ex-info "HTTP decision is missing a non-empty :aiueos/detail :net :allow allowlist"
+                      {:phase :http-provider :capability required-cap})))
+    {:aiueos.policy/net-allow (set allow)}))
+
+(defn- build-url-gate
+  "Build a fail-closed per-request URL gate intersecting `:allowed-origins`,
+  `:policy`, `:decision`, and optional `:url-allowed?` predicate (aiueos#144).
+  At least one of `:allowed-origins`, `:policy`, or `:decision` is required."
+  [{:keys [allowed-origins policy decision url-allowed?]} required-cap]
+  (when (and (nil? allowed-origins) (nil? policy) (nil? decision))
+    (throw (ex-info "HTTP provider requires :allowed-origins, :policy, or :decision"
+                    {:phase :http-provider})))
+  (when (some? allowed-origins)
+    (when-not (and (set? allowed-origins) (every? string? allowed-origins))
+      (throw (ex-info "HTTP allowed-origins must be a set of strings"
+                      {:phase :http-provider})))
+    (doseq [origin allowed-origins]
+      (when-not (= origin (https-origin origin))
+        (throw (ex-info "HTTP allowed origin must be canonical"
+                        {:phase :http-provider :origin origin})))))
+  (when (and (some? policy) (not (map? policy)))
+    (throw (ex-info "HTTP policy must be a map" {:phase :http-provider})))
+  (let [decision-policy (when (some? decision)
+                          (decision->net-policy decision required-cap))
+        net-policies (vec (keep identity [policy decision-policy]))]
+    (when (and (some? url-allowed?) (not (fn? url-allowed?)))
+      (throw (ex-info "HTTP url-allowed? must be a function" {:phase :http-provider})))
+    (fn [url]
+      (let [origin (https-origin url)]
+        (when (and (some? allowed-origins)
+                   (not (contains? allowed-origins origin)))
+          (throw (ex-info "HTTP origin is not allowed"
+                          {:phase :http-provider :origin origin})))
+        (doseq [p net-policies]
+          (when-not (grant-net/allow-url? p url)
+            (throw (ex-info "HTTP URL is not allowed by net policy"
+                            {:phase :http-provider
+                             :code :net-url-not-allowed
+                             :origin origin
+                             :url url}))))
+        (when (and (some? url-allowed?) (not (url-allowed? url)))
+          (throw (ex-info "HTTP URL is not allowed by net policy"
+                          {:phase :http-provider
+                           :code :net-url-not-allowed
+                           :origin origin
+                           :url url})))
+        origin))))
+
 (defn provider
   "Creates an HTTPS POST provider around a host-supplied synchronous transport.
-  `allowed-origins` is an exact, closed set such as #{\"https://api.example\"}.
+  Accepts `:allowed-origins` (exact closed set), `:policy` (checked via
+  `grant.net/allow-url?`), `:decision` (carrying `:aiueos/detail :net :allow`
+  and granting `:http/post`), and optional `:url-allowed?` predicate,
+  intersected with logical AND before transport runs.
   The transport receives a plain host map and must return either
   {:status i64 :headers {keyword string} :body string} or
   {:error {:code keyword :message string :retryable bool}}."
-  [{:keys [allowed-origins transport]}]
-  (when-not (and (set? allowed-origins) (every? string? allowed-origins))
-    (throw (ex-info "HTTP allowed-origins must be a set of strings"
-                    {:phase :http-provider})))
-  (doseq [origin allowed-origins]
-    (when-not (= origin (https-origin origin))
-      (throw (ex-info "HTTP allowed origin must be canonical"
-                      {:phase :http-provider :origin origin}))))
-  (when-not (fn? transport)
-    (throw (ex-info "HTTP transport must be a function" {:phase :http-provider})))
-  {:request-type request-type
-   :result-type result-type
-   :invoke
-   (fn [[actual-type url [_ headers] body timeout-ms]]
-     (when-not (= actual-type request-type)
-       (throw (ex-info "HTTP request contract mismatch" {:phase :http-provider})))
-     (let [origin (https-origin url)]
-       (when-not (contains? allowed-origins origin)
-         (throw (ex-info "HTTP origin is not allowed"
-                         {:phase :http-provider :origin origin}))))
-     (validate-headers! headers)
-     (value/bounded-string! body value/string-value-byte-limit)
-     (when-not (timeout-in-range? timeout-ms)
-       (throw (ex-info "HTTP timeout is outside the admitted range"
-                       {:phase :http-provider :timeout-ms timeout-ms})))
-     (let [reply (invoke-transport
-                  transport {:url url :headers (header-map headers)
-                             :body body :timeout-ms (host-timeout-ms timeout-ms)})]
-       (if-let [{:keys [code message retryable]} (:error reply)]
-         (error code message retryable)
-         (let [{:keys [status headers body]} reply
-               status* (canonical-status status)]
-           (value/bounded-string! body value/string-value-byte-limit)
-           [result-type :ok [response-type status* (typed-headers headers) body]]))))})
+  [{:keys [transport] :as opts}]
+  (let [check-url! (build-url-gate opts :http/post)]
+    (when-not (fn? transport)
+      (throw (ex-info "HTTP transport must be a function" {:phase :http-provider})))
+    {:request-type request-type
+     :result-type result-type
+     :invoke
+     (fn [[actual-type url [_ headers] body timeout-ms]]
+       (when-not (= actual-type request-type)
+         (throw (ex-info "HTTP request contract mismatch" {:phase :http-provider})))
+       (check-url! url)
+       (validate-headers! headers)
+       (value/bounded-string! body value/string-value-byte-limit)
+       (when-not (timeout-in-range? timeout-ms)
+         (throw (ex-info "HTTP timeout is outside the admitted range"
+                         {:phase :http-provider :timeout-ms timeout-ms})))
+       (let [reply (invoke-transport
+                    transport {:url url :headers (header-map headers)
+                               :body body :timeout-ms (host-timeout-ms timeout-ms)})]
+         (if-let [{:keys [code message retryable]} (:error reply)]
+           (error code message retryable)
+           (let [{:keys [status headers body]} reply
+                 status* (canonical-status status)]
+             (value/bounded-string! body value/string-value-byte-limit)
+             [result-type :ok [response-type status* (typed-headers headers) body]]))))}))
 
 
 (defn- invoke-get-stream-transport [transport request]
@@ -221,32 +278,26 @@
 
 (defn get-stream-provider
   "Typed provider for `:http/get-stream` (id 13).
-  `allowed-origins` is the same exact-origin allowlist as POST.
+  Accepts `:allowed-origins`, `:policy` (checked via `grant.net/allow-url?`),
+  `:decision` (carrying `:aiueos/detail :net :allow` and granting
+  `:http/get-stream`), and optional `:url-allowed?` predicate, intersected with
+  logical AND before transport runs.
   Transport receives `{:operation :get-stream :url :headers}` and returns
   host `:bytes` or `{:bytes <bytes>}`. Result is ready or pending bytes-task (fulfill via value/task-fulfill!)."
-  [{:keys [allowed-origins transport]}]
-  (when-not (and (set? allowed-origins) (every? string? allowed-origins))
-    (throw (ex-info "HTTP allowed-origins must be a set of strings"
-                    {:phase :http-provider})))
-  (doseq [origin allowed-origins]
-    (when-not (= origin (https-origin origin))
-      (throw (ex-info "HTTP allowed origin must be canonical"
-                      {:phase :http-provider :origin origin}))))
-  (when-not (fn? transport)
-    (throw (ex-info "HTTP transport must be a function" {:phase :http-provider})))
-  {:request-type get-stream-request-type
-   :result-type get-stream-result-type
-   :invoke
-   (fn [[actual-type url [_ headers]]]
-     (when-not (= actual-type get-stream-request-type)
-       (throw (ex-info "HTTP get-stream contract mismatch" {:phase :http-provider})))
-     (let [origin (https-origin url)]
-       (when-not (contains? allowed-origins origin)
-         (throw (ex-info "HTTP origin is not allowed"
-                         {:phase :http-provider :origin origin}))))
-     (validate-headers! headers)
-     (as-bytes-task!
-      (invoke-get-stream-transport
-       transport {:operation :get-stream
-                  :url url
-                  :headers (header-map headers)})))})
+  [{:keys [transport] :as opts}]
+  (let [check-url! (build-url-gate opts :http/get-stream)]
+    (when-not (fn? transport)
+      (throw (ex-info "HTTP transport must be a function" {:phase :http-provider})))
+    {:request-type get-stream-request-type
+     :result-type get-stream-result-type
+     :invoke
+     (fn [[actual-type url [_ headers]]]
+       (when-not (= actual-type get-stream-request-type)
+         (throw (ex-info "HTTP get-stream contract mismatch" {:phase :http-provider})))
+       (check-url! url)
+       (validate-headers! headers)
+       (as-bytes-task!
+        (invoke-get-stream-transport
+         transport {:operation :get-stream
+                    :url url
+                    :headers (header-map headers)})))}))
