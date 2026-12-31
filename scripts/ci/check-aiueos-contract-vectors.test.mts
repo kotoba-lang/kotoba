@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -10,6 +10,7 @@ import {
   MISSING_EXTERNAL_FIXTURE,
   NOT_REPRODUCED_BYTE_DRIFT,
   NOT_STANDALONE_KERNEL_OBJECTS,
+  SYNTHETIC_OFFLINE_PROFILES,
   WIRED_CONTRACTS,
   WIRED_STANDALONE_OBJECTS,
   verifyContractVectors,
@@ -23,26 +24,29 @@ const stageFixture = async (): Promise<string> => {
   await cp(path.join(OS_DIR, "contracts"), path.join(tmp, "contracts"), { recursive: true });
   await cp(path.join(OS_DIR, "kotoba"), path.join(tmp, "kotoba"), { recursive: true });
   await cp(path.join(OS_DIR, "ime"), path.join(tmp, "ime"), { recursive: true });
+  await mkdir(path.join(tmp, "tests/fixtures"), { recursive: true });
+  await cp(path.join(OS_DIR, "tests/fixtures/qwen35-kv-plan.bin"), path.join(tmp, "tests/fixtures/qwen35-kv-plan.bin"));
   return tmp;
 };
 
 describe("check-aiueos-contract-vectors (kotoba-lang/aiueos#406)", () => {
-  it("executes all 52 standalone reproduced kernel objects (42 .edn + 10 RFC/algo) with zero errors", async () => {
+  it("executes all 73 standalone reproduced kernel objects (44 .edn + 29 RFC/algo) with zero errors", async () => {
     const receipt = await verifyContractVectors(OS_DIR);
     assert.equal(receipt.valid, true, receipt.errors.join("\n"));
     assert.equal(receipt.executedCount, WIRED_CONTRACTS.length);
-    assert.equal(receipt.executedCount, 42);
+    assert.equal(receipt.executedCount, 44);
     assert.equal(receipt.standaloneObjectsExecuted, WIRED_STANDALONE_OBJECTS.length);
-    assert.equal(receipt.standaloneObjectsExecuted, 10);
-    assert.equal(receipt.totalReproducedObjectsVerified, 52);
-    assert.ok(receipt.totalVectors >= 977, `expected >= 977 vectors, got ${receipt.totalVectors}`);
-    assert.ok(receipt.totalSteps >= 1357, `expected >= 1357 steps, got ${receipt.totalSteps}`);
-    assert.ok(receipt.totalMemoryAssertions >= 822, `expected >= 822 memory assertions, got ${receipt.totalMemoryAssertions}`);
+    assert.equal(receipt.standaloneObjectsExecuted, 29);
+    assert.equal(receipt.totalReproducedObjectsVerified, 73);
+    assert.ok(receipt.totalVectors >= 1080, `expected >= 1080 vectors, got ${receipt.totalVectors}`);
+    assert.ok(receipt.totalSteps >= 1460, `expected >= 1460 steps, got ${receipt.totalSteps}`);
+    assert.ok(receipt.totalMemoryAssertions >= 830, `expected >= 830 memory assertions, got ${receipt.totalMemoryAssertions}`);
     assert.deepEqual(receipt.errors, []);
     assert.equal(CONTRACT_DRIFT_FROM_OBJECT.length, 0);
     assert.equal(BLOCKED_BY_COMPILER.length, 3);
     assert.equal(NOT_REPRODUCED_BYTE_DRIFT.length, 4);
-    assert.equal(MISSING_EXTERNAL_FIXTURE.length, 2);
+    assert.equal(MISSING_EXTERNAL_FIXTURE.length, 0);
+    assert.equal(SYNTHETIC_OFFLINE_PROFILES.length, 2);
     assert.equal(NOT_STANDALONE_KERNEL_OBJECTS.length, 3);
   });
 
@@ -152,6 +156,21 @@ describe("check-aiueos-contract-vectors (kotoba-lang/aiueos#406)", () => {
       const receipt = await verifyContractVectors(tmp);
       assert.equal(receipt.valid, false);
       assert.ok(receipt.errors.some((e) => e.includes("aiueos-kanji.dic") && e.includes("sha256")));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when the pinned Qwen3.8 KV workspace fixture SHA-256 is tampered", async () => {
+    const tmp = await stageFixture();
+    try {
+      const planPath = path.join(tmp, "tests/fixtures/qwen35-kv-plan.bin");
+      const buf = Buffer.from(await readFile(planPath));
+      buf[0] ^= 0x01;
+      await writeFile(planPath, buf);
+      const receipt = await verifyContractVectors(tmp);
+      assert.equal(receipt.valid, false);
+      assert.ok(receipt.errors.some((e) => e.includes("qwen35-kv-plan.bin") && e.includes("sha256")));
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

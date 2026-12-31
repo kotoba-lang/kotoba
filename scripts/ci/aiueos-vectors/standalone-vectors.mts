@@ -1,7 +1,8 @@
-// Independent RFC / standard algorithmic vectors for 10 standalone reproduced
-// AIUEOS kernel `.o` objects (11 exported symbols) that have no `.edn` contract
+// Independent RFC / standard algorithmic vectors for 29 standalone reproduced
+// AIUEOS kernel `.o` objects (31 exported symbols) that have no `.edn` contract
 // file yet (kotoba-lang/aiueos#406).
 import { asciiBytes, type ContractSpec, hexToBytes, type PreparedVector } from "./edn.mts";
+import { STANDALONE_SUITES_EXTRA } from "./standalone-vectors-extra.mts";
 
 export type StandaloneSuite = {
   spec: ContractSpec;
@@ -67,7 +68,7 @@ const P256_PUB = hexToBytes(
   "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
 );
 
-export const STANDALONE_SUITES: readonly StandaloneSuite[] = [
+export const STANDALONE_SUITES_CORE: readonly StandaloneSuite[] = [
   {
     // fnv1a.kotoba computes unmasked 64-bit wrapping FNV-1a with the 32-bit FNV offset basis (2166136261) and prime (16777619).
     spec: { contractFile: "standalone:fnv1a", objectFile: "fnv1a.o", symbol: "kotoba_aiueos_fnv1a", arity: 2, kind: "single" },
@@ -210,4 +211,9 @@ export const STANDALONE_SUITES: readonly StandaloneSuite[] = [
       },
     ],
   },
+];
+
+export const STANDALONE_SUITES: readonly StandaloneSuite[] = [
+  ...STANDALONE_SUITES_CORE,
+  ...STANDALONE_SUITES_EXTRA,
 ];

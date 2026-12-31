@@ -1,12 +1,20 @@
-// Native x86_64 ELF64 contract vector verifier for 52 standalone reproduced
-// AIUEOS kernel objects (42 existing .edn contracts + 10 standalone RFC/algo
-// objects, kotoba-lang/aiueos#406). Compiler-blocked, byte-drift, and missing
-// external-fixture contracts are reported explicitly without weakening checks.
+// Native x86_64 ELF64 contract vector verifier for 73 standalone reproduced
+// AIUEOS kernel objects (44 existing .edn contracts including 2 offline
+// synthetic Qwen3.8 GGUF contracts, plus 29 standalone RFC/algo objects / 31
+// symbols, kotoba-lang/aiueos#406). Compiler-blocked and byte-drift contracts
+// are reported explicitly without weakening checks.
 import { createHash } from "node:crypto";
-import { access, readFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareCoreVector, resolveContractFile } from "./aiueos-vectors/builders-core.mts";
+import {
+  buildSyntheticQwen38Gguf,
+  GGUF_SYNTHETIC_CONTRACTS,
+  prepareGgufSyntheticContract,
+  type SyntheticGgufFixture,
+} from "./aiueos-vectors/builders-gguf.mts";
 import { prepareQwen35Vector } from "./aiueos-vectors/builders-qwen35.mts";
 import { prepareSymbolicContract, SYMBOLIC_CONTRACTS } from "./aiueos-vectors/builders-symbolic.mts";
 import {
@@ -67,7 +75,11 @@ export const WIRED_CONCRETE_CONTRACTS: readonly ContractSpec[] = [
   { contractFile: "qwen35-attention-v1.edn", objectFile: "qwen35-attention.o", symbol: "kotoba_aiueos_qwen35_attention", arity: 4, kind: "single" },
 ];
 
-export const WIRED_CONTRACTS: readonly ContractSpec[] = [...WIRED_CONCRETE_CONTRACTS, ...SYMBOLIC_CONTRACTS];
+export const WIRED_CONTRACTS: readonly ContractSpec[] = [
+  ...WIRED_CONCRETE_CONTRACTS,
+  ...SYMBOLIC_CONTRACTS,
+  ...GGUF_SYNTHETIC_CONTRACTS,
+];
 export const WIRED_STANDALONE_OBJECTS: readonly string[] = [...new Set(STANDALONE_SUITES.map((s) => s.spec.objectFile))];
 export const CONTRACT_DRIFT_FROM_OBJECT: readonly { contract: string; reason: string }[] = [];
 
@@ -78,15 +90,35 @@ export const BLOCKED_BY_COMPILER: readonly { contract: string; reason: string }[
 ];
 
 export const NOT_REPRODUCED_BYTE_DRIFT: readonly { contract: string; reason: string }[] = [
-  { contract: "qwen35-matvec-v1.edn", reason: "Listed in native-reproduction.json notReproduced (byte drift under pinned Amu)" },
-  { contract: "qwen35-vocab-index-build-v1.edn", reason: "Listed in native-reproduction.json notReproduced (byte drift under pinned Amu)" },
-  { contract: "qwen35-tokenize-v1.edn", reason: "Listed in native-reproduction.json notReproduced (byte drift under pinned Amu)" },
-  { contract: "qwen35-detokenize-v1.edn", reason: "Listed in native-reproduction.json notReproduced (byte drift under pinned Amu)" },
+  {
+    contract: "qwen35-matvec-v1.edn",
+    reason: "Reproduces byte-identically under pinned Amu 7f96480c at fuel 16777216 (216584 B, sha256 96ba0beb...); still listed in native-reproduction.json notReproduced because check-kernel-objects-reproduce.py never probed fuel 16777216 (pending native-reproduction.json + local-changes.json follow-up)",
+  },
+  {
+    contract: "qwen35-vocab-index-build-v1.edn",
+    reason: "Deterministic under Amu 7f96480c (27990 B vs 10872 B committed kotoba-compiler/1 .o, +17118 B, sha256 38099c88...); source still exports aiueos-qwen35-vocab-index-build + main and is kept out for KERNEL.ELF < 2 MiB",
+  },
+  {
+    contract: "qwen35-tokenize-v1.edn",
+    reason: "Deterministic under Amu 7f96480c (73151 B vs 27856 B committed kotoba-compiler/1 .o, +45295 B, sha256 32125f08...); source still exports aiueos-qwen35-tokenize + cp-class + main and is kept out for KERNEL.ELF < 2 MiB",
+  },
+  {
+    contract: "qwen35-detokenize-v1.edn",
+    reason: "Deterministic under Amu 7f96480c (19081 B vs 8008 B committed kotoba-compiler/1 .o, +11073 B, sha256 c1f58001...); source still exports aiueos-qwen35-detokenize + cp-byte + main and is kept out for KERNEL.ELF < 2 MiB",
+  },
 ];
 
-export const MISSING_EXTERNAL_FIXTURE: readonly { contract: string; reason: string }[] = [
-  { contract: "qwen35-gguf-kv-scan-v1.edn", reason: "Requires uncommitted 11 MB bonsai2-ptq1-header-11120992.bin fixture" },
-  { contract: "qwen35-tensor-table-bind-v1.edn", reason: "Requires uncommitted 11 MB bonsai2-ptq1-header-11120992.bin fixture" },
+export const MISSING_EXTERNAL_FIXTURE: readonly { contract: string; reason: string }[] = [];
+
+export const SYNTHETIC_OFFLINE_PROFILES: readonly { contract: string; note: string }[] = [
+  {
+    contract: "qwen35-gguf-kv-scan-v1.edn",
+    note: "Verified offline on repo Qwen3.8 synthetic header (make_qwen35_header_fixture.py, sha256 fd9e9cb0...) + pinned qwen35-kv-plan.bin; 11 MB Bonsai-2 HuggingFace header remains external/uncommitted",
+  },
+  {
+    contract: "qwen35-tensor-table-bind-v1.edn",
+    note: "Verified offline on repo Qwen3.8 synthetic tensor table (51261 B from make_qwen35_header_fixture.py); 11 MB Bonsai-2 HuggingFace header remains external/uncommitted",
+  },
 ];
 
 export const NOT_STANDALONE_KERNEL_OBJECTS: readonly { contract: string; reason: string }[] = [
@@ -119,6 +151,7 @@ export type Receipt = {
   blockedByCompiler: typeof BLOCKED_BY_COMPILER;
   notReproducedByteDrift: typeof NOT_REPRODUCED_BYTE_DRIFT;
   missingExternalFixture: typeof MISSING_EXTERNAL_FIXTURE;
+  syntheticOfflineProfiles: typeof SYNTHETIC_OFFLINE_PROFILES;
   notStandaloneKernelObjects: typeof NOT_STANDALONE_KERNEL_OBJECTS;
   otherReproducedObjectsNotYetWired: number;
   errors: string[];
@@ -212,6 +245,7 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
       totalVectors: 0, totalSteps: 0, totalMemoryAssertions: 0, executed: [], standaloneExecuted: [],
       contractDriftFromObject: CONTRACT_DRIFT_FROM_OBJECT, blockedByCompiler: BLOCKED_BY_COMPILER,
       notReproducedByteDrift: NOT_REPRODUCED_BYTE_DRIFT, missingExternalFixture: MISSING_EXTERNAL_FIXTURE,
+      syntheticOfflineProfiles: SYNTHETIC_OFFLINE_PROFILES,
       notStandaloneKernelObjects: NOT_STANDALONE_KERNEL_OBJECTS, otherReproducedObjectsNotYetWired: 0, errors,
     };
   }
@@ -219,7 +253,13 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
   const results: ContractResult[] = [];
   const standaloneResults: ContractResult[] = [];
   const loadedDicts = new Map<string, number>();
+  let nextSlot = 0;
+  let ggufDir: string | null = null;
+  let ggufFixture: SyntheticGgufFixture | null = null;
+  let ggufFullSlot = -1;
+  let ggufTableSlot = -1;
   const symbolicSet = new Set(SYMBOLIC_CONTRACTS.map((s) => s.contractFile));
+  const ggufSet = new Set(GGUF_SYNTHETIC_CONTRACTS.map((s) => s.contractFile));
   const session = await HarnessSession.open(allSpecs, objectsDir);
   try {
     for (const spec of WIRED_CONTRACTS) {
@@ -241,13 +281,35 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
           for (const r of declaredReasons) {
             if (!seenReasons.has(r)) cErrors.push(`${spec.contractFile}: reason ${r} declared but never observed`);
           }
+        } else if (ggufSet.has(spec.contractFile)) {
+          if (!ggufFixture || !ggufDir) {
+            ggufFixture = buildSyntheticQwen38Gguf();
+            ggufDir = await mkdtemp(path.join(os.tmpdir(), "aiueos-gguf-"));
+            const fullPath = path.join(ggufDir, "qwen38-full.bin");
+            const tablePath = path.join(ggufDir, "qwen38-table.bin");
+            await writeFile(fullPath, ggufFixture.full);
+            await writeFile(tablePath, ggufFixture.table);
+            ggufFullSlot = nextSlot++;
+            ggufTableSlot = nextSlot++;
+            await session.loadFile(ggufFullSlot, fullPath);
+            await session.loadFile(ggufTableSlot, tablePath);
+          }
+          const vectors = await prepareGgufSyntheticContract(
+            spec, contract, osDir, ggufFullSlot, ggufTableSlot, ggufFixture,
+          );
+          vectorsCount = vectors.length;
+          const run = await runPrepared(session, spec, vectors);
+          stepsCount = run.stepsCount;
+          memChecks = run.memChecks;
+          seenReasons = run.seenReasons;
+          cErrors.push(...run.errors);
         } else {
           const dictPath = await verifyPinnedFile(osDir, contract);
           let dictSlot = 0;
           if (dictPath) {
             if (loadedDicts.has(dictPath)) dictSlot = loadedDicts.get(dictPath)!;
             else {
-              dictSlot = loadedDicts.size;
+              dictSlot = nextSlot++;
               await session.loadFile(dictSlot, dictPath);
               loadedDicts.set(dictPath, dictSlot);
             }
@@ -310,6 +372,7 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
     }
   } finally {
     await session.close();
+    if (ggufDir) await rm(ggufDir, { recursive: true, force: true });
   }
 
   const totalRepro = Object.keys(repro.reproduced).length;
@@ -329,6 +392,7 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
     blockedByCompiler: BLOCKED_BY_COMPILER,
     notReproducedByteDrift: NOT_REPRODUCED_BYTE_DRIFT,
     missingExternalFixture: MISSING_EXTERNAL_FIXTURE,
+    syntheticOfflineProfiles: SYNTHETIC_OFFLINE_PROFILES,
     notStandaloneKernelObjects: NOT_STANDALONE_KERNEL_OBJECTS,
     otherReproducedObjectsNotYetWired: Math.max(0, totalRepro - distinctVerified),
     errors,
