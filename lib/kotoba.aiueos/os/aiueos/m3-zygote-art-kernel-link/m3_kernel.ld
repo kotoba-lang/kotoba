@@ -62,7 +62,7 @@ SECTIONS {
   ASSERT(aiueos_m3_text_start < aiueos_m3_text_end, "empty .text segment")
   ASSERT(aiueos_m3_text_end <= aiueos_m3_rodata_start, ".text overlaps .rodata")
   ASSERT(aiueos_m3_rodata_end <= aiueos_m3_data_start, ".rodata overlaps .data")
-  ASSERT(aiueos_m3_bss_end <= 0x200000, "M3 KERNEL_M3_7735HS.ELF exceeds 2 MiB 4 KiB W^X page table")
+  ASSERT(aiueos_m3_bss_end <= 0x400000, "M3 KERNEL_M3_7735HS.ELF exceeds 4 MiB 4 KiB W^X page table")
 
   /DISCARD/ : {
     *(.comment)

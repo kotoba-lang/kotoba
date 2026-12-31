@@ -367,6 +367,61 @@ All `24 / 24` mutant SHA-256 digests (`gad` KVM):
 
 Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; local macOS TCG retains pre-existing `AIUEOS_M3_EXCEPTION vec=14` after `o1` (`gad` KVM is the counted evidence); physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
 
+### 0.9 KOTOBA-1045: M3 (`pt0+pt1`) and UEFI (`KERNEL_BUFFER_SIZE`) 2 MiB -> 4 MiB ceiling raise (2027-01-01)
+
+After `#1497` (`os-avb2-ab-kvm`), M3 left only `4.00 KiB` below `0x200000` (`aiueos_m3_bss_end = 0x1ff000`) and full `KERNEL.ELF` (`2,093,360 B`) left only `3,792 B` below `2 MiB`. This change lifts both fail-closed ceilings cleanly from `2 MiB` to `4 MiB` (`0x400000`) with zero C bloat, zero ADR 0400 changes, and `scripts/native-ci-inputs.json` pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`:
+
+- `m3_entry.S`: adds `aiueos_m3_pt1: .skip 4096` immediately after `aiueos_m3_pt0`, links `PD[1] -> aiueos_m3_pt1` (`aiueos_m3_pd+8`), and zeroes all `6` contiguous page-table pages (`6144` dwords). `aiueos_m3_map4k` stays unchanged and spans `[0x100000, 0x400000)` with identical 4 KiB `W^X`/`NX` permissions (`[0x0, 0x100000)` unmapped null-page guard; `text` RO+X, `rodata` RO+NX, `data/bss` RW+NX, `[bss_end, 0x400000)` unmapped). Assembly code lines: `210 -> 214` (`<= 220`).
+- `m3_kernel.ld`: raises `ASSERT(aiueos_m3_bss_end <= 0x400000, ...)`.
+- `verify-m3-zygote-art-kernel-elf.mts`: exports `M3_MIN_LOAD_ADDR = 0x100000` and `M3_MAX_BSS_END = 0x400000`; `auditElf64WxBuffer` rejects `PT_LOAD` segments below `0x100000` or ending above `0x400000`; `runDryCheck` requires `aiueos_m3_bss_end <= 0x400000`, `aiueos_m3_pt1`, and `aiueos_m3_pd+8`.
+- `sonzai-oac/aiueos_kernel_contract.kotoba` & `tools/sonzai-aiueos-driver.mts`: raises `:max-bss-end` to `4194304`, enforces `maxBssEnd === 0x400000` cross-checked against `m3_kernel.ld` and `m3_entry.S` (`ontologyCid`: `bafyreigr5urarjj64u3labniwpmoddwg3tqfmfwnbxnor5mdh7dtde7bua`).
+- `uefi/main.c`: raises `KERNEL_BUFFER_SIZE` to `(4ULL * 1024ULL * 1024ULL)` and aligns `update_apply`'s staging pool (`KERNEL_BUFFER_SIZE + 16384`) and read cap (`KERNEL_BUFFER_SIZE`), keeping the `+1 byte` `AIUEOS_LOADER_FAIL file-too-large` guard intact. `kernel/linker.ld` and `kernel/paging.c` remain untouched.
+
+**Runs (2027-01-01, `gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `7f96480cd14804c1313c2f0710367f8f8f242323` `sha256=f1356065da72e372581d2596aab72a005ab154d7341d9054a2b231a572b71764`).**
+
+| Metric | Value |
+|---|---|
+| M3 ELF size / `.bss` end | `929,744 B` / `aiueos_m3_bss_end = 0x200000` (`0x1de000 + 0x21b00`, 4 KiB-aligned, `2,048.00 KiB` headroom below `0x400000`) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `884e68c531b22ac112959e60ebf080ab60e1e5b0fabbbd78bba190af200a11a5` |
+| Amu `.text` / entry `.text` | `333,740 + 559,238 B` (`99.89%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=398` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| AVB2 tampered/missing disk controls (`tools/aiueos-avb2-ab-kvm.test.mts`) | `6 / 6` TRAPPED (`exit=87`) |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`) |
+| Mutants trapped on `gad` KVM | `24 / 24` (`elf-wx-rwx` rejected pre-boot with `wxOk=false`; remaining `23` `exit=87`) |
+| Full UEFI `KERNEL.ELF` / `BOOTX64.EFI` / `INITRD.IMG` | `2,093,360 B` (`d464b204c00ea29d818424363cf713422df6dcf7c09b5f806e10f379e5ef9c62`, `2,100,944 B` headroom below `4 MiB`) / `31,232 B` (`6063e2eed51cc8d1a4d261b5164408f03cdffa1d3a17786cf6a022807096510b`) / `466,968 B` (`df2d916e583ab7172ca8791b3102365e44cbad977066bb4bd2019c73b0af350b`) |
+| Full UEFI `gad` OVMF KVM | Positive reached `kernel-entry-call code=211`, `AIUEOS_PAGING_OK`, `AIUEOS_SMP_OK`, `AIUEOS_APIC_TIMER_OK` (stopped at `AIUEOS_PCI_FAIL` in virtio-free probe); corrupt kernel `rc=255` (`kernel-sha256`); `2,097,153 B` (`2 MiB+1`) `rc=255` (`kernel-sha256`); `4,194,304 B` (`4 MiB`) `rc=255` (`kernel-sha256`); `4,194,305 B` (`4 MiB+1`) `rc=255` (`file-too-large`) |
+| Pure-Kotoba PE32+ OVMF KVM (`tools/aiueos-uefi-pe32-boot.test.mts`) | `2 / 2` PASS (`BOOTX64.EFI` `133,120 B`, `KERNEL.ELF` fixture `110,872 B`) |
+
+All `24 / 24` mutant SHA-256 digests (`gad` KVM):
+- `zygote-uid-priv`: `dbea4e77365e31b467a8a385e445671bb166057c2344c2ac50ff5149b4bf8230` (`exit=87`)
+- `dex-unknown-op`: `f04996b9226a3cf46e1607b94df0d635e8115a3d8d3ccab326eaf4c5a95c1d9f` (`exit=87`)
+- `dex-fuel-exhaust`: `ec934e1a96e78d2be971ea2eb4d254d9115317f00eb75758ed8cdbc4520d3726` (`exit=87`)
+- `apk-v1-only`: `8f0aa71ba5550bc63e780d52bba230caee76b9aebf1993755820b8beebe770d3` (`exit=87`)
+- `treble-vintf-domain`: `35b8cb1e3e78c58bac2a0bca573edfa2eb70aba43bad62d730ec93b67a037b96` (`exit=87`)
+- `elf-wx-rwx`: `2ec08d9666d8e8592cec39cc4495a5fb82e26613f76a2f760651ecfb2f619810` (pre-boot W^X reject, `wxOk=false`)
+- `gpt-crc32`: `5f673a17a7cfda4bf19965992a9446f3cfd325446a1489378e48953151604711` (`exit=87`)
+- `amdgpu-bar-wx`: `2babe2a28d14841075ea0bd68563913c1b57c2fbc1a71a7bbc16a2420fe5cd96` (`exit=87`)
+- `o1-pte-wx`: `39bb58b33fef0063edc5af0f0919d4c60aa5f84104c541f97091402866681a96` (`exit=87`)
+- `o1-irq-spurious`: `d6bfcd314fece2de5a395c34b9e97d55d6bd211ce2601a84b8f5b08e9aaf30d3` (`exit=87`)
+- `o1-binder-wildcard`: `aefe11329ac7a6828d4c87410d5e21cce2825e8636caa670ddda5e5efd145c1e` (`exit=87`)
+- `pmw-overlap-accept`: `8f488bd4df0d11ed30fbf7ac75dd6afeb94f68fd530bda6b2a80d0611e4b0327` (`exit=87`)
+- `pml-sticky-w2x`: `0dbb7958f9e6342ba436746c1746abc2488a4d9af80cfeb34a0732c6d8482289` (`exit=87`)
+- `pml-cow-no-split`: `a17b4e9c16c41eac2a51302f05dab9b4a54f9db63d5bdaffbc732a3554d44bcc` (`exit=87`)
+- `sxs-preempt-lock-holder`: `9b9c4700b1e84f3f783d71c0e3325bb2dbd72327623afcc96604fbffeb485de0` (`exit=87`)
+- `sxs-fd-aba-reuse`: `ed13ddba479edb06fc0bdf7bda5adfb53fd194e3d622c1fdb6b09564f0314b65` (`exit=87`)
+- `bnd-grant-bypass`: `e63f0d2060a7118c222335dde715e89b7848cc8f90f25141f79bcf7670649e96` (`exit=87`)
+- `bnd-ashmem-purge-pinned`: `1bd92d4d634ab8891698ba679000499894371392b40effbff2744863564bedb8` (`exit=87`)
+- `skm-neverallow-bypass`: `41f17550d05c36905d434adf59ea824132eaf553ca70da3ad519fb7c98e65aca` (`exit=87`)
+- `skm-keymint-export-raw`: `6562ded31c13685730c3c30b3c1f3b64dd65481bb0fbc46bfb1bcc4085fbb212` (`exit=87`)
+- `vfs-ro-write-bypass`: `77f7ce68633edee3a545f4f28ddae961ce2f91b27a537b08c74dbabdd6d78f66` (`exit=87`)
+- `vfs-path-escape-bypass`: `5bfc7dc64d7522ee52cbe08caadd3e485391a62b2b0ae2c9c56a67b3bb5d9731` (`exit=87`)
+- `avb-sig-verify-bypass`: `f55933090b2af476e719a849477a86b253627ee3e35b6a214e0203fa52a738c9` (`exit=87`)
+- `avb-rollback-floor-bypass`: `e342404bcbcd4ff549a65d287c2b95e227276ea9f31f92c4f12331095ea1788f` (`exit=87`)
+
+Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
+
 ---
 
 ## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)

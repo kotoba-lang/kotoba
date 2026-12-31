@@ -149,6 +149,31 @@ test("M3 ELF64 W^X auditor and duplicate-symbol pre-check fail closed on violati
   assert.equal(unalignedAudit.ok, false);
   assert.match(unalignedAudit.error, /4 KiB page-aligned/);
 
+  // PT_LOAD[2] spanning pt1 [0x200000, 0x3ff000] (<= 0x400000) must pass.
+  const pt1Ok = Buffer.from(validElf);
+  const rwOff = 64 + 2 * 56;
+  pt1Ok.writeBigUInt64LE(0x200000n, rwOff + 16);
+  pt1Ok.writeBigUInt64LE(0x200000n, rwOff + 24);
+  pt1Ok.writeBigUInt64LE(0x1ff000n, rwOff + 40);
+  assert.equal(auditElf64WxBuffer(pt1Ok).ok, true);
+
+  // PT_LOAD[2] ending at 0x401000 (> 0x400000) must fail closed.
+  const over4m = Buffer.from(validElf);
+  over4m.writeBigUInt64LE(0x200000n, rwOff + 16);
+  over4m.writeBigUInt64LE(0x200000n, rwOff + 24);
+  over4m.writeBigUInt64LE(0x201000n, rwOff + 40);
+  const over4mAudit = auditElf64WxBuffer(over4m);
+  assert.equal(over4mAudit.ok, false);
+  assert.match(over4mAudit.error, /exceeds 4 MiB/);
+
+  // PT_LOAD[0] at 0x0ff000 (< 0x100000 null-page guard) must fail closed.
+  const below1m = Buffer.from(validElf);
+  below1m.writeBigUInt64LE(0x0ff000n, 64 + 16);
+  below1m.writeBigUInt64LE(0x0ff000n, 64 + 24);
+  const below1mAudit = auditElf64WxBuffer(below1m);
+  assert.equal(below1mAudit.ok, false);
+  assert.match(below1mAudit.error, /null-page guard/);
+
   // Duplicate global symbol check across objects must fail closed
   const symAuditBad = auditObjectSymbols([
     { name: "mod_a", inspection: { textBytes: 100, rodataBytes: 0, dataBytes: 0, globalSymbols: ["dup-sym"], localSymbols: [] } },

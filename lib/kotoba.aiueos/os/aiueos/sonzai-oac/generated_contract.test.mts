@@ -1,7 +1,7 @@
 /**
  * GENERATED FILE: DO NOT EDIT BY HAND.
  * Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
- * Ontology CID: bafyreiahf2qtqaccmu4pnmypvze4y3zg6mqdbjev7dydm6bdm77xcp4wra
+ * Ontology CID: bafyreigr5urarjj64u3labniwpmoddwg3tqfmfwnbxnor5mdh7dtde7bua
  * Driver: tools/sonzai-aiueos-driver.mts
  */
 
@@ -19,7 +19,7 @@ import {
   validateL1Ontology,
 } from "../../../../../tools/sonzai-aiueos-driver.mts";
 
-const EXPECTED_ONTOLOGY_CID = "bafyreiahf2qtqaccmu4pnmypvze4y3zg6mqdbjev7dydm6bdm77xcp4wra";
+const EXPECTED_ONTOLOGY_CID = "bafyreigr5urarjj64u3labniwpmoddwg3tqfmfwnbxnor5mdh7dtde7bua";
 const EXPECTED_MODULE_COUNT = 17;
 const EXPECTED_EXPORT_COUNT = 133;
 const EXPECTED_MUTANT_COUNT = 24;

@@ -18,9 +18,10 @@
 #define EFI_VARIABLE_BOOTSERVICE_ACCESS 2U
 #define EFI_VARIABLE_RUNTIME_ACCESS 4U
 #define PAGE_SIZE 4096ULL
-/* 2 MiB since JUN-552 (owner decision 2026-10-30): the default kernel had reached the old 1 MiB as C moved into
-   native-emitted Kotoba objects, which are several times the size of the C they replace until KOTOBA-168. */
-#define KERNEL_BUFFER_SIZE (2ULL * 1024ULL * 1024ULL)
+/* 4 MiB since KOTOBA-1045 (was 2 MiB since JUN-552, owner decision 2026-10-30, and 1 MiB before that):
+   KERNEL.ELF reached 2,093,360 B (3,792 B below 2 MiB) as C moved into native-emitted Kotoba objects.
+   read_verified_file keeps the +1 byte AIUEOS_LOADER_FAIL file-too-large guard at KERNEL_BUFFER_SIZE. */
+#define KERNEL_BUFFER_SIZE (4ULL * 1024ULL * 1024ULL)
 #define INITRAMFS_BUFFER_SIZE (1024ULL * 1024ULL)
 #define MEMORY_MAP_BUFFER_SIZE (128ULL * 1024ULL)
 #define EFI_ALLOCATE_MAX_ADDRESS 1U
@@ -806,7 +807,7 @@ static int update_apply(struct efi_boot_services *bs, efi_handle own_device) {
       fs->open_volume(fs, &dst_root) != EFI_SUCCESS || !dst_root) {
     src_root->close(src_root); return 0;
   }
-  if (bs->allocate_pool(2, 2 * 1024 * 1024, (void **)&pool) != EFI_SUCCESS) {
+  if (bs->allocate_pool(2, KERNEL_BUFFER_SIZE + 16384, (void **)&pool) != EFI_SUCCESS) {
     src_root->close(src_root); dst_root->close(dst_root); return 0;
   }
   struct efi_file *mf = 0, *sg = 0;
@@ -857,8 +858,8 @@ static int update_apply(struct efi_boot_services *bs, efi_handle own_device) {
         if (!match) continue;
         struct efi_file *in = 0;
         if (src_root->open(src_root, &in, paths[f], 1, 0) != EFI_SUCCESS || !in) { ok = 0; break; }
-        uint64_t fsz = 1024 * 1024;
-        if (in->read(in, &fsz, pool + 16384) != EFI_SUCCESS || fsz == 0 || fsz > 1024 * 1024) {
+        uint64_t fsz = KERNEL_BUFFER_SIZE;
+        if (in->read(in, &fsz, pool + 16384) != EFI_SUCCESS || fsz == 0 || fsz > KERNEL_BUFFER_SIZE) {
           in->close(in); ok = 0; break;
         }
         in->close(in);

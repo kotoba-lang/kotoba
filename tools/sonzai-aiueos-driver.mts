@@ -819,12 +819,19 @@ export function loadAndVerifyContract(
     );
   }
 
-  for (const tok of ["FLAGS(5)", "FLAGS(4)", "FLAGS(6)", "PT_NOTE", "ALIGN(4096)", "aiueos_m3_bss_end <= 0x200000"]) {
+  if (wxPolicy.maxBssEnd !== 0x400000) {
+    throw new DriverError(
+      "m3/bss-ceiling-mismatch",
+      `Contract maxBssEnd=0x${wxPolicy.maxBssEnd.toString(16)} must equal 0x400000 (4 MiB pt0+pt1 ceiling)`,
+    );
+  }
+  const bssEndToken = `aiueos_m3_bss_end <= 0x${wxPolicy.maxBssEnd.toString(16)}`;
+  for (const tok of ["FLAGS(5)", "FLAGS(4)", "FLAGS(6)", "PT_NOTE", "ALIGN(4096)", bssEndToken]) {
     if (!ldSrc.includes(tok)) {
       throw new DriverError("m3/ld-missing-wx-token", `m3_kernel.ld missing '${tok}'`);
     }
   }
-  for (const tok of ["0x80010001", "0x900", "0x80000000", "aiueos_m3_harness_main"]) {
+  for (const tok of ["0x80010001", "0x900", "0x80000000", "aiueos_m3_pt1", "aiueos_m3_pd+8", "aiueos_m3_harness_main"]) {
     if (!entrySrc.includes(tok)) {
       throw new DriverError("m3/entry-missing-token", `m3_entry.S missing '${tok}'`);
     }

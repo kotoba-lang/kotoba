@@ -1,13 +1,13 @@
 <!-- GENERATED FILE: DO NOT EDIT BY HAND.
      Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
-     Ontology CID: bafyreiahf2qtqaccmu4pnmypvze4y3zg6mqdbjev7dydm6bdm77xcp4wra
+     Ontology CID: bafyreigr5urarjj64u3labniwpmoddwg3tqfmfwnbxnor5mdh7dtde7bua
      Driver: tools/sonzai-aiueos-driver.mts -->
 # AIUEOS M3 Kernel Contract (OaC-Driven Design Projection)
 
 - **Ontology Module**: `aiueos.kernel.m3.contract`
 - **Schema Version**: `kotoba/oac/v1`
-- **Ontology CID (`:cid/ontology`)**: `bafyreiahf2qtqaccmu4pnmypvze4y3zg6mqdbjev7dydm6bdm77xcp4wra` (`25714` DAG-CBOR bytes)
-- **Canonical Source SHA-256**: `994c1478c7db7dfa43eb56fdf03585e2610666a96a8753d7cf933131aa20022a`
+- **Ontology CID (`:cid/ontology`)**: `bafyreigr5urarjj64u3labniwpmoddwg3tqfmfwnbxnor5mdh7dtde7bua` (`25764` DAG-CBOR bytes)
+- **Canonical Source SHA-256**: `a1b687b5054a54aac60ac1b8f6d65af4218545af14da13f4aac965d758a88c76`
 - **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `24` fail-closed negative mutation controls
 - **Harness**: Amu-compiled Kotoba (`harness/*.kotoba`); C = `0/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
