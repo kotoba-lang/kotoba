@@ -1,14 +1,14 @@
 <!-- GENERATED FILE: DO NOT EDIT BY HAND.
      Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
-     Ontology CID: bafyreigr5urarjj64u3labniwpmoddwg3tqfmfwnbxnor5mdh7dtde7bua
+     Ontology CID: bafyreibaxkahve5wuy2ybbv3qkok2443uazwasctm7imy43udlkuqvxahe
      Driver: tools/sonzai-aiueos-driver.mts -->
 # AIUEOS M3 Kernel Contract (OaC-Driven Design Projection)
 
 - **Ontology Module**: `aiueos.kernel.m3.contract`
 - **Schema Version**: `kotoba/oac/v1`
-- **Ontology CID (`:cid/ontology`)**: `bafyreigr5urarjj64u3labniwpmoddwg3tqfmfwnbxnor5mdh7dtde7bua` (`25764` DAG-CBOR bytes)
-- **Canonical Source SHA-256**: `a1b687b5054a54aac60ac1b8f6d65af4218545af14da13f4aac965d758a88c76`
-- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `24` fail-closed negative mutation controls
+- **Ontology CID (`:cid/ontology`)**: `bafyreibaxkahve5wuy2ybbv3qkok2443uazwasctm7imy43udlkuqvxahe` (`26409` DAG-CBOR bytes)
+- **Canonical Source SHA-256**: `9e5d2844b0da4a4da7de0f30195bf5de93b87a4a7763f4e23164e3820cfd9839`
+- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `26` fail-closed negative mutation controls
 - **Harness**: Amu-compiled Kotoba (`harness/*.kotoba`); C = `0/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
 ## KOTOBA-296 Physical Claim Ceiling
@@ -62,7 +62,7 @@
 | `:aiueos/o1-smp-context-switch` | 5 | `:grant/smp-sched` | `:host-grant-intersection` | Preemptive SMP context-switch and affinity admission boundary. |
 | `:aiueos/o1-oac-stage-verdict` | 5 | `:grant/kernel-verdict` | `:host-grant-intersection` | Pure-Kotoba O1 kernel stage-verdict orchestrator replacing C verdict logic. |
 
-## 4. All 24 Mandatory Negative Mutation Controls
+## 4. All 26 Mandatory Negative Mutation Controls
 
 | # | Mutant ID | Target | Expected Fail Marker | Description |
 | ---: | --- | --- | --- | --- |
@@ -90,3 +90,5 @@
 | 22 | `vfs-path-escape-bypass` | `o1_vfs_proc_sys_dev_live` | `AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL` | Weaken VFS parent-traversal jail-root and NO_DOTDOT escape refusal (-18 -EXDEV). |
 | 23 | `avb-sig-verify-bypass` | `o1_avb2_ab_live` | `AIUEOS_M3_AVB2_AB_FAIL` | Weaken AVB2 RSA-2048 signature verification gate so untrusted vbmeta_x is admitted. |
 | 24 | `avb-rollback-floor-bypass` | `o1_avb2_ab_live` | `AIUEOS_M3_AVB2_AB_FAIL` | Weaken AVB2 anti-rollback floor enforcement so rollback index 2 passes floor 3. |
+| 25 | `ins-ro-prop-overwrite` | `o1_init_netstack_live` | `AIUEOS_M3_INIT_NETSTACK_FAIL` | Weaken PID 1 ro.* write-once property immutability refusal (-1515). |
+| 26 | `ins-egress-default-bypass` | `o1_init_netstack_live` | `AIUEOS_M3_INIT_NETSTACK_FAIL` | Weaken Green-Cross default-egress-off gate (-1520). |

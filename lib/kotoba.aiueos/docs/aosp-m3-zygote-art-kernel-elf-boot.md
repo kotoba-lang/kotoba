@@ -422,6 +422,55 @@ All `24 / 24` mutant SHA-256 digests (`gad` KVM):
 
 Physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
 
+### 0.10 KOTOBA-1045 gap node `os-init-netstack`: live `.bss`-backed PID 1 init & Green-Cross netstack engine (2027-01-01)
+
+`native/o1_init_netstack_live.kotoba` (`40,837 B` `.o`, `39,149 B` `.text`, `8` exports: `o1_ins_init`, `o1_ins_svc_register`, `o1_ins_svc_ctl`, `o1_ins_prop_set`, `o1_ins_net_policy`, `o1_ins_sock_open`, `o1_ins_sock_op`, `o1_ins_query`; `2 x 4096 B = 8 KiB` static `.bss` via Amu ADR 0385/0387) adds a live pure-Kotoba PID 1 service supervisor, write-once `ro.*` property store, Green-Cross default-egress-off policy, SSRF/metadata block (`169.254.0.0/16` & `0.0.0.0`), privileged-port guard, and monotonic-generation TCP/UDP loopback socket engine on the M3 boot path with zero C and zero assembly (`m3_entry.S` unchanged at `214 / 220` code lines, `m3_kernel.ld` unchanged at `0x400000`).
+
+Stage `ins` (`m3-ins-stage.mts` -> `harness/m3_harness_ins_a.kotoba`, stage bit `18`, required mask `524287`, `57` sequential checks) brings the total to `checks=455` and prints `AIUEOS_M3_INIT_NETSTACK_OK exports=8`. This is also the first M3 boot executing live above `0x200000` across `pt0 + pt1` (`aiueos_m3_bss_end = 0x210000`, `1,984.00 KiB` headroom below `0x400000`). `sonzai-aiueos-driver` is synced to all `26` mutants (`ins-ro-prop-overwrite`, `ins-egress-default-bypass` added; `ontologyCid`: `bafyreibaxkahve5wuy2ybbv3qkok2443uazwasctm7imy43udlkuqvxahe`, `moduleCount=17`, `totalExports=133`, `mutantCount=26`, `drifted=[]`).
+
+**Runs (2027-01-01, `gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `7f96480cd14804c1313c2f0710367f8f8f242323` `sha256=f1356065da72e372581d2596aab72a005ab154d7341d9054a2b231a572b71764`).**
+
+| Metric | Value |
+|---|---|
+| ELF size / `.bss` end | `987,744 B` / `aiueos_m3_bss_end = 0x210000` (`0x1ec000 + 0x23b00`, 4 KiB-aligned, `1,984.00 KiB` headroom below `0x400000`, live across `pt1`) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `b321484071c38fdd18303b28f1d3a848b1a1edc83b5526b13d16fcbb68f69771` |
+| Amu `.text` / entry `.text` | `333,740 + 615,391 B` (`99.90%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=455` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`; `o1_init_netstack_live.kotoba` itself is x86_64-only under Amu `7f96480c`, reporting `E7102 detail 1` on `aarch64-aiueos-kernel-v1`) |
+| Mutants trapped on `gad` KVM | `26 / 26` (`elf-wx-rwx` rejected pre-boot with `wxOk=false`; remaining `25` `exit=87`) |
+
+All `26 / 26` mutant SHA-256 digests (`gad` KVM):
+- `zygote-uid-priv`: `d790c275663847219b72751b2b985e92ca506c114d345ec76d32b4ec5015c8ae` (`exit=87`)
+- `dex-unknown-op`: `baa3653cf1f1c6e0f76caba86881fc9d9708a31ac78888fc702079e34d6f6e7c` (`exit=87`)
+- `dex-fuel-exhaust`: `689d8eb06855376437aa758c22740388b4d15497cf5615945b8c605291de35b8` (`exit=87`)
+- `apk-v1-only`: `c1103410834b912c527c02a9c7a809b9e60b053f0c83c358319de60372f99263` (`exit=87`)
+- `treble-vintf-domain`: `df8cf96512d4030a69a68718332543fb3aadb274e90fd5a3b43ae127604a02cc` (`exit=87`)
+- `elf-wx-rwx`: `e539907b83ffc43399ff15ba2d555f4a7cf57cb72823a2b75bf34d903b1449b2` (pre-boot W^X reject, `wxOk=false`)
+- `gpt-crc32`: `1fa210d30149960dd6072b6a6cc53926202813e9a4620ba26dad18fa1f6fddb3` (`exit=87`)
+- `amdgpu-bar-wx`: `467c13287a16fbb864660e233907aca36160e1c1b9d5659133ebe69b153eef7f` (`exit=87`)
+- `o1-pte-wx`: `48cfdf5e68d0ba03e97cfc590179bce813d392876d0db38cc12c7c1ffe9927e7` (`exit=87`)
+- `o1-irq-spurious`: `fe84d35d28cb81515475baa77343faaba40d9f773972a280503a421cd14acca9` (`exit=87`)
+- `o1-binder-wildcard`: `d5c0827ea15eccb1489aa9478334ef0316f0f8712aace537b56dc3c7c35eeece` (`exit=87`)
+- `pmw-overlap-accept`: `e4fc77c9aabd535c0cab3e1daa7225d454924d408a4928d9e24b4fda5b6df613` (`exit=87`)
+- `pml-sticky-w2x`: `7b3ca4afee47a40ca35f3c3664086a16c75595bb31cf71fe8cecebf74fbd3bde` (`exit=87`)
+- `pml-cow-no-split`: `7ff28fc574cb40c534aa9b72e50baff87f5e2b7d999e80ab23bba1872a21783a` (`exit=87`)
+- `sxs-preempt-lock-holder`: `8f0f342a39a3f08936969a03020cce4abd308b8f79cf67e33c2276e84a457e02` (`exit=87`)
+- `sxs-fd-aba-reuse`: `a52ba1a6590bbde92cefa08b863568a02ba542f5dba351e5f9eb428f1e05cb11` (`exit=87`)
+- `bnd-grant-bypass`: `2ab0425bacac0acfc96c5ecd2896edfb7ffe1e75c3a96aab352a259c9c35a428` (`exit=87`)
+- `bnd-ashmem-purge-pinned`: `a9959e09222db9fc3e3f4356fbf1342616f964999d5ed64a1942a4ab88431a6b` (`exit=87`)
+- `skm-neverallow-bypass`: `95c59d26d85f1621b25741d73acd733d0ea4fa9ea18d143bdcb19e9e94b7f211` (`exit=87`)
+- `skm-keymint-export-raw`: `33b221d1c8ba595e5689f6166594f1f69437ccad7b0ffcee077a8b676f50ac18` (`exit=87`)
+- `vfs-ro-write-bypass`: `7f5ad2feb81258b0bf5bd65c91b96bc50a09fd9e64865c66c2386b2b9eff51e9` (`exit=87`)
+- `vfs-path-escape-bypass`: `5cf1433bea3d4c7ee5d251e5fe47a6a6cbfb6b90c103a65184613522a5405d73` (`exit=87`)
+- `avb-sig-verify-bypass`: `944dfe85f03e6461e9fa358e69bf7cf38775d555b3696c511428f5879a422c34` (`exit=87`)
+- `avb-rollback-floor-bypass`: `e229dce64213126f5aaa3ddebbb7af60384d0a190f314c176987b36f80b0a5ef` (`exit=87`)
+- `ins-ro-prop-overwrite`: `ed72b274546cbd36c984d920eabe316fb61d2afb909834a2c5940252b47a6da0` (`exit=87`, `ins.p_ro got=9 want=-1515`, `ins.p_ro2 got=88 want=-1515`, `ins.q_pden got=1 want=3`, `AIUEOS_M3_INIT_NETSTACK_FAIL`)
+- `ins-egress-default-bypass`: `c051f5354ed2cdb3a4383dad6d6ba3ea538486172acda29bc6076a048c156910` (`exit=87`, `ins.eg_off got=2 want=-1520`, `ins.eg_nouid got=2 want=-1520`, `ins.eg_rt got=2 want=-1520`, `ins.q_eden got=2 want=5`, `AIUEOS_M3_INIT_NETSTACK_FAIL`)
+
+Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
+
 ---
 
 ## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)

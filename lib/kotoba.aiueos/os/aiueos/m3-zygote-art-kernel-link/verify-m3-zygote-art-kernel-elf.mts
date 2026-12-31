@@ -122,6 +122,8 @@ export const EXPECTED_VFS_MARKERS = ["AIUEOS_M3_VFS_PROC_SYS_DEV_OK"] as const;
 
 /** os-avb2-ab-kvm live AVB 2.0 verified-boot & A/B slot marker. */
 export const EXPECTED_AVB_MARKERS = ["AIUEOS_M3_AVB2_AB_OK"] as const;
+/** os-init-netstack live PID 1 init + Green-Cross netstack marker. */
+export const EXPECTED_INS_MARKERS = ["AIUEOS_M3_INIT_NETSTACK_OK exports=8"] as const;
 
 export interface M3ModuleSpec {
   name: string;
@@ -394,7 +396,9 @@ export type M3MutationName =
   | "vfs-ro-write-bypass"
   | "vfs-path-escape-bypass"
   | "avb-sig-verify-bypass"
-  | "avb-rollback-floor-bypass";
+  | "avb-rollback-floor-bypass"
+  | "ins-ro-prop-overwrite"
+  | "ins-egress-default-bypass";
 
 export interface SourceMutationSpec {
   moduleName: string;
@@ -538,61 +542,22 @@ export const M3_SOURCE_MUTATIONS: Record<Exclude<M3MutationName, "none" | "elf-w
     expectedFailMarker: "AIUEOS_M3_SELINUX_KEYMINT_FAIL",
     description: "Weaken ADR-0093 KeyMint raw key-material export refusal (-230)",
   },
-  "vfs-ro-write-bypass": {
-    moduleName: "o1_vfs_proc_sys_dev_live",
-    oldSnippet: "(or (= (mnt-ro mw) 1) (= (ino-ro iw) 1))",
-    newSnippet: "false",
-    expectedFailMarker: "AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL",
-    description: "Weaken VFS read-only mount and immutable inode write refusal (-30 -EROFS)",
-  },
-  "vfs-path-escape-bypass": {
-    moduleName: "o1_vfs_proc_sys_dev_live",
-    oldSnippet: "(or (not (= (bit-and flags 1) 0)) (= dir-ino root-ino))",
-    newSnippet: "false",
-    expectedFailMarker: "AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL",
-    description: "Weaken VFS parent-traversal jail-root and NO_DOTDOT escape refusal (-18 -EXDEV)",
-  },
-  "avb-sig-verify-bypass": {
-    moduleName: "o1_avb2_ab_live",
-    oldSnippet: "(if (not (= sig-ok 1))\n                    -1438",
-    newSnippet: "(if false\n                    -1438",
-    expectedFailMarker: "AIUEOS_M3_AVB2_AB_FAIL",
-    description: "Weaken AVB2 RSA-2048 signature verification gate so untrusted vbmeta_x is admitted",
-  },
-  "avb-rollback-floor-bypass": {
-    moduleName: "o1_avb2_ab_live",
-    oldSnippet: "(< rb floor) -1435",
-    newSnippet: "false -1435",
-    expectedFailMarker: "AIUEOS_M3_AVB2_AB_FAIL",
-    description: "Weaken AVB2 anti-rollback floor enforcement so rollback index 2 passes floor 3",
-  },
+  "vfs-ro-write-bypass": { moduleName: "o1_vfs_proc_sys_dev_live", oldSnippet: "(or (= (mnt-ro mw) 1) (= (ino-ro iw) 1))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL", description: "Weaken VFS read-only mount and immutable inode write refusal (-30 -EROFS)" },
+  "vfs-path-escape-bypass": { moduleName: "o1_vfs_proc_sys_dev_live", oldSnippet: "(or (not (= (bit-and flags 1) 0)) (= dir-ino root-ino))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_VFS_PROC_SYS_DEV_FAIL", description: "Weaken VFS parent-traversal jail-root and NO_DOTDOT escape refusal (-18 -EXDEV)" },
+  "avb-sig-verify-bypass": { moduleName: "o1_avb2_ab_live", oldSnippet: "(if (not (= sig-ok 1))\n                    -1438", newSnippet: "(if false\n                    -1438", expectedFailMarker: "AIUEOS_M3_AVB2_AB_FAIL", description: "Weaken AVB2 RSA-2048 signature verification gate so untrusted vbmeta_x is admitted" },
+  "avb-rollback-floor-bypass": { moduleName: "o1_avb2_ab_live", oldSnippet: "(< rb floor) -1435", newSnippet: "false -1435", expectedFailMarker: "AIUEOS_M3_AVB2_AB_FAIL", description: "Weaken AVB2 anti-rollback floor enforcement so rollback index 2 passes floor 3" },
+  "ins-ro-prop-overwrite": { moduleName: "o1_init_netstack_live", oldSnippet: "(and (= (prop-ro pm) 1) (= (prop-set pm) 1))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_INIT_NETSTACK_FAIL", description: "Weaken PID 1 ro.* write-once property immutability refusal (-1515)" },
+  "ins-egress-default-bypass": { moduleName: "o1_init_netstack_live", oldSnippet: "(and (= (load-a 1096) 1) (uid-egress? uid))", newSnippet: "true", expectedFailMarker: "AIUEOS_M3_INIT_NETSTACK_FAIL", description: "Weaken Green-Cross default-egress-off gate (-1520)" },
 };
 
 export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
-  "zygote-uid-priv",
-  "dex-unknown-op",
-  "dex-fuel-exhaust",
-  "apk-v1-only",
-  "treble-vintf-domain",
-  "elf-wx-rwx",
-  "gpt-crc32",
-  "amdgpu-bar-wx",
-  "o1-pte-wx",
-  "o1-irq-spurious",
-  "o1-binder-wildcard",
-  "pmw-overlap-accept",
-  "pml-sticky-w2x",
-  "pml-cow-no-split",
-  "sxs-preempt-lock-holder",
-  "sxs-fd-aba-reuse",
-  "bnd-grant-bypass",
-  "bnd-ashmem-purge-pinned",
-  "skm-neverallow-bypass",
-  "skm-keymint-export-raw",
-  "vfs-ro-write-bypass",
-  "vfs-path-escape-bypass",
-  "avb-sig-verify-bypass",
-  "avb-rollback-floor-bypass",
+  "zygote-uid-priv", "dex-unknown-op", "dex-fuel-exhaust", "apk-v1-only",
+  "treble-vintf-domain", "elf-wx-rwx", "gpt-crc32", "amdgpu-bar-wx",
+  "o1-pte-wx", "o1-irq-spurious", "o1-binder-wildcard", "pmw-overlap-accept",
+  "pml-sticky-w2x", "pml-cow-no-split", "sxs-preempt-lock-holder", "sxs-fd-aba-reuse",
+  "bnd-grant-bypass", "bnd-ashmem-purge-pinned", "skm-neverallow-bypass", "skm-keymint-export-raw",
+  "vfs-ro-write-bypass", "vfs-path-escape-bypass", "avb-sig-verify-bypass", "avb-rollback-floor-bypass",
+  "ins-ro-prop-overwrite", "ins-egress-default-bypass",
 ];
 
 export interface ElfSegmentInfo {
@@ -1073,7 +1038,7 @@ export function evaluateBootOutput(exitCode: number, serialText: string): { pass
       reason: `unexpected QEMU exit code ${exitCode} (expected 85 from isa-debug-exit 0x2a)`,
     };
   }
-  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS, ...EXPECTED_VFS_MARKERS, ...EXPECTED_AVB_MARKERS].filter((m) => !serialText.includes(m));
+  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS, ...EXPECTED_VFS_MARKERS, ...EXPECTED_AVB_MARKERS, ...EXPECTED_INS_MARKERS].filter((m) => !serialText.includes(m));
   if (missing.length > 0) {
     return {
       passed: false,

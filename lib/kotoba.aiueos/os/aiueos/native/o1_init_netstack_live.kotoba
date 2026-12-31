@@ -1,0 +1,426 @@
+(ns aiueos.native.o1-init-netstack-live
+  ;; KOTOBA-1045 / KOTOBA-1048 gap node os-init-netstack (stage bit 18):
+  ;; Live .bss-backed pure-Kotoba PID 1 init service supervisor, write-once
+  ;; system property store, Green-Cross default-egress-off policy, SSRF/metadata
+  ;; block (169.254.0.0/16 & 0.0.0.0), privileged-port guard, and monotonic-gen
+  ;; TCP/UDP loopback socket engine. Zero C, zero assembly, zero heap alloc.
+  ;;
+  ;; Static memory (2 x 4096 B = 8 KiB .bss, Amu ADR 0385 / 0387):
+  ;;   bss-addr-0-4096:
+  ;;     0..255    : 16 PID 1 service slots (1..15, 16 B each: +0 hdr, +8 uid)
+  ;;                 hdr: state(0..3)|restarts(4..7)|max_restarts(8..11)|
+  ;;                      domain(12..19)|flags(20..27)|dep_mask(32..47)
+  ;;                 state: 0=STOPPED 1=STARTING 2=RUNNING 3=CRASHED 4=DISABLED
+  ;;     256..511  : 16 property slots (1..15, 16 B each: +0 meta, +8 val)
+  ;;                 meta: ro(0)|set(1)|owner_domain(8..15)|ns(16..19)
+  ;;     1024..1111: atomics (spinlock, init, running_svcs, crash_disabled_cnt,
+  ;;                 prop_denials, egress_denials, open_socks, next_sock_gen,
+  ;;                 tx_bytes, global_egress_flag, op_count)
+  ;;   bss-addr-1-4096:
+  ;;     0..127    : 8 UID egress grant slots (16 B each: +0 uid, +8 mask)
+  ;;     128..143  : interface flags (128 lo_up=1, 136 eth0_up=1)
+  ;;     256..767  : 16 socket slots (1..15, 32 B each: +0 hdr, +8 raddr,
+  ;;                 +16 uid, +24 pid)
+  ;;                 hdr: proto(0..3)|state(4..7)|gen(8..23)|lport(24..39)|rport(40..55)
+  ;;                 proto: 1=UDP 2=TCP  state: 0=CLOSED 1=BOUND 2=SYN_SENT 3=ESTAB
+  ;;     1024..2047: 16 loopback payload slots (1..15, 64 B each: +0 len, +8 word)
+  (:export [o1_ins_init
+            o1_ins_svc_register
+            o1_ins_svc_ctl
+            o1_ins_prop_set
+            o1_ins_net_policy
+            o1_ins_sock_open
+            o1_ins_sock_op
+            o1_ins_query]))
+
+(defn- bss-addr-0-4096 [] 0)
+(defn- bss-addr-1-4096 [] 0)
+
+(defn- p0-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-0-4096) 4096 off))
+(defn- p0-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-0-4096) 4096 off v))
+(defn- p1-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-1-4096) 4096 off))
+(defn- p1-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-1-4096) 4096 off v))
+
+;; ---- Atomic SMP helpers ----
+(defn- spin-lock [rem :i64] :i64
+  (cond
+    (<= rem 0) -963
+    (= (kernel-atomic-cas64 (+ (bss-addr-0-4096) 1024) 0 1) 0) 0
+    :else (spin-lock (- rem 1))))
+
+(defn- spin-unlock [] :i64 (kernel-atomic-store-rel (+ (bss-addr-0-4096) 1024) 0))
+(defn- bump [off :i64] :i64 (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) 1))
+(defn- bump-by [off :i64 d :i64] :i64 (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) d))
+(defn- load-a [off :i64] :i64 (kernel-atomic-load-acq (+ (bss-addr-0-4096) off)))
+(defn- store-r [off :i64 v :i64] :i64 (kernel-atomic-store-rel (+ (bss-addr-0-4096) off) v))
+(defn- init-ok? [] :bool (= (load-a 1032) 1))
+
+;; ---- Service packing ----
+(defn- svc-hdr-get [id :i64] :i64 (p0-get (* id 16)))
+(defn- svc-hdr-set [id :i64 w :i64] :i64 (p0-set (* id 16) w))
+(defn- svc-uid-set [id :i64 u :i64] :i64 (p0-set (+ (* id 16) 8) u))
+(defn- svc-state [w :i64] :i64 (bit-and w 15))
+(defn- svc-restarts [w :i64] :i64 (bit-and (u64-shift-right w 4) 15))
+(defn- svc-maxr [w :i64] :i64 (bit-and (u64-shift-right w 8) 15))
+(defn- svc-dom [w :i64] :i64 (bit-and (u64-shift-right w 12) 255))
+(defn- svc-flags [w :i64] :i64 (bit-and (u64-shift-right w 20) 255))
+(defn- svc-deps [w :i64] :i64 (bit-and (u64-shift-right w 32) 65535))
+(defn- svc-pack [st :i64 rst :i64 mx :i64 dom :i64 fl :i64 deps :i64] :i64
+  (bit-or (bit-and st 15)
+    (bit-or (* (bit-and rst 15) 16)
+      (bit-or (* (bit-and mx 15) 256)
+        (bit-or (* (bit-and dom 255) 4096)
+          (bit-or (* (bit-and fl 255) 1048576)
+                  (* (bit-and deps 65535) 4294967296)))))))
+(defn- svc-with-sr [w :i64 st :i64 rst :i64] :i64
+  (svc-pack st rst (svc-maxr w) (svc-dom w) (svc-flags w) (svc-deps w)))
+
+;; ---- Property packing ----
+(defn- prop-meta-get [id :i64] :i64 (p0-get (+ 256 (* id 16))))
+(defn- prop-meta-set [id :i64 w :i64] :i64 (p0-set (+ 256 (* id 16)) w))
+(defn- prop-val-get [id :i64] :i64 (p0-get (+ 264 (* id 16))))
+(defn- prop-val-set [id :i64 v :i64] :i64 (p0-set (+ 264 (* id 16)) v))
+(defn- prop-ro [m :i64] :i64 (bit-and m 1))
+(defn- prop-set [m :i64] :i64 (bit-and (u64-shift-right m 1) 1))
+(defn- prop-dom [m :i64] :i64 (bit-and (u64-shift-right m 8) 255))
+(defn- prop-pack [ro :i64 is-set :i64 dom :i64 ns :i64] :i64
+  (bit-or (bit-and ro 1)
+    (bit-or (* (bit-and is-set 1) 2)
+      (bit-or (* (bit-and dom 255) 256)
+              (* (bit-and ns 15) 65536)))))
+
+;; ---- Socket packing ----
+(defn- sk-off [slot :i64] :i64 (+ 256 (* slot 32)))
+(defn- sk-hdr-get [s :i64] :i64 (p1-get (sk-off s)))
+(defn- sk-hdr-set [s :i64 w :i64] :i64 (p1-set (sk-off s) w))
+(defn- sk-raddr-get [s :i64] :i64 (p1-get (+ (sk-off s) 8)))
+(defn- sk-raddr-set [s :i64 a :i64] :i64 (p1-set (+ (sk-off s) 8) a))
+(defn- sk-uid-get [s :i64] :i64 (p1-get (+ (sk-off s) 16)))
+(defn- sk-uid-set [s :i64 u :i64] :i64 (p1-set (+ (sk-off s) 16) u))
+(defn- sk-pid-get [s :i64] :i64 (p1-get (+ (sk-off s) 24)))
+(defn- sk-pid-set [s :i64 p :i64] :i64 (p1-set (+ (sk-off s) 24) p))
+(defn- sk-proto [w :i64] :i64 (bit-and w 15))
+(defn- sk-state [w :i64] :i64 (bit-and (u64-shift-right w 4) 15))
+(defn- sk-gen [w :i64] :i64 (bit-and (u64-shift-right w 8) 65535))
+(defn- sk-lport [w :i64] :i64 (bit-and (u64-shift-right w 24) 65535))
+(defn- sk-rport [w :i64] :i64 (bit-and (u64-shift-right w 40) 65535))
+(defn- sk-pack [proto :i64 st :i64 gen :i64 lp :i64 rp :i64] :i64
+  (bit-or (bit-and proto 15)
+    (bit-or (* (bit-and st 15) 16)
+      (bit-or (* (bit-and gen 65535) 256)
+        (bit-or (* (bit-and lp 65535) 16777216)
+                (* (bit-and rp 65535) 1099511627776))))))
+(defn- buf-len-set [s :i64 n :i64] :i64 (p1-set (+ 1024 (* s 64)) n))
+(defn- buf-word-get [s :i64] :i64 (p1-get (+ 1032 (* s 64))))
+(defn- buf-word-set [s :i64 w :i64] :i64 (p1-set (+ 1032 (* s 64)) w))
+
+;; ---- Helpers ----
+(defn- zero-u64-arr [base :i64 idx :i64 cnt :i64] :i64
+  (if (>= idx cnt) 0
+    (let [w (kernel-store-u64-4k base 4096 (* idx 8) 0)]
+      (zero-u64-arr base (+ idx 1) cnt))))
+
+(defn- valid-slot? [s :i64] :bool (and (>= s 1) (<= s 15)))
+
+(defn- deps-running? [deps :i64 i :i64] :bool
+  (cond
+    (> i 15) true
+    (= (bit-and (u64-shift-right deps i) 1) 0) (deps-running? deps (+ i 1))
+    (= (svc-state (svc-hdr-get i)) 2) (deps-running? deps (+ i 1))
+    :else false))
+
+(defn- uid-grant-find [uid :i64 i :i64] :i64
+  (cond
+    (>= i 8) -1
+    (and (= (p1-get (* i 16)) uid) (not (= (p1-get (+ (* i 16) 8)) 0))) i
+    :else (uid-grant-find uid (+ i 1))))
+
+(defn- uid-grant-free [i :i64] :i64
+  (cond
+    (>= i 8) -1
+    (= (p1-get (+ (* i 16) 8)) 0) i
+    :else (uid-grant-free (+ i 1))))
+
+(defn- uid-egress? [uid :i64] :bool
+  (let [idx (uid-grant-find uid 0)]
+    (if (< idx 0) false (= (bit-and (p1-get (+ (* idx 16) 8)) 1) 1))))
+
+(defn- egress-allowed? [raddr :i64 uid :i64] :bool
+  (if (= raddr 2130706433)
+    true
+    (and (= (load-a 1096) 1) (uid-egress? uid))))
+
+(defn- ssrf-blocked? [raddr :i64] :bool
+  (or (= raddr 0)
+      (and (>= raddr 2851995648) (<= raddr 2852061183))))
+
+(defn- port-in-use? [lport :i64 i :i64] :bool
+  (cond
+    (> i 15) false
+    (let [w (sk-hdr-get i)] (and (> (sk-gen w) 0) (= (sk-lport w) lport))) true
+    :else (port-in-use? lport (+ i 1))))
+
+(defn- find-free-sock [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (sk-gen (sk-hdr-get i)) 0) i
+    :else (find-free-sock (+ i 1))))
+
+(defn- check-handle [h :i64 pid :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (sk-hdr-get slot)]
+          (cond
+            (or (= (sk-gen w) 0) (not (= (sk-gen w) hgen)) (not (= (sk-pid-get slot) pid))) -9
+            :else slot)))))
+
+;; ---- Locked Operations ----
+(defn- seed-props [] :i64
+  (let [a (prop-meta-set 1 (prop-pack 1 1 1 1))
+        b (prop-val-set 1 1)
+        c (prop-meta-set 2 (prop-pack 1 1 1 1))
+        d (prop-val-set 2 1)
+        e (prop-meta-set 3 (prop-pack 1 1 1 1))
+        f (prop-val-set 3 10)
+        g (prop-meta-set 4 (prop-pack 0 1 1 2))
+        h (prop-val-set 4 0)
+        i (prop-meta-set 5 (prop-pack 0 1 2 3))
+        j (prop-val-set 5 0)]
+    5))
+
+(defn- svc-reg-locked [id :i64 uid :i64 dom :i64 deps :i64 mx :i64] :i64
+  (cond
+    (or (not (valid-slot? id)) (< uid 0) (< dom 1) (> dom 255) (< mx 1) (> mx 8)) -22
+    (not (= (bit-and (svc-flags (svc-hdr-get id)) 1) 0)) -1511
+    :else
+      (let [w (svc-hdr-set id (svc-pack 0 0 mx dom 1 deps))
+            u (svc-uid-set id uid)
+            op (bump 1104)]
+        id)))
+
+(defn- svc-ctl-locked [id :i64 op :i64 caller-uid :i64 arg :i64] :i64
+  (cond
+    (not (= caller-uid 0)) -1
+    (not (valid-slot? id)) -22
+    :else
+      (let [w (svc-hdr-get id)
+            st (svc-state w)
+            rst (svc-restarts w)
+            mx (svc-maxr w)
+            deps (svc-deps w)]
+        (cond
+          (= (bit-and (svc-flags w) 1) 0) -22
+          (= op 1)
+            (cond
+              (= st 4) -1513
+              (not (deps-running? deps 1)) -1512
+              :else
+                (let [u (svc-hdr-set id (svc-with-sr w 2 rst))
+                      r (if (not (= st 2)) (bump 1040) 0)
+                      o (bump 1104)]
+                  2))
+          (= op 2)
+            (let [u (svc-hdr-set id (svc-with-sr w 0 rst))
+                  r (if (= st 2) (bump-by 1040 -1) 0)
+                  o (bump 1104)]
+              0)
+          (= op 3)
+            (let [nr (+ rst 1)
+                  r (if (= st 2) (bump-by 1040 -1) 0)
+                  o (bump 1104)]
+              (if (>= nr mx)
+                (let [u (svc-hdr-set id (svc-with-sr w 4 nr))
+                      d (bump 1048)]
+                  -1513)
+                (let [u (svc-hdr-set id (svc-with-sr w 3 nr))]
+                  nr)))
+          (= op 4)
+            (cond
+              (= st 4) -1513
+              (not (deps-running? deps 1)) -1512
+              :else
+                (let [u (svc-hdr-set id (svc-with-sr w 2 rst))
+                      r (if (not (= st 2)) (bump 1040) 0)
+                      o (bump 1104)]
+                  2))
+          :else -22))))
+
+(defn- prop-set-locked [id :i64 val :i64 ro-flag :i64 dom :i64] :i64
+  (cond
+    (or (not (valid-slot? id)) (< dom 1) (> dom 255)) -22
+    :else
+      (let [pm (prop-meta-get id)]
+        (cond
+          (and (= (prop-ro pm) 1) (= (prop-set pm) 1))
+            (let [d (bump 1056)] -1515)
+          (and (= (prop-set pm) 1) (not (= dom 1)) (not (= dom (prop-dom pm))))
+            (let [d (bump 1056)] -1514)
+          (= (prop-set pm) 0)
+            (let [m (prop-meta-set id (prop-pack (if (= ro-flag 1) 1 0) 1 dom (if (= ro-flag 1) 1 2)))
+                  v (prop-val-set id val)
+                  o (bump 1104)]
+              val)
+          :else
+            (let [v (prop-val-set id val)
+                  o (bump 1104)]
+              val)))))
+
+(defn- net-policy-locked [op :i64 uid :i64 gv :i64 caller-uid :i64] :i64
+  (cond
+    (not (= caller-uid 0)) -1
+    (= op 1)
+      (if (or (< uid 0) (and (not (= gv 0)) (not (= gv 1)))) -22
+        (let [ex (uid-grant-find uid 0)
+              idx (if (>= ex 0) ex (uid-grant-free 0))]
+          (if (< idx 0) -22
+            (let [a (p1-set (* idx 16) (if (= gv 1) uid 0))
+                  b (p1-set (+ (* idx 16) 8) gv)
+                  o (bump 1104)]
+              gv))))
+    (= op 2)
+      (if (and (not (= gv 0)) (not (= gv 1))) -22
+        (let [g (store-r 1096 gv)
+              p (prop-val-set 5 gv)
+              o (bump 1104)]
+          gv))
+    (= op 3) (if (uid-egress? uid) 1 0)
+    :else -22))
+
+(defn- sock-open-locked [proto :i64 uid :i64 pid :i64] :i64
+  (cond
+    (or (and (not (= proto 1)) (not (= proto 2))) (< uid 0) (<= pid 0)) -22
+    :else
+      (let [slot (find-free-sock 1)]
+        (if (< slot 0) -1521
+          (let [gen (+ (bump 1080) 0)
+                a (sk-hdr-set slot (sk-pack proto 0 gen 0 0))
+                b (sk-raddr-set slot 0)
+                c (sk-uid-set slot uid)
+                d (sk-pid-set slot pid)
+                e (bump 1072)
+                o (bump 1104)]
+            (+ slot (* gen 64)))))))
+
+(defn- sock-op-locked [h :i64 op :i64 a0 :i64 a1 :i64 pid :i64] :i64
+  (let [slot (check-handle h pid)]
+    (if (< slot 0) slot
+      (let [w (sk-hdr-get slot)
+            proto (sk-proto w)
+            st (sk-state w)
+            gen (sk-gen w)
+            lp (sk-lport w)
+            rp (sk-rport w)
+            uid (sk-uid-get slot)
+            ra (sk-raddr-get slot)]
+        (cond
+          (= op 1)
+            (cond
+              (or (<= a0 0) (> a0 65535)) -22
+              (and (< a0 1024) (not (= uid 0))) -1523
+              (port-in-use? a0 1) -1522
+              :else (let [u (sk-hdr-set slot (sk-pack proto 1 gen a0 rp)) o (bump 1104)] a0))
+          (= op 2)
+            (cond
+              (or (<= a1 0) (> a1 65535)) -22
+              (ssrf-blocked? a0) (let [d (bump 1064)] -1524)
+              (not (egress-allowed? a0 uid)) (let [d (bump 1064)] -1520)
+              :else
+                (let [nst (if (= proto 2) 2 3)
+                      u (sk-hdr-set slot (sk-pack proto nst gen lp a1))
+                      r (sk-raddr-set slot a0)
+                      o (bump 1104)]
+                  nst))
+          (= op 3)
+            (cond
+              (or (not (= proto 2)) (not (= st 2)) (not (= ra 2130706433))) -1525
+              :else (let [u (sk-hdr-set slot (sk-pack proto 3 gen lp rp)) o (bump 1104)] 3))
+          (= op 4)
+            (cond
+              (not (= st 3)) -1525
+              (<= a1 0) -22
+              (ssrf-blocked? ra) (let [d (bump 1064)] -1524)
+              (not (egress-allowed? ra uid)) (let [d (bump 1064)] -1520)
+              :else
+                (let [bl (buf-len-set slot a1)
+                      bw (buf-word-set slot a0)
+                      tx (bump-by 1088 a1)
+                      o (bump 1104)]
+                  a1))
+          (= op 5)
+            (let [ps (bit-and a0 63)
+                  peer (if (valid-slot? ps) (check-handle a0 (sk-pid-get ps)) -9)]
+              (cond
+                (< peer 0) -9
+                (or (not (= st 3)) (not (= ra 2130706433)) (not (= (sk-lport (sk-hdr-get peer)) rp))) -1525
+                :else (let [o (bump 1104)] (buf-word-get peer))))
+          (= op 6)
+            (let [u (sk-hdr-set slot 0)
+                  r (sk-raddr-set slot 0)
+                  c (bump-by 1072 -1)
+                  o (bump 1104)]
+              0)
+          :else -22)))))
+
+;; ---- Exported C-ABI Kernel Functions (8 exports, <= 5 :i64 params each) ----
+(defn o1_ins_init [egress-default :i64 max-restarts-cap :i64] :i64
+  (cond
+    (not (= egress-default 0)) -1520
+    (or (< max-restarts-cap 1) (> max-restarts-cap 8)) -22
+    :else
+      (let [z0 (zero-u64-arr (bss-addr-0-4096) 0 512)
+            z1 (zero-u64-arr (bss-addr-1-4096) 0 512)
+            cnt (seed-props)
+            l0 (p1-set 128 1)
+            l1 (p1-set 136 1)
+            ng (store-r 1080 1)
+            eg (store-r 1096 0)
+            lk (store-r 1024 0)
+            in (store-r 1032 1)]
+        cnt)))
+
+(defn o1_ins_svc_register [svc-id :i64 uid :i64 domain :i64 dep-mask :i64 max-restarts :i64] :i64
+  (if (not (init-ok?)) -22
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (svc-reg-locked svc-id uid domain dep-mask max-restarts) u (spin-unlock)] r)))))
+
+(defn o1_ins_svc_ctl [svc-id :i64 op :i64 caller-uid :i64 arg :i64] :i64
+  (if (not (init-ok?)) -22
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (svc-ctl-locked svc-id op caller-uid arg) u (spin-unlock)] r)))))
+
+(defn o1_ins_prop_set [prop-id :i64 val :i64 ro-flag :i64 caller-domain :i64] :i64
+  (if (not (init-ok?)) -22
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (prop-set-locked prop-id val ro-flag caller-domain) u (spin-unlock)] r)))))
+
+(defn o1_ins_net_policy [op :i64 uid :i64 grant-val :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -22
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (net-policy-locked op uid grant-val caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_ins_sock_open [proto :i64 uid :i64 pid :i64] :i64
+  (if (not (init-ok?)) -22
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (sock-open-locked proto uid pid) u (spin-unlock)] r)))))
+
+(defn o1_ins_sock_op [handle :i64 op :i64 a0 :i64 a1 :i64 caller-pid :i64] :i64
+  (if (not (init-ok?)) -22
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (sock-op-locked handle op a0 a1 caller-pid) u (spin-unlock)] r)))))
+
+(defn o1_ins_query [kind :i64 arg :i64] :i64
+  (cond
+    (= kind 0) (load-a 1040)
+    (= kind 1) (load-a 1048)
+    (= kind 2) (load-a 1056)
+    (= kind 3) (load-a 1064)
+    (= kind 4) (load-a 1072)
+    (= kind 5) (load-a 1088)
+    (= kind 6) (load-a 1096)
+    (= kind 7) (load-a 1024)
+    (= kind 8) (if (valid-slot? arg) (prop-val-get arg) -22)
+    (= kind 9) (if (valid-slot? arg) (svc-state (svc-hdr-get arg)) -22)
+    :else -22))

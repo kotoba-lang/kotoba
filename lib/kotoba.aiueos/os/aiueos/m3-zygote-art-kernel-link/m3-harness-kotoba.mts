@@ -27,6 +27,7 @@
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { INS_STAGE } from "./m3-ins-stage.mts";
 
 export const HARNESS_TARGET = "x86_64-aiueos-kernel-v1";
 export const HARNESS_DIR_NAME = "harness";
@@ -85,6 +86,7 @@ export const DRIVEN_EXPORTS: readonly string[] = [
   "o1_vfs_init", "o1_vfs_mount", "o1_vfs_resolve", "o1_vfs_open", "o1_vfs_read", "o1_vfs_write", "o1_vfs_close", "o1_vfs_query",
   "o1_avb_rsa2048_sha256_verify",
   "o1_avb_map_disk", "o1_avb_parse_disk", "o1_avb_verify_slot", "o1_avb_boot_select", "o1_avb_mark_slot", "o1_avb_query",
+  "o1_ins_init", "o1_ins_svc_register", "o1_ins_svc_ctl", "o1_ins_prop_set", "o1_ins_net_policy", "o1_ins_sock_open", "o1_ins_sock_op", "o1_ins_query",
 ];
 
 /** Linker alias for a Kotoba export: `-` becomes `_`, a trailing `?` becomes `_p`. */
@@ -715,6 +717,7 @@ export const HARNESS_STAGES: readonly HarnessStage[] = [
       c("vfs.q_mnts", "(o1_vfs_query 4 0)", 31),
     ],
   },
+  INS_STAGE,
 ];
 
 // ---------------------------------------------------------------------------
@@ -726,65 +729,17 @@ export const HARNESS_STAGES: readonly HarnessStage[] = [
 
 /** Kotoba sources of the C-free drivers linked into the M3 kernel (repo-relative). */
 export const DRIVER_SOURCES: ReadonlyArray<{ name: string; relPath: string; exports: readonly string[] }> = [
-  {
-    name: "o1_e1000e_driver",
-    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_e1000e_driver.kotoba",
-    exports: ["o1_e1000e_probe", "o1_mmio_map_bar", "o1_e1000e_init", "o1_e1000e_link", "o1_e1000e_arp"],
-  },
-  {
-    // Not a driver: the kernel-codegen object (os-x86-kernel-codegen) rides the same compile-and-link list.
-    name: "o1_kernel_codegen",
-    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_kernel_codegen.kotoba",
-    exports: ["o1_kcg_ident_len", "o1_tsc_ns_bits", "o1_tsc_ns"],
-  },
-  {
-    // Not a driver: the C-free PMM/VMM slice (os-cfree-pmm-vmm) rides the same compile-and-link list.
-    name: "o1_pmm_vmm_cfree",
-    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_pmm_vmm_cfree.kotoba",
-    exports: ["o1_vma_pack", "o1_vma_admit_map", "o1_vma_admit_fault", "o1_vma_admit_mprotect", "o1_vma_admit_unmap", "o1_pmm_vmm_cfree_selftest"],
-  },
-  {
-    // Not a driver: live .bss-backed PMM/VMM/PTE/CoW/TLB engine (os-cfree-pmm-vmm).
-    name: "o1_pmm_vmm_live",
-    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_pmm_vmm_live.kotoba",
-    exports: ["o1_pml_init", "o1_pml_mmap", "o1_pml_mprotect", "o1_pml_cow_share", "o1_pml_fault", "o1_pml_unmap", "o1_pml_page_rw", "o1_pml_query"],
-  },
-  {
-    // Not a driver: live .bss-backed SMP scheduler + dual-ISA syscall/FD/futex/epoll engine (os-smp-sched-syscall).
-    name: "o1_smp_sched_live",
-    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_smp_sched_live.kotoba",
-    exports: ["o1_sxs_init", "o1_sxs_spawn", "o1_sxs_tick", "o1_sxs_ctl", "o1_sxs_syscall", "o1_sxs_futex", "o1_sxs_epoll", "o1_sxs_query"],
-  },
-  {
-    // Not a driver: live .bss-backed Binder IPC + Ashmem/DMA-Buf engine (os-binder-ashmem).
-    name: "o1_binder_ashmem_live",
-    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_binder_ashmem_live.kotoba",
-    exports: ["o1_bnd_init", "o1_bnd_proc_reg", "o1_bnd_service", "o1_bnd_tx", "o1_bnd_ashmem_create", "o1_bnd_ashmem_op", "o1_bnd_shm_rw", "o1_bnd_query"],
-  },
-  {
-    // Not a driver: live .bss-backed SELinux grant bridge + software Keystore2/KeyMint engine (os-selinux-keymint).
-    name: "o1_selinux_keymint_live",
-    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_selinux_keymint_live.kotoba",
-    exports: ["o1_skm_init", "o1_skm_policy", "o1_skm_check", "o1_skm_transition", "o1_skm_key_gen", "o1_skm_key_op", "o1_skm_tamper_or_clock", "o1_skm_query"],
-  },
-  {
-    // Not a driver: live .bss-backed VFS mount/inode/FD + /proc /sys /dev engine (os-vfs-proc-sys-dev).
-    name: "o1_vfs_proc_sys_dev_live",
-    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_vfs_proc_sys_dev_live.kotoba",
-    exports: ["o1_vfs_init", "o1_vfs_mount", "o1_vfs_resolve", "o1_vfs_open", "o1_vfs_read", "o1_vfs_write", "o1_vfs_close", "o1_vfs_query"],
-  },
-  {
-    // Pinned public AOSP testkey_rsa2048 verifier for AVB 2.0 (os-avb2-ab-kvm).
-    name: "o1_avb_rsa2048",
-    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_avb_rsa2048.kotoba",
-    exports: ["o1_avb_rsa2048_sha256_verify"],
-  },
-  {
-    // Live .bss-backed AVB 2.0 verified-boot & A/B slot engine (os-avb2-ab-kvm).
-    name: "o1_avb2_ab_live",
-    relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_avb2_ab_live.kotoba",
-    exports: ["o1_avb_map_disk", "o1_avb_parse_disk", "o1_avb_verify_slot", "o1_avb_boot_select", "o1_avb_mark_slot", "o1_avb_query"],
-  },
+  { name: "o1_e1000e_driver", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_e1000e_driver.kotoba", exports: ["o1_e1000e_probe", "o1_mmio_map_bar", "o1_e1000e_init", "o1_e1000e_link", "o1_e1000e_arp"] },
+  { name: "o1_kernel_codegen", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_kernel_codegen.kotoba", exports: ["o1_kcg_ident_len", "o1_tsc_ns_bits", "o1_tsc_ns"] },
+  { name: "o1_pmm_vmm_cfree", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_pmm_vmm_cfree.kotoba", exports: ["o1_vma_pack", "o1_vma_admit_map", "o1_vma_admit_fault", "o1_vma_admit_mprotect", "o1_vma_admit_unmap", "o1_pmm_vmm_cfree_selftest"] },
+  { name: "o1_pmm_vmm_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_pmm_vmm_live.kotoba", exports: ["o1_pml_init", "o1_pml_mmap", "o1_pml_mprotect", "o1_pml_cow_share", "o1_pml_fault", "o1_pml_unmap", "o1_pml_page_rw", "o1_pml_query"] },
+  { name: "o1_smp_sched_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_smp_sched_live.kotoba", exports: ["o1_sxs_init", "o1_sxs_spawn", "o1_sxs_tick", "o1_sxs_ctl", "o1_sxs_syscall", "o1_sxs_futex", "o1_sxs_epoll", "o1_sxs_query"] },
+  { name: "o1_binder_ashmem_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_binder_ashmem_live.kotoba", exports: ["o1_bnd_init", "o1_bnd_proc_reg", "o1_bnd_service", "o1_bnd_tx", "o1_bnd_ashmem_create", "o1_bnd_ashmem_op", "o1_bnd_shm_rw", "o1_bnd_query"] },
+  { name: "o1_selinux_keymint_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_selinux_keymint_live.kotoba", exports: ["o1_skm_init", "o1_skm_policy", "o1_skm_check", "o1_skm_transition", "o1_skm_key_gen", "o1_skm_key_op", "o1_skm_tamper_or_clock", "o1_skm_query"] },
+  { name: "o1_vfs_proc_sys_dev_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_vfs_proc_sys_dev_live.kotoba", exports: ["o1_vfs_init", "o1_vfs_mount", "o1_vfs_resolve", "o1_vfs_open", "o1_vfs_read", "o1_vfs_write", "o1_vfs_close", "o1_vfs_query"] },
+  { name: "o1_avb_rsa2048", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_avb_rsa2048.kotoba", exports: ["o1_avb_rsa2048_sha256_verify"] },
+  { name: "o1_avb2_ab_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_avb2_ab_live.kotoba", exports: ["o1_avb_map_disk", "o1_avb_parse_disk", "o1_avb_verify_slot", "o1_avb_boot_select", "o1_avb_mark_slot", "o1_avb_query"] },
+  { name: "o1_init_netstack_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_init_netstack_live.kotoba", exports: ["o1_ins_init", "o1_ins_svc_register", "o1_ins_svc_ctl", "o1_ins_prop_set", "o1_ins_net_policy", "o1_ins_sock_open", "o1_ins_sock_op", "o1_ins_query"] },
 ];
 /** Fuel for the driver objects: the reset, DD and RX polls are bounded loops of up to 5,000,000 rounds. */
 export const DRIVER_FUEL = 1073741824;
