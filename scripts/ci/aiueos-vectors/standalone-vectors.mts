@@ -1,12 +1,15 @@
-// Independent RFC / standard algorithmic vectors for 82 standalone reproduced
-// AIUEOS kernel `.o` objects (104 exported symbols) that have no `.edn` contract
+// Independent RFC / standard algorithmic vectors for 105 standalone reproduced
+// AIUEOS kernel `.o` objects (137 exported symbols) that have no `.edn` contract
 // file yet (kotoba-lang/aiueos#406).
 import { asciiBytes, type ContractSpec, hexToBytes, type PreparedVector } from "./edn.mts";
 import { STANDALONE_SUITES_DRIVERS } from "./standalone-vectors-drivers.mts";
 import { STANDALONE_SUITES_EXTRA } from "./standalone-vectors-extra.mts";
 import { STANDALONE_SUITES_KERNEL } from "./standalone-vectors-kernel.mts";
 import { STANDALONE_SUITES_NET } from "./standalone-vectors-net.mts";
+import { STANDALONE_SUITES_PARSERS } from "./standalone-vectors-parsers.mts";
 import { STANDALONE_SUITES_STORAGE } from "./standalone-vectors-storage.mts";
+import { STANDALONE_SUITES_SYS } from "./standalone-vectors-sys.mts";
+import { STANDALONE_SUITES_TLS13 } from "./standalone-vectors-tls13.mts";
 
 export type StandaloneSuite = {
   spec: ContractSpec;
@@ -224,4 +227,7 @@ export const STANDALONE_SUITES: readonly StandaloneSuite[] = [
   ...STANDALONE_SUITES_STORAGE,
   ...STANDALONE_SUITES_DRIVERS,
   ...STANDALONE_SUITES_NET,
+  ...STANDALONE_SUITES_TLS13,
+  ...STANDALONE_SUITES_PARSERS,
+  ...STANDALONE_SUITES_SYS,
 ];

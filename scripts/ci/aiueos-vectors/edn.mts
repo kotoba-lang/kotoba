@@ -23,6 +23,7 @@ export type StepCall = {
   args: string[];
   expected: bigint;
   expectedRelToBuf?: boolean;
+  expectedRange?: readonly [bigint, bigint];
   expectMemory: MemoryExpect[];
 };
 export type PreparedVector = {

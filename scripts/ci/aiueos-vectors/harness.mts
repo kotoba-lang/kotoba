@@ -24,13 +24,24 @@ const generateHarnessC = (specs: readonly ContractSpec[]): string => {
       `  else if (strcmp(sym, "${s.symbol}") == 0 && nargs == ${s.arity}) *rc_out = ${s.symbol}(${callArgs});`,
     );
   }
+  const hasSha256Region = seenSyms.has("kotoba_aiueos_sha256_region");
+  const shaBridge = hasSha256Region
+    ? `
+int64_t kotoba_aiueos_sha256(uintptr_t in, uintptr_t n, uintptr_t out, uintptr_t ws, uintptr_t wn) {
+  if (!out || !ws || wn < 512) return 0;
+  if (kotoba_aiueos_sha256_region(ws, wn, in, n) != 0) return 0;
+  memcpy((void *)out, (const uint8_t *)ws + 424, 32);
+  return 1;
+}
+`
+    : "";
   return `#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-${decls.join("\n")}
+${decls.join("\n")}${shaBridge}
 
 typedef struct { uint8_t *data; size_t len; } FileSlot;
 static FileSlot g_slots[8];

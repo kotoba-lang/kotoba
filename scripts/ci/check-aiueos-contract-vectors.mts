@@ -1,9 +1,10 @@
-// Native x86_64 ELF64 contract vector verifier for 126 standalone reproduced
-// AIUEOS kernel objects (44 existing .edn contracts including 2 offline
-// synthetic Qwen3.8 GGUF contracts, plus 82 standalone RFC/algo/subsystem
-// objects / 104 symbols) plus provenance-pinned qwen35-matvec.o (127 total,
-// kotoba-lang/aiueos#406). Compiler-blocked and byte-drift contracts remain
-// reported explicitly without weakening checks.
+// Native x86_64 ELF64 contract vector verifier for all 155 reproduced AIUEOS
+// kernel objects: 149 executed live in Ring-3 (44 existing .edn contracts
+// including 2 offline synthetic Qwen3.8 GGUF contracts, plus 105 standalone
+// RFC/algo/subsystem/TLS 1.3 objects / 137 symbols) plus 6 strictly Ring-0-only
+// objects accounted fail-closed, plus provenance-pinned qwen35-matvec.o (150
+// live-executed total, kotoba-lang/aiueos#406). Compiler-blocked, byte-drift,
+// and non-standalone categories remain reported explicitly without weakening checks.
 import { createHash } from "node:crypto";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -139,6 +140,15 @@ export const NOT_STANDALONE_KERNEL_OBJECTS: readonly { contract: string; reason:
   { contract: "unixfs-file-admit-v1.edn", reason: "No committed unixfs-file-admit.o in os/aiueos/kotoba/" },
 ];
 
+export const RING0_PRIVILEGED_OBJECTS: readonly { objectFile: string; reason: string }[] = [
+  { objectFile: "apic.o", reason: "Ring-0-only: fixed LAPIC MMIO 0xfee00020..0xfee003e0 plus extern msr_read/msr_write" },
+  { objectFile: "msr-read.o", reason: "Ring-0-only: executes privileged rdmsr instruction" },
+  { objectFile: "msr-write.o", reason: "Ring-0-only: executes privileged wrmsr instruction" },
+  { objectFile: "pic-disable.o", reason: "Ring-0-only: executes port I/O outb to 8259 PIC (0x20/0x21/0x80/0xa0/0xa1)" },
+  { objectFile: "pci-config-read.o", reason: "Ring-0-only: executes port I/O outl/inl to PCI config ports (0xcf8/0xcfc)" },
+  { objectFile: "pci-config-write.o", reason: "Ring-0-only: executes port I/O outl to PCI config ports (0xcf8/0xcfc)" },
+];
+
 export type ContractResult = {
   contract: string;
   object: string;
@@ -154,6 +164,7 @@ export type Receipt = {
   executedCount: number;
   standaloneObjectsExecuted: number;
   totalReproducedObjectsVerified: number;
+  ring0PrivilegedCount: number;
   provenancePinnedObjectsExecuted: number;
   totalObjectsVerified: number;
   totalVectors: number;
@@ -162,6 +173,7 @@ export type Receipt = {
   executed: ContractResult[];
   standaloneExecuted: ContractResult[];
   provenancePinnedExecuted: ContractResult[];
+  ring0PrivilegedObjects: typeof RING0_PRIVILEGED_OBJECTS;
   contractDriftFromObject: typeof CONTRACT_DRIFT_FROM_OBJECT;
   blockedByCompiler: typeof BLOCKED_BY_COMPILER;
   provenancePinnedFuelFollowup: typeof PROVENANCE_PINNED_FUEL_FOLLOWUP;
@@ -221,8 +233,15 @@ const runPrepared = async (
       stepsCount++;
       const actual = st.expectedRelToBuf ? out.rc - out.bufAddr : out.rc;
       seenReasons.add(actual);
-      if (actual !== st.expected) {
-        errors.push(`${spec.contractFile}:${label}: expected rc=${st.expected}, got ${actual}`);
+      const inRange = st.expectedRange
+        ? actual >= st.expectedRange[0] && actual <= st.expectedRange[1]
+        : actual === st.expected;
+      if (!inRange) {
+        errors.push(
+          st.expectedRange
+            ? `${spec.contractFile}:${label}: expected rc in [${st.expectedRange[0]}, ${st.expectedRange[1]}], got ${actual}`
+            : `${spec.contractFile}:${label}: expected rc=${st.expected}, got ${actual}`,
+        );
       }
       for (let mi = 0; mi < st.expectMemory.length; mi++) {
         const exp = st.expectMemory[mi];
@@ -256,14 +275,31 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
     try { await access(path.join(objectsDir, spec.objectFile)); }
     catch { errors.push(`${spec.objectFile}: missing object file`); }
   }
+  const ring0Set = new Set<string>();
+  for (const r0 of RING0_PRIVILEGED_OBJECTS) {
+    if (ring0Set.has(r0.objectFile)) {
+      errors.push(`${r0.objectFile}: duplicate entry in RING0_PRIVILEGED_OBJECTS`);
+      continue;
+    }
+    ring0Set.add(r0.objectFile);
+    if (checkedObjs.has(r0.objectFile)) {
+      errors.push(`${r0.objectFile}: listed as Ring-0-only but also executed in Ring-3`);
+    }
+    if (!repro.reproduced[r0.objectFile]) {
+      errors.push(`${r0.objectFile}: missing from native-reproduction.json reproduced`);
+    }
+    try { await access(path.join(objectsDir, r0.objectFile)); }
+    catch { errors.push(`${r0.objectFile}: missing Ring-0 object file`); }
+  }
   try { await verifyMatvecProvenance(objectsDir); }
   catch (err) { errors.push(err instanceof Error ? err.message : String(err)); }
   if (errors.length > 0) {
     return {
       valid: false, executedCount: 0, standaloneObjectsExecuted: 0, totalReproducedObjectsVerified: 0,
-      provenancePinnedObjectsExecuted: 0, totalObjectsVerified: 0,
+      ring0PrivilegedCount: 0, provenancePinnedObjectsExecuted: 0, totalObjectsVerified: 0,
       totalVectors: 0, totalSteps: 0, totalMemoryAssertions: 0,
       executed: [], standaloneExecuted: [], provenancePinnedExecuted: [],
+      ring0PrivilegedObjects: RING0_PRIVILEGED_OBJECTS,
       contractDriftFromObject: CONTRACT_DRIFT_FROM_OBJECT, blockedByCompiler: BLOCKED_BY_COMPILER,
       provenancePinnedFuelFollowup: PROVENANCE_PINNED_FUEL_FOLLOWUP,
       notReproducedByteDrift: NOT_REPRODUCED_BYTE_DRIFT, missingExternalFixture: MISSING_EXTERNAL_FIXTURE,
@@ -450,6 +486,7 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
     executedCount: results.length,
     standaloneObjectsExecuted: WIRED_STANDALONE_OBJECTS.length,
     totalReproducedObjectsVerified: distinctVerified,
+    ring0PrivilegedCount: ring0Set.size,
     provenancePinnedObjectsExecuted: provenanceResults.length,
     totalObjectsVerified: distinctVerified + provenanceResults.length,
     totalVectors: allRows.reduce((n, r) => n + r.vectors, 0),
@@ -458,6 +495,7 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
     executed: results,
     standaloneExecuted: standaloneResults,
     provenancePinnedExecuted: provenanceResults,
+    ring0PrivilegedObjects: RING0_PRIVILEGED_OBJECTS,
     contractDriftFromObject: CONTRACT_DRIFT_FROM_OBJECT,
     blockedByCompiler: BLOCKED_BY_COMPILER,
     provenancePinnedFuelFollowup: PROVENANCE_PINNED_FUEL_FOLLOWUP,
@@ -465,7 +503,7 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
     missingExternalFixture: MISSING_EXTERNAL_FIXTURE,
     syntheticOfflineProfiles: SYNTHETIC_OFFLINE_PROFILES,
     notStandaloneKernelObjects: NOT_STANDALONE_KERNEL_OBJECTS,
-    otherReproducedObjectsNotYetWired: Math.max(0, totalRepro - distinctVerified),
+    otherReproducedObjectsNotYetWired: Math.max(0, totalRepro - distinctVerified - ring0Set.size),
     errors,
   };
 };
