@@ -1,0 +1,146 @@
+(ns provider.http-test
+  "Request-time `grant.net/allow-url?` enforcement on `provider.http` and
+  `provider.object-transport` (aiueos#144)."
+  (:require [clojure.test :refer [deftest is testing]]
+            [grant.graph :as graph]
+            [grant.policy :as policy]
+            [provider.http :as http]
+            [provider.object-transport :as object-transport]))
+
+(defn- grant-decision-for
+  [cap net-allow]
+  (let [manifest {:aiueos/component :kototama/guest
+                  :aiueos/kind :service
+                  :aiueos/trust :verified
+                  :aiueos/imports #{cap}
+                  :aiueos/exports #{}}
+        pol (policy/parse-policy {:aiueos/surface :cloud
+                                  :aiueos/grants {:kototama/guest #{cap}}
+                                  :aiueos/net-allow net-allow})]
+    (policy/verify-component manifest (graph/build []) pol nil)))
+
+(defn- bytes-payload [xs]
+  #?(:clj (byte-array xs)
+     :cljs (js/Uint8Array. (clj->js xs))))
+
+(defn- get-stream-req [url]
+  [http/get-stream-request-type url [http/header-set-type []]])
+
+(defn- post-req [url]
+  [http/request-type url [http/header-set-type []] "{}" #?(:clj 1000 :cljs (js/BigInt 1000))])
+
+(deftest get-stream-enforces-real-grant-decision-before-transport
+  (let [calls (atom 0)
+        decision (grant-decision-for :http/get-stream #{"objects.example"})
+        p (http/get-stream-provider
+           {:decision decision
+            :transport (fn [_]
+                         (swap! calls inc)
+                         {:bytes (bytes-payload [1 2 3])})})]
+    (is (= :grant (:aiueos/decision decision)))
+    (testing "exact host and subdomain are admitted"
+      (is (some? ((:invoke p) (get-stream-req "https://objects.example/a"))))
+      (is (some? ((:invoke p) (get-stream-req "https://cdn.objects.example/b"))))
+      (is (= 2 @calls)))
+    (testing "disallowed host fails closed with zero transport invocations"
+      (let [caught (try
+                     ((:invoke p) (get-stream-req "https://evil.example/steal"))
+                     nil
+                     (catch #?(:clj clojure.lang.ExceptionInfo :cljs :default) e e))]
+        (is (some? caught))
+        (is (= :net-url-not-allowed (:code (ex-data caught))))
+        (is (= 2 @calls))))))
+
+(deftest construction-fails-closed-on-missing-or-invalid-gate
+  (let [noop (fn [_] {:bytes (bytes-payload [1])})]
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs :default)
+                 (http/get-stream-provider {:transport noop})))
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs :default)
+                 (http/provider {:transport noop})))
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs :default)
+                 (http/get-stream-provider
+                  {:decision {:aiueos/decision :deny :aiueos/component :x :aiueos/violations []}
+                   :transport noop})))
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs :default)
+                 (http/get-stream-provider
+                  {:decision {:aiueos/decision :grant
+                              :aiueos/capabilities #{:log/write}
+                              :aiueos/detail {:net {:allow #{"objects.example"}}}}
+                   :transport noop})))
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs :default)
+                 (http/get-stream-provider
+                  {:decision {:aiueos/decision :grant
+                              :aiueos/capabilities #{:http/get-stream}}
+                   :transport noop})))))
+
+(deftest empty-policy-net-allow-fails-closed-at-request-time
+  (let [calls (atom 0)
+        p (http/get-stream-provider
+           {:policy {:aiueos.policy/net-allow #{}}
+            :transport (fn [_] (swap! calls inc) {:bytes (bytes-payload [9])})})]
+    (let [caught (try
+                   ((:invoke p) (get-stream-req "https://objects.example/a"))
+                   nil
+                   (catch #?(:clj clojure.lang.ExceptionInfo :cljs :default) e e))]
+      (is (some? caught))
+      (is (= :net-url-not-allowed (:code (ex-data caught))))
+      (is (zero? @calls)))))
+
+(deftest gates-intersect-via-logical-and-on-get-stream-and-post
+  (let [calls (atom 0)
+        decision (grant-decision-for :http/get-stream #{"objects.example"})
+        stream-p (http/get-stream-provider
+                  {:allowed-origins #{"https://objects.example"}
+                   :decision decision
+                   :url-allowed? (fn [u] (= u "https://objects.example/only"))
+                   :transport (fn [_] (swap! calls inc) {:bytes (bytes-payload [7])})})
+        post-p (http/provider
+                {:allowed-origins #{"https://api.example"}
+                 :policy {:aiueos.policy/net-allow #{"https://api.example/v1/"}}
+                 :url-allowed? (fn [u] (not= u "https://api.example/v1/blocked"))
+                 :transport (fn [_]
+                              (swap! calls inc)
+                              {:status #?(:clj 200 :cljs (js/BigInt 200))
+                               :headers {}
+                               :body "ok"})})]
+    (is (some? ((:invoke stream-p) (get-stream-req "https://objects.example/only"))))
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs :default)
+                 ((:invoke stream-p) (get-stream-req "https://objects.example/other"))))
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs :default)
+                 ((:invoke stream-p) (get-stream-req "https://cdn.objects.example/only"))))
+    (is (some? ((:invoke post-p) (post-req "https://api.example/v1/ok"))))
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs :default)
+                 ((:invoke post-p) (post-req "https://api.example/v2/other"))))
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs :default)
+                 ((:invoke post-p) (post-req "https://api.example/v1/blocked"))))
+    (is (= 2 @calls))))
+
+(deftest allowed-origins-only-remains-backwards-compatible
+  (let [stream-p (http/get-stream-provider
+                  {:allowed-origins #{"https://legacy.example"}
+                   :transport (fn [_] {:bytes (bytes-payload [4 5])})})
+        post-p (http/provider
+                {:allowed-origins #{"https://legacy.example"}
+                 :transport (fn [_]
+                              {:status #?(:clj 200 :cljs (js/BigInt 200))
+                               :headers {}
+                               :body "ok"})})]
+    (is (some? ((:invoke stream-p) (get-stream-req "https://legacy.example/x"))))
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs :default)
+                 ((:invoke stream-p) (get-stream-req "https://other.example/x"))))
+    (is (= :ok (second ((:invoke post-p) (post-req "https://legacy.example/y")))))
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs :default)
+                 ((:invoke post-p) (post-req "https://other.example/y"))))))
+
+(deftest object-transport-enforces-endpoint-policy
+  (let [decision (grant-decision-for :object/put-block #{"obj.example"})]
+    (is (= "https://obj.example"
+           (object-transport/resolve-endpoint
+            {:endpoint "https://obj.example" :decision decision})))
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs :default)
+                 (object-transport/resolve-endpoint
+                  {:endpoint "https://evil.example" :decision decision})))
+    (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs :default)
+                 (object-transport/resolve-endpoint
+                  {:endpoint "https://obj.example"
+                   :policy {:aiueos.policy/net-allow #{}}})))))
