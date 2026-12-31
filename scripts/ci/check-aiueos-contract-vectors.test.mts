@@ -11,6 +11,7 @@ import {
   NOT_REPRODUCED_BYTE_DRIFT,
   NOT_STANDALONE_KERNEL_OBJECTS,
   PROVENANCE_PINNED_FUEL_FOLLOWUP,
+  RING0_PRIVILEGED_OBJECTS,
   SYNTHETIC_OFFLINE_PROFILES,
   WIRED_CONTRACTS,
   WIRED_STANDALONE_OBJECTS,
@@ -31,20 +32,22 @@ const stageFixture = async (): Promise<string> => {
 };
 
 describe("check-aiueos-contract-vectors (kotoba-lang/aiueos#406)", () => {
-  it("executes all 126 standalone reproduced kernel objects plus provenance-pinned qwen35-matvec.o (127 total) with zero errors", async () => {
+  it("executes all 149 Ring-3 reproduced kernel objects plus 6 Ring-0 accounted (155/155) and provenance-pinned qwen35-matvec.o (150 live) with zero errors", async () => {
     const receipt = await verifyContractVectors(OS_DIR);
     assert.equal(receipt.valid, true, receipt.errors.join("\n"));
     assert.equal(receipt.executedCount, WIRED_CONTRACTS.length);
     assert.equal(receipt.executedCount, 44);
     assert.equal(receipt.standaloneObjectsExecuted, WIRED_STANDALONE_OBJECTS.length);
-    assert.equal(receipt.standaloneObjectsExecuted, 82);
-    assert.equal(receipt.totalReproducedObjectsVerified, 126);
+    assert.equal(receipt.standaloneObjectsExecuted, 105);
+    assert.equal(receipt.totalReproducedObjectsVerified, 149);
+    assert.equal(receipt.ring0PrivilegedCount, RING0_PRIVILEGED_OBJECTS.length);
+    assert.equal(receipt.ring0PrivilegedCount, 6);
     assert.equal(receipt.provenancePinnedObjectsExecuted, 1);
-    assert.equal(receipt.totalObjectsVerified, 127);
-    assert.equal(receipt.otherReproducedObjectsNotYetWired, 29);
-    assert.ok(receipt.totalVectors >= 1310, `expected >= 1310 vectors, got ${receipt.totalVectors}`);
-    assert.ok(receipt.totalSteps >= 1724, `expected >= 1724 steps, got ${receipt.totalSteps}`);
-    assert.ok(receipt.totalMemoryAssertions >= 906, `expected >= 906 memory assertions, got ${receipt.totalMemoryAssertions}`);
+    assert.equal(receipt.totalObjectsVerified, 150);
+    assert.equal(receipt.otherReproducedObjectsNotYetWired, 0);
+    assert.ok(receipt.totalVectors >= 1407, `expected >= 1407 vectors, got ${receipt.totalVectors}`);
+    assert.ok(receipt.totalSteps >= 1821, `expected >= 1821 steps, got ${receipt.totalSteps}`);
+    assert.ok(receipt.totalMemoryAssertions >= 932, `expected >= 932 memory assertions, got ${receipt.totalMemoryAssertions}`);
     assert.deepEqual(receipt.errors, []);
     assert.equal(CONTRACT_DRIFT_FROM_OBJECT.length, 0);
     assert.equal(BLOCKED_BY_COMPILER.length, 3);
@@ -207,6 +210,22 @@ describe("check-aiueos-contract-vectors (kotoba-lang/aiueos#406)", () => {
       const receipt = await verifyContractVectors(tmp);
       assert.equal(receipt.valid, false);
       assert.ok(receipt.errors.some((e) => e.includes("qwen35-matvec.o.provenance.edn") && e.includes("16777216")));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when a Ring-0-only accounted object is removed from native-reproduction.json", async () => {
+    const tmp = await stageFixture();
+    try {
+      const reproPath = path.join(tmp, "kotoba/native-reproduction.json");
+      const repro = JSON.parse(await readFile(reproPath, "utf8")) as { reproduced: Record<string, unknown> };
+      assert.ok(repro.reproduced["apic.o"]);
+      delete repro.reproduced["apic.o"];
+      await writeFile(reproPath, JSON.stringify(repro, null, 1), "utf8");
+      const receipt = await verifyContractVectors(tmp);
+      assert.equal(receipt.valid, false);
+      assert.ok(receipt.errors.some((e) => e.includes("apic.o: missing from native-reproduction.json reproduced")));
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
