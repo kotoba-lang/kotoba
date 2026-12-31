@@ -471,6 +471,57 @@ All `26 / 26` mutant SHA-256 digests (`gad` KVM):
 
 Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
 
+### 0.11 KOTOBA-1045 gap node `os-bionic-linker`: live `.bss`-backed Bionic dynamic linker, NDK namespace isolation, GOT/RELRO & TLS/stack-canary engine (2027-01-01)
+
+`native/o1_bionic_linker_live.kotoba` (`48,965 B` `.o`, `47,281 B` `.text`, `8` exports: `o1_bnk_init`, `o1_bnk_ns_create`, `o1_bnk_so_load`, `o1_bnk_sym_op`, `o1_bnk_reloc_apply`, `o1_bnk_relro_seal`, `o1_bnk_tls_op`, `o1_bnk_query`; `2 x 4096 B = 8 KiB` static `.bss` via Amu ADR 0385/0387) adds a live pure-Kotoba Bionic dynamic linker on the M3 boot path with zero C and zero assembly (`m3_entry.S` unchanged at `214 / 220` code lines, `m3_kernel.ld` unchanged at `0x400000`): linker namespace isolation (system/VNDK/app-isolated + NDK-public symbol & API-level gating), ELF64 `ET_DYN` `W^X` / `DT_TEXTREL` / `PT_GNU_STACK` NX admission, live GOT/PLT relocation + `RELRO`/`BIND_NOW` post-seal immutability, `dlclose` monotonic-generation handle safety, and Bionic TLS (`pthread_key`) + null-low-byte stack-canary checks.
+
+Stage `bnk` (`m3-bnk-stage.mts` -> `harness/m3_harness_bnk_a.kotoba`, `17,047 B` `.text`, stage bit `19`, required mask `1048575`, `59` sequential checks) brings the total to `checks=514` and prints `AIUEOS_M3_BIONIC_LINKER_OK exports=8`. Execution spans `pt0 + pt1` (`aiueos_m3_bss_end = 0x221000`, `1,916.00 KiB` headroom below `0x400000`). `sonzai-aiueos-driver` is synced to all `28` mutants (`bnk-textrel-bypass`, `bnk-relro-write-bypass` added; `ontologyCid`: `bafyreibkoosyksx6o6oe4s6rf5ppai5cdhsth2t3wa22ujzw5cikiwr7oi`, `moduleCount=17`, `totalExports=133`, `mutantCount=28`, `drifted=[]`).
+
+**Runs (2027-01-01, `gad@gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `7f96480cd14804c1313c2f0710367f8f8f242323` `sha256=f1356065da72e372581d2596aab72a005ab154d7341d9054a2b231a572b71764`).**
+
+| Metric | Value |
+|---|---|
+| ELF size / `.bss` end | `1,049,840 B` / `aiueos_m3_bss_end = 0x221000` (`0x1f9000 + 0x27b00`, 4 KiB-aligned, `1,916.00 KiB` headroom below `0x400000`, live across `pt1`) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `ed441bb1ce91bb7c93f03796d7b125f3cd99ed72504999e00ffd4583e2c94171` |
+| Amu `.text` / entry `.text` | `333,740 + 680,050 B` (`99.90%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=514` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`; `o1_bionic_linker_live.kotoba` itself is x86_64-only under Amu `7f96480c`, reporting `E7102 detail 1` on `aarch64-aiueos-kernel-v1`) |
+| Mutants trapped on `gad@gad` KVM | `28 / 28` (`elf-wx-rwx` rejected pre-boot with `wxOk=false`; remaining `27` `exit=87`) |
+
+All `28 / 28` mutant SHA-256 digests (`gad@gad` KVM):
+- `zygote-uid-priv`: `fd81ee42b0bc0f6fd67f458ab7937bac28f006b4af8c5e45b939cc07f7d6978e` (`exit=87`)
+- `dex-unknown-op`: `e59917d85d63c6e9fe43bb6daba7bdc91a7f9fc89cd518f4ab810950fbd03df3` (`exit=87`)
+- `dex-fuel-exhaust`: `0d4051d1230aea2f3a501c4aa7a455348438e54fd6a585ef05341d5b9cb8e627` (`exit=87`)
+- `apk-v1-only`: `e4f0035535e669ad3e0154a097c6c332cfdd69c132ac86b599818246d1f769a6` (`exit=87`)
+- `treble-vintf-domain`: `0fbf749dcb39a532d77db7b57c50218dac3b02bb3434aacfd025be2aecdbb935` (`exit=87`)
+- `elf-wx-rwx`: `0616fc555599102c5005b41d8ad0b89e428de1ef821fdf75c46bfb753a8da9f1` (pre-boot W^X reject, `wxOk=false`)
+- `gpt-crc32`: `02fe5f2236de0828e45749a081bd1c986c5631e89761953a4cc5ec6509e5ca6b` (`exit=87`)
+- `amdgpu-bar-wx`: `864c279e2b1c7bac195ca858fb9cb258ea1d25863cba5929795a9e31bd38911e` (`exit=87`)
+- `o1-pte-wx`: `4aa1ab49fc9ef0599ccf23c9e65b57ff9c8c8a5ac9422144c8dd68f6d27ce848` (`exit=87`)
+- `o1-irq-spurious`: `6b14a43c8b008141742d22a71c854e4e3a0a233ea6e0c3cb4a5efce352890388` (`exit=87`)
+- `o1-binder-wildcard`: `0e4986056c8dabc705038e6bbe6f7389630df5327c4b8b3bc0715cdf5d3ea866` (`exit=87`)
+- `pmw-overlap-accept`: `8f555455b760b6d200cbfb49c1d42339d5706d6867b17e397175ecaa4df330c5` (`exit=87`)
+- `pml-sticky-w2x`: `12711a0da1f8876615b7ebc78e26c0b38ab46d1065c6bb0535e95aee28785933` (`exit=87`)
+- `pml-cow-no-split`: `67e627fd9c004e2f506f48cacb1464f810cdefaed144f6e632d1d1e7284df81f` (`exit=87`)
+- `sxs-preempt-lock-holder`: `f0ac6dacbc43ea5815d354b5840418bcc1f8b6c34b6947344c4e144fd70a380a` (`exit=87`)
+- `sxs-fd-aba-reuse`: `4985d8e07b1b9c7ce46262efc0bdc04c0a5593b397f9a6203174a853af0cbcba` (`exit=87`)
+- `bnd-grant-bypass`: `82eb0b11ae012d414695a119591c8c20649ab3d8f70a55c5308bdf552ec1dab4` (`exit=87`)
+- `bnd-ashmem-purge-pinned`: `876d83581638996f4c1b6030148fcc42391a25abf2b86987ffe6e039f7cbdbcb` (`exit=87`)
+- `skm-neverallow-bypass`: `a161990f6cbf58d3b2fcd69d7c173e3bc9c7b2757016aa2a912412a1e253dd22` (`exit=87`)
+- `skm-keymint-export-raw`: `76d175021d8ab30cffd014d6c71feede5b8f665ad07b0cf9c96c01e815a37e20` (`exit=87`)
+- `vfs-ro-write-bypass`: `e9190d235a26be950bed7b55596efefaf8d2f06a83d9e97539fdbde6dc7cdde2` (`exit=87`)
+- `vfs-path-escape-bypass`: `c8b64364d5a77a5c3561e797674317001630cdc8b43a130cb1d12bf7cdd5c8ef` (`exit=87`)
+- `avb-sig-verify-bypass`: `2a98849f4c9af135a534f73c82b97b60907010ee64fd3f8fff3b8705bf7600e3` (`exit=87`)
+- `avb-rollback-floor-bypass`: `de39b672f3cb248c4a2ed1b5246aa1e90745e678b7cf883bef67c9f7243eb892` (`exit=87`)
+- `ins-ro-prop-overwrite`: `30b03e6e05eb80a1e6c923a277000f26b6c5bc67cc86e760f94c18ef81d36403` (`exit=87`)
+- `ins-egress-default-bypass`: `a97f4b61a8224ae752f5cbf1c9310b94b218855a8beda18ca142d5aff5133c33` (`exit=87`)
+- `bnk-textrel-bypass`: `b3a54f467a431465880a7de41f79ac9795eb3754e8219df4376f8e23e9f6df0d` (`exit=87`, `bnk.so_txtrel got=65 want=-1612`, `bnk.q_den got=16 want=18`, `AIUEOS_M3_BIONIC_LINKER_FAIL`)
+- `bnk-relro-write-bypass`: `cd67882d668f5d435a96783ea7bf3ec29f0624eee7b9810636e85317aec3718c` (`exit=87`, `bnk.got_ro got=999999 want=-1621`, `bnk.got_chk got=999999 want=16781312`, `AIUEOS_M3_BIONIC_LINKER_FAIL`)
+
+Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
+
 ---
 
 ## 1. Delivered Files & Boundary Accounting (2026-12-16, with the C harness)

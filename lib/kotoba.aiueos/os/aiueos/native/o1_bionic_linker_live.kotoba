@@ -1,0 +1,533 @@
+(ns aiueos.native.o1-bionic-linker-live
+  ;; KOTOBA-1045 / KOTOBA-1048 gap node os-bionic-linker (stage bit 19):
+  ;; Live .bss-backed pure-Kotoba Bionic dynamic linker, NDK namespace isolation,
+  ;; ELF64 ET_DYN W^X / DT_TEXTREL / PT_GNU_STACK NX admission, GOT relocation +
+  ;; RELRO sealing immutability, dlclose monotonic-gen handle safety, and
+  ;; Bionic TLS (pthread_key) + stack-canary guard. Zero C, zero assembly.
+  ;;
+  ;; Static memory (2 x 4096 B = 8 KiB .bss, Amu ADR 0385 / 0387):
+  ;;   bss-addr-0-4096:
+  ;;     0..127    : 8 linker namespace slots (1..7, 16 B each: +0 hdr, +8 uid)
+  ;;                 hdr: active(0)|isolated(1)|ndk_only(2)|allow_mask(8..15)
+  ;;     256..767  : 16 shared-object slots (1..15, 32 B each:
+  ;;                 +0 hdr, +8 base_vaddr, +16 seg_flags, +24 dyn_flags)
+  ;;                 hdr: state(0..3)|relro(4..7)|bind_now(8)|ns_id(12..15)|
+  ;;                      gen(16..31)|min_api(32..39)|is_ndk(40)
+  ;;     1024..1127: atomics (1024 spinlock, 1032 init, 1040 active_isa,
+  ;;                 1048 api_floor, 1056 ns_count, 1064 loaded_count,
+  ;;                 1072 next_so_gen, 1080 reloc_count, 1088 relro_sealed_count,
+  ;;                 1096 denial_count, 1104 tls_used, 1112 next_tls_gen,
+  ;;                 1120 op_count)
+  ;;     1280..1535: 16 stack-canary slots (1..15, 16 B each: +0 active, +8 canary)
+  ;;     1536..1791: 16 Bionic TLS pthread_key slots (1..15, 16 B each: +0 hdr, +8 val)
+  ;;                 hdr: active(0)|gen(8..23)
+  ;;   bss-addr-1-4096:
+  ;;     0..1023   : 32 exported symbol slots (0..31, 32 B each:
+  ;;                 +0 hdr, +8 so_handle, +16 sym_hash, +24 addr)
+  ;;                 hdr: active(0)|is_ndk_pub(1)|sym_api(8..15)|so_slot(16..23)|so_ns(24..31)
+  ;;     1024..2047: 32 GOT/PLT relocation slots (0..31, 32 B each:
+  ;;                 +0 hdr, +8 owner_handle, +16 target_addr, +24 flags)
+  ;;                 hdr: used(0)|sealed(1)|reloc_type(8..15)
+  (:export [o1_bnk_init
+            o1_bnk_ns_create
+            o1_bnk_so_load
+            o1_bnk_sym_op
+            o1_bnk_reloc_apply
+            o1_bnk_relro_seal
+            o1_bnk_tls_op
+            o1_bnk_query]))
+
+(defn- bss-addr-0-4096 [] 0)
+(defn- bss-addr-1-4096 [] 0)
+
+(defn- p0-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-0-4096) 4096 off))
+(defn- p0-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-0-4096) 4096 off v))
+(defn- p1-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-1-4096) 4096 off))
+(defn- p1-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-1-4096) 4096 off v))
+
+;; ---- Atomic SMP helpers ----
+(defn- spin-lock [rem :i64] :i64
+  (cond
+    (<= rem 0) -963
+    (= (kernel-atomic-cas64 (+ (bss-addr-0-4096) 1024) 0 1) 0) 0
+    :else (spin-lock (- rem 1))))
+
+(defn- spin-unlock [] :i64 (kernel-atomic-store-rel (+ (bss-addr-0-4096) 1024) 0))
+(defn- bump [off :i64] :i64 (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) 1))
+(defn- bump-by [off :i64 d :i64] :i64 (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) d))
+(defn- load-a [off :i64] :i64 (kernel-atomic-load-acq (+ (bss-addr-0-4096) off)))
+(defn- store-r [off :i64 v :i64] :i64 (kernel-atomic-store-rel (+ (bss-addr-0-4096) off) v))
+(defn- init-ok? [] :bool (= (load-a 1032) 1))
+
+;; ---- Generic helpers ----
+(defn- zero-u64-arr [base :i64 idx :i64 cnt :i64] :i64
+  (if (>= idx cnt) 0
+    (let [w (kernel-store-u64-4k base 4096 (* idx 8) 0)]
+      (zero-u64-arr base (+ idx 1) cnt))))
+
+(defn- valid-ns? [id :i64] :bool (and (>= id 1) (<= id 7)))
+(defn- valid-slot15? [s :i64] :bool (and (>= s 1) (<= s 15)))
+(defn- pow2-bit [n :i64] :i64
+  (cond
+    (= n 0) 1
+    (= n 1) 2
+    (= n 2) 4
+    (= n 3) 8
+    (= n 4) 16
+    (= n 5) 32
+    (= n 6) 64
+    (= n 7) 128
+    :else 0))
+
+;; ---- Namespace packing ----
+(defn- ns-hdr-get [id :i64] :i64 (p0-get (* id 16)))
+(defn- ns-hdr-set [id :i64 w :i64] :i64 (p0-set (* id 16) w))
+(defn- ns-uid-set [id :i64 u :i64] :i64 (p0-set (+ (* id 16) 8) u))
+(defn- ns-active [w :i64] :i64 (bit-and w 1))
+(defn- ns-isolated [w :i64] :i64 (bit-and (u64-shift-right w 1) 1))
+(defn- ns-ndk-only [w :i64] :i64 (bit-and (u64-shift-right w 2) 1))
+(defn- ns-allow [w :i64] :i64 (bit-and (u64-shift-right w 8) 255))
+(defn- ns-pack [act :i64 iso :i64 ndk :i64 allow :i64] :i64
+  (bit-or (bit-and act 1)
+    (bit-or (* (bit-and iso 1) 2)
+      (bit-or (* (bit-and ndk 1) 4)
+              (* (bit-and allow 255) 256)))))
+
+;; ---- Shared-object packing ----
+(defn- so-off [s :i64] :i64 (+ 256 (* s 32)))
+(defn- so-hdr-get [s :i64] :i64 (p0-get (so-off s)))
+(defn- so-hdr-set [s :i64 w :i64] :i64 (p0-set (so-off s) w))
+(defn- so-base-get [s :i64] :i64 (p0-get (+ (so-off s) 8)))
+(defn- so-base-set [s :i64 v :i64] :i64 (p0-set (+ (so-off s) 8) v))
+(defn- so-seg-set [s :i64 v :i64] :i64 (p0-set (+ (so-off s) 16) v))
+(defn- so-dyn-set [s :i64 v :i64] :i64 (p0-set (+ (so-off s) 24) v))
+(defn- so-state [w :i64] :i64 (bit-and w 15))
+(defn- so-relro-state [w :i64] :i64 (bit-and (u64-shift-right w 4) 15))
+(defn- so-bind-now [w :i64] :i64 (bit-and (u64-shift-right w 8) 1))
+(defn- so-ns-id [w :i64] :i64 (bit-and (u64-shift-right w 12) 15))
+(defn- so-gen [w :i64] :i64 (bit-and (u64-shift-right w 16) 65535))
+(defn- so-min-api [w :i64] :i64 (bit-and (u64-shift-right w 32) 255))
+(defn- so-is-ndk [w :i64] :i64 (bit-and (u64-shift-right w 40) 1))
+(defn- so-pack [st :i64 relro :i64 bn :i64 ns-id :i64 gen :i64 api :i64 ndk :i64] :i64
+  (bit-or (bit-and st 15)
+    (bit-or (* (bit-and relro 15) 16)
+      (bit-or (* (bit-and bn 1) 256)
+        (bit-or (* (bit-and ns-id 15) 4096)
+          (bit-or (* (bit-and gen 65535) 65536)
+            (bit-or (* (bit-and api 255) 4294967296)
+                    (* (bit-and ndk 1) 1099511627776))))))))
+(defn- so-with-relro [w :i64 relro :i64] :i64
+  (so-pack (so-state w) relro (so-bind-now w) (so-ns-id w) (so-gen w) (so-min-api w) (so-is-ndk w)))
+
+(defn- find-free-so [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (so-state (so-hdr-get i)) 0) i
+    :else (find-free-so (+ i 1))))
+
+(defn- check-so-handle [h :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (so-hdr-get slot)]
+          (cond
+            (or (= (so-state w) 0) (not (= (so-gen w) hgen))) -9
+            :else slot)))))
+
+;; ---- Exported symbol table (bss1 0..1023, 32 entries) ----
+(defn- sym-off [i :i64] :i64 (* i 32))
+(defn- sym-hdr-get [i :i64] :i64 (p1-get (sym-off i)))
+(defn- sym-hdr-set [i :i64 w :i64] :i64 (p1-set (sym-off i) w))
+(defn- sym-own-get [i :i64] :i64 (p1-get (+ (sym-off i) 8)))
+(defn- sym-own-set [i :i64 h :i64] :i64 (p1-set (+ (sym-off i) 8) h))
+(defn- sym-hash-get [i :i64] :i64 (p1-get (+ (sym-off i) 16)))
+(defn- sym-hash-set [i :i64 v :i64] :i64 (p1-set (+ (sym-off i) 16) v))
+(defn- sym-addr-get [i :i64] :i64 (p1-get (+ (sym-off i) 24)))
+(defn- sym-addr-set [i :i64 v :i64] :i64 (p1-set (+ (sym-off i) 24) v))
+(defn- sym-active [w :i64] :i64 (bit-and w 1))
+(defn- sym-ndk-pub [w :i64] :i64 (bit-and (u64-shift-right w 1) 1))
+(defn- sym-api [w :i64] :i64 (bit-and (u64-shift-right w 8) 255))
+(defn- sym-ns [w :i64] :i64 (bit-and (u64-shift-right w 24) 255))
+(defn- sym-pack [act :i64 pub :i64 api :i64 slot :i64 ns-id :i64] :i64
+  (bit-or (bit-and act 1)
+    (bit-or (* (bit-and pub 1) 2)
+      (bit-or (* (bit-and api 255) 256)
+        (bit-or (* (bit-and slot 255) 65536)
+                (* (bit-and ns-id 255) 16777216))))))
+
+(defn- find-free-sym [i :i64] :i64
+  (cond
+    (>= i 32) -1
+    (= (sym-active (sym-hdr-get i)) 0) i
+    :else (find-free-sym (+ i 1))))
+
+(defn- clear-syms-for [i :i64 h :i64] :i64
+  (cond
+    (>= i 32) 0
+    :else
+      (let [d (if (and (= (sym-active (sym-hdr-get i)) 1) (= (sym-own-get i) h))
+                (let [a (sym-hdr-set i 0)
+                      b (sym-own-set i 0)
+                      c (sym-hash-set i 0)
+                      e (sym-addr-set i 0)]
+                  1)
+                0)]
+        (clear-syms-for (+ i 1) h))))
+
+(defn- sym-ctx-pack [c-ns :i64 c-nw :i64 c-api :i64] :i64
+  (bit-or (bit-and c-ns 15)
+    (bit-or (* (bit-and (ns-isolated c-nw) 1) 16)
+      (bit-or (* (bit-and (ns-ndk-only c-nw) 1) 32)
+        (bit-or (* (bit-and (ns-allow c-nw) 255) 256)
+                (* (bit-and c-api 255) 65536))))))
+
+(defn- sym-resolve-scan [i :i64 shash :i64 ctx :i64 deny-err :i64] :i64
+  (cond
+    (>= i 32)
+      (if (< deny-err 0)
+        (let [d (bump 1096)] deny-err)
+        -1623)
+    :else
+      (let [hw (sym-hdr-get i)]
+        (if (or (= (sym-active hw) 0) (not (= (sym-hash-get i) shash)) (< (check-so-handle (sym-own-get i)) 0))
+          (sym-resolve-scan (+ i 1) shash ctx deny-err)
+          (let [sns (sym-ns hw)
+                c-ns (bit-and ctx 15)
+                c-iso (bit-and (u64-shift-right ctx 4) 1)
+                c-ndk (bit-and (u64-shift-right ctx 5) 1)
+                c-allow (bit-and (u64-shift-right ctx 8) 255)
+                c-api (bit-and (u64-shift-right ctx 16) 255)
+                cross (not (= sns c-ns))]
+            (cond
+              (and cross (= c-iso 1) (= (bit-and c-allow (pow2-bit sns)) 0))
+                (sym-resolve-scan (+ i 1) shash ctx (if (< deny-err 0) deny-err -1620))
+              (and cross (= c-ndk 1) (= (sym-ndk-pub hw) 0))
+                (sym-resolve-scan (+ i 1) shash ctx (if (< deny-err 0) deny-err -1620))
+              (> (sym-api hw) c-api)
+                (sym-resolve-scan (+ i 1) shash ctx (if (< deny-err 0) deny-err -1622))
+              :else
+                (let [o (bump 1120)]
+                  (sym-addr-get i))))))))
+
+;; ---- GOT/PLT relocation table (bss1 1024..2047, 32 entries) ----
+(defn- got-off [i :i64] :i64 (+ 1024 (* i 32)))
+(defn- got-hdr-get [i :i64] :i64 (p1-get (got-off i)))
+(defn- got-hdr-set [i :i64 w :i64] :i64 (p1-set (got-off i) w))
+(defn- got-own-get [i :i64] :i64 (p1-get (+ (got-off i) 8)))
+(defn- got-own-set [i :i64 h :i64] :i64 (p1-set (+ (got-off i) 8) h))
+(defn- got-addr-get [i :i64] :i64 (p1-get (+ (got-off i) 16)))
+(defn- got-addr-set [i :i64 v :i64] :i64 (p1-set (+ (got-off i) 16) v))
+(defn- got-fl-set [i :i64 v :i64] :i64 (p1-set (+ (got-off i) 24) v))
+(defn- got-used [w :i64] :i64 (bit-and w 1))
+(defn- got-pack [used :i64 sealed :i64 rtype :i64] :i64
+  (bit-or (bit-and used 1)
+    (bit-or (* (bit-and sealed 1) 2)
+            (* (bit-and rtype 255) 256))))
+
+(defn- got-seal-for [i :i64 h :i64] :i64
+  (cond
+    (>= i 32) 0
+    :else
+      (let [gw (got-hdr-get i)
+            d (if (and (= (got-used gw) 1) (= (got-own-get i) h))
+                (got-hdr-set i (bit-or gw 2))
+                0)]
+        (got-seal-for (+ i 1) h))))
+
+(defn- got-clear-for [i :i64 h :i64] :i64
+  (cond
+    (>= i 32) 0
+    :else
+      (let [d (if (and (= (got-used (got-hdr-get i)) 1) (= (got-own-get i) h))
+                (let [a (got-hdr-set i 0)
+                      b (got-own-set i 0)
+                      c (got-addr-set i 0)
+                      e (got-fl-set i 0)]
+                  1)
+                0)]
+        (got-clear-for (+ i 1) h))))
+
+;; ---- TLS / stack-canary table (bss0 1280..1791) ----
+(defn- can-off [tid :i64] :i64 (+ 1280 (* tid 16)))
+(defn- tls-off [s :i64] :i64 (+ 1536 (* s 16)))
+(defn- tls-hdr-get [s :i64] :i64 (p0-get (tls-off s)))
+(defn- tls-hdr-set [s :i64 w :i64] :i64 (p0-set (tls-off s) w))
+(defn- tls-val-get [s :i64] :i64 (p0-get (+ (tls-off s) 8)))
+(defn- tls-val-set [s :i64 v :i64] :i64 (p0-set (+ (tls-off s) 8) v))
+(defn- tls-active [w :i64] :i64 (bit-and w 1))
+(defn- tls-gen [w :i64] :i64 (bit-and (u64-shift-right w 8) 65535))
+(defn- tls-pack [act :i64 gen :i64] :i64 (bit-or (bit-and act 1) (* (bit-and gen 65535) 256)))
+
+(defn- find-free-tls [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (tls-active (tls-hdr-get i)) 0) i
+    :else (find-free-tls (+ i 1))))
+
+(defn- check-tls-key [kh :i64] :i64
+  (let [slot (bit-and kh 63)
+        kgen (u64-shift-right kh 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= kgen 0)) -1631
+      :else
+        (let [tw (tls-hdr-get slot)]
+          (cond
+            (or (= (tls-active tw) 0) (not (= (tls-gen tw) kgen))) -1631
+            :else slot)))))
+
+;; ---- Locked operations ----
+(defn- seed-namespaces [] :i64
+  (let [a (ns-hdr-set 1 (ns-pack 1 0 0 255))
+        b (ns-uid-set 1 0)
+        c (ns-hdr-set 2 (ns-pack 1 1 0 6))
+        d (ns-uid-set 2 0)
+        e (ns-hdr-set 3 (ns-pack 1 1 1 10))
+        f (ns-uid-set 3 0)]
+    3))
+
+(defn- ns-create-locked [ns-id :i64 iso :i64 allow :i64 ndk-only :i64 uid :i64] :i64
+  (cond
+    (not (= uid 0)) -1
+    (or (not (valid-ns? ns-id))
+        (and (not (= iso 0)) (not (= iso 1)))
+        (and (not (= ndk-only 0)) (not (= ndk-only 1)))
+        (< allow 0) (> allow 255)) -22
+    (= (ns-active (ns-hdr-get ns-id)) 1) -1601
+    :else
+      (let [a (ns-hdr-set ns-id (ns-pack 1 iso ndk-only allow))
+            b (ns-uid-set ns-id uid)
+            c (bump 1056)
+            o (bump 1120)]
+        ns-id)))
+
+(defn- so-load-locked [ns-id :i64 elf-hdr :i64 seg-fl :i64 dyn-fl :i64 base :i64] :i64
+  (let [e-type (bit-and elf-hdr 65535)
+        e-mach (bit-and (u64-shift-right elf-hdr 16) 65535)
+        min-api (bit-and (u64-shift-right elf-hdr 32) 255)
+        is-ndk (bit-and (u64-shift-right elf-hdr 40) 1)
+        t-pf (bit-and seg-fl 15)
+        r-pf (bit-and (u64-shift-right seg-fl 4) 15)
+        d-pf (bit-and (u64-shift-right seg-fl 8) 15)
+        s-pf (bit-and (u64-shift-right seg-fl 12) 15)
+        relro (bit-and (u64-shift-right seg-fl 16) 1)
+        bnow (bit-and (u64-shift-right seg-fl 17) 1)]
+    (cond
+      (or (not (valid-ns? ns-id)) (= (ns-active (ns-hdr-get ns-id)) 0)) -1602
+      (or (not (= e-type 3)) (not (= e-mach (load-a 1040))))
+        (let [d (bump 1096)] -1610)
+      (or (< min-api (load-a 1048)) (> min-api 36))
+        (let [d (bump 1096)] -1614)
+      (or (not (= (bit-and base 4095) 0)) (< base 1048576) (>= base 140733193388032))
+        (let [d (bump 1096)] -1616)
+      (or (= (bit-and t-pf 3) 3) (= (bit-and r-pf 3) 3) (= (bit-and d-pf 3) 3)
+          (not (= t-pf 5)) (not (= (bit-and d-pf 1) 0)))
+        (let [d (bump 1096)] -1611)
+      ;; Mutant 1 (bnk-textrel-bypass) unique target: DT_TEXTREL/DF_TEXTREL refusal.
+      (not (= (bit-and dyn-fl 1) 0))
+        (let [d (bump 1096)] -1612)
+      (not (= (bit-and s-pf 1) 0))
+        (let [d (bump 1096)] -1613)
+      :else
+        (let [slot (find-free-so 1)]
+          (if (< slot 0) -1617
+            (let [gen (bump 1072)
+                  a (so-hdr-set slot (so-pack 1 relro bnow ns-id gen min-api is-ndk))
+                  b (so-base-set slot base)
+                  c (so-seg-set slot seg-fl)
+                  e (so-dyn-set slot dyn-fl)
+                  f (bump 1064)
+                  o (bump 1120)]
+              (+ slot (* gen 64))))))))
+
+(defn- sym-op-locked [op :i64 so-h :i64 shash :i64 api-vis :i64 addr-ns :i64] :i64
+  (cond
+    (= op 1)
+      (let [slot (check-so-handle so-h)]
+        (cond
+          (< slot 0) slot
+          (or (<= shash 0) (< addr-ns (so-base-get slot))) -22
+          :else
+            (let [idx (find-free-sym 0)]
+              (if (< idx 0) -1618
+                (let [sw (so-hdr-get slot)
+                      sapi (bit-and api-vis 255)
+                      pub (bit-and (u64-shift-right api-vis 8) 1)
+                      a (sym-hdr-set idx (sym-pack 1 pub sapi slot (so-ns-id sw)))
+                      b (sym-own-set idx so-h)
+                      c (sym-hash-set idx shash)
+                      e (sym-addr-set idx addr-ns)
+                      o (bump 1120)]
+                  (+ idx 1))))))
+    (= op 2)
+      (cond
+        (or (not (valid-ns? addr-ns)) (= (ns-active (ns-hdr-get addr-ns)) 0)) -1602
+        (<= shash 0) -22
+        :else (sym-resolve-scan 0 shash (sym-ctx-pack addr-ns (ns-hdr-get addr-ns) (bit-and api-vis 255)) 0))
+    (= op 3)
+      (let [slot (check-so-handle so-h)]
+        (if (< slot 0) slot
+          (let [a (so-hdr-set slot 0)
+                b (so-base-set slot 0)
+                c (so-seg-set slot 0)
+                e (so-dyn-set slot 0)
+                f (clear-syms-for 0 so-h)
+                g (got-clear-for 0 so-h)
+                n (bump-by 1064 -1)
+                o (bump 1120)]
+            0)))
+    :else -22))
+
+(defn- reloc-apply-locked [so-h :i64 gslot :i64 rtype :i64 taddr :i64 flags :i64] :i64
+  (let [slot (check-so-handle so-h)]
+    (cond
+      (< slot 0) slot
+      (or (< gslot 0) (>= gslot 32) (<= taddr 0)) -22
+      (or (< rtype 1) (> rtype 4))
+        (let [d (bump 1096)] -1615)
+      :else
+        (let [sw (so-hdr-get slot)
+              gw (got-hdr-get gslot)]
+          (cond
+            ;; Mutant 2 (bnk-relro-write-bypass) unique target: sealed RELRO GOT immutability.
+            (= (so-relro-state sw) 2)
+              (let [d (bump 1096)] -1621)
+            (and (= (got-used gw) 1) (not (= (got-own-get gslot) so-h))) -1619
+            :else
+              (let [a (got-hdr-set gslot (got-pack 1 0 rtype))
+                    b (got-own-set gslot so-h)
+                    c (got-addr-set gslot taddr)
+                    e (got-fl-set gslot flags)
+                    r (bump 1080)
+                    o (bump 1120)]
+                taddr))))))
+
+(defn- relro-seal-locked [so-h :i64 enforce-bn :i64] :i64
+  (let [slot (check-so-handle so-h)]
+    (cond
+      (< slot 0) slot
+      :else
+        (let [sw (so-hdr-get slot)
+              rstate (so-relro-state sw)]
+          (cond
+            (= rstate 0) (let [d (bump 1096)] -1624)
+            (= rstate 2) (let [d (bump 1096)] -1626)
+            (and (= enforce-bn 1) (= (so-bind-now sw) 0)) (let [d (bump 1096)] -1625)
+            :else
+              (let [a (so-hdr-set slot (so-with-relro sw 2))
+                    b (got-seal-for 0 so-h)
+                    c (bump 1088)
+                    o (bump 1120)]
+                2))))))
+
+(defn- tls-op-locked [op :i64 kt :i64 vs :i64] :i64
+  (cond
+    (= op 1)
+      (let [slot (find-free-tls 1)]
+        (if (< slot 0) -1630
+          (let [gen (bump 1112)
+                a (tls-hdr-set slot (tls-pack 1 gen))
+                b (tls-val-set slot vs)
+                c (bump 1104)
+                o (bump 1120)]
+            (+ slot (* gen 64)))))
+    (= op 2)
+      (let [slot (check-tls-key kt)]
+        (if (< slot 0) (let [d (bump 1096)] slot)
+          (let [a (tls-val-set slot vs)
+                o (bump 1120)]
+            vs)))
+    (= op 3)
+      (let [slot (check-tls-key kt)]
+        (if (< slot 0) (let [d (bump 1096)] slot)
+          (let [o (bump 1120)] (tls-val-get slot))))
+    (= op 4)
+      (let [slot (check-tls-key kt)]
+        (if (< slot 0) (let [d (bump 1096)] slot)
+          (let [a (tls-hdr-set slot 0)
+                b (tls-val-set slot 0)
+                c (bump-by 1104 -1)
+                o (bump 1120)]
+            0)))
+    (= op 5)
+      (cond
+        (not (valid-slot15? kt)) -22
+        (= vs 0) (let [d (bump 1096)] -1632)
+        :else
+          (let [mix (bit-xor (* vs 2862933555777941757) 3037000493)
+                zlow (- mix (bit-and mix 255))
+                canary (if (= zlow 0) 256 zlow)
+                a (p0-set (can-off kt) 1)
+                b (p0-set (+ (can-off kt) 8) canary)
+                o (bump 1120)]
+            canary))
+    (= op 6)
+      (cond
+        (not (valid-slot15? kt)) -22
+        (not (= (p0-get (can-off kt)) 1)) (let [d (bump 1096)] -1631)
+        (= vs (p0-get (+ (can-off kt) 8))) (let [o (bump 1120)] 1)
+        :else (let [d (bump 1096)] -1633))
+    :else -22))
+
+;; ---- Exported C-ABI Kernel Functions (8 exports, <= 5 :i64 params each) ----
+(defn o1_bnk_init [target-isa :i64 api-floor :i64] :i64
+  (cond
+    (and (not (= target-isa 62)) (not (= target-isa 183))) -22
+    (or (< api-floor 21) (> api-floor 36)) -22
+    :else
+      (let [z0 (zero-u64-arr (bss-addr-0-4096) 0 512)
+            z1 (zero-u64-arr (bss-addr-1-4096) 0 512)
+            nsc (seed-namespaces)
+            ia (store-r 1040 target-isa)
+            af (store-r 1048 api-floor)
+            nc (store-r 1056 nsc)
+            sg (store-r 1072 1)
+            tg (store-r 1112 1)
+            lk (store-r 1024 0)
+            in (store-r 1032 1)]
+        nsc)))
+
+(defn o1_bnk_ns_create [ns-id :i64 isolated :i64 allow-link-mask :i64 ndk-only :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -1600
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (ns-create-locked ns-id isolated allow-link-mask ndk-only caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_bnk_so_load [ns-id :i64 elf-hdr-word :i64 seg-flags-word :i64 dyn-flags :i64 base-vaddr :i64] :i64
+  (if (not (init-ok?)) -1600
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (so-load-locked ns-id elf-hdr-word seg-flags-word dyn-flags base-vaddr) u (spin-unlock)] r)))))
+
+(defn o1_bnk_sym_op [op :i64 so-handle :i64 sym-hash :i64 api-and-vis :i64 addr-or-ns :i64] :i64
+  (if (not (init-ok?)) -1600
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (sym-op-locked op so-handle sym-hash api-and-vis addr-or-ns) u (spin-unlock)] r)))))
+
+(defn o1_bnk_reloc_apply [so-handle :i64 got-slot :i64 reloc-type :i64 target-addr :i64 flags :i64] :i64
+  (if (not (init-ok?)) -1600
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (reloc-apply-locked so-handle got-slot reloc-type target-addr flags) u (spin-unlock)] r)))))
+
+(defn o1_bnk_relro_seal [so-handle :i64 enforce-bind-now :i64] :i64
+  (if (not (init-ok?)) -1600
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (relro-seal-locked so-handle enforce-bind-now) u (spin-unlock)] r)))))
+
+(defn o1_bnk_tls_op [op :i64 key-or-tid :i64 val-or-seed :i64] :i64
+  (if (not (init-ok?)) -1600
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (tls-op-locked op key-or-tid val-or-seed) u (spin-unlock)] r)))))
+
+(defn o1_bnk_query [sel :i64 arg :i64] :i64
+  (cond
+    (= sel 0) (load-a 1064)
+    (= sel 1) (load-a 1080)
+    (= sel 2) (load-a 1088)
+    (= sel 3) (load-a 1096)
+    (= sel 4) (load-a 1104)
+    (= sel 5) (load-a 1120)
+    (= sel 6) (load-a 1024)
+    (= sel 7) (if (and (>= arg 0) (< arg 32)) (got-addr-get arg) -22)
+    (= sel 8) (let [s (bit-and arg 63)] (if (valid-slot15? s) (so-relro-state (so-hdr-get s)) -22))
+    (= sel 9) (load-a 1056)
+    :else -22))
