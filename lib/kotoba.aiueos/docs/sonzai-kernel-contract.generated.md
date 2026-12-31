@@ -1,14 +1,14 @@
 <!-- GENERATED FILE: DO NOT EDIT BY HAND.
      Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
-     Ontology CID: bafyreidmw2zillf4ulxwokcheaebsvensq7nnskioa5bdoqadtwzv7wu2y
+     Ontology CID: bafyreigtyf7tpg4jd4y4wvdx2zpvwr3ikjk4ngyo2adyl7af5dr6itleru
      Driver: tools/sonzai-aiueos-driver.mts -->
 # AIUEOS M3 Kernel Contract (OaC-Driven Design Projection)
 
 - **Ontology Module**: `aiueos.kernel.m3.contract`
 - **Schema Version**: `kotoba/oac/v1`
-- **Ontology CID (`:cid/ontology`)**: `bafyreidmw2zillf4ulxwokcheaebsvensq7nnskioa5bdoqadtwzv7wu2y` (`28356` DAG-CBOR bytes)
-- **Canonical Source SHA-256**: `cff2a00d9322cd196d790586ccd28148f80367e4c26b19e27318e7c7f22cb41a`
-- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `32` fail-closed negative mutation controls
+- **Ontology CID (`:cid/ontology`)**: `bafyreigtyf7tpg4jd4y4wvdx2zpvwr3ikjk4ngyo2adyl7af5dr6itleru` (`29023` DAG-CBOR bytes)
+- **Canonical Source SHA-256**: `cff3edad45d6c572679516464c424aec26f6d08c332811ec4b2991c2c911b961`
+- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `34` fail-closed negative mutation controls
 - **Harness**: Amu-compiled Kotoba (`harness/*.kotoba`); C = `0/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
 ## KOTOBA-296 Physical Claim Ceiling
@@ -62,7 +62,7 @@
 | `:aiueos/o1-smp-context-switch` | 5 | `:grant/smp-sched` | `:host-grant-intersection` | Preemptive SMP context-switch and affinity admission boundary. |
 | `:aiueos/o1-oac-stage-verdict` | 5 | `:grant/kernel-verdict` | `:host-grant-intersection` | Pure-Kotoba O1 kernel stage-verdict orchestrator replacing C verdict logic. |
 
-## 4. All 32 Mandatory Negative Mutation Controls
+## 4. All 34 Mandatory Negative Mutation Controls
 
 | # | Mutant ID | Target | Expected Fail Marker | Description |
 | ---: | --- | --- | --- | --- |
@@ -98,3 +98,5 @@
 | 30 | `zaa-apk-downgrade-bypass` | `o1_zygote_art_apk_live` | `AIUEOS_M3_ZYGOTE_ART_APK_FAIL` | Weaken APK anti-downgrade version monotonicity refusal (-1712). |
 | 31 | `thl-dmabuf-wx-bypass` | `o1_treble_hal_live` | `AIUEOS_M3_TREBLE_HAL_LIVE_FAIL` | Weaken Gralloc DMA-BUF W^X PROT_EXEC refusal (-1813). |
 | 32 | `thl-conn-egress-bypass` | `o1_treble_hal_live` | `AIUEOS_M3_TREBLE_HAL_LIVE_FAIL` | Weaken Connectivity HAL Green-Cross default-egress-off gate (-1820). |
+| 33 | `sys-pms-dangerous-bypass` | `o1_system_server_live` | `AIUEOS_M3_SYSTEM_SERVER_LIVE_FAIL` | Weaken PMS runtime dangerous permission default-deny refusal (-1913). |
+| 34 | `sys-wms-tapjack-bypass` | `o1_system_server_live` | `AIUEOS_M3_SYSTEM_SERVER_LIVE_FAIL` | Weaken WMS cross-UID overlay anti-tapjacking refusal (-1935). |
