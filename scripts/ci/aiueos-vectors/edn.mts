@@ -27,6 +27,7 @@ export type StepCall = {
 export type PreparedVector = {
   vectorName: string;
   imageBytes: number;
+  copyFileSlot?: { slot: number; offset: number };
   patches: MemoryPatch[];
   steps: StepCall[];
 };

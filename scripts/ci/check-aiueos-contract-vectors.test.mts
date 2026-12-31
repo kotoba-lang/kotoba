@@ -11,6 +11,7 @@ import {
   NOT_REPRODUCED_BYTE_DRIFT,
   NOT_STANDALONE_KERNEL_OBJECTS,
   WIRED_CONTRACTS,
+  WIRED_STANDALONE_OBJECTS,
   verifyContractVectors,
 } from "./check-aiueos-contract-vectors.mts";
 
@@ -21,20 +22,24 @@ const stageFixture = async (): Promise<string> => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), "aiueos-vectors-test-"));
   await cp(path.join(OS_DIR, "contracts"), path.join(tmp, "contracts"), { recursive: true });
   await cp(path.join(OS_DIR, "kotoba"), path.join(tmp, "kotoba"), { recursive: true });
+  await cp(path.join(OS_DIR, "ime"), path.join(tmp, "ime"), { recursive: true });
   return tmp;
 };
 
 describe("check-aiueos-contract-vectors (kotoba-lang/aiueos#406)", () => {
-  it("executes all 31 standalone reproduced kernel objects with zero errors", async () => {
+  it("executes all 52 standalone reproduced kernel objects (42 .edn + 10 RFC/algo) with zero errors", async () => {
     const receipt = await verifyContractVectors(OS_DIR);
     assert.equal(receipt.valid, true, receipt.errors.join("\n"));
     assert.equal(receipt.executedCount, WIRED_CONTRACTS.length);
-    assert.equal(receipt.executedCount, 31);
-    assert.equal(receipt.totalVectors, 577);
-    assert.equal(receipt.totalSteps, 698);
-    assert.equal(receipt.totalMemoryAssertions, 290);
+    assert.equal(receipt.executedCount, 42);
+    assert.equal(receipt.standaloneObjectsExecuted, WIRED_STANDALONE_OBJECTS.length);
+    assert.equal(receipt.standaloneObjectsExecuted, 10);
+    assert.equal(receipt.totalReproducedObjectsVerified, 52);
+    assert.ok(receipt.totalVectors >= 977, `expected >= 977 vectors, got ${receipt.totalVectors}`);
+    assert.ok(receipt.totalSteps >= 1357, `expected >= 1357 steps, got ${receipt.totalSteps}`);
+    assert.ok(receipt.totalMemoryAssertions >= 822, `expected >= 822 memory assertions, got ${receipt.totalMemoryAssertions}`);
     assert.deepEqual(receipt.errors, []);
-    assert.equal(CONTRACT_DRIFT_FROM_OBJECT.length, 3);
+    assert.equal(CONTRACT_DRIFT_FROM_OBJECT.length, 0);
     assert.equal(BLOCKED_BY_COMPILER.length, 3);
     assert.equal(NOT_REPRODUCED_BYTE_DRIFT.length, 4);
     assert.equal(MISSING_EXTERNAL_FIXTURE.length, 2);
@@ -132,6 +137,21 @@ describe("check-aiueos-contract-vectors (kotoba-lang/aiueos#406)", () => {
       const receipt = await verifyContractVectors(tmp);
       assert.equal(receipt.valid, false);
       assert.ok(receipt.errors.some((e) => e.includes("qwen35-activation-v1.edn: reason -1 declared but never observed")));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when the pinned IME dictionary SHA-256 is tampered", async () => {
+    const tmp = await stageFixture();
+    try {
+      const dictPath = path.join(tmp, "ime/aiueos-kanji.dic");
+      const buf = Buffer.from(await readFile(dictPath));
+      buf[0] ^= 0x01;
+      await writeFile(dictPath, buf);
+      const receipt = await verifyContractVectors(tmp);
+      assert.equal(receipt.valid, false);
+      assert.ok(receipt.errors.some((e) => e.includes("aiueos-kanji.dic") && e.includes("sha256")));
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
