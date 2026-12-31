@@ -128,6 +128,8 @@ export const EXPECTED_INS_MARKERS = ["AIUEOS_M3_INIT_NETSTACK_OK exports=8"] as 
 export const EXPECTED_BNK_MARKERS = ["AIUEOS_M3_BIONIC_LINKER_OK exports=8"] as const;
 /** os-zygote-art-apk live Zygote, bounded ART VM, and APK v2/v3 installer marker. */
 export const EXPECTED_ZAA_MARKERS = ["AIUEOS_M3_ZYGOTE_ART_APK_OK exports=8"] as const;
+/** os-treble-hal live AIDL/VINTF, DMA-BUF W^X, Green-Cross, and kill-switch marker. */
+export const EXPECTED_THL_MARKERS = ["AIUEOS_M3_TREBLE_HAL_LIVE_OK exports=8"] as const;
 
 export interface M3ModuleSpec {
   name: string;
@@ -406,7 +408,9 @@ export type M3MutationName =
   | "bnk-textrel-bypass"
   | "bnk-relro-write-bypass"
   | "zaa-zygote-uid-priv-bypass"
-  | "zaa-apk-downgrade-bypass";
+  | "zaa-apk-downgrade-bypass"
+  | "thl-dmabuf-wx-bypass"
+  | "thl-conn-egress-bypass";
 
 export interface SourceMutationSpec {
   moduleName: string;
@@ -560,6 +564,8 @@ export const M3_SOURCE_MUTATIONS: Record<Exclude<M3MutationName, "none" | "elf-w
   "bnk-relro-write-bypass": { moduleName: "o1_bionic_linker_live", oldSnippet: "(= (so-relro-state sw) 2)", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_BIONIC_LINKER_FAIL", description: "Weaken Bionic linker post-RELRO seal GOT immutability refusal (-1621)" },
   "zaa-zygote-uid-priv-bypass": { moduleName: "o1_zygote_art_apk_live", oldSnippet: "(or (< child-uid 10000) (> child-uid 19999))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_ZYGOTE_ART_APK_FAIL", description: "Weaken Zygote child UID >= 10000 privilege drop refusal (-1731)" },
   "zaa-apk-downgrade-bypass": { moduleName: "o1_zygote_art_apk_live", oldSnippet: "(<= new-ver (pkg-ver cur-w))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_ZYGOTE_ART_APK_FAIL", description: "Weaken APK anti-downgrade version monotonicity refusal (-1712)" },
+  "thl-dmabuf-wx-bypass": { moduleName: "o1_treble_hal_live", oldSnippet: "(not (= (bit-and prot 4) 0))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_TREBLE_HAL_LIVE_FAIL", description: "Weaken Gralloc DMA-BUF W^X PROT_EXEC refusal (-1813)" },
+  "thl-conn-egress-bypass": { moduleName: "o1_treble_hal_live", oldSnippet: "(or (= (load-a 1112) 0) (= (bit-and eff 128) 0))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_TREBLE_HAL_LIVE_FAIL", description: "Weaken Connectivity HAL Green-Cross default-egress-off gate (-1820)" },
 };
 
 export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
@@ -569,7 +575,7 @@ export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
   "pml-sticky-w2x", "pml-cow-no-split", "sxs-preempt-lock-holder", "sxs-fd-aba-reuse",
   "bnd-grant-bypass", "bnd-ashmem-purge-pinned", "skm-neverallow-bypass", "skm-keymint-export-raw",
   "vfs-ro-write-bypass", "vfs-path-escape-bypass", "avb-sig-verify-bypass", "avb-rollback-floor-bypass",
-  "ins-ro-prop-overwrite", "ins-egress-default-bypass", "bnk-textrel-bypass", "bnk-relro-write-bypass", "zaa-zygote-uid-priv-bypass", "zaa-apk-downgrade-bypass",
+  "ins-ro-prop-overwrite", "ins-egress-default-bypass", "bnk-textrel-bypass", "bnk-relro-write-bypass", "zaa-zygote-uid-priv-bypass", "zaa-apk-downgrade-bypass", "thl-dmabuf-wx-bypass", "thl-conn-egress-bypass",
 ];
 
 export interface ElfSegmentInfo {
@@ -1050,7 +1056,7 @@ export function evaluateBootOutput(exitCode: number, serialText: string): { pass
       reason: `unexpected QEMU exit code ${exitCode} (expected 85 from isa-debug-exit 0x2a)`,
     };
   }
-  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS, ...EXPECTED_VFS_MARKERS, ...EXPECTED_AVB_MARKERS, ...EXPECTED_INS_MARKERS, ...EXPECTED_BNK_MARKERS, ...EXPECTED_ZAA_MARKERS].filter((m) => !serialText.includes(m));
+  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS, ...EXPECTED_VFS_MARKERS, ...EXPECTED_AVB_MARKERS, ...EXPECTED_INS_MARKERS, ...EXPECTED_BNK_MARKERS, ...EXPECTED_ZAA_MARKERS, ...EXPECTED_THL_MARKERS].filter((m) => !serialText.includes(m));
   if (missing.length > 0) {
     return {
       passed: false,
