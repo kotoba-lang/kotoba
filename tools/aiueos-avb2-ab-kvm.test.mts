@@ -86,7 +86,7 @@ describe("os-avb2-ab-kvm live AVB 2.0 verified boot & A/B rollback on gad KVM", 
       });
       const objPaths = M3_MODULES.map((m) => baseline.objPathsByName.get(m.name)!);
 
-      // 1. Positive unmodified disk -> exit=85, AIUEOS_M3_AVB2_AB_OK, aiueos_m3_bss_end <= 0x200000.
+      // 1. Positive unmodified disk -> exit=85, AIUEOS_M3_AVB2_AB_OK, aiueos_m3_bss_end <= 0x400000.
       const pos = buildAndBootGad(
         linkDir,
         objPaths,

@@ -72,6 +72,7 @@ export const EM_X86_64 = 62;
 export const EM_AARCH64 = 183;
 export const STB_LOCAL = 0;
 export const STB_GLOBAL = 1;
+export const M3_MIN_LOAD_ADDR = 0x100000, M3_MAX_BSS_END = 0x400000;
 /** KOTOBA-1045: the O1 kernel path is C-free; the former 187-line m3_harness.c is Kotoba now. */
 export const MAX_ALLOWED_C_LINES = 0;
 export { MAX_ENTRY_ASM_CODE_LINES };
@@ -970,22 +971,14 @@ export function auditElf64WxBuffer(data: Buffer): ElfWxAuditResult {
     });
 
     if (pType === PT_LOAD) {
-      if ((pFlags & PF_W) !== 0 && (pFlags & PF_X) !== 0) {
-        return {
-          ok: false,
-          error: `W^X VIOLATION: PT_LOAD[${i}] has both PF_W and PF_X (flags=0x${pFlags.toString(16)})`,
-          segments,
-          sections: [],
-        };
-      }
-      if ((pVaddr & 0xfff) !== 0 || (pPaddr & 0xfff) !== 0) {
-        return {
-          ok: false,
-          error: `PT_LOAD[${i}] not 4 KiB page-aligned (vaddr=0x${pVaddr.toString(16)})`,
-          segments,
-          sections: [],
-        };
-      }
+      if ((pFlags & PF_W) !== 0 && (pFlags & PF_X) !== 0)
+        return { ok: false, error: `W^X VIOLATION: PT_LOAD[${i}] has both PF_W and PF_X (flags=0x${pFlags.toString(16)})`, segments, sections: [] };
+      if ((pVaddr & 0xfff) !== 0 || (pPaddr & 0xfff) !== 0)
+        return { ok: false, error: `PT_LOAD[${i}] not 4 KiB page-aligned (vaddr=0x${pVaddr.toString(16)})`, segments, sections: [] };
+      if (pVaddr < M3_MIN_LOAD_ADDR || pPaddr < M3_MIN_LOAD_ADDR)
+        return { ok: false, error: `PT_LOAD[${i}] below 0x${M3_MIN_LOAD_ADDR.toString(16)} null-page guard (vaddr=0x${pVaddr.toString(16)}, paddr=0x${pPaddr.toString(16)})`, segments, sections: [] };
+      if (pMemsz > M3_MAX_BSS_END || pVaddr > M3_MAX_BSS_END - pMemsz || pPaddr > M3_MAX_BSS_END - pMemsz)
+        return { ok: false, error: `PT_LOAD[${i}] exceeds 4 MiB 4 KiB W^X page-table ceiling 0x${M3_MAX_BSS_END.toString(16)} (end=0x${Math.max(pVaddr + pMemsz, pPaddr + pMemsz).toString(16)})`, segments, sections: [] };
       if (pFlags === (PF_R | PF_X)) hasRx = true;
       else if (pFlags === PF_R) hasRo = true;
       else if (pFlags === (PF_R | PF_W)) hasRw = true;
@@ -1188,7 +1181,7 @@ export function runDryCheck(linkDir: string = discoverLinkDir()): DryRunReport {
   const ldPath = join(linkDir, "m3_kernel.ld");
   if (existsSync(ldPath)) {
     const ldSrc = readFileSync(ldPath, "utf8");
-    for (const reqToken of ["FLAGS(5)", "FLAGS(4)", "FLAGS(6)", "PT_NOTE", "ALIGN(4096)", "aiueos_m3_bss_end <= 0x200000"]) {
+    for (const reqToken of ["FLAGS(5)", "FLAGS(4)", "FLAGS(6)", "PT_NOTE", "ALIGN(4096)", "aiueos_m3_bss_end <= 0x400000"]) {
       if (!ldSrc.includes(reqToken)) {
         errors.push(`m3_kernel.ld missing required W^X token: ${reqToken}`);
       }
@@ -1205,7 +1198,7 @@ export function runDryCheck(linkDir: string = discoverLinkDir()): DryRunReport {
     if (entryAsmCodeLines > MAX_ENTRY_ASM_CODE_LINES) {
       errors.push(`m3_entry.S has ${entryAsmCodeLines} code lines (must be <= ${MAX_ENTRY_ASM_CODE_LINES})`);
     }
-    for (const reqToken of ["0x80010001", "0x900", "0x80000000", "aiueos_m3_harness_main"]) {
+    for (const reqToken of ["0x80010001", "0x900", "0x80000000", "aiueos_m3_pt1", "aiueos_m3_pd+8", "aiueos_m3_harness_main"]) {
       if (!entrySrc.includes(reqToken)) {
         errors.push(`m3_entry.S missing required W^X/entry token: ${reqToken}`);
       }

@@ -6,7 +6,7 @@
  *   1. The PVH XEN_ELFNOTE_PHYS32_ENTRY note and the 32-bit entry, so
  *      qemu-system-x86_64 -kernel boots the ELF under KVM and TCG. The route
  *      emits 64-bit System V functions only: no .code32, no note section.
- *   2. 4 KiB page tables for [0x100000, 0x200000) with hardware W^X
+ *   2. 4 KiB page tables for [0x100000, 0x400000) with hardware W^X
  *      (CR0.WP=1, EFER.NXE=1), lgdt and the far jump to long mode:
  *        - [text_start, text_end)     -> Present, RO, Exec  (W=0, NX=0)
  *        - [rodata_start, rodata_end) -> Present, RO, NX    (W=0, NX=1)
@@ -41,13 +41,13 @@ aiueos_m3_entry32:
   cld
   movl $aiueos_m3_stack_top, %esp
 
-  /* Zero PML4, PDPT, PD, PT0 and the device PD (5 * 4096 = 20480 bytes) */
+  /* Zero PML4, PDPT, PD, PT0, PT1 and the device PD (6 * 4096 = 24576 bytes) */
   movl $aiueos_m3_pml4, %edi
   xorl %eax, %eax
-  movl $5120, %ecx
+  movl $6144, %ecx
   rep stosl
 
-  /* Link PML4[0] -> PDPT, PDPT[0] -> PD, PD[0] -> PT0 */
+  /* Link PML4[0] -> PDPT, PDPT[0] -> PD, PD[0] -> PT0, PD[1] -> PT1 */
   movl $aiueos_m3_pdpt, %eax
   orl  $0x003, %eax
   movl %eax, aiueos_m3_pml4
@@ -59,6 +59,10 @@ aiueos_m3_entry32:
   movl $aiueos_m3_pt0, %eax
   orl  $0x003, %eax
   movl %eax, aiueos_m3_pd
+
+  movl $aiueos_m3_pt1, %eax
+  orl  $0x003, %eax
+  movl %eax, aiueos_m3_pd+8
 
   /* PDPT[3] -> device PD for [3 GiB, 4 GiB): empty here; Kotoba (o1-mmio-map-bar)
    * writes the RW+NX+PCD 2 MiB entry of a device BAR it has admitted. */
@@ -268,6 +272,7 @@ aiueos_m3_pml4: .skip 4096
 aiueos_m3_pdpt: .skip 4096
 aiueos_m3_pd:   .skip 4096
 aiueos_m3_pt0:  .skip 4096
+aiueos_m3_pt1:  .skip 4096
 aiueos_m3_pd_mmio: .skip 4096
 aiueos_m3_idt:  .skip 32 * 16
 .balign 16
