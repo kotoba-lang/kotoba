@@ -46,8 +46,11 @@ export const SPEC_CLAUSES: readonly SpecClause[] = [
   },
   {
     id: "adoption-file-at-the-root", spec: "lib/kotoba.security/docs/shared-security-adoption-verifier.md",
-    says: "A repository or library that adopts this verifier stores `security-adoption.edn` at its root.",
-    code: [{ path: "lib/kotoba.security/src/kotoba/security/adoption.cljk", has: ['(slurp (str root "/security-adoption.edn"))'] }],
+    says: "A repository or library that adopts this verifier stores `security-adoption.edn` at its root. The verifier runs on the JVM and takes that root as its argument;",
+    code: [
+      { path: "lib/kotoba.security/src/kotoba/security/adoption.cljk", has: ['(slurp (str root "/security-adoption.edn"))', "(:import [clojure.lang ReaderConditional]"] },
+      { path: "scripts/prepare-jvm-analysis.mjs", has: ["const out = '.jvm-analysis';", "'security-adoption.edn'"] },
+    ],
   },
   {
     id: "digest-before-the-swap", spec: UPDATE,

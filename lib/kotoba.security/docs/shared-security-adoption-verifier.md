@@ -1,10 +1,12 @@
 # Shared security adoption verifier
 
 A repository or library that adopts this verifier stores `security-adoption.edn` at
-its root. The command is run from there:
+its root. The verifier runs on the JVM and takes that root as its argument;
+for the kotoba repository it reads a generated copy of the sources:
 
 ```sh
-kbb -M -m kotoba.security.adoption
+node scripts/prepare-jvm-analysis.mjs
+clojure -M -i tools/cljk_loader.cljk -e "(require 'kotoba.security.adoption) (kotoba.security.adoption/verify! \".jvm-analysis\")"
 ```
 
 The version 3 command denies floating or mismatched dependency pins, missing
