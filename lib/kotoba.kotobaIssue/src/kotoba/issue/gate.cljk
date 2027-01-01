@@ -113,6 +113,15 @@
     payload (assoc :kotoba.issue.proposal/payload-edn (text payload))
     rationale (assoc :kotoba.issue.proposal/rationale rationale)))
 
+(defn- review-id [proposal-id status] (str "review:" proposal-id ":" (name status)))
+
+(defn- end-approval!
+  "The stored approval of a proposal does not count any more. BY says what came after it."
+  [s proposal-id by]
+  (let [id (review-id proposal-id :approved)]
+    (when (store/get-entity s :review id)
+      (store/put-entity! s :review id {:kotoba.issue.review/ended-by by}))))
+
 (defn propose!
   "Store a proposal, from the arguments of `proposal` or as a finished map. Its
   id is a text and its values are plain data. It starts as :proposed.
@@ -139,6 +148,7 @@
     (when (and (contains? human-only-risks (:kotoba.issue.proposal/risk before))
                (not (contains? human-only-risks risk)))
       (throw (ex-info "A lower risk needs another id" {:proposal-id id :risk risk})))
+    (end-approval! s id (str "propose:" id))
     (store/put-entity! s :proposal id p)
     (store/append-audit! s (audit {:id (str "propose:" id)
                                     :type :proposal/proposed
@@ -192,8 +202,6 @@
   [p]
   (dissoc p :kotoba.issue.proposal/status))
 
-(defn- review-id [proposal-id status] (str "review:" proposal-id ":" (name status)))
-
 (defn- guard-not-terminal! [s proposal-id]
   (when (contains? terminal-statuses (:kotoba.issue.proposal/status (store/get-entity s :proposal proposal-id)))
     (throw (ex-info "Proposal is already terminal" {:proposal-id proposal-id}))))
@@ -215,8 +223,9 @@
   A proposal that is :merging takes only a :reject by a :human, which ends one
   whose process stopped.
 
-  An approval counts for the proposal as it is stored now. `merge!` refuses it
-  once the proposal has changed."
+  The newest verdict counts: a :reject or a :request-changes ends the approval
+  before it. An approval counts for the proposal as it is stored now. `merge!`
+  refuses it once the proposal has changed."
   [s proposal-id verdict {:keys [decider grant note seen] :as opts}]
   (when-not (contains? verdicts verdict)
     (throw (ex-info "Unknown review verdict" {:verdict verdict})))
@@ -236,6 +245,7 @@
             (throw (ex-info "Review refused" {:reason problem :proposal-id proposal-id :verdict verdict})))
         decider (select-keys decider [:id :kind])
         grant (when grant {:id (:id grant) :used-by (select-keys (:used-by grant) [:id :kind])})]
+    (end-approval! s proposal-id review-id)
     (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status status})
     (store/put-entity! s :review review-id
                         {:kotoba.issue.review/id review-id
@@ -243,6 +253,7 @@
                          :kotoba.issue.review/verdict verdict
                          :kotoba.issue.review/decider decider
                          ;; written even when nil: put-entity! merges
+                         :kotoba.issue.review/ended-by nil
                          :kotoba.issue.review/grant grant
                          :kotoba.issue.review/content (content p)
                          :kotoba.issue.review/decided-at (now)
@@ -283,6 +294,7 @@
     (cond
       (not (and (= :approve (:kotoba.issue.review/verdict r))
                 (= proposal-id (:kotoba.issue.review/proposal r)))) :no-approval
+      (some? (:kotoba.issue.review/ended-by r)) :approval-ended
       (not= (content p) (:kotoba.issue.review/content r)) :changed-after-approval
       :else (verdict-problem (:kotoba.issue.proposal/risk p) :approve
                              (:kotoba.issue.review/decider r) (:kotoba.issue.review/grant r)))))
@@ -299,37 +311,81 @@
                                     :source-event (text {:reason reason})}))
     {:proposal-id proposal-id :status :refused :reason reason}))
 
+(defn- error-text [t]
+  (let [t #?(:clj (if (instance? java.util.concurrent.ExecutionException t) (or (ex-cause t) t) t)
+             :cljs t)]
+    (or (ex-message t) (str t))))
+
+(defn- result-text
+  "EVENT as EDN text. A result that cannot be printed does not undo what was done."
+  [event]
+  (try (text event)
+       (catch #?(:clj Throwable :cljs :default) t
+         (text (assoc (dissoc event :result) :result-not-printed (error-text t))))))
+
+(defn- record-end!
+  "Record how the run of P ended, as STATUS :merged or :failed. A person may have
+  ended the proposal meanwhile: that status stays, and the audit says what ran."
+  [s p status event]
+  (let [proposal-id (:kotoba.issue.proposal/id p)
+        before (:kotoba.issue.proposal/status (store/get-entity s :proposal proposal-id))
+        ended? (and (contains? terminal-statuses before) (not= before status))]
+    (when-not ended?
+      (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status status}))
+    (store/append-audit! s (audit {:id (str "merge:" proposal-id ":" (name status))
+                                    :type (keyword "merge" (name status))
+                                    :issue (:kotoba.issue.proposal/issue p)
+                                    :proposal proposal-id
+                                    :source-event (result-text (assoc event :kind (:kotoba.issue.proposal/kind p)))}))
+    (cond-> {:proposal-id proposal-id :status (if ended? before status)}
+      ended? (assoc :reason :ended-while-running :ran status)
+      (and (not ended?) (:reason event)) (assoc :reason (:reason event)))))
+
+(defn- finish!
+  "Record OUTCOME, {:result x}, {:error text} or {:unknown text}. If nobody knows
+  how the work ended, or the store fails after it, the proposal stays :merging
+  for a person to look at."
+  [s p outcome]
+  (let [open (fn [reason] {:proposal-id (:kotoba.issue.proposal/id p) :status :merging :reason reason})]
+    (cond
+      (contains? outcome :error) (record-end! s p :failed {:reason (:error outcome)})
+      (contains? outcome :unknown) (open (:unknown outcome))
+      :else (try
+              (record-end! s p :merged {:result (:result outcome)})
+              (catch #?(:clj Throwable :cljs :default) t
+                (open (str "ran, but was not recorded: " (error-text t))))))))
+
+#?(:clj
+   (defn- awaited
+     "The value behind the futures and promises that X is, waited for."
+     [x]
+     (cond
+       (instance? clojure.lang.IBlockingDeref x) (recur (deref x))
+       (instance? java.util.concurrent.Future x) (recur (.get ^java.util.concurrent.Future x))
+       (instance? java.util.concurrent.CompletionStage x)
+       (recur (.toCompletableFuture ^java.util.concurrent.CompletionStage x))
+       :else x)))
+
 (defn- run-handler! [s handlers p]
   (let [proposal-id (:kotoba.issue.proposal/id p)
-        kind (:kotoba.issue.proposal/kind p)
-        handler (or (get handlers kind) (get handlers :default))]
-    (try
-      (if-not handler
-        (do
-          (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :failed})
-          (store/append-audit! s (audit {:id (str "merge:" proposal-id ":failed")
-                                          :type :merge/failed
-                                          :issue (:kotoba.issue.proposal/issue p)
-                                          :proposal proposal-id
-                                          :source-event (text {:reason :missing-handler :kind kind})}))
-          {:proposal-id proposal-id :status :failed :reason :missing-handler})
-        (let [_ (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :merging})
-              result (handler p)]
-          (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :merged})
-          (store/append-audit! s (audit {:id (str "merge:" proposal-id ":merged")
-                                          :type :merge/merged
-                                          :issue (:kotoba.issue.proposal/issue p)
-                                          :proposal proposal-id
-                                          :source-event (text {:kind kind :result result})}))
-          {:proposal-id proposal-id :status :merged}))
-      (catch #?(:clj Throwable :cljs :default) t
-        (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :failed})
-        (store/append-audit! s (audit {:id (str "merge:" proposal-id ":failed")
-                                        :type :merge/failed
-                                        :issue (:kotoba.issue.proposal/issue p)
-                                        :proposal proposal-id
-                                        :source-event (text {:reason (ex-message t) :kind kind})}))
-        {:proposal-id proposal-id :status :failed :reason (ex-message t)}))))
+        handler (or (get handlers (:kotoba.issue.proposal/kind p)) (get handlers :default))]
+    (if-not handler
+      (record-end! s p :failed {:reason :missing-handler})
+      (let [outcome (try
+                      (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :merging})
+                      {:result #?(:clj (awaited (handler p)) :cljs (handler p))}
+                      #?(:clj (catch InterruptedException _
+                                (.interrupt (Thread/currentThread))
+                                {:unknown "interrupted while the handler ran"}))
+                      (catch #?(:clj Throwable :cljs :default) t {:error (error-text t)}))]
+        #?(:clj (finish! s p outcome)
+           :cljs (let [result (:result outcome)]
+                   (if (and (some? result) (fn? (.-then result)))
+                     {:proposal-id proposal-id :status :merging
+                      :settled (.then result
+                                      (fn [x] (finish! s p {:result x}))
+                                      (fn [t] (finish! s p {:error (error-text t)})))}
+                     (finish! s p outcome))))))))
 
 (defn merge!
   "Execute approved proposals through caller-supplied handlers keyed by
@@ -340,8 +396,13 @@
   The status :approved is not enough: before a handler runs, the stored review
   must approve exactly the stored proposal, with a decider that its risk
   allows. Otherwise the result is :refused and the proposal waits for a new
-  review as :proposed. It is :merging while its handler runs, so one approval
-  runs it once; if the process ends in between it stays so, for a person to see.
+  review as :proposed. An approval ends with a later verdict, a new proposal of
+  that id, or its run, so one approval runs a handler once.
+
+  The proposal is :merging while its handler runs; if the process ends in
+  between it stays so, for a person to see. :merged means that the handler did
+  its work: a future is waited for, and for a JavaScript promise the result is
+  {:status :merging :settled <promise of the final result>}.
 
   Without opts, this sweeps EVERY currently :approved proposal in the store
   -- pass {:proposal-id id} to scope it to just one (the caller's own),
@@ -358,7 +419,8 @@
                    (when (= :approved (:kotoba.issue.proposal/status p))
                      (if-let [reason (merge-problem s p)]
                        (refuse-merge! s p reason)
-                       (run-handler! s handlers p))))))
+                       (do (end-approval! s (:kotoba.issue.proposal/id p) "merge")
+                           (run-handler! s handlers p)))))))
          (approved-proposals s opts))))
 
 (defn dry-run!

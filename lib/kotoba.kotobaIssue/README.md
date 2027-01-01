@@ -53,8 +53,10 @@ person.
 A proposal is plain data (texts, numbers, keywords and collections of them) and
 its id is a text. Proposing an id again replaces the proposal and asks for a new
 review; a proposal that ran or ended, or a lower risk after `:financial` or
-`:destructive`, takes a new id. One approval runs a handler once: the proposal
-is `:merging` meanwhile. If the process stops in between it stays so, and a
+`:destructive`, takes a new id. The newest verdict counts: a later `reject!` or
+`request-changes!`, a new proposal of that id, or the run itself ends an
+approval, and the status `:approved` alone runs nothing. One approval runs a
+handler once: the proposal is `:merging` meanwhile. If the process stops in between it stays so, and a
 person ends it with `reject!` after looking at what really happened.
 
 An operation that a person allowed in advance keeps its risk. The person is the
@@ -78,6 +80,20 @@ no storage of its own, so it takes these as given:
   stored at that moment; pass the one that was shown as `:seen`, and it is
   refused if another one is stored by then.
 - Only this library writes the proposals and reviews in the store.
+
+## What a record says
+
+- `:merged` means that the handler did its work, also when its result cannot be
+  printed. `:failed` means that it threw, or that its promise was rejected.
+- On the JVM `merge!` waits for a future or promise that a handler returns. For
+  a JavaScript promise it answers `{:status :merging :settled <promise>}`; that
+  promise gives the final result, and the store says `:merged` or `:failed`
+  only then.
+- If the store fails after the handler returned, the proposal stays `:merging`
+  with a reason, for a person to look at.
+- A run is `:done` only when its own proposal is `:merged`. A refused one waits
+  for a review (`:awaiting-approval`), a failed one is `:error`, and while the
+  handler still runs, the run stays in its phase.
 
 ## Design
 

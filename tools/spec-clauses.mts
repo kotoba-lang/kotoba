@@ -45,6 +45,18 @@ export const SPEC_CLAUSES: readonly SpecClause[] = [
     ],
   },
   {
+    id: "records-say-what-happened", spec: "lib/kotoba.kotobaIssue/docs/adr/0001-architecture.md",
+    says: "a later rejection or request for changes, a new proposal of that id, or the run itself ends an approval. - A record says what really happened (KOTOBA-1136): a proposal is `:merged` only when its handler did its work, and a run is `:done` only when its proposal is `:merged`.",
+    code: [
+      { path: "lib/kotoba.kotobaIssue/src/kotoba/issue/gate.cljk", has: [
+        "(some? (:kotoba.issue.review/ended-by r)) :approval-ended",
+        "(end-approval! s proposal-id review-id)",
+      ] },
+      { path: "lib/kotoba.kotobaIssue/src/kotoba/issue/run.cljk", has: [":merged :done"] },
+      { path: ".awai/ci.json", has: ["--only kotoba.issue.gate-test,kotoba.issue.run-test kotoba.kotobaIssue"] },
+    ],
+  },
+  {
     id: "financial-and-destructive-need-a-person", spec: "lib/kotoba.comWise/docs/adr/0001-architecture.md",
     says: "`:financial`/`:destructive` actions always route through a human-approved gate, never execute directly from a library call or an agent's own judgment.",
     code: [
