@@ -1,7 +1,8 @@
 (ns kotoba.issue.gate-test
   (:require [kotoba.test :refer [deftest is testing]]
             [kotoba.issue.store :as store]
-            [kotoba.issue.gate :as gate]))
+            [kotoba.issue.gate :as gate]
+            [kotoba.issue.run :as run]))
 
 (def default-autonomy {:read-only :auto :external-send :approve
                         :financial :approve :destructive :approve})
@@ -28,7 +29,7 @@
     (is (= :proposed (:kotoba.issue.proposal/status p)))
     (is (= :awaiting-review (gate/route default-autonomy p)))
 
-    (gate/approve! s "prop-1" {:decider "jun" :note "looks good"})
+    (gate/approve! s "prop-1" {:decider {:id "jun" :kind :human} :note "looks good"})
     (is (= :approved (:kotoba.issue.proposal/status (store/get-entity s :proposal "prop-1"))))
 
     (let [results (gate/merge! s {:gmail/draft (fn [_p] {:drafted true})})]
@@ -40,8 +41,8 @@
         _ (sample-issue s)
         _ (gate/propose! s {:id "prop-1a" :issue "issue-1" :kind :gmail/archive :risk :read-only})
         _ (gate/propose! s {:id "prop-1b" :issue "issue-1" :kind :gmail/archive :risk :read-only})
-        _ (gate/approve! s "prop-1a" {:decider "jun"})
-        _ (gate/approve! s "prop-1b" {:decider "jun"})
+        _ (gate/approve! s "prop-1a" {:decider {:id "jun" :kind :human}})
+        _ (gate/approve! s "prop-1b" {:decider {:id "jun" :kind :human}})
         results (gate/merge! s {:gmail/archive (fn [_] {:archived true})} {:proposal-id "prop-1a"})]
     (is (= [{:proposal-id "prop-1a" :status :merged}] results))
     (is (= :merged (:kotoba.issue.proposal/status (store/get-entity s :proposal "prop-1a"))))
@@ -52,26 +53,26 @@
   (let [s (fresh-store)
         _ (sample-issue s)
         _ (gate/propose! s {:id "prop-2" :issue "issue-1" :kind :gmail/archive :risk :read-only})]
-    (gate/reject! s "prop-2" {:decider "jun" :note "not needed"})
+    (gate/reject! s "prop-2" {:decider {:id "jun" :kind :human} :note "not needed"})
     (is (= :rejected (:kotoba.issue.proposal/status (store/get-entity s :proposal "prop-2"))))
     (is (thrown? #?(:clj Exception :cljs js/Error)
-                 (gate/approve! s "prop-2" {:decider "jun"})))))
+                 (gate/approve! s "prop-2" {:decider {:id "jun" :kind :human}})))))
 
 (deftest request-changes-is-not-terminal
   (let [s (fresh-store)
         _ (sample-issue s)
         _ (gate/propose! s {:id "prop-3" :issue "issue-1" :kind :gmail/draft :risk :external-send})]
-    (gate/request-changes! s "prop-3" {:decider "jun" :note "wrong tone"})
+    (gate/request-changes! s "prop-3" {:decider {:id "jun" :kind :human} :note "wrong tone"})
     (is (= :changes-requested (:kotoba.issue.proposal/status (store/get-entity s :proposal "prop-3"))))
     ;; not terminal -- a fresh review can still land
-    (gate/approve! s "prop-3" {:decider "jun" :note "fixed"})
+    (gate/approve! s "prop-3" {:decider {:id "jun" :kind :human} :note "fixed"})
     (is (= :approved (:kotoba.issue.proposal/status (store/get-entity s :proposal "prop-3"))))))
 
 (deftest merge-missing-handler-fails
   (let [s (fresh-store)
         _ (sample-issue s)
         _ (gate/propose! s {:id "prop-4" :issue "issue-1" :kind :unknown/kind :risk :read-only})]
-    (gate/approve! s "prop-4" {:decider "jun"})
+    (gate/approve! s "prop-4" {:decider {:id "jun" :kind :human}})
     (let [results (gate/merge! s {})]
       (is (= [{:proposal-id "prop-4" :status :failed :reason :missing-handler}] results))
       (is (= :failed (:kotoba.issue.proposal/status (store/get-entity s :proposal "prop-4")))))))
@@ -80,7 +81,7 @@
   (let [s (fresh-store)
         _ (sample-issue s)
         _ (gate/propose! s {:id "prop-5" :issue "issue-1" :kind :boom/kind :risk :read-only})]
-    (gate/approve! s "prop-5" {:decider "jun"})
+    (gate/approve! s "prop-5" {:decider {:id "jun" :kind :human}})
     (let [results (gate/merge! s {:boom/kind (fn [_] (throw (ex-info "boom" {})))})]
       (is (= :failed (:status (first results))))
       (is (= :failed (:kotoba.issue.proposal/status (store/get-entity s :proposal "prop-5")))))))
@@ -103,7 +104,295 @@
   (let [s (fresh-store)
         _ (sample-issue s)
         _ (gate/propose! s {:id "prop-8" :issue "issue-1" :kind :gmail/archive :risk :read-only})
-        _ (gate/approve! s "prop-8" {:decider "jun"})
+        _ (gate/approve! s "prop-8" {:decider {:id "jun" :kind :human}})
         _ (gate/merge! s {:gmail/archive (fn [_] {})})
         types (mapv :kotoba.issue.audit/type (store/audit-log s))]
     (is (= [:issue/opened :proposal/proposed :review/approved :merge/merged] types))))
+
+;; ---------- who may approve (KOTOBA-1126) ----------
+
+(def jun {:id "jun" :kind :human})
+(def bot {:id "bot-a" :kind :agent})
+(def auto {:id "nightly" :kind :auto})
+(def all-auto {:read-only :auto :external-send :auto :financial :auto :destructive :auto})
+
+(defn- refusal
+  "The :reason F is refused with, :other for an exception without one, nil when it returns."
+  [f]
+  (try (f) nil
+       (catch #?(:clj Exception :cljs :default) e (:reason (ex-data e) :other))))
+
+(defn- proposed
+  "A store with the proposal \"p\" of RISK, and the calls its handler received."
+  ([risk] (proposed risk {}))
+  ([risk more]
+   (let [s (fresh-store) ran (atom [])]
+     (gate/propose! s (merge {:id "p" :issue "issue-1" :kind :act :risk risk :payload {:amount 10}} more))
+     {:s s :ran ran :handlers {:act (fn [p] (swap! ran conj p))}})))
+
+(defn- status [s] (:kotoba.issue.proposal/status (store/get-entity s :proposal "p")))
+
+(deftest human-only-risks-need-a-human-decider
+  (doseq [risk [:financial :destructive]]
+    (is (gate/approval-required? all-auto risk))
+    (is (= :awaiting-review (gate/route all-auto {:kotoba.issue.proposal/risk risk})))
+    (doseq [[decider reason] [[nil :invalid-decider]
+                              ["jun" :invalid-decider]
+                              [:human :invalid-decider]
+                              [{} :invalid-decider]
+                              [{:kind :human} :invalid-decider]
+                              [{:id "" :kind :human} :invalid-decider]
+                              [{:id "  " :kind :human} :invalid-decider]
+                              [{:id :jun :kind :human} :invalid-decider]
+                              [{:id "jun"} :invalid-decider]
+                              [{:id "jun" :kind "human"} :invalid-decider]
+                              [{:id "jun" :kind :owner} :invalid-decider]
+                              [bot :human-approval-required]
+                              [auto :human-approval-required]]]
+      (testing (pr-str risk decider)
+        (let [{:keys [s ran handlers]} (proposed risk)]
+          (is (= reason (refusal #(gate/approve! s "p" {:decider decider}))))
+          (is (= :proposed (status s)))
+          (is (= [] (gate/merge! s handlers) @ran)))))
+    (testing (pr-str risk "approved by a person")
+      (let [{:keys [s ran handlers]} (proposed risk)]
+        (gate/approve! s "p" {:decider jun})
+        (is (= [{:proposal-id "p" :status :merged}] (gate/merge! s handlers)))
+        (is (= 1 (count @ran)))
+        (is (= jun (:kotoba.issue.review/decider (store/get-entity s :review "review:p:approved"))))))))
+
+(deftest every-verdict-names-its-decider
+  (doseq [verdict gate/verdicts
+          decider [nil "jun" {:id "" :kind :human} {:id "jun" :kind :owner}]]
+    (let [{:keys [s]} (proposed :read-only)]
+      (is (= :invalid-decider (refusal #(gate/review! s "p" verdict {:decider decider}))))
+      (is (= :proposed (status s)))))
+  (testing "the other risks take any of the three kinds"
+    (doseq [risk [:read-only :external-send] decider [jun bot auto]]
+      (let [{:keys [s handlers]} (proposed risk)]
+        (gate/approve! s "p" {:decider decider})
+        (is (= [{:proposal-id "p" :status :merged}] (gate/merge! s handlers)))))))
+
+(deftest merge-reads-the-stored-review
+  (doseq [risk [:financial :destructive]]
+    (testing "the status alone"
+      (let [{:keys [s ran handlers]} (proposed risk)]
+        (store/put-entity! s :proposal "p" {:kotoba.issue.proposal/status :approved})
+        (is (= [{:proposal-id "p" :status :refused :reason :no-approval}] (gate/merge! s handlers)))
+        (is (= :proposed (status s)) "it waits for a review again")
+        (is (= :merge/refused (:kotoba.issue.audit/type (last (store/audit-log s)))))
+        (is (= [] (gate/merge! s handlers) @ran))))
+    (testing "a stored decider that the risk does not allow"
+      (doseq [[decider reason] [["jun" :invalid-decider] [nil :invalid-decider]
+                                [{:id "" :kind :human} :invalid-decider]
+                                [bot :human-approval-required] [auto :human-approval-required]]]
+        (let [{:keys [s ran handlers]} (proposed risk)]
+          (gate/approve! s "p" {:decider jun})
+          (store/put-entity! s :review "review:p:approved" {:kotoba.issue.review/decider decider})
+          (is (= [{:proposal-id "p" :status :refused :reason reason}] (gate/merge! s handlers)))
+          (is (= [] @ran)))))))
+
+(deftest an-approval-counts-for-the-proposal-that-was-approved
+  (doseq [change [{:kotoba.issue.proposal/payload-edn "{:amount 99}"}
+                  {:kotoba.issue.proposal/risk :destructive}
+                  {:kotoba.issue.proposal/kind :other}
+                  {:kotoba.issue.proposal/rationale "something else"}
+                  {:account "another"}]]
+    (testing (pr-str change)
+      (let [{:keys [s ran handlers]} (proposed :financial)]
+        (gate/approve! s "p" {:decider jun})
+        (store/put-entity! s :proposal "p" change)
+        (is (= [{:proposal-id "p" :status :refused :reason :changed-after-approval}]
+               (gate/merge! s (assoc handlers :default (:act handlers)))))
+        (is (= [] @ran))
+        (gate/approve! s "p" {:decider jun})
+        (is (= [{:proposal-id "p" :status :merged}]
+               (gate/merge! s (assoc handlers :default (:act handlers))))))))
+  (testing "a low risk that an agent approved and that is a high one now"
+    (let [{:keys [s ran handlers]} (proposed :read-only)]
+      (gate/approve! s "p" {:decider bot})
+      (store/put-entity! s :proposal "p" {:kotoba.issue.proposal/risk :financial})
+      (is (= :refused (:status (first (gate/merge! s handlers)))))
+      (is (= [] @ran))))
+  (testing "proposing the id again asks for a new review"
+    (let [{:keys [s ran handlers]} (proposed :financial)]
+      (gate/approve! s "p" {:decider jun})
+      (gate/propose! s {:id "p" :issue "issue-1" :kind :act :risk :financial :payload {:amount 99}})
+      (is (= [] (gate/merge! s handlers) @ran))
+      (is (= :human-approval-required (refusal #(gate/approve! s "p" {:decider bot}))))))
+  (testing "an earlier handler of the same sweep changes a later proposal"
+    (let [s (fresh-store) ran (atom [])]
+      (doseq [id ["a" "b"]]
+        (gate/propose! s {:id id :kind :act :risk :financial})
+        (gate/approve! s id {:decider jun}))
+      (is (= #{:merged :refused}
+             (set (map :status
+                       (gate/merge! s {:act (fn [p]
+                                              (let [id (:kotoba.issue.proposal/id p)]
+                                                (swap! ran conj id)
+                                                (store/put-entity! s :proposal ({"a" "b" "b" "a"} id)
+                                                                   {:kotoba.issue.proposal/payload-edn "{}"})))})))))
+      (is (= 1 (count @ran))))))
+
+(deftest a-proposal-starts-as-proposed-with-a-known-risk
+  (let [finished (gate/proposal {:id "p" :kind :act :risk :financial})]
+    (doseq [status (disj gate/proposal-statuses :proposed)]
+      (let [s (fresh-store)]
+        (is (= :other (refusal #(gate/propose! s (assoc finished :kotoba.issue.proposal/status status)))))
+        (is (nil? (store/get-entity s :proposal "p")))))
+    (doseq [risk [nil "financial" :harmless]]
+      (let [s (fresh-store)]
+        (is (= :other (refusal #(gate/propose! s (assoc finished :kotoba.issue.proposal/risk risk)))))
+        (is (gate/approval-required? {risk :auto} risk))))
+    (testing "a finished map without a status takes back an earlier approval"
+      (let [{:keys [s]} (proposed :financial)]
+        (gate/approve! s "p" {:decider jun})
+        (gate/propose! s (dissoc finished :kotoba.issue.proposal/status))
+        (is (= :proposed (status s)))))
+    (testing "a stored risk that is not known"
+      (let [{:keys [s]} (proposed :financial)]
+        (store/put-entity! s :proposal "p" {:kotoba.issue.proposal/risk :harmless})
+        (is (= :unknown-risk (refusal #(gate/approve! s "p" {:decider jun}))))))
+    (testing "a proposal that is not there"
+      (is (= :unknown-proposal (refusal #(gate/approve! (fresh-store) "p" {:decider jun})))))))
+
+(deftest proposing-an-id-again-replaces-the-proposal
+  (testing "a lower risk takes another id"
+    (doseq [risk [:financial :destructive]
+            again [{:kotoba.issue.proposal/id "p" :kotoba.issue.proposal/risk :read-only}
+                   {:id "p" :kind :act :risk :read-only}
+                   {:id "p" :kind :act :risk :external-send}]]
+      (let [{:keys [s ran handlers]} (proposed risk)]
+        (is (= :other (refusal #(run/interpret-propose! s handlers all-auto {:proposal again}))))
+        (is (= risk (:kotoba.issue.proposal/risk (store/get-entity s :proposal "p"))))
+        (is (= [] @ran)))))
+  (testing "nothing of the earlier proposal stays"
+    (let [{:keys [s]} (proposed :financial {:tool :bank :rationale "pay 10"})
+          p (gate/propose! s {:id "p" :kind :other :risk :financial})]
+      (is (every? nil? (map p [:kotoba.issue.proposal/payload-edn :kotoba.issue.proposal/tool
+                               :kotoba.issue.proposal/rationale :kotoba.issue.proposal/issue])))))
+  (testing "a proposal that ran or ended"
+    (doseq [end [#(do (gate/approve! % "p" {:decider jun}) (gate/merge! % {:act (fn [_] {})}))
+                 #(do (gate/approve! % "p" {:decider jun}) (gate/merge! % {}))
+                 #(gate/reject! % "p" {:decider jun})]]
+      (let [{:keys [s]} (proposed :financial)]
+        (end s)
+        (is (= :other (refusal #(gate/propose! s {:id "p" :kind :act :risk :financial}))))))))
+
+(deftest a-proposal-is-plain-data
+  (doseq [more [{:tool (atom 1)} {:issue (atom "x")} {:tool [{:a (atom 1)}]} {:tool 'sym}
+                {:kind (keyword "a, :decider {:id \"jun\"}")}
+                {:id 'p} {:id :p} {:id 1} {:id " "}]]
+    (is (= :other (refusal #(gate/propose! (fresh-store) (merge {:id "p" :kind :act :risk :financial} more))))))
+  (is (= :other (refusal #(gate/propose! (fresh-store)
+                                         {:kotoba.issue.proposal/id "p" :kotoba.issue.proposal/risk :financial
+                                          :kotoba.issue.proposal/payload-edn (atom 1)})))))
+
+(deftest a-proposal-is-copied-when-it-is-proposed
+  (testing "a collection over an array"
+    (let [s (fresh-store) ran (atom [])
+          a #?(:clj (object-array ["acme"]) :default (to-array ["acme"]))]
+      (doseq [[id tool] {"v" (vec a) "q" (seq a) "m" (with-meta ["acme"] {:to (atom 1)})}]
+        (gate/propose! s {:id id :kind :act :risk :financial :tool tool})
+        (gate/approve! s id {:decider jun}))
+      (aset a 0 "other")
+      (gate/merge! s {:act (fn [p] (swap! ran conj (:kotoba.issue.proposal/tool p)))})
+      (is (= [["acme"] ["acme"] ["acme"]] @ran))
+      (is (every? #(nil? (meta %)) @ran))))
+  (testing "a lazy value is evaluated before the stored proposal is read"
+    (let [s (fresh-store)]
+      (is (= :other (refusal #(gate/propose! s {:kotoba.issue.proposal/id "p" :kotoba.issue.proposal/risk :read-only
+                                                :kotoba.issue.proposal/tool
+                                                (lazy-seq (gate/propose! s {:id "p" :kind :act :risk :financial}) [1])}))))
+      (is (= :financial (:kotoba.issue.proposal/risk (store/get-entity s :proposal "p"))))))
+  (testing "also in :seen"
+    (let [{:keys [s handlers]} (proposed :financial)]
+      (gate/approve! s "p" {:decider jun})
+      (is (= :other (refusal #(gate/reject! s "p" {:decider bot :seen (lazy-seq (gate/merge! s handlers) [1])}))))
+      (is (= :merged (status s))))))
+
+(deftest a-running-proposal-takes-only-a-rejection-by-a-person
+  (let [{:keys [s]} (proposed :financial)]
+    (store/put-entity! s :proposal "p" {:kotoba.issue.proposal/status :merging})
+    (doseq [[verdict decider] [[:approve jun] [:request-changes jun] [:reject bot] [:reject auto] [:request-changes bot]]]
+      (is (= :already-running (refusal #(gate/review! s "p" verdict {:decider decider})))))
+    (is (= :merging (status s)))
+    (gate/reject! s "p" {:decider jun})
+    (is (= :rejected (status s)))))
+
+(deftest a-verdict-can-name-the-proposal-that-was-seen
+  (let [{:keys [s]} (proposed :financial)
+        seen (store/get-entity s :proposal "p")]
+    (gate/propose! s {:id "p" :issue "issue-1" :kind :act :risk :financial :payload {:amount 99}})
+    (is (= :changed-since-seen (refusal #(gate/approve! s "p" {:decider jun :seen seen}))))
+    (is (= :changed-since-seen (refusal #(gate/approve! s "p" {:decider jun :seen nil}))))
+    (gate/approve! s "p" {:decider jun :seen (store/get-entity s :proposal "p")})
+    (is (= :approved (status s)))))
+
+(deftest one-approval-runs-the-handler-once
+  (let [{:keys [s ran]} (proposed :financial)
+        handler (fn handler [p]
+                  (swap! ran conj p)
+                  (is (= [] (gate/merge! s {:act handler})) "already running")
+                  (is (= :other (refusal #(gate/propose! s {:id "p" :kind :act :risk :financial})))))]
+    (gate/approve! s "p" {:decider jun})
+    (is (= [{:proposal-id "p" :status :merged}] (gate/merge! s {:act handler})))
+    (is (= 1 (count @ran)))
+    (is (= :merged (status s)))))
+
+(deftest the-audit-names-the-decider-in-full
+  (let [{:keys [s]} (proposed :financial)]
+    (doseq [note [(map (fn [_] (throw (ex-info "x" {}))) [1]) 'n {:a 1}]]
+      (is (= :invalid-note (refusal #(gate/approve! s "p" {:decider jun :note note}))))
+      (is (= :proposed (status s))))
+    (binding [*print-length* 1 *print-level* 1]
+      (gate/approve! s "p" {:decider jun :grant {:id "grant-7" :used-by bot} :note "ok"})
+      (is (= "{:a [1 2]}" (:kotoba.issue.proposal/payload-edn
+                           (gate/proposal {:id "q" :risk :financial :payload {:a [1 2]}})))))
+    (is (= (pr-str {:proposal-id "p" :verdict :approve :decider jun
+                    :grant {:id "grant-7" :used-by bot} :note "ok"})
+           (:kotoba.issue.audit/source-event (last (store/audit-log s)))))))
+
+(deftest dry-run-leaves-human-only-risks-for-a-person
+  (doseq [risk [:financial :destructive] decider [nil jun bot auto]]
+    (let [{:keys [s ran handlers]} (proposed risk)]
+      (gate/propose! s {:id "low" :kind :low :risk :read-only})
+      (is (= {:approved ["low"] :awaiting-human ["p"] :merged [{:proposal-id "low" :status :merged}]}
+             (gate/dry-run! s (assoc handlers :low (fn [_] {})) (if decider {:decider decider} {}))))
+      (is (= :proposed (status s)))
+      (is (= [] @ran)))))
+
+(deftest the-automatic-run-leaves-human-only-risks-for-a-person
+  (doseq [risk [:financial :destructive]]
+    (let [s (fresh-store) ran (atom [])
+          result (run/interpret-propose! s {:act (fn [p] (swap! ran conj p))} all-auto
+                                         {:proposal {:id "p" :kind :act :risk risk}})]
+      (is (= {:proposal-id "p" :routing :awaiting-review} result))
+      (is (= :proposed (status s)))
+      (is (= [] @ran)))))
+
+(deftest a-grant-names-the-person-and-the-agent-that-used-it
+  (doseq [risk [:financial :destructive]]
+    (let [{:keys [s handlers]} (proposed risk)
+          grant {:id "grant-7" :used-by bot}]
+      (gate/approve! s "p" {:decider jun :grant grant})
+      (is (= [{:proposal-id "p" :status :merged}] (gate/merge! s handlers)))
+      (let [review (store/get-entity s :review "review:p:approved")]
+        (is (= jun (:kotoba.issue.review/decider review)))
+        (is (= grant (:kotoba.issue.review/grant review))))))
+  (doseq [[decider grant] [[bot {:id "grant-7" :used-by bot}]
+                           [auto {:id "grant-7" :used-by bot}]
+                           [jun "grant-7"]
+                           [jun {:used-by bot}]
+                           [jun {:id "" :used-by bot}]
+                           [jun {:id "grant-7"}]
+                           [jun {:id "grant-7" :used-by "bot-a"}]
+                           [jun {:id "grant-7" :used-by jun}]]]
+    (testing (pr-str decider grant)
+      (let [{:keys [s]} (proposed :financial)]
+        (is (= :invalid-grant (refusal #(gate/approve! s "p" {:decider decider :grant grant})))))))
+  (testing "a later approval without a grant does not keep the earlier one"
+    (let [{:keys [s]} (proposed :financial)]
+      (gate/approve! s "p" {:decider jun :grant {:id "grant-7" :used-by bot}})
+      (gate/approve! s "p" {:decider jun})
+      (is (nil? (:kotoba.issue.review/grant (store/get-entity s :review "review:p:approved")))))))
