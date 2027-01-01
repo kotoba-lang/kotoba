@@ -95,9 +95,9 @@ export const WIRED_STANDALONE_OBJECTS: readonly string[] = [...new Set(STANDALON
 export const CONTRACT_DRIFT_FROM_OBJECT: readonly { contract: string; reason: string }[] = [];
 
 export const BLOCKED_BY_COMPILER: readonly { contract: string; reason: string }[] = [
-  { contract: "cid-v1-admit-v1.edn", reason: "Locked multi-module --artifact object under Amu 2d0978c2e6fb clears E2004, blocks at aiueos/sha256.kotoba:192 E2101 kernel-load-u8-64k" },
-  { contract: "value-runtime-cas-verify-v1.edn", reason: "Locked multi-module --artifact object under Amu 2d0978c2e6fb clears E2004, blocks at aiueos/sha256.kotoba:192 E2101 kernel-load-u8-64k" },
-  { contract: "value-handle-arena-v1.edn", reason: "kernel-try-lock-u32 admitted under Amu 2d0978c2e6fb; blocks at E7106 detail 7 (region extent source unknown in read-u32/find-handle-slot)" },
+  { contract: "cid-v1-admit-v1.edn", reason: "Compiles Dual-ISA standalone --artifact object and passes live Ring-3 vectors on gad@gad under Amu 2d0978c2e6fb after aiueos.sha256-llm split + paired scratch-length (item:1843 PR 2); legacy committed 5-param kotoba-compiler/1 cid-v1-admit.o / export-name alignment remains separate" },
+  { contract: "value-runtime-cas-verify-v1.edn", reason: "Compiles Dual-ISA standalone --artifact object and passes live Ring-3 vectors on gad@gad under Amu 2d0978c2e6fb (8-param paired extents after aiueos.sha256-llm split, item:1843 PR 2); legacy committed 5-param kotoba-compiler/1 value-runtime-cas-verify.o / export-name alignment remains separate" },
+  { contract: "value-handle-arena-v1.edn", reason: "Compiles Dual-ISA standalone --artifact object and passes all 11 EDN steps live in Ring-3 on gad@gad under Amu 2d0978c2e6fb after ADR 0373 kernel-subregion narrowing (item:1843 PR 1, kotoba#1530); no committed value-handle-arena.o in os/aiueos/kotoba/" },
 ];
 
 export const PROVENANCE_PINNED_FUEL_FOLLOWUP: readonly { contract: string; reason: string }[] = [];

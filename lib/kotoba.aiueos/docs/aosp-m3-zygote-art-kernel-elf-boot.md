@@ -1127,3 +1127,50 @@ Fixes Kotoba-side ADR 0373 literal region/extent violations across 4 standalone-
 - **Verification on `gad@gad` (Amu `2d0978c2e6fb`, `bin/amu-linux-x86_64`)**: `PASS_SOURCE_PIN_AUDIT` (`1900` paths), `dapp_documents` `6/6`, `static-ratchets` `7/7` (`10/10` tests), `check-kernel-objects-reproduce.py` (`reproduced=156 notReproduced=7`, `--self-test` OK), `check-aiueos-contract-vectors` (`13/13` tests, `150` live + `6` Ring-0 = `156/156`).
 
 Boundary note (ADR 0373 PR 1): `KOTOBA-296` remains untouched (`physicalScorePct=0`, `strictHardwareVerified=false`, `requiresOwnerPhysicalGate=true`).
+
+### 0.21 `item:1843 (c)` PR 2: ADR 0384 `sha256_llm` split, paired extents, and standalone object bounds (`2027-01-02`)
+
+Follows PR 1 (`kotoba-lang/kotoba#1530`, merged at `fc2153c0f68348979d83d1581d20fe79fdadcdf0`) under pinned Amu `2d0978c2e6fb4fa7a0b649defef31cf0d5dcbcac` without weakening any compiler, security, or ADR guard (`scripts/native-ci-inputs.json`, `uefi/main.c`, `CUSTODY.md`, `ADR-0017`, `ADR 0400`, `llm_v1_header_probe.kotoba`, and committed `*.o` binaries untouched):
+
+- **ADR 0384 `sha256_llm` split (JUN-811 `sha256_64k` precedent)**: Moved image-tier 12-param `aiueos-sha256-llm-request` (with its private helpers) verbatim into `lib/kotoba.aiueos/os/aiueos/kotoba/aiueos/sha256_llm.kotoba`, repointing `llm_v1_request_shape.kotoba` to `[aiueos.sha256-llm :as sha]` and `llm_v1_digest_probe.kotoba` to `sha-llm/aiueos-sha256-llm-request`, preserving `sourceModuleCount` (`18`/`20`) invariants.
+- **ADR 0373 paired extents & 8-param cap**:
+  - `aiueos/sha256.kotoba`: removed `aiueos-sha256-llm-request` / `llm-*`, marked internal helpers `defn-`, and upgraded `aiueos-sha256` to 6 paired params `[input input-length output output-length workspace workspace-length]`.
+  - `cid-v1-admit.kotoba` and `aiueos/cid_v1_admit.kotoba` (byte-identical): narrowed `cid` via `kernel-subregion`, added `scratch-length` (6th param, `< 416` -> reason `7`), marked internal helpers `defn-`.
+  - `aiueos/value_runtime_cas_verify.kotoba`: upgraded to 8 paired params (`<= 8` ADR 0384 cap) `[block block-length expected expected-length output output-length workspace workspace-length]`, updating `value_runtime_provider_transport.kotoba` and all 37 `os/aiueos/native/*-entry.kotoba` / probe 1-line wrappers while preserving their 5-param image-level ABI.
+  - Exhaustive caller audit verified zero stale arities across all `aiueos-sha256`, `aiueos-cid-v1-admit`, `cas/aiueos-value-runtime-cas-verify`, and `aiueos-sha256-llm-request` calls (`update-journal-test-entry.kotoba` remains an independent `-1` stub).
+
+#### Before / After Dual-ISA Matrix (`x86_64-aiueos-kernel-v1` / `aarch64-aiueos-kernel-v1`, Amu `2d0978c2e6fb`)
+
+| Group | Module | Before (`2d0978c2e6fb` main) | After (PR 1 `#1530` + PR 2) |
+|---|---|---|---|
+| `aiueos#148` (`4/10` Dual-ISA PASS) | `value-handle-plan.kotoba` | PASS (`3,669 B` / `2,875 B`) | PASS (`3,669 B` / `2,875 B`) |
+| `aiueos#148` | `aiueos/value_runtime_syscall_plan.kotoba` | PASS (`2,396 B` / `1,866 B`) | PASS (`2,396 B` / `1,866 B`) |
+| `aiueos#148` | `aiueos/value_handle_arena.kotoba` (PR 1 `#1530`) | `E7106 detail 7` | PASS (`16,572 B` / `10,922 B`) |
+| `aiueos#148` | `aiueos/value_runtime_cas_verify.kotoba` (PR 2) | `E2101 sha256:192` | PASS (`34,247 B` / `26,472 B`) |
+| `aiueos#148` (`6/10` image-tier) | `value_runtime_{capability_table,provider_policy}.kotoba` | `E2101 kernel-value-runtime-capability-table` | Image-tier only (`E2101 kernel-value-runtime-capability-table`) |
+| `aiueos#148` | `value_runtime_domain.kotoba` | `E2101 kernel-register-value-domain` | Image-tier only (`E2101 kernel-register-value-domain`) |
+| `aiueos#148` | `value_runtime_{provider_transport,dispatch,entry}.kotoba` | `E2101 sha256:192` | Cleared `sha256:192`; now image-tier only (`E2101 kernel-value-provider-queue`) |
+| `aiueos#406` / crypto | `aiueos/sha256.kotoba` (PR 2) | `E2108 >8 params` / `E2101 kernel-load-u8-64k` | PASS (`29,083 B` / `23,150 B`) |
+| `aiueos#406` / admit | `cid-v1-admit.kotoba` & `aiueos/cid_v1_admit.kotoba` (PR 2) | `E2101 sha256:192` | PASS (`34,366 B` / `26,908 B`) |
+| `aiueos#406` / crypto | `aiueos/digest_equal.kotoba` (PR 1 `#1530`) | `E7106 detail 20` | PASS (`3,045 B` / `2,084 B`) |
+| `aiueos#406` / crypto | `aiueos/sha512.kotoba` (PR 1 `#1530`) | `E7106 detail 31` | PASS (`32,102 B` / `23,826 B`) |
+| `aiueos#406` / crypto | `aiueos/sha512_stream.kotoba` (PR 1 `#1530`) | `E7106 detail 1407` | PASS (`45,041 B` / `33,648 B`) |
+| `aiueos#406` / crypto | `aiueos/ed25519_verify.kotoba` | `E7106 detail 9` | Honest boundary (`E7106 detail 9` in imported `gf25519:ld` via legacy `ed25519.kotoba`) |
+| ML-DSA-65 | `mldsa_{ntt,sample,verify}` | `3/3` Dual-ISA PASS | `3/3` Dual-ISA PASS |
+
+#### Verification on `gad@gad` (Amu `2d0978c2e6fb`, `bin/amu-linux-x86_64`)
+
+| Gate | Result |
+|---|---|
+| `AMU_PINNED_OK` | `revision=2d0978c2e6fb4fa7a0b649defef31cf0d5dcbcac` |
+| `PASS_SOURCE_PIN_AUDIT` | `added=1496, files=438, uniquePaths=1934` |
+| `dapp_documents` / `static-ratchets` | `6/6` PASS / `7/7` (`10/10` tests) PASS |
+| `check-kernel-objects-reproduce.py` (+ `--self-test`) | `reproduced=156 notReproduced=7`, `AIUEOS_KERNEL_OBJECTS_REPRODUCE_OK`, `AIUEOS_KERNEL_OBJECTS_NEGATIVE_OK` |
+| Live Ring-3 x86_64 execution | `LIVE_SHA256_OK 4/4`, `LIVE_CID_V1_ADMIT_OK 13/13 (reasons 0..8)`, `LIVE_CAS_VERIFY_OK 8/8` |
+| `x86_64-aiueos-kernel-v3 --artifact image` smoke | `pr2_all_image PASS bytes=3223832 mods=12`, `s512_smoke_subregion PASS bytes=3223832 mods=3` |
+| `check-aiueos-contract-vectors.test.mts` / `sonzai` | `13/13` PASS (`150` live + `6` Ring-0 = `156/156`) / `4/4` PASS |
+| M3 unit tests & dry-run (`gad@gad` Node 22) | `7/7` pass (`2` skipped macOS/local-zig), `modules=17, exports=133, harnessCLines=0/0, mutants=40` |
+| Dual-ISA O1 (`gad@gad`) | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`) |
+| M3 Live KVM (`gad@gad`, `2m43s`) | `exit=85`, `checks=907`, `AIUEOS_M3_EXT_NATIVE_LIBS_LIVE_OK exports=8`, `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=907`, `1,422,344 B` (`sha256=30e1beb26edb87707bdbc9d6cd8d25c1411d8c13e338b7c679b8772d7243f7f8`, byte-identical), `aiueos_m3_bss_end=0x287000` (`1,508.00 KiB` headroom below `0x400000`), `99.93%` Kotoba `.text` (`333,740 + 1,048,659 B` vs `980 B` entry), no-NIC `exit=87`, `40/40` mutants trapped (`elf-wx-rwx` `wxOk=false`) |
+
+Boundary note (`item:1843 (c)` PR 2): `KOTOBA-296` remains untouched (`physicalScorePct=0`, `strictHardwareVerified=false`, `requiresOwnerPhysicalGate=true`).
