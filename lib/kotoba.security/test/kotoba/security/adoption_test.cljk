@@ -1,7 +1,14 @@
 (ns kotoba.security.adoption-test
   (:require [kotoba.test :refer [deftest is testing]]
+            [kotoba.io :as io]
+            [kotoba.json :as json]
+            [kotoba.lang.text :as str]
             [kotoba.security.adoption :as adoption])
-  (:import [java.time LocalDate]))
+  (:import [java.io File]
+           [java.net URL URLClassLoader]
+           [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]
+           [java.time LocalDate]))
 
 (def sha "65811c9d6878e881357e98f9f9fe6a60aeff7070")
 (def today (LocalDate/parse "2026-07-20"))
@@ -109,3 +116,96 @@
           (assoc valid-config :exceptions
                  [{:owner "security" :reason "migration" :expires "2026-07-21"}])
           valid-deps today)))))
+
+;; ---------- a library bundled with the consumer (KOTOBA-1135) ----------
+
+(def library "lib/kotoba.security")
+(def local-dependency {:local/root "security"})
+
+(defn- with-copy
+  "Calls F with a folder that holds a copy of the bundled library as security/."
+  [f]
+  (let [root (.toFile (Files/createTempDirectory "adoption" (make-array FileAttribute 0)))
+        copy (io/file root "security")
+        from (.toPath (io/file library))]
+    (try
+      (doseq [file (io/file-seq (io/file library)) :when (io/file? file)
+              :let [to (.resolve (.toPath copy) (str (.relativize from (.toPath file))))]]
+        (Files/createDirectories (.getParent to) (make-array FileAttribute 0))
+        (Files/copy (.toPath file) to (make-array java.nio.file.CopyOption 0)))
+      (f root copy)
+      (finally (doseq [file (reverse (io/file-seq root))] (.delete ^File file))))))
+
+(defn- bundled-violations [root config]
+  (adoption/violations config
+                       {:deps {adoption/security-coordinate (adoption/bundled-origin root local-dependency)}}
+                       today))
+
+(defn- rewrite! [file f] (spit file (json/write-str (f (json/read-str (slurp file))))))
+
+(deftest a-bundled-library-proves-its-origin
+  (with-copy
+    (fn [root copy]
+      (let [commit (:git/sha (adoption/bundled-origin root local-dependency))
+            config (assoc valid-config :security/git-sha commit)
+            source (io/file copy "src/kotoba/security/abac.cljk")
+            imports (io/file copy "imports.json")
+            changes (io/file copy "local-changes.json")
+            refused (fn [change! undo!]
+                      (change!)
+                      (let [found (bundled-violations root config)] (undo!) found))
+            restoring (fn [file change!]
+                        (let [before (slurp file)] (refused change! #(spit file before))))
+            mismatch (fn [& files] [{:problem :security-source-mismatch :files (vec files)}])]
+        (is (= [] (bundled-violations root config)) "the library as it is in this repository")
+        (testing "the consumer names another commit"
+          (is (= [:security-pin-mismatch] (bundled-violations root valid-config))))
+        (testing "a changed source file"
+          (is (= (mismatch "src/kotoba/security/abac.cljk")
+                 (restoring source #(spit source "\n; changed" :append true)))))
+        (testing "a source file without a record"
+          (doseq [path ["src/kotoba/security/extra.cljk" "src/extra.kotoba" "kotoba/extra.cljk"]
+                  :let [extra (io/file copy path)]]
+            (.mkdirs (.getParentFile extra))
+            (is (= (mismatch path) (refused #(spit extra "(ns extra)") #(.delete extra))))))
+        (testing "a missing source file"
+          (is (= (mismatch "src/kotoba/security/abac.cljk") (restoring source #(.delete source)))))
+        (testing "a local change without a reason"
+          (is (= (mismatch "src/kotoba/security/abac.cljk")
+                 (restoring changes (fn [] (rewrite! changes #(assoc-in % ["files" "src/kotoba/security/abac.cljk" "reason"] " ")))))))
+        (testing "a library from another repository"
+          (is (= [:wrong-security-repository]
+                 (restoring imports (fn [] (rewrite! imports #(assoc-in % ["imports" 0 "url"] "https://github.com/other/security.git")))))))
+        (testing "two origins"
+          (is (= [:wrong-security-repository :security-pin-mismatch]
+                 (take 2 (restoring imports (fn [] (rewrite! imports #(update % "imports" (fn [x] (into x x))))))))))
+        (testing "no ledger"
+          (is (= [:wrong-security-repository :security-pin-mismatch]
+                 (take 2 (restoring imports #(.delete imports))))))))))
+
+(deftest a-local-dependency-cannot-claim-an-origin-itself
+  (with-copy
+    (fn [root copy]
+      (.delete (io/file copy "imports.json"))
+      (spit (io/file root "security-adoption.edn") (binding [*print-namespace-maps* false] (pr-str valid-config)))
+      (spit (io/file root "deps.edn")
+            (binding [*print-namespace-maps* false]
+              (pr-str {:deps {adoption/security-coordinate
+                              (assoc local-dependency :git/url adoption/security-url :git/sha sha)}})))
+      (is (= [:wrong-security-repository :security-pin-mismatch]
+             (try (adoption/verify! (str root))
+                  (catch clojure.lang.ExceptionInfo e
+                    (take 2 (:security.adoption/violations (ex-data e))))))))))
+
+(deftest another-copy-on-the-classpath-is-found
+  (with-copy
+    (fn [root copy]
+      (let [files ["src/kotoba/security/abac.cljk"]
+            loader (fn [& dirs] (URLClassLoader. (into-array URL (map #(.toURL (.toURI (io/file %))) dirs)) nil))
+            elsewhere (io/file root "other/kotoba/security/abac.clj")]
+        (.mkdirs (.getParentFile elsewhere))
+        (spit elsewhere "(ns kotoba.security.abac)")
+        (is (empty? (adoption/copies-elsewhere copy files (loader (io/file copy "src")))))
+        (let [found (adoption/copies-elsewhere copy files (loader (io/file copy "src") (io/file root "other")))]
+          (is (= 1 (count found)))
+          (is (str/ends-with? (first found) "other/kotoba/security/abac.clj")))))))

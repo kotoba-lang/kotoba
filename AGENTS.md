@@ -233,9 +233,11 @@ kbb --backend sci --classpath src:test run-tests.cljk
 # Q9 backend-qualification report
 clojure -M:qualification
 
-# shared security adoption + lint (both read the generated .jvm-analysis copy)
+# shared security adoption, for the repository and every library that uses a shared control
+clojure -M:security-adoption -i tools/cljk_loader.cljk scripts/check-security-adoption.cljk
+
+# lint (reads the generated .jvm-analysis copy)
 node scripts/prepare-jvm-analysis.mjs
-clojure -M -i tools/cljk_loader.cljk -e "(require 'kotoba.security.adoption) (kotoba.security.adoption/verify! \".jvm-analysis\")"
 clojure -M:lint
 
 # package admission smoke (positive lock must pass)

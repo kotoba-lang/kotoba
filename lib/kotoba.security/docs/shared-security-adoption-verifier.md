@@ -1,13 +1,36 @@
 # Shared security adoption verifier
 
 A repository or library that adopts this verifier stores `security-adoption.edn` at
-its root. The verifier runs on the JVM and takes that root as its argument;
-for the kotoba repository it reads a generated copy of the sources:
+its root. The verifier runs on the JVM and takes that root as its argument. In
+the kotoba repository one command runs it for the repository and for every
+library in `lib/` that requires a `kotoba.security.*` namespace under `src/`:
 
 ```sh
-node scripts/prepare-jvm-analysis.mjs
-clojure -M -i tools/cljk_loader.cljk -e "(require 'kotoba.security.adoption) (kotoba.security.adoption/verify! \".jvm-analysis\")"
+clojure -M:security-adoption -i tools/cljk_loader.cljk scripts/check-security-adoption.cljk
 ```
+
+The official check `security-adoption` in `.awai/ci.json` runs it as well. A
+library that names a control only in a comment, a test or a script needs no file.
+
+## Where the library comes from
+
+A consumer reaches the security library in one of two ways, and names the same
+commit of `kotoba-lang/security` as `:security/git-sha` in both:
+
+- **Git dependency:** `deps.edn` has the repository and that full commit.
+- **Bundled library (`:local/root`):** the ledger of the library proves it.
+  `imports.json` names the repository and the imported commit, every file has the
+  imported bytes or a change recorded with its reason in `local-changes.json`,
+  and there is no source file without a record. After loading, no second copy of
+  its namespaces may be on the classpath.
+
+The ledger was chosen over a digest in every consumer and over one digest in a
+file of its own (KOTOBA-1135, `design-default@2026-12-18.2`: 118 to 97 and 102 points). The ledger
+is the record that `scripts/check-libraries.mjs` already reads, so there is no
+second one to keep equal. In return, one reviewed entry in the ledger lets a
+local change through for all consumers.
+
+## What it refuses
 
 The version 3 command denies floating or mismatched dependency pins, missing
 central control namespaces, undeclared security-sensitive entrypoints, and

@@ -30,5 +30,5 @@ function copyTree(dir) {
 }
 copyTree('src'); copyTree('test');
 if (!count) throw new Error('no CLJK analysis inputs');
-for (const file of ['deps.edn', 'security-adoption.edn']) fs.copyFileSync(file, path.join(out, file));
+fs.copyFileSync('deps.edn', path.join(out, 'deps.edn'));
 console.log(`Byte-identical CLJK analysis inputs: ${count}`);

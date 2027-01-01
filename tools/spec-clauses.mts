@@ -59,10 +59,18 @@ export const SPEC_CLAUSES: readonly SpecClause[] = [
   },
   {
     id: "adoption-file-at-the-root", spec: "lib/kotoba.security/docs/shared-security-adoption-verifier.md",
-    says: "A repository or library that adopts this verifier stores `security-adoption.edn` at its root. The verifier runs on the JVM and takes that root as its argument;",
+    says: "A repository or library that adopts this verifier stores `security-adoption.edn` at its root. The verifier runs on the JVM and takes that root as its argument.",
     code: [
       { path: "lib/kotoba.security/src/kotoba/security/adoption.cljk", has: ['(slurp (str root "/security-adoption.edn"))', "(:import [clojure.lang ReaderConditional]"] },
-      { path: "scripts/prepare-jvm-analysis.mjs", has: ["const out = '.jvm-analysis';", "'security-adoption.edn'"] },
+      { path: ".awai/ci.json", has: ["clojure -M:security-adoption -i tools/cljk_loader.cljk scripts/check-security-adoption.cljk"] },
+    ],
+  },
+  {
+    id: "bundled-security-library", spec: "lib/kotoba.security/docs/shared-security-adoption-verifier.md",
+    says: "every file has the imported bytes or a change recorded with its reason in `local-changes.json`, and there is no source file without a record.",
+    code: [
+      { path: "lib/kotoba.security/src/kotoba/security/adoption.cljk", has: ["(when (:local/root dependency) (bundled-origin root dependency))", "(remove expected sources)"] },
+      { path: ".awai/ci.json", has: ["kotoba.security.adoption-test"] },
     ],
   },
   {
