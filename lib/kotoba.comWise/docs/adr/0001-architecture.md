@@ -27,6 +27,10 @@ deliberate non-goal -- `wise.quotes/create-quote!` stops at a quote (no
 funds move; it's the read-adjacent step needed to show a human what a
 transfer would cost before they approve one elsewhere).
 
+Note, 2027-01-01 (KOTOBA-1126): the gate is `lib/kotoba.kotobaIssue`. It
+approves and runs these two risks only with a decider of kind `:human`; that
+the kind is true is up to the caller that handles the login.
+
 ## Module boundaries
 
 ```

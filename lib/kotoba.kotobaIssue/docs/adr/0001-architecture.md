@@ -82,6 +82,22 @@ run     plan -> act -> observe -> {done|error|awaiting-approval|cancelled}, pure
 | `run/new-run`/`plan`/`observe`/`step` | — (itonami uses a langgraph-clj ReAct agent instead) | `manimani.agent/new-run`/`plan`/`observe`/`step` |
 | `run/resume-after-review`/`cancel` | — | `runner.clj` `--continue-session-edn`/`--run-cancel-edn` (CLI layer, not yet a pure fn there) |
 
+## Who may approve (2027-01-01, KOTOBA-1126)
+
+- Every verdict names its decider as `{:id … :kind :human | :agent | :auto}`.
+- `:financial` and `:destructive` are approved by `:human` only. An `autonomy`
+  table can make the other risks automatic, not these two.
+- `merge!` is where the action runs, so it checks the stored review again. The
+  review keeps the proposal as it was approved; a changed proposal is refused
+  and waits for a new review. A proposal is plain data, so it cannot change
+  without that being seen, and one approval runs a handler once.
+- An operation that a person allowed in advance keeps its risk. The person is
+  the decider, and `:grant` names the permission and the agent that used it.
+- The library cannot know whether `:kind` is true, because it has no login. The
+  caller, which has one, has to make sure of it, and of the other points under
+  "Who may approve" in the README. A signed approval would need keys outside
+  this library and was not chosen.
+
 ## Consequences
 
 - `cloud-itonami`'s `/effects`/`/effects/approve` API (previously unimplemented)
