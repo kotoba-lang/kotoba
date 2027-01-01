@@ -13,7 +13,8 @@ same-family dependency closures include the historical `kotoba-io-*` names.
 All current-default source snapshots, licenses, tests and file modes are kept
 in `imports.json`; changes are explained and hashed in `local-changes.json`.
 
-The catalog now contains 21 package IDs and 58 exact aliases. Dotted IDs select
+After this wave the catalog contained 21 package IDs and 58 exact aliases; it has
+grown since, and `lib/catalog.edn` is the current list. Dotted IDs select
 packages; they do not rename Lisp source symbols, define field paths, grant
 capabilities, or start event subscriptions. Lexicon events remain the accepted
 design described by the ADR, without a new transport implementation here.

@@ -39,6 +39,11 @@ Catalog also ships (artifact only; host wiring incremental):
 kbb -M:test -m cloudflare.kotoba-oracle-gen
 ```
 
+Note 2027-01-01 (KOTOBA-1131): since the move into the kotoba repository this
+command does not rewrite the shipped files. The generator reads `kotoba/` from the
+library directory and writes to a path that starts at the repository root. One
+directory for both is not built yet (KOTOBA-1133).
+
 ## Evidence
 
 - `src/cloudflare/kotoba/oracle.cljk`
