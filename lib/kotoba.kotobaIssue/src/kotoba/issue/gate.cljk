@@ -35,6 +35,21 @@
 
 (defn- text? [x] (and (string? x) (some? (re-find #"\S" x))))
 
+(def ^:private hidden-characters
+  "Characters that do not show, and a blank at an end. The last part is for those
+  outside the first 65536, which JavaScript sees as two."
+  (re-pattern
+   (str "[\\u0000-\\u001f\\u007f-\\u00a0\\u00ad\\u034f\\u061c\\u115f\\u1160\\u1680\\u17b4\\u17b5\\u180b-\\u180f"
+        "\\u2000-\\u200f\\u2028-\\u202f\\u205f-\\u206f\\u2800\\u3000\\u3164\\ufe00-\\ufe0f\\ufeff\\uffa0"
+        "\\ufff0-\\uffff]|^ | $|"
+        #?(:clj "[\\x{1bca0}-\\x{1bca3}\\x{1d173}-\\x{1d17a}\\x{e0000}-\\x{e0fff}]"
+           :cljs "[\\udb40-\\udb43]|\\ud82f[\\udca0-\\udca3]|\\ud834[\\udd73-\\udd7a]"))))
+
+(defn- name-text?
+  "Whether X is the id of a decider or a grant: a text that shows all its characters."
+  [x]
+  (and (text? x) (nil? (re-find hidden-characters x))))
+
 (defn- plain
   "A fresh copy of X, which is then data that nobody else can change: texts,
   numbers, booleans, keywords, nil, and collections of them. Throws for others."
@@ -115,12 +130,24 @@
 
 (defn- review-id [proposal-id status] (str "review:" proposal-id ":" (name status)))
 
-(defn- end-approval!
-  "The stored approval of a proposal does not count any more. BY says what came after it."
-  [s proposal-id by]
-  (let [id (review-id proposal-id :approved)]
+(defn- end-review!
+  "The stored review of a proposal with STATUS does not count any more. BY says
+  what came after it."
+  [s proposal-id status by]
+  (let [id (review-id proposal-id status)]
     (when (store/get-entity s :review id)
       (store/put-entity! s :review id {:kotoba.issue.review/ended-by by}))))
+
+(defn- end-approval! [s proposal-id by] (end-review! s proposal-id :approved by))
+
+(defn refused-by-a-person?
+  "Whether a person asked for changes to the proposal of this id and no person
+  has approved it since. Only a person approves it then, also after a new
+  proposal of that id."
+  [s proposal-id]
+  (let [r (store/get-entity s :review (review-id proposal-id :changes-requested))]
+    (and (= :human (:kind (:kotoba.issue.review/decider r)))
+         (nil? (:kotoba.issue.review/ended-by r)))))
 
 (defn propose!
   "Store a proposal, from the arguments of `proposal` or as a finished map. Its
@@ -128,7 +155,8 @@
 
   Proposing an id again replaces the proposal and asks for a new review. That
   is refused once the proposal has run or ended, and for a lower risk after one
-  of `human-only-risks`: that is another operation and takes another id."
+  of `human-only-risks`: that is another operation and takes another id. What a
+  person said about the id stays (`refused-by-a-person?`)."
   [s proposal-map]
   (let [p (plain (if (:kotoba.issue.proposal/id proposal-map) proposal-map (proposal proposal-map)))
         id (:kotoba.issue.proposal/id p)
@@ -176,28 +204,43 @@
 ;; ---------- review ----------
 
 (defn- decider? [d]
-  (and (map? d) (text? (:id d)) (contains? decider-kinds (:kind d))))
+  (and (map? d) (name-text? (:id d)) (contains? decider-kinds (:kind d))))
 
 (defn- grant?
   "A grant is a person's permission given in advance: {:id <text> :used-by <decider>}.
-  The decider stays the person, and :used-by is the :agent or :auto that used it."
+  The decider stays the person, and :used-by is the :agent or :auto that used it.
+  This is its form only; `grant-allowed?` asks whether it is true."
   [grant decider]
-  (and (map? grant) (text? (:id grant))
+  (and (map? grant) (name-text? (:id grant))
        (decider? (:used-by grant))
        (not= :human (:kind (:used-by grant)))
        (= :human (:kind decider))))
 
+(defn- grant-allowed?
+  "Whether the caller's lookup answers exactly true. None, another answer (a
+  promise too) and an exception are all a no."
+  [grant-allows? grant proposal decider]
+  (and (some? grant-allows?)
+       (try (true? (grant-allows? grant proposal decider))
+            (catch #?(:clj Exception :cljs :default) _ false))))
+
 (defn verdict-problem
   "Why DECIDER (with GRANT) cannot give VERDICT on a proposal of RISK, or nil.
   This and `approval-problem` are the rule without a store, for a caller that
-  keeps its own records."
-  [risk verdict decider grant]
-  (cond
-    (not (decider? decider)) :invalid-decider
-    (not (or (nil? grant) (grant? grant decider))) :invalid-grant
-    (not= :approve verdict) nil
-    (not (contains? risks risk)) :unknown-risk
-    (and (contains? human-only-risks risk) (not= :human (:kind decider))) :human-approval-required))
+  keeps its own records.
+
+  A GRANT counts only with :grant-allows?, (fn [grant proposal decider]), which
+  looks it up and returns true when it exists, this decider gave it, it is still
+  valid, and it covers this use of this :proposal."
+  ([risk verdict decider grant] (verdict-problem risk verdict decider grant {}))
+  ([risk verdict decider grant {:keys [proposal grant-allows?]}]
+   (cond
+     (not (decider? decider)) :invalid-decider
+     (not (or (nil? grant) (grant? grant decider))) :invalid-grant
+     (and (= :approve verdict) (not (contains? risks risk))) :unknown-risk
+     (and (= :approve verdict)
+          (contains? human-only-risks risk) (not= :human (:kind decider))) :human-approval-required
+     (not (or (nil? grant) (grant-allowed? grant-allows? grant proposal decider))) :grant-not-checked)))
 
 (defn- content
   "What a verdict is about: the stored proposal without its status."
@@ -208,6 +251,14 @@
   (when (contains? terminal-statuses (:kotoba.issue.proposal/status (store/get-entity s :proposal proposal-id)))
     (throw (ex-info "Proposal is already terminal" {:proposal-id proposal-id}))))
 
+(defn- own-verdict?
+  "Whether a person gives this verdict now, not a program with a grant."
+  [decider grant]
+  (and (= :human (:kind decider)) (nil? grant)))
+
+(defn- refusal-stands? [s proposal-id decider grant]
+  (and (not (own-verdict? decider grant)) (refused-by-a-person? s proposal-id)))
+
 (def ^:private verdict->status
   {:approve :approved :reject :rejected :request-changes :changes-requested})
 
@@ -217,6 +268,9 @@
   :decider  required, {:id <text> :kind :human | :agent | :auto}
   :grant    optional, {:id <text> :used-by {:id <text> :kind :agent | :auto}}: the
             person in :decider allowed this in advance, and :used-by used it
+  :grant-allows?  required with :grant, see `verdict-problem`. It is asked about
+            the stored proposal; without a true answer the verdict is refused
+            with :grant-not-checked
 
   :seen     optional, the proposal as the person saw it: the verdict is refused
             if another one is stored now
@@ -227,8 +281,9 @@
 
   The newest verdict counts: a :reject or a :request-changes ends the approval
   before it. An approval counts for the proposal as it is stored now. `merge!`
-  refuses it once the proposal has changed."
-  [s proposal-id verdict {:keys [decider grant note seen] :as opts}]
+  refuses it once the proposal has changed. After a :request-changes by a person
+  only a person, without a grant, approves that id (:refused-by-a-person)."
+  [s proposal-id verdict {:keys [decider grant grant-allows? note seen] :as opts}]
   (when-not (contains? verdicts verdict)
     (throw (ex-info "Unknown review verdict" {:verdict verdict})))
   (let [seen (plain seen)
@@ -242,24 +297,35 @@
                   (and (= :merging (:kotoba.issue.proposal/status p))
                        (not (and (= :reject verdict) (= :human (:kind decider))))) :already-running
                   (and (contains? opts :seen) (not= (content seen) (content p))) :changed-since-seen
-                  :else (verdict-problem (:kotoba.issue.proposal/risk p) verdict decider grant))
+                  :else
+                  (or (verdict-problem (:kotoba.issue.proposal/risk p) verdict decider grant
+                                       {:proposal p :grant-allows? grant-allows?})
+                      (when (and (= :approve verdict) (refusal-stands? s proposal-id decider grant))
+                        :refused-by-a-person)
+                      ;; the lookup is code of the caller and may take a while
+                      (when (and grant (not= p (store/get-entity s :proposal proposal-id)))
+                        :changed-since-seen)))
         _ (when problem
             (throw (ex-info "Review refused" {:reason problem :proposal-id proposal-id :verdict verdict})))
         decider (select-keys decider [:id :kind])
         grant (when grant {:id (:id grant) :used-by (select-keys (:used-by grant) [:id :kind])})]
     (end-approval! s proposal-id review-id)
     (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status status})
-    (store/put-entity! s :review review-id
-                        {:kotoba.issue.review/id review-id
-                         :kotoba.issue.review/proposal proposal-id
-                         :kotoba.issue.review/verdict verdict
-                         :kotoba.issue.review/decider decider
-                         ;; written even when nil: put-entity! merges
-                         :kotoba.issue.review/ended-by nil
-                         :kotoba.issue.review/grant grant
-                         :kotoba.issue.review/content (content p)
-                         :kotoba.issue.review/decided-at (now)
-                         :kotoba.issue.review/note note})
+    ;; a program's :request-changes does not take the place of a person's
+    (when-not (and (= :request-changes verdict) (refusal-stands? s proposal-id decider grant))
+      (store/put-entity! s :review review-id
+                          {:kotoba.issue.review/id review-id
+                           :kotoba.issue.review/proposal proposal-id
+                           :kotoba.issue.review/verdict verdict
+                           :kotoba.issue.review/decider decider
+                           ;; written even when nil: put-entity! merges
+                           :kotoba.issue.review/ended-by nil
+                           :kotoba.issue.review/grant grant
+                           :kotoba.issue.review/content (content p)
+                           :kotoba.issue.review/decided-at (now)
+                           :kotoba.issue.review/note note}))
+    (when (and (= :approve verdict) (own-verdict? decider grant))
+      (end-review! s proposal-id :changes-requested review-id))
     (store/append-audit! s (audit {:id review-id
                                     :type (keyword "review" (name status))
                                     :issue (:kotoba.issue.proposal/issue p)
@@ -290,25 +356,36 @@
 
 (defn approval-problem
   "Why the approval R, a stored review, does not allow the stored proposal P to
-  run, or nil."
-  [p r]
-  (let [proposal-id (:kotoba.issue.proposal/id p)]
-    (cond
-      (not (and (= :approve (:kotoba.issue.review/verdict r))
-                (= proposal-id (:kotoba.issue.review/proposal r)))) :no-approval
-      (some? (:kotoba.issue.review/ended-by r)) :approval-ended
-      (not= (content p) (:kotoba.issue.review/content r)) :changed-after-approval
-      :else (verdict-problem (:kotoba.issue.proposal/risk p) :approve
-                             (:kotoba.issue.review/decider r) (:kotoba.issue.review/grant r)))))
+  run, or nil. An approval with a grant needs :grant-allows? again: the person
+  may have withdrawn the grant since."
+  ([p r] (approval-problem p r {}))
+  ([p r {:keys [grant-allows?]}]
+   (let [proposal-id (:kotoba.issue.proposal/id p)]
+     (cond
+       (not (and (= :approve (:kotoba.issue.review/verdict r))
+                 (= proposal-id (:kotoba.issue.review/proposal r)))) :no-approval
+       (some? (:kotoba.issue.review/ended-by r)) :approval-ended
+       (not= (content p) (:kotoba.issue.review/content r)) :changed-after-approval
+       :else (verdict-problem (:kotoba.issue.proposal/risk p) :approve
+                              (:kotoba.issue.review/decider r) (:kotoba.issue.review/grant r)
+                              {:proposal p :grant-allows? grant-allows?})))))
 
-(defn- merge-problem [s p]
-  (approval-problem p (store/get-entity s :review (review-id (:kotoba.issue.proposal/id p) :approved))))
+(defn- merge-problem [s p opts]
+  (let [proposal-id (:kotoba.issue.proposal/id p)
+        stored #(store/get-entity s :review (review-id proposal-id :approved))
+        {:kotoba.issue.review/keys [decider grant] :as r} (stored)]
+    (or (approval-problem p r opts)
+        (when (refusal-stands? s proposal-id decider grant) :refused-by-a-person)
+        ;; the lookup is code of the caller and may take a while
+        (when (and grant (not= [p r] [(store/get-entity s :proposal proposal-id) (stored)]))
+          :changed-after-approval))))
 
 (defn- refuse-merge!
-  "Ask for a new review instead of running P."
+  "Ask for a new review instead of running P, unless it has another status by now."
   [s p reason]
   (let [proposal-id (:kotoba.issue.proposal/id p)]
-    (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :proposed})
+    (when (= :approved (:kotoba.issue.proposal/status (store/get-entity s :proposal proposal-id)))
+      (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :proposed}))
     (store/append-audit! s (audit {:id (str "merge:" proposal-id ":refused")
                                     :type :merge/refused
                                     :issue (:kotoba.issue.proposal/issue p)
@@ -404,6 +481,10 @@
   review as :proposed. An approval ends with a later verdict, a new proposal of
   that id, or its run, so one approval runs a handler once.
 
+  An approval that used a grant runs only with :grant-allows? in opts, the
+  lookup of `verdict-problem`, and only if it returns true now. Without it that
+  proposal is refused with :grant-not-checked; the others run.
+
   The proposal is :merging while its handler runs; if the process ends in
   between it stays so, for a person to see. :merged means that the handler did
   its work: a future is waited for, and for a JavaScript promise the result is
@@ -422,7 +503,7 @@
                  ;; read again: an earlier handler of this sweep may have changed it
                  (let [p (store/get-entity s :proposal (:kotoba.issue.proposal/id listed))]
                    (when (= :approved (:kotoba.issue.proposal/status p))
-                     (if-let [reason (merge-problem s p)]
+                     (if-let [reason (merge-problem s p opts)]
                        (refuse-merge! s p reason)
                        (do (end-approval! s (:kotoba.issue.proposal/id p) "merge")
                            (run-handler! s handlers p)))))))
@@ -430,12 +511,14 @@
 
 (defn dry-run!
   "Auto-approve the :proposed proposals, then merge! -- for tests/CLI only,
-  since it skips real review. Proposals with a risk in `human-only-risks` are
-  left for a person, whoever the decider is, and listed under :awaiting-human."
+  since it skips real review. Proposals with a risk in `human-only-risks`, or
+  that a person refused, are left for a person, whoever the decider is, and
+  listed under :awaiting-human."
   ([s handlers] (dry-run! s handlers {}))
   ([s handlers {:keys [decider note] :or {decider {:id "kotoba-issue-dry-run" :kind :auto} note "dry run"} :as opts}]
    (let [{pending false human true}
-         (group-by #(contains? human-only-risks (:kotoba.issue.proposal/risk %))
+         (group-by #(or (contains? human-only-risks (:kotoba.issue.proposal/risk %))
+                        (refused-by-a-person? s (:kotoba.issue.proposal/id %)))
                    (store/list-entities s :proposal #(= :proposed (:kotoba.issue.proposal/status %))))
          approved (mapv #(approve! s (:kotoba.issue.proposal/id %) {:decider decider :note note}) pending)]
      {:approved (mapv :kotoba.issue.proposal/id approved)

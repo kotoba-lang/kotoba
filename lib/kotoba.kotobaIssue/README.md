@@ -36,7 +36,9 @@ src/kotoba/issue/
 ## Who may approve
 
 Every verdict names its decider: `{:id "jun" :kind :human}`, where `:kind` is
-`:human`, `:agent` or `:auto` and `:id` is a text that is not blank.
+`:human`, `:agent` or `:auto` and `:id` is a text that is not blank. The id of a
+decider or a grant shows all its characters: one with a control, zero-width or
+direction character, a special space, or a blank at an end is refused.
 
 | risk | who approves |
 |---|---|
@@ -59,21 +61,45 @@ approval, and the status `:approved` alone runs nothing. One approval runs a
 handler once: the proposal is `:merging` meanwhile. If the process stops in between it stays so, and a
 person ends it with `reject!` after looking at what really happened.
 
+What a person refused, a person allows. `reject!` ends the proposal for good.
+After a person's `request-changes!` a program may propose the id again, but only
+a person approves it then, whatever the risk: a program, also one with a grant,
+is refused with `:refused-by-a-person`, and `interpret-propose!` and `dry-run!`
+leave it for a person. The person's own approval settles it. Another id is
+another proposal.
+
 An operation that a person allowed in advance keeps its risk. The person is the
 decider, and the review and the audit also name the grant and who used it:
 
 ```clojure
 (gate/approve! s "prop-3" {:decider {:id "jun" :kind :human}
-                           :grant {:id "grant-7" :used-by {:id "bot-a" :kind :agent}}})
+                           :grant {:id "grant-7" :used-by {:id "bot-a" :kind :agent}}
+                           :grant-allows? (fn [grant proposal decider] ...)})
+(gate/merge! s handlers {:proposal-id "prop-3"
+                         :grant-allows? (fn [grant proposal decider] ...)})
 ```
+
+A grant counts only when somebody looked it up. `:grant-allows?` is the caller's
+lookup in its own list of grants, and only the answer `true` counts. Without the
+function, with any other answer (a promise too) or when it throws, the verdict
+is refused with `:grant-not-checked`. `merge!` asks again before it runs the
+handler, because the person can withdraw the grant in between; a `merge!`
+without the function refuses the proposals that were approved with a grant, which
+then wait for a new review, and runs the others.
 
 **What the caller has to make sure of.** This library has no login, no keys and
 no storage of its own, so it takes these as given:
 
-- `:kind` and `:id` are true. Set them from the session that the login
-  produced, never from what a request or an agent says about itself.
-- A `:grant` exists, was given by that person, has not expired or been
-  withdrawn, and covers this operation.
+- `:kind` and `:id` are true. The library sees only the word: it cannot know
+  whether `{:id "jun" :kind :human}` comes from Jun or from a program that wrote
+  Jun's name. Set both from the session that the login produced, never from what
+  a request or an agent says about itself. A program is `:agent` or
+  `:auto`, also when it acts for a person; with a grant it is the `:used-by`.
+- `:grant-allows?` really looks. It returns `true` only for a stored grant that
+  this person gave, that has not expired or been withdrawn, and that covers this
+  proposal and this `:used-by`. `(constantly true)` looks up nothing.
+- Names that look alike are told apart. The library refuses characters that do
+  not show, not letters of two scripts with the same shape.
 - `:risk` fits the operation. Derive it from the kind of the proposal, and do
   not let the agent that proposes choose it.
 - The person saw what is stored. `approve!` approves the proposal as it is
@@ -83,7 +109,10 @@ no storage of its own, so it takes these as given:
 
 A program that keeps its own records uses the same rule without this store:
 `verdict-problem` before it writes a verdict and `approval-problem` before it
-runs something. Both return a reason or nil.
+runs something. Both return a reason or nil. Both take `:grant-allows?` in a last
+map (`verdict-problem` also the `:proposal` it is asked about); without it a
+grant gives `:grant-not-checked`. What a person refused earlier is in the
+records of that program, so it checks that itself.
 
 ## What a record says
 
