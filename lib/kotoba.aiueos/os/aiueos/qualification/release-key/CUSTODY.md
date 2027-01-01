@@ -17,11 +17,18 @@ public-key operation. `sign-release-image.py` is the *caller* that signs.
   in-tree so the qualification receipts can be reproduced and read back. This
   is the one deliberate exception, made for JUN-140's `:release` rows, and it
   qualifies nothing outside this repository's own gates.
-- `release-signing-key.pub` — the matching public key. The verifier takes it
-  explicitly (`--public-key`); nothing in the image trusts it by default.
-- The production release key is separate and stays offline. When the owner
-  swaps it in, the qualification receipts remain historical evidence and the
-  release rows need re-signing with the production key.
+- `release-signing-key.pub` — the matching public key.
+  `verify-release-signature.py` takes it explicitly (`--public-key`). In the
+  UEFI bootloader (`os/aiueos/uefi/main.c`), normal builds do not embed or
+  trust this key and refuse all update volumes unconditionally
+  (`AIUEOS_UPDATE_REFUSED_no_key`) when no production update key is
+  configured; this qualification/test key is compiled in only behind the
+  explicit opt-in test-build switch `AIUEOS_ALLOW_TEST_UPDATE_KEY=1` (off by
+  default).
+- No production update key is configured yet. Any future production key is an
+  owner-managed offline procedure separate from this directory; until one is
+  provisioned and configured, normal bootloader builds fail closed on all
+  updates.
 
 ## Scheme
 

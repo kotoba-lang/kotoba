@@ -16,6 +16,14 @@ iso="$out/aiueos-x86_64.iso"
 receipt="$out/aiueos-x86_64-build-receipt.json"
 data_image="$out/aiueos-x86_64-data.img"
 
+case "${AIUEOS_ALLOW_TEST_UPDATE_KEY:-0}" in
+  ''|0) ;;
+  *)
+    echo "error: AIUEOS_ALLOW_TEST_UPDATE_KEY must be empty or 0 in build-release-image.sh" >&2
+    exit 1
+    ;;
+esac
+
 "$aiueos/scripts/build-uefi.sh" >/dev/null
 python3 "$aiueos/scripts/make-aiuefs-image.py" \
   --entry "app/hello,$aiueos/kotoba/user-smoke.elf,$aiueos/kotoba/user-smoke.sig" \

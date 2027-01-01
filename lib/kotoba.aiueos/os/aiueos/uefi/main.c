@@ -594,6 +594,11 @@ static int reinstall_copy(struct efi_file *src_root, struct efi_file *dst_root,
                           const char *step) {
   struct efi_file *src = 0, *dst = 0;
   uint64_t size = 0;
+  if (!reinstall_stage &&
+      bs->allocate_pool(2, 2 * REINSTALL_MAX_FILE, (void **)&reinstall_stage) != EFI_SUCCESS) {
+    debug_string("AIUEOS_RECOVERY_COPY_FAIL alloc "); debug_string(step); debug_string("\n");
+    return 0;
+  }
   if (src_root->open(src_root, &src, path, 1, 0) != EFI_SUCCESS || !src) {
     debug_string("AIUEOS_RECOVERY_COPY_FAIL src "); debug_string(step); debug_string("\n");
     return 0;
@@ -650,15 +655,22 @@ static int reinstall_copy(struct efi_file *src_root, struct efi_file *dst_root,
 /* Restore the boot chain to the system ESP (the first non-own FAT volume
    that has an EFI\AIUEOS directory). Returns 1 when a restore ran. */
 /* ---- H1 signed update (JUN-140) -----------------------------------------
-   An update volume carries UPDATE.ID, UPDATE.MANIFEST (ascii lines
+   An update volume carries UPDATE.ID, UPDATE.MNF (ascii lines
    "<64-hex-sha256> <KERNEL.ELF|INITRD.IMG|BOOTX64.EFI>"), the three files at
-   their normal paths, and UPDATE.MANIFEST.SIG (RSASSA-PKCS1-v1_5-SHA256
-   over the manifest under the release key; the matching private key is held
-   by the signing pipeline in qualification/release-key/). The loader
-   verifies the manifest signature against the baked release public key and
-   each file against the manifest, then applies the files to its own volume
-   (the system ESP) with the H3 copy path. A missing or bad signature is
-   AIUEOS_UPDATE_REFUSED_unsigned with no writes. */
+   their normal paths, and UPDATE.SIG (RSASSA-PKCS1-v1_5-SHA256 over the
+   manifest).
+   Fail-closed update-key policy:
+   - Normal builds have no production update key configured and refuse every
+     update volume unconditionally (AIUEOS_UPDATE_REFUSED_no_key) with no
+     writes and without compiling in or trusting the qualification/test key.
+   - The qualification/test public modulus is compiled in and trusted ONLY
+     behind the explicit opt-in test-build switch
+     AIUEOS_ALLOW_TEST_UPDATE_KEY=1 (off by default). */
+#if defined(AIUEOS_ALLOW_TEST_UPDATE_KEY) && AIUEOS_ALLOW_TEST_UPDATE_KEY
+#ifdef AIUEOS_PRODUCTION_UPDATE_KEY_HEADER
+#error "AIUEOS_ALLOW_TEST_UPDATE_KEY cannot be combined with a production update key"
+#endif
+/* Qualification/test RSA-2048 public modulus (compiled in test builds only). */
 static const uint8_t update_modulus[256] = {
   0xb2, 0xf3, 0x95, 0x6b, 0xa4, 0x1f, 0x54, 0xce, 0xc4, 0x8b, 0x46, 0x45,
   0x59, 0x07, 0xf7, 0xaa, 0x37, 0xc0, 0x5c, 0xa1, 0xed, 0x3a, 0xf9, 0x97,
@@ -683,6 +695,15 @@ static const uint8_t update_modulus[256] = {
   0xcc, 0x0f, 0x95, 0x51, 0x40, 0xe5, 0xf1, 0x0f, 0xce, 0x43, 0x9d, 0xa4,
   0x1b, 0xa7, 0x2c, 0x3f,
 };
+#define AIUEOS_UPDATE_KEY_CONFIGURED 1
+#elif defined(AIUEOS_PRODUCTION_UPDATE_KEY_HEADER)
+#include AIUEOS_PRODUCTION_UPDATE_KEY_HEADER
+#define AIUEOS_UPDATE_KEY_CONFIGURED 1
+#else
+#define AIUEOS_UPDATE_KEY_CONFIGURED 0
+#endif
+
+#if AIUEOS_UPDATE_KEY_CONFIGURED
 /* 32-bit limbs, little-endian order, 64 limbs to a 2048-bit number. */
 static void update_to_limbs(const uint8_t be[256], uint32_t out[64]) {
   for (int i = 0; i < 64; i++) {
@@ -775,20 +796,15 @@ static int update_sig_verify(const uint8_t sig[256], const uint8_t digest[32]) {
   for (int k = 0; k < 32; k++) if (em[i + k] != digest[k]) return 0;
   return 1;
 }
+#endif
 
 static int update_apply(struct efi_boot_services *bs, efi_handle own_device) {
   static const char16 update_id[] = u"\\UPDATE.ID";
-  static const char16 manifest_path[] = u"\\UPDATE.MNF";
-  static const char16 signature_path[] = u"\\UPDATE.SIG";
-  static const char16 kernel_path[] = u"\\EFI\\AIUEOS\\KERNEL.ELF";
-  static const char16 initramfs_path[] = u"\\EFI\\AIUEOS\\INITRD.IMG";
-  static const char16 boot_path[] = u"\\EFI\\BOOT\\BOOTX64.EFI";
   efi_handle handles[16];
   uint64_t handle_bytes = sizeof(handles);
-  struct efi_file *src_root = 0, *dst_root = 0;
+  struct efi_file *src_root = 0;
   struct efi_simple_file_system *fs = 0;
   struct efi_file *probe = 0;
-  uint8_t *pool = 0;
   if (bs->locate_handle(2, &simple_fs_guid, 0, &handle_bytes, handles) != EFI_SUCCESS) return 0;
   uint64_t count = handle_bytes / sizeof(efi_handle);
   for (uint64_t i = 0; i < count && !src_root; i++) {
@@ -803,6 +819,20 @@ static int update_apply(struct efi_boot_services *bs, efi_handle own_device) {
     }
   }
   if (!src_root) return 0;
+#if !AIUEOS_UPDATE_KEY_CONFIGURED
+  (void)own_device;
+  debug_string("AIUEOS_UPDATE_REFUSED_no_key\n");
+  console_ascii("AIUEOS_UPDATE_REFUSED_no_key\r\n");
+  src_root->close(src_root);
+  return 0;
+#else
+  static const char16 manifest_path[] = u"\\UPDATE.MNF";
+  static const char16 signature_path[] = u"\\UPDATE.SIG";
+  static const char16 kernel_path[] = u"\\EFI\\AIUEOS\\KERNEL.ELF";
+  static const char16 initramfs_path[] = u"\\EFI\\AIUEOS\\INITRD.IMG";
+  static const char16 boot_path[] = u"\\EFI\\BOOT\\BOOTX64.EFI";
+  struct efi_file *dst_root = 0;
+  uint8_t *pool = 0;
   if (bs->handle_protocol(own_device, &simple_fs_guid, (void **)&fs) != EFI_SUCCESS || !fs ||
       fs->open_volume(fs, &dst_root) != EFI_SUCCESS || !dst_root) {
     src_root->close(src_root); return 0;
@@ -826,6 +856,7 @@ static int update_apply(struct efi_boot_services *bs, efi_handle own_device) {
   }
   if (!ok) {
     debug_string("AIUEOS_UPDATE_REFUSED_unsigned\n");
+    console_ascii("AIUEOS_UPDATE_REFUSED_unsigned\r\n");
     goto done;
   }
   {
@@ -833,6 +864,7 @@ static int update_apply(struct efi_boot_services *bs, efi_handle own_device) {
     sha256(pool, msize, digest);
     if (!update_sig_verify(pool + 8192, digest)) {
       debug_string("AIUEOS_UPDATE_REFUSED_unsigned\n");
+      console_ascii("AIUEOS_UPDATE_REFUSED_unsigned\r\n");
       goto done;
     }
     /* manifest lines: "<64-hex> <NAME>"; each file verified then copied */
@@ -879,21 +911,25 @@ static int update_apply(struct efi_boot_services *bs, efi_handle own_device) {
     }
     if (!ok || seen != 3) {
       debug_string("AIUEOS_UPDATE_REFUSED_digest\n");
+      console_ascii("AIUEOS_UPDATE_REFUSED_digest\r\n");
       goto done;
     }
     if (!reinstall_copy(src_root, dst_root, kernel_path, bs, "update-kernel") ||
         !reinstall_copy(src_root, dst_root, initramfs_path, bs, "update-initrd") ||
         !reinstall_copy(src_root, dst_root, boot_path, bs, "update-bootx")) {
       debug_string("AIUEOS_UPDATE_FAIL copy\n");
+      console_ascii("AIUEOS_UPDATE_FAIL copy\r\n");
       goto done;
     }
     debug_string("AIUEOS_UPDATE_APPLIED manifest-signed copies-verified\n");
+    console_ascii("AIUEOS_UPDATE_APPLIED manifest-signed copies-verified\r\n");
   }
 done:
   bs->free_pool(pool);
   src_root->close(src_root);
   dst_root->close(dst_root);
   return 1;
+#endif
 }
 
 /* ---- A5 first-run setup (JUN-140) ---------------------------------------
