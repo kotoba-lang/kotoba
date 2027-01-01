@@ -81,6 +81,10 @@ no storage of its own, so it takes these as given:
   refused if another one is stored by then.
 - Only this library writes the proposals and reviews in the store.
 
+A program that keeps its own records uses the same rule without this store:
+`verdict-problem` before it writes a verdict and `approval-problem` before it
+runs something. Both return a reason or nil.
+
 ## What a record says
 
 - `:merged` means that the handler did its work, also when its result cannot be
