@@ -1109,3 +1109,21 @@ Bumps `kotoba`'s pinned Amu from `82ca08ccff611789fca24fcb090d844c1f3ff35d` to `
 | Local gates | `static-ratchets` `7/7`, `sonzai` `ok=true` (`40` mutants, `6/6` tests), `k1088` `2/2`, M3 non-live unit `8/8`, `awaiFs` macOS arm64 gate PASS, `PASS_SOURCE_PIN_AUDIT`, `check-libraries.mjs` PASS |
 
 Boundary note: physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
+
+### 0.20 `item:1843 (c)` PR 1: ADR 0373 explicit paired extents & `kernel-subregion` narrowing (`2027-01-02`)
+
+Fixes Kotoba-side ADR 0373 literal region/extent violations across 4 standalone-object-eligible modules under pinned Amu `2d0978c2e6fb4fa7a0b649defef31cf0d5dcbcac` without weakening any compiler, security, or ADR guard (`scripts/native-ci-inputs.json`, `uefi/main.c`, `CUSTODY.md`, `ADR-0017`, `ADR 0400`, and committed `*.o` binaries untouched):
+
+| Module | Before (`2d0978c2e6fb`) | After (`x86_64` / `aarch64` ET_REL) | Live Ring-3 Verification (`gad@gad`) |
+|---|---|---|---|
+| `aiueos/value_handle_arena.kotoba` | `E7106 detail 7` | PASS (`16,572 B` / `10,922 B`) | `LIVE_VHA_OK 12/12` (11 `value-handle-arena-v1.edn` steps + short-len refusal) |
+| `aiueos/digest_equal.kotoba` | `E7106 detail 20` | PASS (`3,045 B` / `2,084 B`) | `LIVE_DE_OK 4/4` (equal-32, bit-flip, len 31/33) |
+| `aiueos/sha512.kotoba` | `E7106 detail 31` | PASS (`32,102 B` / `23,826 B`) | `LIVE_SHA512_OK 3/3` (FIPS 180-4 `""`/`"abc"`, output-len 63 refused) |
+| `aiueos/sha512_stream.kotoba` | `E7106 detail 1407` | PASS (`45,041 B` / `33,648 B`) | `LIVE_SHA512_STREAM_OK 4/4` (FIPS 180-4 `""`/`"abc"`, short-len 4607, wipe) |
+
+- **ABI & caller sync**: `value_handle_arena` keeps its exact 5-param ABI (`kernel-subregion arena arena-length 0 4096` after lock acquisition). `digest_equal` gains paired `[expected expected-length actual actual-length]` (sole caller `value_runtime_cas_verify.kotoba` updated; committed `digest-equal.o` continues building from untouched single-file `os/aiueos/kotoba/digest-equal.kotoba`). `sha512` drops unused `main` (staying at the 8-export cap), narrows workspace/output via `kernel-subregion`, and updates `sha512_stream.kotoba` plus all 4 `aiueos-sha512` callers (`ed25519.kotoba`, `keyseal.kotoba`, `sha512-entry.kotoba`, `ed25519_region_gate.kotoba`).
+- **Mutation anchors preserved (`count=1`)**: `es-rotate`, `es-overflow`, `es-padding`, `es-high-length`, `es-phase`, `ee-scalar` in `scripts/check-kekkai-region-os.py`.
+- **Honest `ed25519_verify` boundary**: `aiueos/ed25519_verify.kotoba` already narrows `buf` (1024) and `ws` (4096) at both exports; its `E7106 detail 9` originates in imported `aiueos/gf25519.kotoba` `ld` via legacy un-lengthed `aiueos/ed25519.kotoba` exports (`118` call sites across `desktop.kotoba`, `update.kotoba`, `dapps.kotoba`, `remote_cmd.kotoba`, etc.). Kept untouched here.
+- **Verification on `gad@gad` (Amu `2d0978c2e6fb`, `bin/amu-linux-x86_64`)**: `PASS_SOURCE_PIN_AUDIT` (`1900` paths), `dapp_documents` `6/6`, `static-ratchets` `7/7` (`10/10` tests), `check-kernel-objects-reproduce.py` (`reproduced=156 notReproduced=7`, `--self-test` OK), `check-aiueos-contract-vectors` (`13/13` tests, `150` live + `6` Ring-0 = `156/156`).
+
+Boundary note (ADR 0373 PR 1): `KOTOBA-296` remains untouched (`physicalScorePct=0`, `strictHardwareVerified=false`, `requiresOwnerPhysicalGate=true`).
