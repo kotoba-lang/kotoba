@@ -62,6 +62,10 @@ browser-use-clj      computer-use-clj          ← エージェント層
                   langchain-clj                ← 基盤層
 ```
 
+注記 2027-01-01（KOTOBA-1131）: 層の分け方は今も同じ。各部は独立したリポジトリではなく
+kotoba リポジトリの `lib/` にあり、名前は `kotoba.browserUse`、`kotoba.computerUse`、
+`kotoba.langgraph`、`kotoba.comfyui`、`kotoba.langchain`。
+
 ### 5. ライセンス
 
 本家 ComfyUI 準拠で **GPL-3.0**(コードはクリーンルーム実装だが、
