@@ -1,6 +1,7 @@
 # Shared security adoption verifier
 
-Each consumer stores `security-adoption.edn` at its repository root and runs:
+A repository or library that adopts this verifier stores `security-adoption.edn` at
+its root. The command is run from there:
 
 ```sh
 kbb -M -m kotoba.security.adoption

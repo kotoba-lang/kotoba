@@ -22,6 +22,14 @@ explicit and sequences the work.
 | **conflict** | `expected_parent` CAS → `StaleParent` (**reject**) | no merge; the ProllyTree's order-independence (Fireproof-style CRDT) is unused |
 | **transport** | datomic live (LiveBus) loss is recoverable from the CommitDag; **non-datomic is live-only** | non-datomic event *stream* is unrecoverable on transport loss (only the payload is, by CID) |
 
+Note 2027-01-01 (KOTOBA-1131): this table describes the Rust code of June 2026,
+which was removed from this repository on 2026-07-01
+([historical architecture](HISTORICAL-RUST-ARCHITECTURE.md)). `FsBlockStore` and
+the chain CAR-on-B2 → kubo → DHT went with it. Storage today is the
+`IBlockStore` protocol in
+`lib/kotoba.kotobaseStorage/src/kotobase/storage/core.cljk` with separate
+providers behind it.
+
 ## Decision — the target (A + B unified)
 
 Adopt a **multi-writer, causally-ordered, merge-on-conflict, replicated,
@@ -81,6 +89,8 @@ rejected (the only place "reject" survives).
 ## Consequences
 - Commit block format changes (new fields) — content-addressed CIDs change.
   Acceptable at dev stage; `#[serde(default)]` keeps old commits readable.
+  (Note 2027-01-01, KOTOBA-1131: `#[serde(default)]` was part of the removed Rust
+  commit struct; no commit code here uses it now.)
 - Sovereign single-writer deployments are unaffected in behaviour (no concurrent
   writes ⇒ no merge commits ⇒ identical to today, just HLC-stamped).
 - Multi-writer becomes possible without a global consensus/ledger — agent-centric

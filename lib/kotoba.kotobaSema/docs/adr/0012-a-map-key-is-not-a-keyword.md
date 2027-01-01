@@ -73,6 +73,10 @@ goes on to put in it, so `(assoc {} 1 10)` — the reported shape — has nowher
 else to get a key type. Only `:i64` and `:string` are retyped, so
 `(assoc {} :a 1)` still lowers to the legacy map it always did.
 
+Note 2027-01-01 (KOTOBA-1131): the last half-sentence held until amu ADR 0353.
+Now `(assoc {} :a 1)` is the record `{:a 1}`, and an empty literal whose type
+nothing gives is refused (`:kotoba.error/empty-map-literal`).
+
 Limit: the receiver must be the literal itself. `(let [m {}] (assoc m 1 10))`
 is still refused, because `m`'s type is fixed at binding time and this is a
 rewrite, not an inference pass.
