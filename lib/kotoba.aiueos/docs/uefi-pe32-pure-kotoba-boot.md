@@ -2,7 +2,7 @@
 
 - **Date**: 2027-01-01 (UTC)
 - **Tracking**: `KOTOBA-1045`, `KOTOBA-1088` (4/4 Done)
-- **Pinned Amu**: `82ca08ccff611789fca24fcb090d844c1f3ff35d` (`amu#2068` Lever 9 + `#2066` auto-release + repin; supersedes `7f96480cd14804c1313c2f0710367f8f8f242323` / `amu#2057`, `7f0cc5bfe83b008040be46c618e3ae47d6fde31d` / `amu#2056` / `amu#2055` / `amu#2053` / `amu#1976`)
+- **Pinned Amu**: `2d0978c2e6fb4fa7a0b649defef31cf0d5dcbcac` (`amu#2070` aarch64 `.bss`/`.high_bss` arrays + `amu#2072` dual-ISA `kernel-try-lock-u32`/`unlock-u32` & locked multi-module `--artifact object`; supersedes `82ca08ccff611789fca24fcb090d844c1f3ff35d` / `amu#2068`, `7f96480cd14804c1313c2f0710367f8f8f242323` / `amu#2057`, `7f0cc5bfe83b008040be46c618e3ae47d6fde31d` / `amu#2056` / `amu#2055` / `amu#2053` / `amu#1976`)
 - **ADR 0400 Owner-Hold**: Unchanged (`requiresOwner: true`). Output ports `0xe9` / `0xf4` remain refused with `E7107`; `os/aiueos/uefi/loader-probe.kotoba` and `os/aiueos/uefi/boot-fixture.kotoba` are preserved unmodified as the ADR 0400 negative control.
 
 ## Artifacts Built With Pinned Amu `7f0cc5bf`
