@@ -1,5 +1,5 @@
 (ns kotoba.issue.gate-test
-  (:require [kotoba.test :refer [deftest is testing]]
+  (:require [kotoba.test :refer [deftest is testing #?(:cljs async)]]
             [kotoba.issue.store :as store]
             [kotoba.issue.gate :as gate]
             [kotoba.issue.run :as run]))
@@ -396,3 +396,115 @@
       (gate/approve! s "p" {:decider jun :grant {:id "grant-7" :used-by bot}})
       (gate/approve! s "p" {:decider jun})
       (is (nil? (:kotoba.issue.review/grant (store/get-entity s :review "review:p:approved")))))))
+
+(def ^:private person {:decider jun})
+(defn- approved
+  "A store where the person approved the proposal \"p\" of RISK."
+  [risk]
+  (let [{:keys [s]} (proposed risk)] (gate/approve! s "p" person) s))
+(defn- stored-status! [s status]
+  (store/put-entity! s :proposal "p" {:kotoba.issue.proposal/status status}))
+
+(deftest the-newest-verdict-counts
+  (doseq [risk gate/risks
+          [verdict give!] [[:reject gate/reject!] [:request-changes gate/request-changes!]]]
+    (testing (str risk " " verdict)
+      (let [s (approved risk)
+            ran (atom 0)
+            handlers {:act (fn [_] (swap! ran inc))}]
+        (give! s "p" person)
+        (stored-status! s :approved)
+        (is (= [{:proposal-id "p" :status :refused :reason :approval-ended}] (gate/merge! s handlers)))
+        (is (= 0 @ran))
+        (gate/approve! s "p" person)
+        (is (= [{:proposal-id "p" :status :merged}] (gate/merge! s handlers))
+            "a new approval counts")
+        (is (= 1 @ran))))))
+
+(deftest an-approval-ends-with-its-run-and-with-a-new-proposal
+  (doseq [risk gate/risks]
+    (let [s (approved risk)
+          ran (atom 0)
+          handlers {:act (fn [_] (swap! ran inc))}]
+      (gate/propose! s {:id "p" :issue "issue-1" :kind :act :risk risk :payload {:amount 10}})
+      (stored-status! s :approved)
+      (is (= :approval-ended (:reason (first (gate/merge! s handlers)))))
+      (gate/approve! s "p" person)
+      (gate/merge! s handlers)
+      (stored-status! s :approved)
+      (is (= :approval-ended (:reason (first (gate/merge! s handlers)))))
+      (is (= 1 @ran)))))
+
+(defn- unprintable []
+  #?(:clj (map (fn [_] (throw (ex-info "cannot be printed" {}))) [1])
+     :cljs (lazy-seq (throw (ex-info "cannot be printed" {})))))
+
+(deftest what-a-handler-did-is-recorded
+  (testing "a result that cannot be printed"
+    (let [s (approved :read-only)]
+      (is (= [{:proposal-id "p" :status :merged}] (gate/merge! s {:act (fn [_] (unprintable))})))
+      (is (= :merged (status s)))
+      (is (re-find #"result-not-printed" (:kotoba.issue.audit/source-event (last (store/audit-log s)))))))
+  (testing "a store that fails after the handler returned"
+    (let [inner (approved :read-only)
+          s (reify store/IssueStore
+              (put-entity! [_ kind id attrs]
+                (when (= :merged (:kotoba.issue.proposal/status attrs)) (throw (ex-info "disk full" {})))
+                (store/put-entity! inner kind id attrs))
+              (get-entity [_ kind id] (store/get-entity inner kind id))
+              (list-entities [_ kind pred] (store/list-entities inner kind pred))
+              (append-audit! [_ a] (store/append-audit! inner a)))
+          [r] (gate/merge! s {:act (fn [_] :did)})]
+      (is (= :merging (:status r)))
+      (is (re-find #"disk full" (:reason r)))
+      (is (= :merging (status inner)))))
+  (testing "a person ended it while it ran"
+    (let [s (approved :read-only)]
+      (is (= [{:proposal-id "p" :status :rejected :reason :ended-while-running :ran :merged}]
+             (gate/merge! s {:act (fn [_] (gate/reject! s "p" person))})))
+      (is (= :rejected (status s)))
+      (is (= :merge/merged (:kotoba.issue.audit/type (last (store/audit-log s))))))))
+
+#?(:clj
+   (deftest a-future-is-waited-for
+     (doseq [[made expected] [[#(future (Thread/sleep 20) :ok) :merged]
+                              [#(future (Thread/sleep 20) (throw (ex-info "late" {}))) :failed]
+                              [#(doto (promise) (deliver (future :ok))) :merged]
+                              [#(java.util.concurrent.CompletableFuture/failedFuture (ex-info "late" {})) :failed]]]
+       (let [s (approved :read-only)]
+         (let [[r] (gate/merge! s {:act (fn [_] (made))})]
+           (is (= expected (:status r) (status s)))
+           (is (= (when (= :failed expected) "late") (:reason r)))))))
+   :cljs
+   (deftest a-promise-is-recorded-when-it-settles
+     (async done
+       (let [run (fn [act]
+                   (let [s (approved :read-only)]
+                     (let [[r] (gate/merge! s {:act act})]
+                       (is (= :merging (:status r) (status s)))
+                       (.then (:settled r) (fn [x] [s x])))))]
+         (-> (run (fn [_] (js/Promise. (fn [ok _] (js/setTimeout #(ok :ok) 5)))))
+             (.then (fn [[s r]]
+                      (is (= {:proposal-id "p" :status :merged} r))
+                      (is (= :merged (status s)))))
+             (.then (fn [_] (run (fn [_] (js/Promise. (fn [_ no] (js/setTimeout #(no (js/Error. "late")) 5)))))))
+             (.then (fn [[s r]]
+                      (is (= {:proposal-id "p" :status :failed :reason "late"} r))
+                      (is (= :failed (status s)))))
+             (.catch (fn [e] (is (nil? e))))
+             (.then (fn [_] (done))))))))
+
+(deftest the-rule-works-without-a-store
+  (let [p {:kotoba.issue.proposal/id "p" :kotoba.issue.proposal/risk :financial :kotoba.issue.proposal/status :approved
+           :kotoba.issue.proposal/payload-edn "1"}
+        r {:kotoba.issue.review/proposal "p" :kotoba.issue.review/verdict :approve :kotoba.issue.review/decider jun
+           :kotoba.issue.review/content (dissoc p :kotoba.issue.proposal/status)}]
+    (is (nil? (gate/approval-problem p r)))
+    (doseq [[reason p r] [[:no-approval p nil]
+                          [:no-approval p (assoc r :kotoba.issue.review/proposal "q")]
+                          [:no-approval p (assoc r :kotoba.issue.review/verdict :reject)]
+                          [:approval-ended p (assoc r :kotoba.issue.review/ended-by "x")]
+                          [:changed-after-approval (assoc p :kotoba.issue.proposal/payload-edn "2") r]
+                          [:human-approval-required p (assoc r :kotoba.issue.review/decider bot)]
+                          [:invalid-decider p (assoc r :kotoba.issue.review/decider "jun")]]]
+      (is (= reason (gate/approval-problem p r))))))

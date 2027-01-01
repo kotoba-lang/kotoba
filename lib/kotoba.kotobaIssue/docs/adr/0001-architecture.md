@@ -93,6 +93,11 @@ run     plan -> act -> observe -> {done|error|awaiting-approval|cancelled}, pure
   without that being seen, and one approval runs a handler once.
 - An operation that a person allowed in advance keeps its risk. The person is
   the decider, and `:grant` names the permission and the agent that used it.
+- The newest verdict counts (KOTOBA-1136): a later rejection or request for
+  changes, a new proposal of that id, or the run itself ends an approval.
+- A record says what really happened (KOTOBA-1136): a proposal is `:merged` only
+  when its handler did its work, and a run is `:done` only when its proposal is
+  `:merged`. A promise is waited for before either is written.
 - The library cannot know whether `:kind` is true, because it has no login. The
   caller, which has one, has to make sure of it, and of the other points under
   "Who may approve" in the README. A signed approval would need keys outside
