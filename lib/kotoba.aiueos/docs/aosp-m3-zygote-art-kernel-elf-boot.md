@@ -865,3 +865,64 @@ AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=145
 - An assembly-free kernel: `m3_entry.S` (`217` code lines) stays, for the reasons in §0.
 - Any physical hardware boot, flashing, or live MMIO/DMA execution on physical AMD Ryzen 7 7735HS hardware (`7735hs-609d34` and `glkvm.local` were NOT touched; `physicalScorePct = 0`, `strictHardwareVerified = false`, `requiresOwnerPhysicalGate = true`).
 - Real cryptographic APK/AVB RSA/ML-DSA verification, physical NVMe/NIC/AMDGPU register I/O, or Android CTS/VTS certification.
+
+### 0.15 KOTOBA-1045 gap node `os-webview`: live `.bss`-backed WebView policy, sandbox, Green-Cross egress, SSRF & IPC engine (2027-01-01)
+
+`native/o1_webview_live.kotoba` (`446` lines, `42,787 B` `.o`, `41,109 B` `.text`, `8` exports: `o1_wvw_init`, `o1_wvw_create`, `o1_wvw_policy`, `o1_wvw_navigate`, `o1_wvw_storage`, `o1_wvw_ipc_open`, `o1_wvw_ipc_send`, `o1_wvw_query`; `2 x 4096 B = 8 KiB` static `.bss` via Amu ADR 0385/0387) adds a live pure-Kotoba WebView policy and IPC layer on the M3 boot path with zero C and zero assembly (`m3_entry.S` unchanged at `214 / 220` code lines, `m3_kernel.ld` unchanged at `0x400000`): isolated renderer UID/process enforcement, minimum provider version floor (`157` rejecting stock `149`), fail-closed `file://` / mixed-content / `http://` / `javascript:` refusal, Green-Cross default-egress-off and origin allowlist gate, IPv4 SSRF refusal (unspecified, RFC1918, loopback, CGNAT, link-local/metadata, multicast/reserved), site-isolation origin pinning, per-`(uid, origin)` partitioned cookie-jar epoch storage, ADR-0093 secret capability/storage/payload guards, and bounded host-bridge IPC channels with post-kill use-after-destroy refusal.
+
+**Honest boundary**: this module is the freestanding pure-Kotoba M3 WebView *policy, sandbox, origin-isolation, egress, and IPC* layer only — it is **not** a Chromium/Blink/V8 rendering engine, does not claim HTML/CSS/JS execution or TLS sockets, and is explicitly distinct from Awai OS RC147 WebView 157 (`157.0.8103.78`) and stock AOSP WebView 149.
+
+Stage `wvw` (`m3-wvw-stage.mts` -> `harness/m3_harness_wvw_a.kotoba`, `20,788 B` `.text`, stage bit `23`, required mask `16777215`, `70` sequential checks) brings the total to `checks=773` and prints `AIUEOS_M3_WEBVIEW_LIVE_OK exports=8`. Execution spans `pt0 + pt1` (`aiueos_m3_bss_end = 0x266000`, `1,640.00 KiB` headroom below `0x400000`). `sonzai-aiueos-driver` is synced to all `36` mutants (`wvw-egress-default-bypass`, `wvw-ssrf-private-bypass` added; `ontologyCid`: `bafyreihe2nuccyerq6ivn6ptz2y2rx6b3xhlixkgqbnmngimy27uymidsm`, `moduleCount=17`, `totalExports=133`, `mutantCount=36`, `drifted=[]`).
+
+**Runs (2027-01-01, `gad@gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `7f96480cd14804c1313c2f0710367f8f8f242323` `sha256=f1356065da72e372581d2596aab72a005ab154d7341d9054a2b231a572b71764`).**
+
+| Metric | Value |
+|---|---|
+| ELF size / `.bss` end | `1,302,296 B` / `aiueos_m3_bss_end = 0x266000` (`0x236000 + 0x2fb00`, 4 KiB-aligned, `1,640.00 KiB` headroom below `0x400000`, live across `pt1`) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `070b7f60f6c76bdb90d3c8e9074b581ff59213d0baa568a95759e64148b63b22` |
+| Amu `.text` / entry `.text` | `333,740 + 926,968 B` (`99.92%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=773` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`; `o1_webview_live.kotoba` itself is x86_64-only under Amu `7f96480c`, reporting `E7102 detail 1` on `aarch64-aiueos-kernel-v1`) |
+| Mutants trapped on `gad@gad` KVM | `36 / 36` (`elf-wx-rwx` rejected pre-boot with `wxOk=false`; remaining `35` `exit=87`) |
+
+All `36 / 36` mutant SHA-256 digests (`gad@gad` KVM):
+- `zygote-uid-priv`: `36245c848b8c6b0f6fe9f498917730c11e48b12780cef9e73d7f9cdbfaf750b8` (`exit=87`)
+- `dex-unknown-op`: `97d661f76a55d7db85facb5168ac224c02e696671a2c3a9211e9bf4f2791effa` (`exit=87`)
+- `dex-fuel-exhaust`: `ce50bd55f5773d6d5c1225c705090cd0af3704498985d39311debe901146645e` (`exit=87`)
+- `apk-v1-only`: `87db9a40c8f09baee5946070e686cc31c33af07aeb006527a37ad817eefa43c4` (`exit=87`)
+- `treble-vintf-domain`: `6ee7a5cf006ba18e921ffc6af16589aaa3179fd074814b7b1c0c12ab908d9ae2` (`exit=87`)
+- `elf-wx-rwx`: `6259e1a9b0b3821f3dfa967d97e8bfe08eb1152785a9fee4495d717262794f29` (pre-boot W^X reject, `wxOk=false`)
+- `gpt-crc32`: `1054b7e3419e45a568177d3c36fa2f05f993b2b555748c291f16a9050fdcfa3c` (`exit=87`)
+- `amdgpu-bar-wx`: `a0540def497f9142b74acfefff0d89cef9efa6789deaff9125c914d597fb1190` (`exit=87`)
+- `o1-pte-wx`: `a0779690a1af5546cb648e59b14426bb574547d8925d48bfff7abaae05cf6931` (`exit=87`)
+- `o1-irq-spurious`: `d2b4656502d75cc53a7d02acd2ea2aed4f159763025e218cfdd85c5d162e8b18` (`exit=87`)
+- `o1-binder-wildcard`: `6ff966a502174fde259be267959271b1ce7482609ff2b43023a3eb5aee49585d` (`exit=87`)
+- `pmw-overlap-accept`: `8316e6ab0dc09236b4e4afa3a6ede10f94447bf3cf417e6f48372b61c856ca24` (`exit=87`)
+- `pml-sticky-w2x`: `f282672a83c3e25c7303600c23aba619b16c0b9b187e1fce5bdba6d720401e70` (`exit=87`)
+- `pml-cow-no-split`: `a66272b96e6463c9a72bd10d929fd2758deec0a6cef9aa2a3a2b6113319d27fb` (`exit=87`)
+- `sxs-preempt-lock-holder`: `0c9dfa653d492ce572a8e697f504c3ac6bb413ab0068d1204de942846a9495d0` (`exit=87`)
+- `sxs-fd-aba-reuse`: `27b20f2ab0bedb727e04ca3761615bf71e981e09f742726ae3a2885b292a0257` (`exit=87`)
+- `bnd-grant-bypass`: `2a5498fbc6d016bee8bd4420497bf57814ebe99a52e88a9a0da64eda349112f1` (`exit=87`)
+- `bnd-ashmem-purge-pinned`: `b811bd1fd2457ff02183eb71209bc4266cc1ac8026237afa0e1775d0a86d7e07` (`exit=87`)
+- `skm-neverallow-bypass`: `6aca945ce77c6064cdd33758a81c4943121182ed466fa1ba2296fd22f7f0ccf5` (`exit=87`)
+- `skm-keymint-export-raw`: `cb5bdaef72b5978a27b49d713e374d99c7131ef6e037fa81658b6693ca54aaf3` (`exit=87`)
+- `vfs-ro-write-bypass`: `e8506a91b5618c8b1566ef3a2c8b2a70802ef26ef2c7a9725f81557076151abf` (`exit=87`)
+- `vfs-path-escape-bypass`: `0416563601505ab3f01e0698c51ce1ec16115cdc47f95497b99ef02989f44ea0` (`exit=87`)
+- `avb-sig-verify-bypass`: `797fc3db72b6cf7e4f6e480755414dfd5b1d60273c4a5f7a9a9e8ff418f2acdb` (`exit=87`)
+- `avb-rollback-floor-bypass`: `8640d3707eb63ebb3998621509f59a6723d9d6b04f7ea03fb4435dc3407c3003` (`exit=87`)
+- `ins-ro-prop-overwrite`: `948b6d42a59c86ac57fba680117715f527289b94da0493086313736d3c66f8fa` (`exit=87`)
+- `ins-egress-default-bypass`: `4e5744d34767a652a4d2e67a188ad6627889d14ec38b6cd14fa8541e2efe4cfb` (`exit=87`)
+- `bnk-textrel-bypass`: `1c8939fa01d51a7ac3222966840a5e3ab2d458ce6caca2e66cfb877d278c45db` (`exit=87`)
+- `bnk-relro-write-bypass`: `d26dc96c54799b3245ccacd90b9b909682a96f47d569b0e735f4956fadfb51db` (`exit=87`)
+- `zaa-zygote-uid-priv-bypass`: `d6fc76dd3a2d00d7dbe3514b7f8c5a664743bed841fb2023d38cce9aa24e9088` (`exit=87`)
+- `zaa-apk-downgrade-bypass`: `ec59909a065aea01c7e7cacd29dff877685649276de87939584f5f967c8ef717` (`exit=87`)
+- `thl-dmabuf-wx-bypass`: `53c48217c69ae3945e2ff367bbaf3e8cc6172e095d0e0b3790dfdf17b54138fb` (`exit=87`)
+- `thl-conn-egress-bypass`: `b2d17fd373dad4d4cbd7cbcbf4e70a450bdb4622bb34f805ece60913a981da99` (`exit=87`)
+- `sys-pms-dangerous-bypass`: `381b8f91777210bd4a45556322758331329f29c3d3290192980ef84bce55700e` (`exit=87`)
+- `sys-wms-tapjack-bypass`: `0c1fcfa2b793fcc57e8cb613189f7206029886ab28f1a8bedc5fd23b31f6ac24` (`exit=87`)
+- `wvw-egress-default-bypass`: `e2e4ee91217c3b9808d9f7ccdfd50ce59c886d0939153299f530d1e7eaed5acd` (`exit=87`, `AIUEOS_M3_MISMATCH wvw.nv_eoff got=7001 want=-2022`, `AIUEOS_M3_MISMATCH wvw.nv_unll got=-2023 want=-2022`, `AIUEOS_M3_MISMATCH wvw.nv_off2 got=7001 want=-2022`, `AIUEOS_M3_WEBVIEW_LIVE_FAIL`)
+- `wvw-ssrf-private-bypass`: `9cfdc6a20a173d88708cdd94cac1bcd7f031fb61d525e64867049927f5509ca6` (`exit=87`, `AIUEOS_M3_MISMATCH wvw.ss_127 got=65 want=-2021`, `AIUEOS_M3_MISMATCH wvw.ss_meta got=130 want=-2021`, `AIUEOS_M3_MISMATCH wvw.nv_ssrf got=-2022 want=-2021`, `AIUEOS_M3_WEBVIEW_LIVE_FAIL`)
+
+Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).

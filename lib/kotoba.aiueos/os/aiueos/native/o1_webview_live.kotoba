@@ -1,0 +1,446 @@
+(ns aiueos.native.o1-webview-live
+  ;; KOTOBA-1045 / KOTOBA-1051 gap node os-webview (stage bit 23):
+  ;; Live .bss-backed pure-Kotoba WebView policy, sandbox, site-isolation,
+  ;; Green-Cross egress-off, SSRF refusal, partitioned storage/cookie-jar,
+  ;; ADR-0093 secret-payload guard, and bounded host-bridge IPC engine.
+  ;; Honest boundary: this is the freestanding M3 kernel/runtime policy & IPC
+  ;; layer ONLY, NOT a Chromium/Blink/V8 engine (cf. RC147 WebView 157 /
+  ;; stock AOSP WebView 149). Zero C, zero assembly, zero heap alloc.
+  ;;
+  ;; Static memory (2 x 4096 B = 8 KiB .bss, Amu ADR 0385 / 0387):
+  ;;   bss-addr-0-4096:
+  ;;     0..511    : 16 WebView instance / isolated renderer sandbox slots (1..15, 32 B each:
+  ;;                 +0 hdr, +8 origin_id, +16 cap_mask, +24 provider_ver)
+  ;;                 hdr: active(0)|isolated_proc(1)|js_enabled(2)|file_blocked(3)|killed(4)|gen(8..23)|host_uid(32..55)
+  ;;     512..1023 : 16 Origin / Green-Cross allowlist & partitioned cookie-jar slots (1..15, 32 B each:
+  ;;                 +0 hdr, +8 host_hash, +16 ip4_u32, +24 cookie_epoch)
+  ;;                 hdr: active(0)|https_only(1)|egress_allowed(2)|mixed_blocked(3)|gen(8..23)|partition_uid(32..55)
+  ;;     1024..1143: atomics (1024 spinlock, 1032 init, 1040 global_egress_flag,
+  ;;                 1048 min_provider_ver, 1056 live_views, 1064 next_view_gen,
+  ;;                 1072 allow_count, 1080 next_allow_gen, 1088 ipc_msgs_ok,
+  ;;                 1096 next_ipc_gen, 1104 denial_count, 1112 op_count,
+  ;;                 1120 ssrf_blocks, 1128 sop_blocks, 1136 secret_blocks)
+  ;;   bss-addr-1-4096:
+  ;;     0..511    : 16 bounded WebView <-> Host IPC channel slots (1..15, 32 B each:
+  ;;                 +0 hdr, +8 view_handle, +16 bound_origin, +24 msg_count)
+  ;;                 hdr: active(0)|revoked(1)|method_mask(2..7)|gen(8..23)|host_uid(32..55)
+  (:export [o1_wvw_init
+            o1_wvw_create
+            o1_wvw_policy
+            o1_wvw_navigate
+            o1_wvw_storage
+            o1_wvw_ipc_open
+            o1_wvw_ipc_send
+            o1_wvw_query]))
+
+(defn- bss-addr-0-4096 [] 0)
+(defn- bss-addr-1-4096 [] 0)
+
+(defn- p0-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-0-4096) 4096 off))
+(defn- p0-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-0-4096) 4096 off v))
+(defn- p1-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-1-4096) 4096 off))
+(defn- p1-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-1-4096) 4096 off v))
+
+;; ---- Atomic SMP helpers ----
+(defn- spin-lock [rem :i64] :i64
+  (cond
+    (<= rem 0) -963
+    (= (kernel-atomic-cas64 (+ (bss-addr-0-4096) 1024) 0 1) 0) 0
+    :else (spin-lock (- rem 1))))
+
+(defn- spin-unlock [] :i64 (kernel-atomic-store-rel (+ (bss-addr-0-4096) 1024) 0))
+(defn- bump [off :i64] :i64 (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) 1))
+(defn- bump-by [off :i64 d :i64] :i64 (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) d))
+(defn- load-a [off :i64] :i64 (kernel-atomic-load-acq (+ (bss-addr-0-4096) off)))
+(defn- store-r [off :i64 v :i64] :i64 (kernel-atomic-store-rel (+ (bss-addr-0-4096) off) v))
+(defn- init-ok? [] :bool (= (load-a 1032) 1))
+(defn- priv-caller? [u :i64] :bool (or (= u 0) (= u 1000)))
+(defn- valid-slot15? [s :i64] :bool (and (>= s 1) (<= s 15)))
+(defn- valid-app-uid? [u :i64] :bool (and (>= u 10000) (<= u 19999)))
+(defn- valid-ip4? [ip :i64] :bool (and (>= ip 0) (<= ip 4294967295)))
+
+(defn- zero-u64-arr [base :i64 idx :i64 cnt :i64] :i64
+  (if (>= idx cnt) 0
+    (let [w (kernel-store-u64-4k base 4096 (* idx 8) 0)]
+      (zero-u64-arr base (+ idx 1) cnt))))
+
+(defn- ssrf-blocked-ip4? [ip :i64] :bool
+  (let [o0 (bit-and (u64-shift-right ip 24) 255)
+        o1 (bit-and (u64-shift-right ip 16) 255)]
+    ;; Mutant 2 (wvw-ssrf-private-bypass) unique target: SSRF private/loopback/CGNAT/metadata IPv4 refusal.
+    (or (= o0 0) (= o0 10) (= o0 127) (>= o0 224) (and (= o0 100) (>= o1 64) (<= o1 127)) (and (= o0 169) (= o1 254)) (and (= o0 172) (>= o1 16) (<= o1 31)) (and (= o0 192) (= o1 168)))))
+
+;; ---- WebView instance slots (bss0 0..511) ----
+(defn- view-off [s :i64] :i64 (* s 32))
+(defn- view-hdr-get [s :i64] :i64 (p0-get (view-off s)))
+(defn- view-hdr-set [s :i64 w :i64] :i64 (p0-set (view-off s) w))
+(defn- view-origin-get [s :i64] :i64 (p0-get (+ (view-off s) 8)))
+(defn- view-origin-set [s :i64 v :i64] :i64 (p0-set (+ (view-off s) 8) v))
+(defn- view-cap-get [s :i64] :i64 (p0-get (+ (view-off s) 16)))
+(defn- view-cap-set [s :i64 v :i64] :i64 (p0-set (+ (view-off s) 16) v))
+(defn- view-ver-set [s :i64 v :i64] :i64 (p0-set (+ (view-off s) 24) v))
+(defn- view-act [w :i64] :i64 (bit-and w 1))
+(defn- view-gen [w :i64] :i64 (bit-and (u64-shift-right w 8) 65535))
+(defn- view-uid [w :i64] :i64 (bit-and (u64-shift-right w 32) 16777215))
+(defn- view-pack [act :i64 iso :i64 js :i64 fblk :i64 kil :i64 gen :i64 uid :i64] :i64
+  (bit-or (bit-and act 1)
+    (bit-or (* (bit-and iso 1) 2)
+      (bit-or (* (bit-and js 1) 4)
+        (bit-or (* (bit-and fblk 1) 8)
+          (bit-or (* (bit-and kil 1) 16)
+            (bit-or (* (bit-and gen 65535) 256)
+                    (* (bit-and uid 16777215) 4294967296))))))))
+
+(defn- find-free-view [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (view-act (view-hdr-get i)) 0) i
+    :else (find-free-view (+ i 1))))
+
+(defn- check-view-handle [h :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (view-hdr-get slot)]
+          (cond
+            (or (= (view-act w) 0) (not (= (view-gen w) hgen))) -9
+            :else slot)))))
+
+;; ---- Origin allowlist & partitioned cookie-jar slots (bss0 512..1023) ----
+(defn- allow-off [s :i64] :i64 (+ 512 (* s 32)))
+(defn- allow-hdr-get [s :i64] :i64 (p0-get (allow-off s)))
+(defn- allow-hdr-set [s :i64 w :i64] :i64 (p0-set (allow-off s) w))
+(defn- allow-host-get [s :i64] :i64 (p0-get (+ (allow-off s) 8)))
+(defn- allow-host-set [s :i64 v :i64] :i64 (p0-set (+ (allow-off s) 8) v))
+(defn- allow-ip-get [s :i64] :i64 (p0-get (+ (allow-off s) 16)))
+(defn- allow-ip-set [s :i64 v :i64] :i64 (p0-set (+ (allow-off s) 16) v))
+(defn- allow-epoch-get [s :i64] :i64 (p0-get (+ (allow-off s) 24)))
+(defn- allow-epoch-set [s :i64 v :i64] :i64 (p0-set (+ (allow-off s) 24) v))
+(defn- allow-act [w :i64] :i64 (bit-and w 1))
+(defn- allow-gen [w :i64] :i64 (bit-and (u64-shift-right w 8) 65535))
+(defn- allow-uid [w :i64] :i64 (bit-and (u64-shift-right w 32) 16777215))
+(defn- allow-pack [act :i64 https :i64 egr :i64 mblk :i64 gen :i64 uid :i64] :i64
+  (bit-or (bit-and act 1)
+    (bit-or (* (bit-and https 1) 2)
+      (bit-or (* (bit-and egr 1) 4)
+        (bit-or (* (bit-and mblk 1) 8)
+          (bit-or (* (bit-and gen 65535) 256)
+                  (* (bit-and uid 16777215) 4294967296)))))))
+
+(defn- find-free-allow [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (allow-act (allow-hdr-get i)) 0) i
+    :else (find-free-allow (+ i 1))))
+
+(defn- check-allow-handle [h :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (allow-hdr-get slot)]
+          (cond
+            (or (= (allow-act w) 0) (not (= (allow-gen w) hgen))) -9
+            :else slot)))))
+
+(defn- allow-find [i :i64 uid :i64 host :i64 ip :i64] :i64
+  (cond
+    (> i 15) 0
+    :else
+      (let [aw (allow-hdr-get i)]
+        (if (and (= (allow-act aw) 1) (= (allow-uid aw) uid)
+                 (= (allow-host-get i) host) (= (allow-ip-get i) ip))
+          i
+          (allow-find (+ i 1) uid host ip)))))
+
+(defn- allow-find-origin [i :i64 uid :i64 host :i64] :i64
+  (cond
+    (> i 15) -1
+    :else
+      (let [aw (allow-hdr-get i)]
+        (if (and (= (allow-act aw) 1) (= (allow-uid aw) uid) (= (allow-host-get i) host))
+          i
+          (allow-find-origin (+ i 1) uid host)))))
+
+;; ---- Bounded WebView <-> Host IPC channel slots (bss1 0..511) ----
+(defn- ipc-off [s :i64] :i64 (* s 32))
+(defn- ipc-hdr-get [s :i64] :i64 (p1-get (ipc-off s)))
+(defn- ipc-hdr-set [s :i64 w :i64] :i64 (p1-set (ipc-off s) w))
+(defn- ipc-view-get [s :i64] :i64 (p1-get (+ (ipc-off s) 8)))
+(defn- ipc-view-set [s :i64 v :i64] :i64 (p1-set (+ (ipc-off s) 8) v))
+(defn- ipc-origin-get [s :i64] :i64 (p1-get (+ (ipc-off s) 16)))
+(defn- ipc-origin-set [s :i64 v :i64] :i64 (p1-set (+ (ipc-off s) 16) v))
+(defn- ipc-cnt-get [s :i64] :i64 (p1-get (+ (ipc-off s) 24)))
+(defn- ipc-cnt-set [s :i64 v :i64] :i64 (p1-set (+ (ipc-off s) 24) v))
+(defn- ipc-act [w :i64] :i64 (bit-and w 1))
+(defn- ipc-mmask [w :i64] :i64 (bit-and (u64-shift-right w 2) 63))
+(defn- ipc-gen [w :i64] :i64 (bit-and (u64-shift-right w 8) 65535))
+(defn- ipc-uid [w :i64] :i64 (bit-and (u64-shift-right w 32) 16777215))
+(defn- ipc-pack [act :i64 rev :i64 mmask :i64 gen :i64 uid :i64] :i64
+  (bit-or (bit-and act 1)
+    (bit-or (* (bit-and rev 1) 2)
+      (bit-or (* (bit-and mmask 63) 4)
+        (bit-or (* (bit-and gen 65535) 256)
+                (* (bit-and uid 16777215) 4294967296))))))
+
+(defn- find-free-ipc [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (ipc-act (ipc-hdr-get i)) 0) i
+    :else (find-free-ipc (+ i 1))))
+
+(defn- check-ipc-handle [h :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (ipc-hdr-get slot)]
+          (cond
+            (or (= (ipc-act w) 0) (not (= (ipc-gen w) hgen))) -9
+            :else slot)))))
+
+(defn- single-method-bit? [m :i64] :bool
+  (or (= m 1) (= m 2) (= m 4) (= m 8) (= m 16) (= m 32)))
+
+;; ---- Locked operations ----
+(defn- create-locked [huid :i64 pver :i64 fl :i64 cmask :i64 cuid :i64] :i64
+  (cond
+    (and (not (= cuid huid)) (not (priv-caller? cuid))) -1
+    (not (valid-app-uid? huid)) (let [d (bump 1104)] -2010)
+    (< pver (load-a 1048)) (let [d (bump 1104)] -2011)
+    (or (< fl 0) (> fl 65535)) -22
+    (= (bit-and fl 1) 0) (let [d (bump 1104)] -2012)
+    (not (= (bit-and fl 4) 0)) (let [d (bump 1104)] -2013)
+    (not (= (bit-and fl 8) 0)) (let [s (bump 1128) d (bump 1104)] -2014)
+    (not (= (bit-and cmask 65536) 0)) (let [s (bump 1136) d (bump 1104)] -2015)
+    (or (< cmask 0) (> cmask 65535)) -22
+    :else
+      (let [slot (find-free-view 1)]
+        (if (< slot 0) -2016
+          (let [gen (bump 1064)
+                js (if (not (= (bit-and fl 2) 0)) 1 0)
+                a (view-hdr-set slot (view-pack 1 1 js 1 0 gen huid))
+                b (view-origin-set slot 0)
+                c (view-cap-set slot cmask)
+                e (view-ver-set slot pver)
+                n (bump 1056)
+                o (bump 1112)]
+            (+ slot (* gen 64)))))))
+
+(defn- policy-locked [op :i64 a0 :i64 a1 :i64 a2 :i64 cuid :i64] :i64
+  (cond
+    (not (priv-caller? cuid)) -1
+    (= op 1)
+      (if (and (not (= a0 0)) (not (= a0 1))) -22
+        (let [s (store-r 1040 a0) o (bump 1112)] a0))
+    (= op 2)
+      (cond
+        (or (not (valid-app-uid? a0)) (<= a1 0) (not (valid-ip4? a2))) -22
+        (ssrf-blocked-ip4? a2) (let [sb (bump 1120) d (bump 1104)] -2021)
+        :else
+          (let [slot (find-free-allow 1)]
+            (if (< slot 0) -2025
+              (let [gen (bump 1080)
+                    a (allow-hdr-set slot (allow-pack 1 1 1 1 gen a0))
+                    b (allow-host-set slot a1)
+                    c (allow-ip-set slot a2)
+                    e (allow-epoch-set slot 1)
+                    n (bump 1072)
+                    o (bump 1112)]
+                (+ slot (* gen 64))))))
+    (= op 3)
+      (let [slot (check-allow-handle a0)]
+        (if (< slot 0) slot
+          (let [a (allow-hdr-set slot 0)
+                b (allow-host-set slot 0)
+                c (allow-ip-set slot 0)
+                e (allow-epoch-set slot 0)
+                n (bump-by 1072 -1)
+                o (bump 1112)]
+            0)))
+    (= op 4)
+      (let [slot (check-view-handle a0)]
+        (if (< slot 0) slot
+          (let [a (view-hdr-set slot 0)
+                b (view-origin-set slot 0)
+                c (view-cap-set slot 0)
+                e (view-ver-set slot 0)
+                n (bump-by 1056 -1)
+                o (bump 1112)]
+            0)))
+    :else -22))
+
+(defn- navigate-locked [vh :i64 scheme :i64 host :i64 ip :i64 cuid :i64] :i64
+  (let [vslot (check-view-handle vh)]
+    (cond
+      (< vslot 0) vslot
+      :else
+        (let [vw (view-hdr-get vslot)
+              vuid (view-uid vw)]
+          (cond
+            (and (not (= cuid vuid)) (not (priv-caller? cuid))) -1
+            (or (<= host 0) (not (valid-ip4? ip))) -22
+            (= scheme 2) (let [s (bump 1128) d (bump 1104)] -2020)
+            (= scheme 3) (let [d (bump 1104)] -2013)
+            (not (= scheme 1)) (let [d (bump 1104)] -2024)
+            (ssrf-blocked-ip4? ip) (let [sb (bump 1120) d (bump 1104)] -2021)
+            ;; Mutant 1 (wvw-egress-default-bypass) unique target: Green-Cross default-egress-off & allowlist check.
+            (or (= (load-a 1040) 0) (= (allow-find 1 vuid host ip) 0)) (let [d (bump 1104)] -2022)
+            :else
+              (let [cur (view-origin-get vslot)]
+                (cond
+                  (and (not (= cur 0)) (not (= cur host))) (let [s (bump 1128) d (bump 1104)] -2023)
+                  :else
+                    (let [b (if (= cur 0) (view-origin-set vslot host) 0)
+                          o (bump 1112)]
+                      host))))))))
+
+(defn- storage-locked [op :i64 vh :i64 thost :i64 val :i64 cuid :i64] :i64
+  (let [vslot (check-view-handle vh)]
+    (cond
+      (< vslot 0) vslot
+      :else
+        (let [vw (view-hdr-get vslot)
+              vuid (view-uid vw)
+              orig (view-origin-get vslot)]
+          (cond
+            (and (not (= cuid vuid)) (not (priv-caller? cuid))) -1
+            (<= thost 0) -22
+            (= orig 0) (let [d (bump 1104)] -2030)
+            (not (= thost orig)) (let [s (bump 1128) d (bump 1104)] -2031)
+            :else
+              (let [aslot (allow-find-origin 1 vuid orig)]
+                (cond
+                  (< aslot 0) (let [d (bump 1104)] -2033)
+                  (= op 1)
+                    (if (not (= (bit-and val 65536) 0))
+                      (let [s (bump 1136) d (bump 1104)] -2032)
+                      (let [ne (+ (allow-epoch-get aslot) 1)
+                            w (allow-epoch-set aslot ne)
+                            o (bump 1112)]
+                        ne))
+                  (= op 2)
+                    (let [o (bump 1112)] (allow-epoch-get aslot))
+                  :else -22)))))))
+
+(defn- ipc-open-locked [vh :i64 borig :i64 mmask :i64 cuid :i64] :i64
+  (let [vslot (check-view-handle vh)]
+    (cond
+      (< vslot 0) vslot
+      :else
+        (let [vw (view-hdr-get vslot)
+              vuid (view-uid vw)
+              orig (view-origin-get vslot)
+              cmask (view-cap-get vslot)]
+          (cond
+            (and (not (= cuid vuid)) (not (priv-caller? cuid))) -1
+            (or (<= borig 0) (< mmask 1) (> mmask 63)) -22
+            (or (= orig 0) (not (= borig orig))) (let [s (bump 1128) d (bump 1104)] -2040)
+            (not (= (bit-and mmask cmask) mmask)) (let [d (bump 1104)] -2041)
+            :else
+              (let [slot (find-free-ipc 1)]
+                (if (< slot 0) -2042
+                  (let [gen (bump 1096)
+                        a (ipc-hdr-set slot (ipc-pack 1 0 mmask gen vuid))
+                        b (ipc-view-set slot vh)
+                        c (ipc-origin-set slot borig)
+                        e (ipc-cnt-set slot 0)
+                        o (bump 1112)]
+                    (+ slot (* gen 64))))))))))
+
+(defn- ipc-send-locked [ch :i64 rorig :i64 mbit :i64 pfl :i64 cuid :i64] :i64
+  (let [slot (check-ipc-handle ch)]
+    (cond
+      (< slot 0) slot
+      :else
+        (let [iw (ipc-hdr-get slot)
+              iuid (ipc-uid iw)]
+          (cond
+            (and (not (= cuid iuid)) (not (priv-caller? cuid))) -1
+            (= mbit 0)
+              (let [a (ipc-hdr-set slot 0)
+                    b (ipc-view-set slot 0)
+                    c (ipc-origin-set slot 0)
+                    e (ipc-cnt-set slot 0)
+                    o (bump 1112)]
+                0)
+            (< (check-view-handle (ipc-view-get slot)) 0) (let [d (bump 1104)] -2043)
+            (not (single-method-bit? mbit)) -22
+            (not (= rorig (ipc-origin-get slot))) (let [s (bump 1128) d (bump 1104)] -2044)
+            (= (bit-and mbit (ipc-mmask iw)) 0) (let [d (bump 1104)] -2045)
+            (not (= (bit-and pfl 1) 0)) (let [s (bump 1136) d (bump 1104)] -2046)
+            :else
+              (let [mc (ipc-cnt-get slot)]
+                (if (>= mc 64)
+                  (let [d (bump 1104)] -2047)
+                  (let [nm (+ mc 1)
+                        w (ipc-cnt-set slot nm)
+                        ok (bump 1088)
+                        o (bump 1112)]
+                    nm))))))))
+
+;; ---- Exported C-ABI Kernel Functions (8 exports, <= 5 :i64 params each) ----
+(defn o1_wvw_init [min-provider-ver :i64 default-egress :i64] :i64
+  (cond
+    (or (< min-provider-ver 149) (> min-provider-ver 200)) -22
+    (not (= default-egress 0)) -2001
+    :else
+      (let [z0 (zero-u64-arr (bss-addr-0-4096) 0 512)
+            z1 (zero-u64-arr (bss-addr-1-4096) 0 512)
+            mv (store-r 1048 min-provider-ver)
+            eg (store-r 1040 0)
+            vg (store-r 1064 1)
+            ag (store-r 1080 1)
+            ig (store-r 1096 1)
+            lk (store-r 1024 0)
+            in (store-r 1032 1)]
+        1)))
+
+(defn o1_wvw_create [host-uid :i64 provider-ver :i64 flags :i64 cap-mask :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2000
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (create-locked host-uid provider-ver flags cap-mask caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_wvw_policy [op :i64 arg0 :i64 arg1 :i64 arg2 :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2000
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (policy-locked op arg0 arg1 arg2 caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_wvw_navigate [view-h :i64 scheme :i64 host-hash :i64 ip4 :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2000
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (navigate-locked view-h scheme host-hash ip4 caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_wvw_storage [op :i64 view-h :i64 target-host :i64 val-or-flags :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2000
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (storage-locked op view-h target-host val-or-flags caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_wvw_ipc_open [view-h :i64 bound-origin :i64 method-mask :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2000
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (ipc-open-locked view-h bound-origin method-mask caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_wvw_ipc_send [chan-h :i64 req-origin :i64 method-bit :i64 payload-flags :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2000
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (ipc-send-locked chan-h req-origin method-bit payload-flags caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_wvw_query [sel :i64 arg :i64] :i64
+  (cond
+    (= sel 0) (load-a 1056)
+    (= sel 1) (load-a 1072)
+    (= sel 2) (load-a 1088)
+    (= sel 3) (load-a 1040)
+    (= sel 4) (load-a 1048)
+    (= sel 5) (load-a 1104)
+    (= sel 6) (load-a 1112)
+    (= sel 7) (load-a 1024)
+    (= sel 8) (load-a 1120)
+    (= sel 9) (load-a 1128)
+    (= sel 10) (load-a 1136)
+    :else -22))
