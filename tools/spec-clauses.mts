@@ -57,14 +57,28 @@ export const SPEC_CLAUSES: readonly SpecClause[] = [
     ],
   },
   {
+    id: "a-grant-was-looked-up", spec: "lib/kotoba.kotobaIssue/docs/adr/0001-architecture.md",
+    says: "- A grant counts only when the caller's lookup `:grant-allows?` returns exactly true for this grant, this proposal and this decider (KOTOBA-1138). It is asked at the approval and again in `merge!`, because a person can withdraw a grant in between. Without the lookup both refuse with `:grant-not-checked`. - What a person refused, only a person approves (KOTOBA-1138): a new proposal of that id by a program does not change it. Names show all their characters.",
+    code: [
+      { path: "lib/kotoba.kotobaIssue/src/kotoba/issue/gate.cljk", has: [
+        "(try (true? (grant-allows? grant proposal decider))",
+        "(grant-allowed? grant-allows? grant proposal decider))) :grant-not-checked",
+        "{:proposal p :grant-allows? grant-allows?})\n                      (when (and (= :approve verdict) (refusal-stands? s proposal-id decider grant))",
+        "(or (approval-problem p r opts)\n        (when (refusal-stands? s proposal-id decider grant) :refused-by-a-person)",
+        "(and (text? x) (nil? (re-find hidden-characters x)))",
+      ] },
+      { path: ".awai/ci.json", has: ["--only kotoba.issue.gate-test,kotoba.issue.run-test kotoba.kotobaIssue"] },
+    ],
+  },
+  {
     id: "financial-and-destructive-need-a-person", spec: "lib/kotoba.comWise/docs/adr/0001-architecture.md",
     says: "`:financial`/`:destructive` actions always route through a human-approved gate, never execute directly from a library call or an agent's own judgment.",
     code: [
       { path: "lib/kotoba.kotobaIssue/src/kotoba/issue/gate.cljk", has: [
         "#{:financial :destructive})",
-        "(and (contains? human-only-risks risk) (not= :human (:kind decider))) :human-approval-required",
+        "(contains? human-only-risks risk) (not= :human (:kind decider))) :human-approval-required",
         "(contains? human-only-risks risk)\n       (not= :auto",
-        "(if-let [reason (merge-problem s p)]",
+        "(if-let [reason (merge-problem s p opts)]",
       ] },
       { path: ".awai/ci.json", has: ["--only kotoba.issue.gate-test,kotoba.issue.run-test kotoba.kotobaIssue"] },
     ],
