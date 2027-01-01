@@ -32,14 +32,14 @@ const stageFixture = async (): Promise<string> => {
 };
 
 describe("check-aiueos-contract-vectors (kotoba-lang/aiueos#406)", () => {
-  it("executes all 149 Ring-3 reproduced kernel objects plus 6 Ring-0 accounted (155/155) and provenance-pinned qwen35-matvec.o (150 live) with zero errors", async () => {
+  it("executes all 150 Ring-3 reproduced kernel objects (including qwen35-matvec.o) plus 6 Ring-0 accounted (156/156) with zero errors", async () => {
     const receipt = await verifyContractVectors(OS_DIR);
     assert.equal(receipt.valid, true, receipt.errors.join("\n"));
     assert.equal(receipt.executedCount, WIRED_CONTRACTS.length);
     assert.equal(receipt.executedCount, 44);
     assert.equal(receipt.standaloneObjectsExecuted, WIRED_STANDALONE_OBJECTS.length);
     assert.equal(receipt.standaloneObjectsExecuted, 105);
-    assert.equal(receipt.totalReproducedObjectsVerified, 149);
+    assert.equal(receipt.totalReproducedObjectsVerified, 150);
     assert.equal(receipt.ring0PrivilegedCount, RING0_PRIVILEGED_OBJECTS.length);
     assert.equal(receipt.ring0PrivilegedCount, 6);
     assert.equal(receipt.provenancePinnedObjectsExecuted, 1);
@@ -51,7 +51,7 @@ describe("check-aiueos-contract-vectors (kotoba-lang/aiueos#406)", () => {
     assert.deepEqual(receipt.errors, []);
     assert.equal(CONTRACT_DRIFT_FROM_OBJECT.length, 0);
     assert.equal(BLOCKED_BY_COMPILER.length, 3);
-    assert.equal(PROVENANCE_PINNED_FUEL_FOLLOWUP.length, 1);
+    assert.equal(PROVENANCE_PINNED_FUEL_FOLLOWUP.length, 0);
     assert.equal(NOT_REPRODUCED_BYTE_DRIFT.length, 3);
     assert.equal(MISSING_EXTERNAL_FIXTURE.length, 0);
     assert.equal(SYNTHETIC_OFFLINE_PROFILES.length, 2);
@@ -210,6 +210,22 @@ describe("check-aiueos-contract-vectors (kotoba-lang/aiueos#406)", () => {
       const receipt = await verifyContractVectors(tmp);
       assert.equal(receipt.valid, false);
       assert.ok(receipt.errors.some((e) => e.includes("qwen35-matvec.o.provenance.edn") && e.includes("16777216")));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when qwen35-matvec.o is removed from native-reproduction.json reproduced map", async () => {
+    const tmp = await stageFixture();
+    try {
+      const reproPath = path.join(tmp, "kotoba/native-reproduction.json");
+      const repro = JSON.parse(await readFile(reproPath, "utf8")) as { reproduced: Record<string, unknown> };
+      assert.ok(repro.reproduced["qwen35-matvec.o"]);
+      delete repro.reproduced["qwen35-matvec.o"];
+      await writeFile(reproPath, JSON.stringify(repro, null, 1), "utf8");
+      const receipt = await verifyContractVectors(tmp);
+      assert.equal(receipt.valid, false);
+      assert.ok(receipt.errors.some((e) => e.includes("qwen35-matvec.o: missing from native-reproduction.json reproduced")));
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

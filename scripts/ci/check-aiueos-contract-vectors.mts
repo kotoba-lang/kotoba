@@ -1,10 +1,11 @@
-// Native x86_64 ELF64 contract vector verifier for all 155 reproduced AIUEOS
-// kernel objects: 149 executed live in Ring-3 (44 existing .edn contracts
-// including 2 offline synthetic Qwen3.8 GGUF contracts, plus 105 standalone
-// RFC/algo/subsystem/TLS 1.3 objects / 137 symbols) plus 6 strictly Ring-0-only
-// objects accounted fail-closed, plus provenance-pinned qwen35-matvec.o (150
-// live-executed total, kotoba-lang/aiueos#406). Compiler-blocked, byte-drift,
-// and non-standalone categories remain reported explicitly without weakening checks.
+// Native x86_64 ELF64 contract vector verifier for all 156 reproduced AIUEOS
+// kernel objects: 150 executed live in Ring-3 (44 existing .edn contracts
+// including 2 offline synthetic Qwen3.8 GGUF contracts, 105 standalone
+// RFC/algo/subsystem/TLS 1.3 objects / 137 symbols, and reproduced
+// qwen35-matvec.o with SHA-256 + provenance.edn pins) plus 6 strictly
+// Ring-0-only objects accounted fail-closed (kotoba-lang/aiueos#406).
+// Compiler-blocked, byte-drift, and non-standalone categories remain reported
+// explicitly without weakening checks.
 import { createHash } from "node:crypto";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -99,25 +100,20 @@ export const BLOCKED_BY_COMPILER: readonly { contract: string; reason: string }[
   { contract: "value-handle-arena-v1.edn", reason: "E2101: unknown or unsupported form kernel-try-lock-u32" },
 ];
 
-export const PROVENANCE_PINNED_FUEL_FOLLOWUP: readonly { contract: string; reason: string }[] = [
-  {
-    contract: "qwen35-matvec-v1.edn",
-    reason: "Reproduces byte-identically under pinned Amu 7f96480c at fuel 16777216 (216584 B, sha256 96ba0beb...); executed live via builders-matvec.mts with SHA-256 + provenance.edn pins while awaiting 2-file native-reproduction.json + local-changes.json update",
-  },
-];
+export const PROVENANCE_PINNED_FUEL_FOLLOWUP: readonly { contract: string; reason: string }[] = [];
 
 export const NOT_REPRODUCED_BYTE_DRIFT: readonly { contract: string; reason: string }[] = [
   {
     contract: "qwen35-vocab-index-build-v1.edn",
-    reason: "Deterministic under Amu 7f96480c (27990 B vs 10872 B committed kotoba-compiler/1 .o, +17118 B, sha256 38099c88...); source still exports aiueos-qwen35-vocab-index-build + main and is kept out for KERNEL.ELF < 2 MiB",
+    reason: "Deterministic under Amu 82ca08cc (27990 B vs 10872 B committed kotoba-compiler/1 .o, +17118 B, sha256 fbdf119f... at fuel 250000000); source still exports aiueos-qwen35-vocab-index-build + main and committed .o is kept to preserve KERNEL.ELF headroom",
   },
   {
     contract: "qwen35-tokenize-v1.edn",
-    reason: "Deterministic under Amu 7f96480c (73151 B vs 27856 B committed kotoba-compiler/1 .o, +45295 B, sha256 32125f08...); source still exports aiueos-qwen35-tokenize + cp-class + main and is kept out for KERNEL.ELF < 2 MiB",
+    reason: "Deterministic under Amu 82ca08cc (73151 B vs 27856 B committed kotoba-compiler/1 .o, +45295 B, sha256 629cb238... at fuel 250000000); source still exports aiueos-qwen35-tokenize + cp-class + main and committed .o is kept to preserve KERNEL.ELF headroom",
   },
   {
     contract: "qwen35-detokenize-v1.edn",
-    reason: "Deterministic under Amu 7f96480c (19081 B vs 8008 B committed kotoba-compiler/1 .o, +11073 B, sha256 c1f58001...); source still exports aiueos-qwen35-detokenize + cp-byte + main and is kept out for KERNEL.ELF < 2 MiB",
+    reason: "Deterministic under Amu 82ca08cc (19081 B vs 8008 B committed kotoba-compiler/1 .o, +11073 B, sha256 51feaf84... at fuel 250000000); source still exports aiueos-qwen35-detokenize + cp-byte + main and committed .o is kept to preserve KERNEL.ELF headroom",
   },
 ];
 
@@ -290,6 +286,9 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
     }
     try { await access(path.join(objectsDir, r0.objectFile)); }
     catch { errors.push(`${r0.objectFile}: missing Ring-0 object file`); }
+  }
+  if (!repro.reproduced[MATVEC_OBJECT_FILE]) {
+    errors.push(`${MATVEC_OBJECT_FILE}: missing from native-reproduction.json reproduced`);
   }
   try { await verifyMatvecProvenance(objectsDir); }
   catch (err) { errors.push(err instanceof Error ? err.message : String(err)); }
@@ -480,15 +479,16 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
 
   const totalRepro = Object.keys(repro.reproduced).length;
   const distinctVerified = checkedObjs.size;
+  const reproducedRing3Verified = distinctVerified + provenanceResults.length;
   const allRows = [...results, ...standaloneResults, ...provenanceResults];
   return {
     valid: errors.length === 0,
     executedCount: results.length,
     standaloneObjectsExecuted: WIRED_STANDALONE_OBJECTS.length,
-    totalReproducedObjectsVerified: distinctVerified,
+    totalReproducedObjectsVerified: reproducedRing3Verified,
     ring0PrivilegedCount: ring0Set.size,
     provenancePinnedObjectsExecuted: provenanceResults.length,
-    totalObjectsVerified: distinctVerified + provenanceResults.length,
+    totalObjectsVerified: reproducedRing3Verified,
     totalVectors: allRows.reduce((n, r) => n + r.vectors, 0),
     totalSteps: allRows.reduce((n, r) => n + r.steps, 0),
     totalMemoryAssertions: allRows.reduce((n, r) => n + r.memoryAssertions, 0),
@@ -503,7 +503,7 @@ export const verifyContractVectors = async (osDir = DEFAULT_OS_DIR): Promise<Rec
     missingExternalFixture: MISSING_EXTERNAL_FIXTURE,
     syntheticOfflineProfiles: SYNTHETIC_OFFLINE_PROFILES,
     notStandaloneKernelObjects: NOT_STANDALONE_KERNEL_OBJECTS,
-    otherReproducedObjectsNotYetWired: Math.max(0, totalRepro - distinctVerified - ring0Set.size),
+    otherReproducedObjectsNotYetWired: Math.max(0, totalRepro - reproducedRing3Verified - ring0Set.size),
     errors,
   };
 };
