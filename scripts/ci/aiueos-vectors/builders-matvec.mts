@@ -1,7 +1,7 @@
 // Provenance-pinned native contract verifier for qwen35-matvec.o (both
 // kotoba_aiueos_qwen35_matvec_check and kotoba_aiueos_qwen35_matvec_row).
-// Reproduces byte-for-byte under pinned Amu 7f96480c at fuel 16777216;
-// still pending native-reproduction.json + local-changes.json update.
+// Reproduces byte-for-byte under pinned Amu 82ca08cc at fuel 16777216 and is
+// recorded in native-reproduction.json while retaining SHA-256 + provenance.edn pins.
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";

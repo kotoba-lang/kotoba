@@ -1054,3 +1054,28 @@ All `40 / 40` mutant SHA-256 digests (`gad@gad` KVM):
 - `enl-seccomp-escape-bypass`: `e6443c4b157f1b073374363d0472bfff5d7613be50e7d07497f44141d020cd0a` (`exit=87`, `AIUEOS_M3_MISMATCH enl.cl_exec got=200 want=-2230`, `AIUEOS_M3_MISMATCH enl.cl_sock got=100 want=-2230`, `AIUEOS_M3_MISMATCH enl.cl_dev got=0 want=-2230`, `AIUEOS_M3_EXT_NATIVE_LIBS_LIVE_FAIL`)
 
 Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
+
+### 0.18 Wave 17: Amu pin bump `7f96480c` → `82ca08cc` and `qwen35-matvec.o` reproduction promotion (2027-01-01)
+
+Bumps `kotoba`'s pinned Amu from `7f96480cd14804c1313c2f0710367f8f8f242323` to `82ca08ccff611789fca24fcb090d844c1f3ff35d` (`kotoba-lang/amu#2068`, `amu-s4` Lever 9 + `#2066` auto-release + repin cleanup; `17 / 41` files changed in `scripts/native-ci-inputs.json`, `AMU_PINNED_OK files=41`), keeping `uefi/main.c`, `CUSTODY.md`, `ADR-0017`, `ADR 0400`, `_native/amu-sqlite`, `_native/contract`, and `lib/kotoba.awaiFs/native-inputs.json`'s `x86FileCompiler` untouched.
+
+- **`qwen35-matvec.o` promotion**: reproduced byte-identically under pinned Amu `82ca08cc` at `--fuel 16777216` (`216,584 B`, `sha256=96ba0beb09cbc338a0bc1ae93323f0847090290710cfe4200c6c1c9a7029f927`). Moved from `notReproduced` to `reproduced` in `native-reproduction.json` (`155/8` → `156/7`), clearing `PROVENANCE_PINNED_FUEL_FOLLOWUP` (`1 -> 0`) in `scripts/ci/check-aiueos-contract-vectors.mts` while retaining SHA-256 + `provenance.edn` pins and adding a fail-closed removal negative control.
+- **Unchanged honest findings under `82ca08cc`**:
+  - `cid-v1-admit.kotoba`: still `E2004 the file must start with (ns NAME (:export [...]))`
+  - `aiueos/value_runtime_cas_verify.kotoba`: still `E2004 the file must start with (ns NAME (:export [...]))`
+  - `aiueos/value_handle_arena.kotoba`: still `E2101 unknown or unsupported form 'kernel-try-lock-u32'`
+  - `aiueos/sha256.kotoba`: still `E2108 too many parameters`
+  - `o1_ext_native_libs_live.kotoba` on `aarch64-aiueos-kernel-v1`: still `seed-aarch64-aiueos-object: E7102 unsupported object profile or code limit; detail 1`
+  - `qwen35-{vocab-index-build,tokenize,detokenize}.o` remain deterministic byte-drift (`27990 B` `fbdf119f...`, `73151 B` `629cb238...`, `19081 B` `51feaf84...` at `--fuel 250000000`); committed `.o` bytes kept to preserve `KERNEL.ELF` headroom.
+
+**Verification (2027-01-01, Amu `82ca08ccff611789fca24fcb090d844c1f3ff35d`, `amu-full-root.macho` `sha256=2a13f0bc2adcfbd2a8b98f5a74ee5e639a83b988df1efa2bb036befc2a8591fe`).**
+
+| Gate | Result |
+|---|---|
+| `scripts/fetch-native-amu.sh` | `AMU_PINNED_OK revision=82ca08ccff611789fca24fcb090d844c1f3ff35d files=41` |
+| `check-kernel-objects-reproduce.py` (+ `--self-test`) | `reproduced=156 notReproduced=7`, `AIUEOS_KERNEL_OBJECTS_REPRODUCE_OK`, `AIUEOS_KERNEL_OBJECTS_NEGATIVE_OK` |
+| `gad@gad` KVM M3 (`40` mutants, `17m27s`) | `exit=85`, `checks=907`, `AIUEOS_M3_EXT_NATIVE_LIBS_LIVE_OK exports=8`, `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=907`, `1,422,344 B` (`sha256=30e1beb26edb87707bdbc9d6cd8d25c1411d8c13e338b7c679b8772d7243f7f8`, byte-identical to `7f96480c`), `aiueos_m3_bss_end=0x287000` (`1,508.00 KiB` headroom below `0x400000`), `99.93%` Kotoba `.text`, no-NIC `exit=87`, `40/40` mutants trapped (`elf-wx-rwx` `wxOk=false`) |
+| `gad@gad` x86_64 contract vectors | `13/13` tests PASS, `valid=true`, `executedCount=44`, `standaloneObjectsExecuted=105`, `totalReproducedObjectsVerified=150`, `ring0PrivilegedCount=6`, `totalObjectsVerified=150`, `otherReproducedObjectsNotYetWired=0`, `provenancePinnedFuelFollowup=[]`, `1407` vectors / `1821` steps / `932` memory assertions |
+| Local gates | `static-ratchets` `7/7`, `sonzai` `ok=true` (`40` mutants, `6/6` tests), `k1088` `2/2`, M3 non-live unit `8/8` (incl. Dual-ISA O1 `3/3`), `awaiFs` macOS arm64 gate PASS, `PASS_SOURCE_PIN_AUDIT`, `check-libraries.mjs` PASS |
+
+Boundary note: physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
