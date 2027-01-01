@@ -26,12 +26,58 @@ src/kotoba/issue/
   happen" — the PR's diff). `:kotoba.issue.proposal/*`.
 - **review** — a verdict on a proposal: `:approve`, `:reject`, or
   `:request-changes` (send it back to replanning — the one addition neither
-  source app had). `:kotoba.issue.review/*`.
+  source app had), and who decided it. `:kotoba.issue.review/*`.
 - **merge** — realizing an *approved* proposal via caller-supplied handlers
   keyed by proposal kind. This is the "PR merge triggers the action" step;
   `gate/merge!` only owns the state machine + audit, handlers own the actual
   side effect (send an email, call an API, ...).
 - **audit** — every transition above appends one audit record. `:kotoba.issue.audit/*`.
+
+## Who may approve
+
+Every verdict names its decider: `{:id "jun" :kind :human}`, where `:kind` is
+`:human`, `:agent` or `:auto` and `:id` is a text that is not blank.
+
+| risk | who approves |
+|---|---|
+| `:read-only`, `:external-send` | any kind; `route` and `run/interpret-propose!` let it pass without a review only if the caller's `autonomy` table says `:auto` |
+| `:financial`, `:destructive` | `:human` only, whatever the `autonomy` table says |
+
+`merge!` checks this again from the stored review before it runs a handler, and
+the approval counts only for the proposal as it was approved. If the proposal
+has changed since, or no matching review is stored, the result is
+`{:status :refused :reason ...}`, no handler runs, and the proposal waits for a
+new review. `dry-run!` and `run/interpret-propose!` leave the two risks for a
+person.
+
+A proposal is plain data (texts, numbers, keywords and collections of them) and
+its id is a text. Proposing an id again replaces the proposal and asks for a new
+review; a proposal that ran or ended, or a lower risk after `:financial` or
+`:destructive`, takes a new id. One approval runs a handler once: the proposal
+is `:merging` meanwhile. If the process stops in between it stays so, and a
+person ends it with `reject!` after looking at what really happened.
+
+An operation that a person allowed in advance keeps its risk. The person is the
+decider, and the review and the audit also name the grant and who used it:
+
+```clojure
+(gate/approve! s "prop-3" {:decider {:id "jun" :kind :human}
+                           :grant {:id "grant-7" :used-by {:id "bot-a" :kind :agent}}})
+```
+
+**What the caller has to make sure of.** This library has no login, no keys and
+no storage of its own, so it takes these as given:
+
+- `:kind` and `:id` are true. Set them from the session that the login
+  produced, never from what a request or an agent says about itself.
+- A `:grant` exists, was given by that person, has not expired or been
+  withdrawn, and covers this operation.
+- `:risk` fits the operation. Derive it from the kind of the proposal, and do
+  not let the agent that proposes choose it.
+- The person saw what is stored. `approve!` approves the proposal as it is
+  stored at that moment; pass the one that was shown as `:seen`, and it is
+  refused if another one is stored by then.
+- Only this library writes the proposals and reviews in the store.
 
 ## Design
 
@@ -71,7 +117,7 @@ src/kotoba/issue/
 (def p (gate/propose! s {:id "prop-1" :issue "issue-1"
                           :kind :gmail/archive :risk :read-only}))
 (gate/route {:read-only :auto} p)   ;=> :auto-mergeable
-(gate/approve! s "prop-1" {:decider "auto"})
+(gate/approve! s "prop-1" {:decider {:id "inbox-rules" :kind :auto}})
 (gate/merge! s {:gmail/archive (fn [_] {:archived true})})
 ;;=> [{:proposal-id "prop-1" :status :merged}]
 
@@ -79,8 +125,8 @@ src/kotoba/issue/
 (def p2 (gate/propose! s {:id "prop-2" :issue "issue-1" :kind :gmail/draft
                            :risk :external-send :rationale "draft a reply"}))
 (gate/route {:read-only :auto} p2)  ;=> :awaiting-review
-(gate/review! s "prop-2" :request-changes {:decider "jun" :note "wrong tone"})
-(gate/approve! s "prop-2" {:decider "jun" :note "fixed"})
+(gate/review! s "prop-2" :request-changes {:decider {:id "jun" :kind :human} :note "wrong tone"})
+(gate/approve! s "prop-2" {:decider {:id "jun" :kind :human} :note "fixed"})
 (gate/merge! s {:gmail/draft (fn [_] {:drafted true})})
 ```
 
