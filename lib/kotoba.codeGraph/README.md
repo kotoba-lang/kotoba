@@ -55,9 +55,15 @@ plane is tracked under ADR-2607201600 M6.
 ## Test
 
 ```bash
-kbb -M -m kotoba.security.adoption   # shared security adoption
 kbb -M:test                          # JVM
 kbb -M:lint
+```
+
+The shared security adoption is checked from the root of the kotoba repository,
+together with every other library that uses a shared control:
+
+```sh
+clojure -M:security-adoption -i tools/cljk_loader.cljk scripts/check-security-adoption.cljk
 ```
 
 ClojureScript promise path:

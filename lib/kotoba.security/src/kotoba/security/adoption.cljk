@@ -1,12 +1,15 @@
 (ns kotoba.security.adoption
   "Fail-closed verifier for organization-wide use of the shared controls."
-  {:kotoba/export [-main full-sha-pattern inventory-violations security-coordinate security-url sensitive-name-pattern sensitive-operation-violations source-file? source-security-inventory source-sensitive-inventory verify! violations]}
+  {:kotoba/export [-main bundled-origin copies-elsewhere full-sha-pattern inventory-violations security-coordinate security-url sensitive-name-pattern sensitive-operation-violations source-file? source-security-inventory source-sensitive-inventory verify! violations]}
   (:require [kotoba.lang.edn :as edn]
             [kotoba.io :as io]
+            [kotoba.json :as json]
             [kotoba.lang.coll :as set]
             [kotoba.lang.text :as str])
   (:import [clojure.lang ReaderConditional]
            [java.io PushbackReader]
+           [java.nio.file Files]
+           [java.security MessageDigest]
            [java.time LocalDate]))
 
 (def security-coordinate 'io.github.kotoba-lang/security)
@@ -33,8 +36,68 @@
        (non-empty-string? expires)
        (not (.isBefore (LocalDate/parse expires) today))))
 
+(defn- sha256 [file]
+  (apply str (map #(format "%02x" %)
+                  (.digest (MessageDigest/getInstance "SHA-256")
+                           (Files/readAllBytes (.toPath file))))))
+
+(defn- mismatched-files
+  "Files of the library in DIR that are not what its ledger says: the imported
+  bytes, or a local change or addition recorded with its reason. A source file
+  without a record counts as well, and so does a removed one that is back."
+  [dir imported {:strs [files added removed]}]
+  (let [reviewed (fn [entry]
+                   (when (non-empty-string? (get entry "reason")) (get entry "sha256" :none)))
+        expected (merge (into {} (map (juxt #(get % "path") #(get % "sha256"))) imported)
+                        (update-vals (merge files added) reviewed)
+                        (update-vals removed (constantly :absent)))
+        relative #(str (.relativize (.toPath dir) (.toPath %)))
+        sources (for [top ["src" "kotoba" "compiled"]
+                      file (io/file-seq (io/file dir top))
+                      :when (io/file? file)]
+                  (relative file))]
+    (sort (distinct (concat
+                     (for [[path sha] expected
+                           :let [file (io/file dir path)]
+                           :when (not= sha (if (io/file? file) (sha256 file) :absent))]
+                       path)
+                     (remove expected sources))))))
+
+(defn bundled-origin
+  "Where the security library in the :local/root of DEPENDENCY comes from, read
+  from its own ledger (imports.json and local-changes.json) and compared with
+  the files. Takes the place of the Git coordinate; without a ledger of exactly
+  one import there is no :git/url and the library is refused."
+  [root dependency]
+  (let [dir (.getCanonicalFile (.toFile (.resolve (.toPath (io/file root)) (str (:local/root dependency)))))
+        ledger (fn [file-name]
+                 (let [file (io/file dir file-name)]
+                   (when (io/file? file) (json/read-str (slurp file)))))
+        {:strs [imports]} (ledger "imports.json")
+        {:strs [url commit files]} (when (= 1 (count imports)) (first imports))]
+    {:bundled/dir dir
+     :git/url url
+     :git/sha commit
+     :bundled/files (map #(get % "path") files)
+     :bundled/mismatched-files (mismatched-files dir files (ledger "local-changes.json"))}))
+
+(defn copies-elsewhere
+  "Places outside DIR from which LOADER could load one of the source FILES."
+  [dir files loader]
+  (let [source (.toPath (.getCanonicalFile (io/file dir "src")))]
+    (sort (distinct
+           (for [path files
+                 :when (and (str/starts-with? path "src/") (source-file? path))
+                 :let [base (subs path 4 (str/index-of path ".clj"))]
+                 extension [".cljk" ".cljc" ".clj" ".cljc.cljk" ".clj.cljk" "__init.class"]
+                 url (enumeration-seq (.getResources ^ClassLoader loader (str base extension)))
+                 :when (not (and (= "file" (.getProtocol url))
+                                 (.startsWith (.toPath (.getCanonicalFile (io/file (.toURI url)))) source)))]
+             (str url))))))
+
 (defn violations
-  "Return contract violations without loading namespaces."
+  "Return contract violations without loading namespaces. For a bundled library
+  the security dependency in DEPS is its `bundled-origin`."
   [config deps today]
   (let [dependency (get-in deps [:deps security-coordinate])
         required-sha (:security/git-sha config)
@@ -56,6 +119,10 @@
                 (re-matches full-sha-pattern required-sha)
                 (= required-sha (:git/sha dependency))))
       (conj :security-pin-mismatch)
+
+      (seq (:bundled/mismatched-files dependency))
+      (conj {:problem :security-source-mismatch
+             :files (vec (:bundled/mismatched-files dependency))})
 
       (not (and (seq controls)
                 (every? #(str/starts-with? (str %) "kotoba.security.") controls)))
@@ -215,6 +282,9 @@
   ([root]
    (let [config (edn/read-string (slurp (str root "/security-adoption.edn")))
          deps (edn/read-string (slurp (str root "/deps.edn")))
+         dependency (get-in deps [:deps security-coordinate])
+         bundle (when (:local/root dependency) (bundled-origin root dependency))
+         deps (cond-> deps bundle (assoc-in [:deps security-coordinate] bundle))
          problems (violations config deps (LocalDate/now))]
      (when (seq problems)
        (throw (ex-info "shared security adoption denied"
@@ -233,6 +303,12 @@
      (doseq [namespace (concat (:required-control-namespaces config)
                                (keys (:security-sensitive-entrypoints config)))]
        (require namespace))
+     (when-let [copies (and bundle
+                            (seq (copies-elsewhere (:bundled/dir bundle) (:bundled/files bundle)
+                                                   (.getContextClassLoader (Thread/currentThread)))))]
+       (throw (ex-info "another copy of the shared security library can be loaded"
+                       {:security.adoption/violations
+                        [{:problem :security-loaded-from-elsewhere :places (vec copies)}]})))
      (let [edge-problems
            (dependency-edge-violations (:security-sensitive-entrypoints config))]
        (when (seq edge-problems)
