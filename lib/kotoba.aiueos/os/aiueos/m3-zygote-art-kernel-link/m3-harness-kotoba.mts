@@ -33,6 +33,7 @@ import { ZAA_STAGE } from "./m3-zaa-stage.mts";
 import { THL_STAGE } from "./m3-thl-stage.mts";
 import { SYS_STAGE } from "./m3-sys-stage.mts";
 import { WVW_STAGE } from "./m3-wvw-stage.mts";
+import { AWA_STAGE } from "./m3-awa-stage.mts";
 
 export const HARNESS_TARGET = "x86_64-aiueos-kernel-v1";
 export const HARNESS_DIR_NAME = "harness";
@@ -97,6 +98,7 @@ export const DRIVEN_EXPORTS: readonly string[] = [
   "o1_thl_init", "o1_thl_svc_register", "o1_thl_svc_ctl", "o1_thl_gfx_alloc", "o1_thl_conn_tx", "o1_thl_sp_tx", "o1_thl_policy", "o1_thl_query",
   "o1_sys_init", "o1_sys_pms_reg", "o1_sys_pms_perm", "o1_sys_ams_start", "o1_sys_ams_step", "o1_sys_wms_add", "o1_sys_wms_focus", "o1_sys_query",
   "o1_wvw_init", "o1_wvw_create", "o1_wvw_policy", "o1_wvw_navigate", "o1_wvw_storage", "o1_wvw_ipc_open", "o1_wvw_ipc_send", "o1_wvw_query",
+  "o1_awa_init", "o1_awa_catalog", "o1_awa_register", "o1_awa_grant", "o1_awa_launch", "o1_awa_route", "o1_awa_ctl", "o1_awa_query",
 ];
 
 /** Linker alias for a Kotoba export: `-` becomes `_`, a trailing `?` becomes `_p`. */
@@ -733,6 +735,7 @@ export const HARNESS_STAGES: readonly HarnessStage[] = [
   THL_STAGE,
   SYS_STAGE,
   WVW_STAGE,
+  AWA_STAGE,
 ];
 
 // ---------------------------------------------------------------------------
@@ -760,6 +763,7 @@ export const DRIVER_SOURCES: ReadonlyArray<{ name: string; relPath: string; expo
   { name: "o1_treble_hal_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_treble_hal_live.kotoba", exports: ["o1_thl_init", "o1_thl_svc_register", "o1_thl_svc_ctl", "o1_thl_gfx_alloc", "o1_thl_conn_tx", "o1_thl_sp_tx", "o1_thl_policy", "o1_thl_query"] },
   { name: "o1_system_server_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_system_server_live.kotoba", exports: ["o1_sys_init", "o1_sys_pms_reg", "o1_sys_pms_perm", "o1_sys_ams_start", "o1_sys_ams_step", "o1_sys_wms_add", "o1_sys_wms_focus", "o1_sys_query"] },
   { name: "o1_webview_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_webview_live.kotoba", exports: ["o1_wvw_init", "o1_wvw_create", "o1_wvw_policy", "o1_wvw_navigate", "o1_wvw_storage", "o1_wvw_ipc_open", "o1_wvw_ipc_send", "o1_wvw_query"] },
+  { name: "o1_awai_apps_live", relPath: "lib/kotoba.aiueos/os/aiueos/native/o1_awai_apps_live.kotoba", exports: ["o1_awa_init", "o1_awa_catalog", "o1_awa_register", "o1_awa_grant", "o1_awa_launch", "o1_awa_route", "o1_awa_ctl", "o1_awa_query"] },
 ];
 /** Fuel for the driver objects: the reset, DD and RX polls are bounded loops of up to 5,000,000 rounds. */
 export const DRIVER_FUEL = 1073741824;

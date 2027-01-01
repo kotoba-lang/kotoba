@@ -926,3 +926,66 @@ All `36 / 36` mutant SHA-256 digests (`gad@gad` KVM):
 - `wvw-ssrf-private-bypass`: `9cfdc6a20a173d88708cdd94cac1bcd7f031fb61d525e64867049927f5509ca6` (`exit=87`, `AIUEOS_M3_MISMATCH wvw.ss_127 got=65 want=-2021`, `AIUEOS_M3_MISMATCH wvw.ss_meta got=130 want=-2021`, `AIUEOS_M3_MISMATCH wvw.nv_ssrf got=-2022 want=-2021`, `AIUEOS_M3_WEBVIEW_LIVE_FAIL`)
 
 Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
+
+### 0.16 KOTOBA-1045 gap node `os-awai-apps`: live `.bss`-backed Awai/Meiji app admission, Gate K11 catalog & `kotoba.grant` router (2027-01-01)
+
+`native/o1_awai_apps_live.kotoba` (`480` lines, `45,516 B` `.o`, `43,847 B` `.text`, `8` exports: `o1_awa_init`, `o1_awa_catalog`, `o1_awa_register`, `o1_awa_grant`, `o1_awa_launch`, `o1_awa_route`, `o1_awa_ctl`, `o1_awa_query`; `2 x 4096 B = 8 KiB` static `.bss` via Amu ADR 0385/0387) adds a live pure-Kotoba Awai/Meiji app policy engine on the M3 boot path with zero C and zero assembly (`m3_entry.S` unchanged at `214 / 220` code lines, `m3_kernel.ld` unchanged at `0x400000`): Store catalog registration with Gate K11 artifact presence & Green-Cross review enforcement, PQ-hybrid signature floor (`ML-DSA-65 + Ed25519 = 2`, rejecting unsigned `0` and classical-only `1`), anti-rollback floor, ADR-0093 secret capability/prompt/raw guards, Awai Home / Manimani Bots launcher pinning, isolated `kotoba.grant` sessions, Meiji/OSDK `ConfirmationPolicy` routing with `AWAI-4100` research-model refusal, and package kill-switch revocation with ABA generation bumps.
+
+**Honest boundary (Gate K11)**: this module is the freestanding pure-Kotoba M3 Awai/Meiji app admission, signature, grant-isolation, and Store/Home/Itonami launch *policy* layer only — it is **not** installed RC147 Android `.apk` artifacts (caught as missing by Gate K11), and makes no Android APK build/install or Cuttlefish launch claims.
+
+Stage `awa` (`m3-awa-stage.mts` -> `harness/m3_harness_awa_a.kotoba`, `20,402 B` `.text`, stage bit `24`, required mask `33554431`, `69` sequential checks) brings the total to `checks=842` and prints `AIUEOS_M3_AWAI_APPS_LIVE_OK exports=8`. Execution spans `pt0 + pt1` (`aiueos_m3_bss_end = 0x277000`, `1,572.00 KiB` headroom below `0x400000`). `sonzai-aiueos-driver` is synced to all `38` mutants (`awa-pq-sig-bypass`, `awa-grant-isolation-bypass` added; `ontologyCid`: `bafyreib4snblgogsvhnh24c2lovph7nzpha7z7q6wrpdc43rpe3e4phc3m`, `moduleCount=17`, `totalExports=133`, `mutantCount=38`, `drifted=[]`).
+
+**Runs (2027-01-01, `gad@gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `7f96480cd14804c1313c2f0710367f8f8f242323` `sha256=f1356065da72e372581d2596aab72a005ab154d7341d9054a2b231a572b71764`).**
+
+| Metric | Value |
+|---|---|
+| ELF size / `.bss` end | `1,364,368 B` / `aiueos_m3_bss_end = 0x277000` (`0x245000 + 0x31b00`, 4 KiB-aligned, `1,572.00 KiB` headroom below `0x400000`, live across `pt1`) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `465d692eef489734368d07d3d11e5a95f5ac46976112295440cf7942426e8b4c` |
+| Amu `.text` / entry `.text` | `333,740 + 991,548 B` (`99.93%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=842` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`; `o1_awai_apps_live.kotoba` itself is x86_64-only under Amu `7f96480c`, reporting `E7102 detail 1` on `aarch64-aiueos-kernel-v1`) |
+| Mutants trapped on `gad@gad` KVM | `38 / 38` (`elf-wx-rwx` rejected pre-boot with `wxOk=false`; remaining `37` `exit=87`) |
+
+All `38 / 38` mutant SHA-256 digests (`gad@gad` KVM):
+- `zygote-uid-priv`: `c97bcb35ae0496bb83b50b6d287b3aaa76fc509024e7131371dc1c1e6c99988b` (`exit=87`)
+- `dex-unknown-op`: `2804c2cfb40cc49a05a22873f94802b07d6d932783a605db1bece24fb682e683` (`exit=87`)
+- `dex-fuel-exhaust`: `daa2412db4044f061a6aecd81c07cfe7183045ab7b5c06082925f070ff207006` (`exit=87`)
+- `apk-v1-only`: `f85fd7d501e9ec2db4f5d03a6d097a08f172b3a35015f79fcf2ef4d5b0fe4e37` (`exit=87`)
+- `treble-vintf-domain`: `88908853238b76b006b67744dc1c001814727bca749995ef7b1e76797d176031` (`exit=87`)
+- `elf-wx-rwx`: `0eb3b26a6ae7cb0a5b89ff44e671f9c889352e596b124c9f9d4a2fe42b320ab3` (pre-boot W^X reject, `wxOk=false`)
+- `gpt-crc32`: `07a163f112c2dd0bd54bfc23f666bf6ff319c390b64b66bedae511ad0a057f04` (`exit=87`)
+- `amdgpu-bar-wx`: `e403b69759888e6412e2cd327297c1f5d6cebf3fdda46490b3f5df55e9139721` (`exit=87`)
+- `o1-pte-wx`: `a5398f59e08a592bc21812bea9814070193c287eda58c39841dd524b478ae6aa` (`exit=87`)
+- `o1-irq-spurious`: `1a82de2ba703935e06c9cc217668a5bb93b772e915c1ad9fbe7b8c8d8674afa6` (`exit=87`)
+- `o1-binder-wildcard`: `ea39d4085ab6dc58f523e8cca649a7ea215a4aa68122d6dcac2ba67c12f653dc` (`exit=87`)
+- `pmw-overlap-accept`: `16441cb1dc02e4a8d53f5bee46ab514639ae0c9a74916c860db48a16c091e212` (`exit=87`)
+- `pml-sticky-w2x`: `014ee65e9e208af11412f43d6d4cd0d4c0118ee98fc14c72ec971370b511b64d` (`exit=87`)
+- `pml-cow-no-split`: `1d13444ebc9e597a4e21041b34603c3bef874255bdabe1826cf23d03afd8984f` (`exit=87`)
+- `sxs-preempt-lock-holder`: `30798028c8205081b4f40471f07a186b21795b61884d9368f503af39cfb20933` (`exit=87`)
+- `sxs-fd-aba-reuse`: `301745e00c3c9cbcc4a01b63335722c661e208feb4be8559e34f2c9f55c15845` (`exit=87`)
+- `bnd-grant-bypass`: `a49577a90db5b2feb6bdcd53ec1b265018de1083310a15acf6ff655f2385a3d5` (`exit=87`)
+- `bnd-ashmem-purge-pinned`: `4afd6a3bd198d1fdb4fb1f53f9dc4a75c2c764aeb226496aa9d762bc5957b6ea` (`exit=87`)
+- `skm-neverallow-bypass`: `6da2f8a764c8b0606079c8aba7bea777faafac8bfe705b8c45e12448116b3f8e` (`exit=87`)
+- `skm-keymint-export-raw`: `d24c624246785c9da6123720980db748ee7ca456d98200cc71f50d6039faf904` (`exit=87`)
+- `vfs-ro-write-bypass`: `95d3b7fb3283ac1a551a434d586c02f91abf7526775afda6f61167817286557d` (`exit=87`)
+- `vfs-path-escape-bypass`: `af46f0e976bcfb5b9214e952e521ac9fd11d7962d6c11f96bb34be6c5658e454` (`exit=87`)
+- `avb-sig-verify-bypass`: `7968c2f69b226d864c32f48336f238524b8b88bc6acaa7362ff84ef7c8d8cf75` (`exit=87`)
+- `avb-rollback-floor-bypass`: `99dc2f76ab47bb8da4d779efa509a6d5660fce0c3871d60229b984afb0777bc9` (`exit=87`)
+- `ins-ro-prop-overwrite`: `aadf5f8b71efe1024b1155037a26901576d0fd22108d56fd3e100a967bddc76a` (`exit=87`)
+- `ins-egress-default-bypass`: `d5c42cf48762205d6e42aa322202e47fce1a2395dafca092ec2f88822aa8cb4d` (`exit=87`)
+- `bnk-textrel-bypass`: `2815b7eabfb9ab0a08dbfc6b4c6bc4e6c345b9a709b1a050e2e0a340b84123d8` (`exit=87`)
+- `bnk-relro-write-bypass`: `f4740cdf2de5e6bf70dd11904730b69eab0de898130eff6a10e82fcc35b6d4a7` (`exit=87`)
+- `zaa-zygote-uid-priv-bypass`: `c92711440436a9cdbf79139b0669f42857771f8c54b1a4556d706b4a843351d5` (`exit=87`)
+- `zaa-apk-downgrade-bypass`: `3262d94eb27fb3020becf930bdd98b1c6378925dd072d02296f37475a99fa165` (`exit=87`)
+- `thl-dmabuf-wx-bypass`: `2b4b8c47d5e31acf78531266d1fb7673481a1efd222200060a465ea9a1ec1f1a` (`exit=87`)
+- `thl-conn-egress-bypass`: `11d33daecdc4afa50a3df6a13dfb127d951245e17da2b82289ba17fb328933f8` (`exit=87`)
+- `sys-pms-dangerous-bypass`: `fd44b88d62ef7151d201ad073648e6a919e2db14dbf972e0bba95afe1a54febb` (`exit=87`)
+- `sys-wms-tapjack-bypass`: `c410327ef385f02044a0b43af574539d2e2ec16a737bafeaea9639fdb69b22eb` (`exit=87`)
+- `wvw-egress-default-bypass`: `bb3ebedb3a00a0b48d310ec23fae01c4c0f9059b36cc546d4d82ad235990a122` (`exit=87`)
+- `wvw-ssrf-private-bypass`: `987a2b6a829cbd0e9662f59b02cda51a150b96c707f7d036516f4d74940f6939` (`exit=87`)
+- `awa-pq-sig-bypass`: `25d155b14a68b16238515de42200aa272ebe22bc68b8b26372123c8fe7ca9438` (`exit=87`, `AIUEOS_M3_MISMATCH awa.rg_usig got=65 want=-2111`, `AIUEOS_M3_MISMATCH awa.rg_cls got=130 want=-2111`, `AIUEOS_M3_AWAI_APPS_LIVE_FAIL`)
+- `awa-grant-isolation-bypass`: `cd6679abd4ce1fb90aa72e3a705ff06f393118c80cfd39645837d3caf597ebb5` (`exit=87`, `AIUEOS_M3_MISMATCH awa.rt_hno got=1 want=-2133`, `AIUEOS_M3_MISMATCH awa.rt_negr got=3 want=-2133`, `AIUEOS_M3_MISMATCH awa.rt_ncrd got=3 want=-2133`, `AIUEOS_M3_AWAI_APPS_LIVE_FAIL`)
+
+Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
