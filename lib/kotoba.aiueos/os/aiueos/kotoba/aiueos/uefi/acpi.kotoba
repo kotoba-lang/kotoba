@@ -1,0 +1,147 @@
+(ns aiueos.uefi.acpi
+  (:export [u8 u16 u32 u64 checksum-sum checksum-ok
+            address-sane low-identity-ok
+            rsdp-sig-ok rsdp-reason
+            sdt-sig-match sdt-reason xsdt-entry-count xsdt-reason]))
+
+;; ACPI RSDP v2 / XSDT / APIC / DMAR validation for a pure-Kotoba BOOTX64.EFI.
+;;
+;; Stands in for the decision half of `os/aiueos/uefi/main.c`'s
+;; `acpi_bytes_equal`, `acpi_checksum_ok`, `acpi_source_address_sane`, and
+;; `retain_acpi_graph` (:250-355). Every rule uses 0 for admitted and a
+;; non-zero clause number for refusal so a broken reader cannot masquerade as
+;; a valid refusal.
+;;
+;; Mirrors the C loader bounds exactly:
+;;   ACPI_IDENTITY_LIMIT     0x40000000  (1 GiB low-identity map ceiling)
+;;   ACPI_RETAIN_RSDP_BYTES  4096
+;;   ACPI_RETAIN_ROOT_BYTES  4096
+;;   ACPI_RETAIN_TABLE_BYTES 65536
+;;   ACPI_MAX_ROOT_ENTRIES   128
+;;   physical address limit  2^52        (4503599627370496)
+
+(defn u8 [base win i] (kernel-load-u8-4k base win i))
+(defn u16 [base win i] (kernel-load-u16-4k base win i))
+(defn u32 [base win i] (kernel-load-u32-4k base win i))
+(defn u64 [base win i] (kernel-load-u64-4k base win i))
+
+;; Tail-recursive checksum loop (no `let` around self-call so Amu lowers to a jump).
+(defn checksum-sum [base win off len i acc]
+  (if (= i len)
+    (bit-and acc 255)
+    (checksum-sum base win off len (+ i 1) (+ acc (u8 base win (+ off i))))))
+
+(defn checksum-ok [base win off len]
+  (if (= len 0)
+    0
+    (if (> len 65536)
+      0
+      (if (> (+ off len) win)
+        0
+        (if (= (checksum-sum base win off len 0 0) 0) 1 0)))))
+
+;; 1ULL << 52 = 4503599627370496
+(defn address-sane [addr bytes]
+  (if (<= addr 0)
+    0
+    (if (<= bytes 0)
+      0
+      (if (>= addr 4503599627370496)
+        0
+        (if (> bytes (- 4503599627370496 addr))
+          0
+          1)))))
+
+;; Low-identity retention check: must lie strictly inside (0, 1 GiB).
+;; 1 GiB = 1073741824.
+(defn low-identity-ok [addr pages]
+  (if (<= addr 0)
+    0
+    (if (<= pages 0)
+      0
+      (if (>= addr 1073741824)
+        0
+        (if (> (* pages 4096) (- 1073741824 addr))
+          0
+          1)))))
+
+;; "RSD PTR " = 0x52 0x53 0x44 0x20 0x50 0x54 0x52 0x20
+;; As two LE u32s: 0x20445352 (541348690) and 0x20525450 (542266448).
+(defn rsdp-sig-ok [base win]
+  (if (< win 36)
+    0
+    (if (= (u32 base win 0) 541348690)
+      (if (= (u32 base win 4) 542266448) 1 0)
+      0)))
+
+;; Validate an ACPI 2.0+ RSDP at `base` (window `win`).
+;;   0  admitted
+;;   1  window smaller than sizeof(acpi_rsdp_v2) (36)
+;;   2  signature is not "RSD PTR "
+;;   3  revision < 2
+;;   4  length < 36 or length > 4096 or length > win
+;;   5  legacy 20-byte checksum failed
+;;   6  extended checksum (length bytes) failed
+;;   7  xsdt_address fails physical address sanity (< 2^52, fits 36-byte header)
+(defn rsdp-reason [base win]
+  (if (< win 36) 1
+    (if (= (rsdp-sig-ok base win) 0) 2
+      (let [rev (u8 base win 15)
+            len (u32 base win 20)
+            xsdt (u64 base win 24)]
+        (if (< rev 2) 3
+          (if (< len 36) 4
+            (if (> len 4096) 4
+              (if (> len win) 4
+                (if (= (checksum-ok base win 0 20) 0) 5
+                  (if (= (checksum-ok base win 0 len) 0) 6
+                    (if (= (address-sane xsdt 36) 0) 7
+                      0)))))))))))
+
+;; Match a 4-byte ACPI SDT signature as a little-endian u32.
+;;   "XSDT" = 0x54445358 = 1413763928
+;;   "APIC" = 0x43495041 = 1128878145
+;;   "DMAR" = 0x52414d44 = 1380011332
+(defn sdt-sig-match [base win expected-sig-u32]
+  (if (< win 4)
+    0
+    (if (= (u32 base win 0) expected-sig-u32) 1 0)))
+
+;; Validate a generic ACPI SDT header + checksum.
+;;   0  admitted
+;;   1  window smaller than 36
+;;   2  signature mismatch
+;;   3  length < 36 or length > max-len or length > win
+;;   4  checksum failed
+(defn sdt-reason [base win expected-sig-u32 max-len]
+  (if (< win 36) 1
+    (if (= (sdt-sig-match base win expected-sig-u32) 0) 2
+      (let [len (u32 base win 4)]
+        (if (< len 36) 3
+          (if (> len max-len) 3
+            (if (> len win) 3
+              (if (= (checksum-ok base win 0 len) 0) 4 0))))))))
+
+;; Entry count of an XSDT header with length >= 36.
+(defn xsdt-entry-count [base win]
+  (if (< win 36)
+    0
+    (let [len (u32 base win 4)]
+      (if (< len 36) 0 (quot (- len 36) 8)))))
+
+;; Validate an XSDT table.
+;;   0  admitted
+;;   1..4  same as sdt-reason with "XSDT" (1413763928) and max-len 4096
+;;   5  (length - 36) is not a multiple of 8
+;;   6  entry count is 0 or > 128 (ACPI_MAX_ROOT_ENTRIES)
+(defn xsdt-reason [base win]
+  (let [r (sdt-reason base win 1413763928 4096)]
+    (if (> r 0)
+      r
+      (let [len (u32 base win 4)
+            body (- len 36)
+            entries (quot body 8)]
+        (if (= (bit-and body 7) 0)
+          (if (< entries 1) 6
+            (if (> entries 128) 6 0))
+          5)))))

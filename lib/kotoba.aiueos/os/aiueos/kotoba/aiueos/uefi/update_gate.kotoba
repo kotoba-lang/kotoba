@@ -1,0 +1,144 @@
+(ns aiueos.uefi.update-gate
+  (:export [max-manifest-bytes rsa2048-sig-bytes
+            is-lower-hex hex-run-ok target-name-ok
+            update-reason manifest-line-reason]))
+
+;; Fail-closed signed-update admission policy (KOTOBA-1129).
+;;
+;; This module intentionally embeds NO public key — neither a production key
+;; nor any qualification/test RSA modulus. Production builds pass
+;; `key-configured = 0`, which refuses unconditionally with reason 1
+;; (`AIUEOS_UPDATE_REFUSED_no_key`). Any attempt to pass a test key flag
+;; (`is-test-key != 0`) is refused unconditionally with reason 2
+;; (`test-key-refused`).
+;;
+;; Mirrors the policy gate in `os/aiueos/uefi/main.c`'s `update_apply`
+;; without embedding any key material in source or binary.
+
+(defn max-manifest-bytes [] 4096)
+(defn rsa2048-sig-bytes [] 256)
+
+;; ASCII '0'..'9' (48..57) or 'a'..'f' (97..102). Uppercase is refused so
+;; manifest digests have one canonical representation.
+(defn is-lower-hex [b]
+  (if (< b 48) 0
+    (if (<= b 57) 1
+      (if (< b 97) 0
+        (if (<= b 102) 1 0)))))
+
+(defn hex-run-ok [base win off i len]
+  (if (= i len) 1
+    (if (= (is-lower-hex (kernel-load-u8-4k base win (+ off i))) 1)
+      (hex-run-ok base win off (+ i 1) len)
+      0)))
+
+;; Match exact ASCII bytes of one allowlisted update target name:
+;;   1: "KERNEL.ELF"  (10 bytes)
+;;   2: "INITRD.IMG"  (10 bytes)
+;;   3: "BOOTX64.EFI" (11 bytes)
+(defn match-kernel-elf [base win off len]
+  (if (= len 10)
+    (if (= (kernel-load-u8-4k base win off) 75)
+      (if (= (kernel-load-u8-4k base win (+ off 1)) 69)
+        (if (= (kernel-load-u8-4k base win (+ off 2)) 82)
+          (if (= (kernel-load-u8-4k base win (+ off 3)) 78)
+            (if (= (kernel-load-u8-4k base win (+ off 4)) 69)
+              (if (= (kernel-load-u8-4k base win (+ off 5)) 76)
+                (if (= (kernel-load-u8-4k base win (+ off 6)) 46)
+                  (if (= (kernel-load-u8-4k base win (+ off 7)) 69)
+                    (if (= (kernel-load-u8-4k base win (+ off 8)) 76)
+                      (if (= (kernel-load-u8-4k base win (+ off 9)) 70) 1 0)
+                      0)
+                    0)
+                  0)
+                0)
+              0)
+            0)
+          0)
+        0)
+      0)
+    0))
+
+(defn match-initrd-img [base win off len]
+  (if (= len 10)
+    (if (= (kernel-load-u8-4k base win off) 73)
+      (if (= (kernel-load-u8-4k base win (+ off 1)) 78)
+        (if (= (kernel-load-u8-4k base win (+ off 2)) 73)
+          (if (= (kernel-load-u8-4k base win (+ off 3)) 84)
+            (if (= (kernel-load-u8-4k base win (+ off 4)) 82)
+              (if (= (kernel-load-u8-4k base win (+ off 5)) 68)
+                (if (= (kernel-load-u8-4k base win (+ off 6)) 46)
+                  (if (= (kernel-load-u8-4k base win (+ off 7)) 73)
+                    (if (= (kernel-load-u8-4k base win (+ off 8)) 77)
+                      (if (= (kernel-load-u8-4k base win (+ off 9)) 71) 2 0)
+                      0)
+                    0)
+                  0)
+                0)
+              0)
+            0)
+          0)
+        0)
+      0)
+    0))
+
+(defn match-bootx64-efi [base win off len]
+  (if (= len 11)
+    (if (= (kernel-load-u8-4k base win off) 66)
+      (if (= (kernel-load-u8-4k base win (+ off 1)) 79)
+        (if (= (kernel-load-u8-4k base win (+ off 2)) 79)
+          (if (= (kernel-load-u8-4k base win (+ off 3)) 84)
+            (if (= (kernel-load-u8-4k base win (+ off 4)) 88)
+              (if (= (kernel-load-u8-4k base win (+ off 5)) 54)
+                (if (= (kernel-load-u8-4k base win (+ off 6)) 52)
+                  (if (= (kernel-load-u8-4k base win (+ off 7)) 46)
+                    (if (= (kernel-load-u8-4k base win (+ off 8)) 69)
+                      (if (= (kernel-load-u8-4k base win (+ off 9)) 70)
+                        (if (= (kernel-load-u8-4k base win (+ off 10)) 73) 3 0)
+                        0)
+                      0)
+                    0)
+                  0)
+                0)
+              0)
+            0)
+          0)
+        0)
+      0)
+    0))
+
+(defn target-name-ok [base win off len]
+  (let [k (match-kernel-elf base win off len)]
+    (if (> k 0) k
+      (let [i (match-initrd-img base win off len)]
+        (if (> i 0) i
+          (match-bootx64-efi base win off len))))))
+
+;; Update admission gate (evaluated BEFORE any manifest read or ESP write):
+;;   0  key policy + sizes eligible for signature verification
+;;   1  no production update key configured (fail closed, default)
+;;   2  test/qualification key rejected (KOTOBA-1129 fail closed)
+;;   3  manifest length missing or exceeds 4096 bytes
+;;   4  signature length is not 256 bytes (RSA-2048)
+(defn update-reason [key-configured is-test-key manifest-len sig-len]
+  (if (= key-configured 1)
+    (if (= is-test-key 0)
+      (if (<= manifest-len 0) 3
+        (if (> manifest-len 4096) 3
+          (if (= sig-len 256) 0 4)))
+      2)
+    1))
+
+;; Validate one manifest line "<64-lower-hex> <KERNEL.ELF|INITRD.IMG|BOOTX64.EFI>".
+;;   0  valid line (use target-name-ok for slot id 1..3)
+;;   1  line outside window or shorter than 66 bytes
+;;   2  digest prefix is not 64 lowercase hex bytes
+;;   3  separator at offset 64 is not ASCII space (0x20)
+;;   4  target filename is not allowlisted
+(defn manifest-line-reason [base win off line-len]
+  (if (< line-len 66) 1
+    (if (> (+ off line-len) win) 1
+      (if (= (hex-run-ok base win off 0 64) 0) 2
+        (if (= (kernel-load-u8-4k base win (+ off 64)) 32)
+          (if (> (target-name-ok base win (+ off 65) (- line-len 65)) 0) 0 4)
+          3)))))

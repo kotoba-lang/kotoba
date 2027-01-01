@@ -90,3 +90,30 @@ Verified via `tools/aiueos-k1088-5files.test.mts` against pinned `amu 7f96480cd1
   - `hardwareDrivers <= 15`
   - `requiresOwnerPhysicalGate=true`
 - `uefi/main.c` and `uefi/model_slots.{c,h}` remain in place for the full `KERNEL.ELF` UEFI smoke profile (`build-uefi.sh` / `smoke-qemu-uefi.sh`).
+
+## KOTOBA-1048 Pure-Kotoba 12-Module Hardening Slice (2027-01-02)
+
+Built with pinned `amu 2d0978c2e6fb4fa7a0b649defef31cf0d5dcbcac` (`bin/amu-linux-x86_64` on `gad@gad`), extending `os/aiueos/uefi/loader-firmware.kotoba` from 7 to 12 pure-Kotoba modules (zero new C, zero new asm, zero embedded public/test keys, ADR 0400 `E7107` unchanged):
+
+- Added 5 pure-Kotoba modules under `os/aiueos/kotoba/aiueos/uefi/`:
+  - `acpi.kotoba`: ACPI RSDP v2 / XSDT / SDT checksums, `< 2^52` address sanity, `< 1 GiB` low-identity check (mirrors `main.c` `retain_acpi_graph`).
+  - `gop.kotoba`: GOP framebuffer mode validation with overflow-safe stride/height bounds (mirrors `main.c:1726-1748`).
+  - `boot_info.kotoba`: 232-byte `struct aiueos_boot_info` (v3–v6) builder and validator matching `include/boot_info.h`.
+  - `update_gate.kotoba`: KOTOBA-1129 fail-closed signed-update policy gate and canonical manifest line validator with zero embedded public or test keys (`no-key=1`, `test-key=2`).
+  - `model_slots.kotoba`: IEEE 802.3 CRC32 (`0xedb88320`), 512-byte anchor/record validation, generation fallback, and begin-write planning (mirrors `uefi/model_slots.c`).
+- Hardened `os/aiueos/uefi/loader-firmware.kotoba`:
+  - Fail-closed pre-read guard: `fs/read-into`, `AllocateAddress`, and `memory/copy-mem` execute only when `fadmit == 0`, `esphdr == 0`, and `0 < flen == klen <= 114688` (28-page buffer).
+  - Live ESP header SHA-256 verification (`integrity/verify` on `fbuf`, printed as `esphdr <r>`).
+  - Live 232-byte `aiueos_boot_info` construction and validation (`binfo 0 3 2`).
+  - `BOOTX64.EFI`: `223,232 B`, `sha256=f2dda14924c813c2f43a588d89f0ea4e50e2f11557ed2e9491578ac51fac3a2d` (PE32+ Subsystem=10, Entry=`0x1000`, zero `call *0x38(%rdi)`, zero qualification/test RSA modulus bytes).
+  - `KERNEL.ELF` fixture: `110,872 B`, `sha256=e8cbf5f80a582e8b28a63f361c413fcb1164c39e55a18bec50b4025907169491` (unchanged).
+- Live `gad@gad` OVMF 2024.02 KVM receipt (`QEMU_RC=0`, zero `xstat`):
+  - Positive boot: `esp 0 0 3 0 0 0`, `esphdr 0`, `boot 1 1 0 110872 110872 1052672 1081344 1052672 1081344`, `acpi 0 2 3 5 1`, `gop 0 1 2 3 4 5 6`, `update 1 2 3 4 0 0 2 3 4`, `slots 1 0 7 4 0 7 10 11 2 0`, `binfo 0 3 2`, `map 0 6144 48`, `parked 1`.
+  - Corrupt ELF magic (`e_ident[1]` `0x45 -> 0x46`): `esp 0 0 3 0 0 2`, `esphdr 4`, `boot 0 0 1 0 110872 0 0 0 0`.
+  - Tampered header byte (`buf[15] ^= 1`, valid ELF structure): `esp 0 0 3 0 0 0`, `esphdr 4`, `boot 0 0 1 0 110872 0 0 0 0`.
+  - Oversized `KERNEL.ELF` (`114,689 B` = 28 pages + 1 byte): `esphdr 0`, `boot 1 0 1 0 114689 0 0 0 0`.
+  - Compile-time negative controls: `loader-probe.kotoba` refused `E7107`; missing/wrong/`--unpinned` source-lock refused `E6015`.
+  - Mutant battery: `7/7` killed on live OVMF KVM (`M1-elf-magic`, `M2-update-testkey`, `M3-update-nokey`, `M4-slots-crc`, `M5-acpi-csum`, `M6-gop-stride`, `M7-binfo-magic`).
+- Honest remaining blockers (`os-uefi-pe32-boot` stays `open`, zero score change, `KOTOBA-296` `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareGateScore=0`, `hardwareDrivers<=15`):
+  - `uefi/main.c` (`1,805 L`) and `uefi/model_slots.{c,h}` (`397 + 79 = 476 L`) remain in place while `build-uefi.sh` links the full `KERNEL.ELF` smoke profile and `local/kotoba-1129-fail-closed-update-key` lands separately.
+  - Full-file streaming SHA-256 over the full 110,872 B (and 4 MiB) ESP payload, NVMe BlockIO/DevicePath protocol wiring, H1/H2/H3 write paths with production key provisioning, and physical 7735HS P5 hardware verification remain open.
