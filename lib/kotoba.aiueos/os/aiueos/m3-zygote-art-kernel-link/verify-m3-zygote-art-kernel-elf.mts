@@ -134,6 +134,8 @@ export const EXPECTED_THL_MARKERS = ["AIUEOS_M3_TREBLE_HAL_LIVE_OK exports=8"] a
 export const EXPECTED_SYS_MARKERS = ["AIUEOS_M3_SYSTEM_SERVER_LIVE_OK exports=8"] as const;
 /** os-webview live policy, sandbox, origin-isolation, Green-Cross egress, SSRF, and IPC marker. */
 export const EXPECTED_WVW_MARKERS = ["AIUEOS_M3_WEBVIEW_LIVE_OK exports=8"] as const;
+/** os-awai-apps live PQ-hybrid admission, Gate K11 catalog, grant isolation, and Meiji router marker. */
+export const EXPECTED_AWA_MARKERS = ["AIUEOS_M3_AWAI_APPS_LIVE_OK exports=8"] as const;
 
 export interface M3ModuleSpec {
   name: string;
@@ -418,7 +420,9 @@ export type M3MutationName =
   | "sys-pms-dangerous-bypass"
   | "sys-wms-tapjack-bypass"
   | "wvw-egress-default-bypass"
-  | "wvw-ssrf-private-bypass";
+  | "wvw-ssrf-private-bypass"
+  | "awa-pq-sig-bypass"
+  | "awa-grant-isolation-bypass";
 
 export interface SourceMutationSpec {
   moduleName: string;
@@ -578,6 +582,8 @@ export const M3_SOURCE_MUTATIONS: Record<Exclude<M3MutationName, "none" | "elf-w
   "sys-wms-tapjack-bypass": { moduleName: "o1_system_server_live", oldSnippet: "(win-obscured? 1 slot)", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_SYSTEM_SERVER_LIVE_FAIL", description: "Weaken WMS cross-UID overlay anti-tapjacking refusal (-1935)" },
   "wvw-egress-default-bypass": { moduleName: "o1_webview_live", oldSnippet: "(or (= (load-a 1040) 0) (= (allow-find 1 vuid host ip) 0))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_WEBVIEW_LIVE_FAIL", description: "Weaken WebView Green-Cross default-egress-off and origin allowlist gate (-2022)" },
   "wvw-ssrf-private-bypass": { moduleName: "o1_webview_live", oldSnippet: "(or (= o0 0) (= o0 10) (= o0 127) (>= o0 224) (and (= o0 100) (>= o1 64) (<= o1 127)) (and (= o0 169) (= o1 254)) (and (= o0 172) (>= o1 16) (<= o1 31)) (and (= o0 192) (= o1 168)))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_WEBVIEW_LIVE_FAIL", description: "Weaken WebView SSRF private/loopback/CGNAT/metadata IPv4 refusal (-2021)" },
+  "awa-pq-sig-bypass": { moduleName: "o1_awai_apps_live", oldSnippet: "(not (= sig-alg 2))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_AWAI_APPS_LIVE_FAIL", description: "Weaken Awai app PQ-hybrid ML-DSA-65 + Ed25519 signature floor refusal (-2111)" },
+  "awa-grant-isolation-bypass": { moduleName: "o1_awai_apps_live", oldSnippet: "(not (= (bit-and needed-mask sess-grants) needed-mask))", newSnippet: "false", expectedFailMarker: "AIUEOS_M3_AWAI_APPS_LIVE_FAIL", description: "Weaken Awai/Meiji session kotoba.grant intersection isolation gate (-2133)" },
 };
 
 export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
@@ -587,7 +593,7 @@ export const ALL_MUTANT_NAMES: readonly Exclude<M3MutationName, "none">[] = [
   "pml-sticky-w2x", "pml-cow-no-split", "sxs-preempt-lock-holder", "sxs-fd-aba-reuse",
   "bnd-grant-bypass", "bnd-ashmem-purge-pinned", "skm-neverallow-bypass", "skm-keymint-export-raw",
   "vfs-ro-write-bypass", "vfs-path-escape-bypass", "avb-sig-verify-bypass", "avb-rollback-floor-bypass",
-  "ins-ro-prop-overwrite", "ins-egress-default-bypass", "bnk-textrel-bypass", "bnk-relro-write-bypass", "zaa-zygote-uid-priv-bypass", "zaa-apk-downgrade-bypass", "thl-dmabuf-wx-bypass", "thl-conn-egress-bypass", "sys-pms-dangerous-bypass", "sys-wms-tapjack-bypass", "wvw-egress-default-bypass", "wvw-ssrf-private-bypass",
+  "ins-ro-prop-overwrite", "ins-egress-default-bypass", "bnk-textrel-bypass", "bnk-relro-write-bypass", "zaa-zygote-uid-priv-bypass", "zaa-apk-downgrade-bypass", "thl-dmabuf-wx-bypass", "thl-conn-egress-bypass", "sys-pms-dangerous-bypass", "sys-wms-tapjack-bypass", "wvw-egress-default-bypass", "wvw-ssrf-private-bypass", "awa-pq-sig-bypass", "awa-grant-isolation-bypass",
 ];
 
 export interface ElfSegmentInfo {
@@ -1068,7 +1074,7 @@ export function evaluateBootOutput(exitCode: number, serialText: string): { pass
       reason: `unexpected QEMU exit code ${exitCode} (expected 85 from isa-debug-exit 0x2a)`,
     };
   }
-  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS, ...EXPECTED_VFS_MARKERS, ...EXPECTED_AVB_MARKERS, ...EXPECTED_INS_MARKERS, ...EXPECTED_BNK_MARKERS, ...EXPECTED_ZAA_MARKERS, ...EXPECTED_THL_MARKERS, ...EXPECTED_SYS_MARKERS, ...EXPECTED_WVW_MARKERS].filter((m) => !serialText.includes(m));
+  const missing = [...EXPECTED_SERIAL_MARKERS, ...EXPECTED_DRIVER_MARKERS, ...EXPECTED_PMW_MARKERS, ...EXPECTED_PML_MARKERS, ...EXPECTED_SXS_MARKERS, ...EXPECTED_BND_MARKERS, ...EXPECTED_SKM_MARKERS, ...EXPECTED_VFS_MARKERS, ...EXPECTED_AVB_MARKERS, ...EXPECTED_INS_MARKERS, ...EXPECTED_BNK_MARKERS, ...EXPECTED_ZAA_MARKERS, ...EXPECTED_THL_MARKERS, ...EXPECTED_SYS_MARKERS, ...EXPECTED_WVW_MARKERS, ...EXPECTED_AWA_MARKERS].filter((m) => !serialText.includes(m));
   if (missing.length > 0) {
     return {
       passed: false,

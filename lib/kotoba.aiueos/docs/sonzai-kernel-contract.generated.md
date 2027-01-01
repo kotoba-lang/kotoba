@@ -1,14 +1,14 @@
 <!-- GENERATED FILE: DO NOT EDIT BY HAND.
      Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
-     Ontology CID: bafyreihe2nuccyerq6ivn6ptz2y2rx6b3xhlixkgqbnmngimy27uymidsm
+     Ontology CID: bafyreib4snblgogsvhnh24c2lovph7nzpha7z7q6wrpdc43rpe3e4phc3m
      Driver: tools/sonzai-aiueos-driver.mts -->
 # AIUEOS M3 Kernel Contract (OaC-Driven Design Projection)
 
 - **Ontology Module**: `aiueos.kernel.m3.contract`
 - **Schema Version**: `kotoba/oac/v1`
-- **Ontology CID (`:cid/ontology`)**: `bafyreihe2nuccyerq6ivn6ptz2y2rx6b3xhlixkgqbnmngimy27uymidsm` (`29693` DAG-CBOR bytes)
-- **Canonical Source SHA-256**: `43e663cc3bb8e709d3295b9d2046af0072ac08ffb868d81b1c1de739648b9b47`
-- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `36` fail-closed negative mutation controls
+- **Ontology CID (`:cid/ontology`)**: `bafyreib4snblgogsvhnh24c2lovph7nzpha7z7q6wrpdc43rpe3e4phc3m` (`30361` DAG-CBOR bytes)
+- **Canonical Source SHA-256**: `062706a509f00200621c8e308c716e83a7e721bc9aa20751963c8a222eeb6691`
+- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `38` fail-closed negative mutation controls
 - **Harness**: Amu-compiled Kotoba (`harness/*.kotoba`); C = `0/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
 ## KOTOBA-296 Physical Claim Ceiling
@@ -62,7 +62,7 @@
 | `:aiueos/o1-smp-context-switch` | 5 | `:grant/smp-sched` | `:host-grant-intersection` | Preemptive SMP context-switch and affinity admission boundary. |
 | `:aiueos/o1-oac-stage-verdict` | 5 | `:grant/kernel-verdict` | `:host-grant-intersection` | Pure-Kotoba O1 kernel stage-verdict orchestrator replacing C verdict logic. |
 
-## 4. All 36 Mandatory Negative Mutation Controls
+## 4. All 38 Mandatory Negative Mutation Controls
 
 | # | Mutant ID | Target | Expected Fail Marker | Description |
 | ---: | --- | --- | --- | --- |
@@ -102,3 +102,5 @@
 | 34 | `sys-wms-tapjack-bypass` | `o1_system_server_live` | `AIUEOS_M3_SYSTEM_SERVER_LIVE_FAIL` | Weaken WMS cross-UID overlay anti-tapjacking refusal (-1935). |
 | 35 | `wvw-egress-default-bypass` | `o1_webview_live` | `AIUEOS_M3_WEBVIEW_LIVE_FAIL` | Weaken WebView Green-Cross default-egress-off and origin allowlist gate (-2022). |
 | 36 | `wvw-ssrf-private-bypass` | `o1_webview_live` | `AIUEOS_M3_WEBVIEW_LIVE_FAIL` | Weaken WebView SSRF private/loopback/CGNAT/metadata IPv4 refusal (-2021). |
+| 37 | `awa-pq-sig-bypass` | `o1_awai_apps_live` | `AIUEOS_M3_AWAI_APPS_LIVE_FAIL` | Weaken Awai app PQ-hybrid ML-DSA-65 + Ed25519 signature floor refusal (-2111). |
+| 38 | `awa-grant-isolation-bypass` | `o1_awai_apps_live` | `AIUEOS_M3_AWAI_APPS_LIVE_FAIL` | Weaken Awai/Meiji session kotoba.grant intersection isolation gate (-2133). |

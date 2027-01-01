@@ -1,0 +1,480 @@
+(ns aiueos.native.o1-awai-apps-live
+  ;; KOTOBA-1045 / KOTOBA-1051 gap node os-awai-apps (stage bit 24):
+  ;; Live .bss-backed pure-Kotoba Awai/Meiji app admission, PQ-hybrid signature
+  ;; verification floor (ML-DSA-65 + Ed25519), Store catalog & Gate K11 APK
+  ;; presence check, kotoba.grant isolation, Home/Manimani pinning, and
+  ;; ConfirmationPolicy / Green-Cross / ADR-0093 / AWAI-4100 action router.
+  ;; Honest boundary: this is the freestanding M3 policy & runtime engine ONLY,
+  ;; NOT installed RC147 Android .apk artifacts (caught as missing by Gate K11).
+  ;; Zero C, zero assembly, zero heap alloc.
+  ;;
+  ;; Static memory (2 x 4096 B = 8 KiB .bss, Amu ADR 0385 / 0387):
+  ;;   bss-addr-0-4096:
+  ;;     0..511    : 16 registered Awai/Meiji package slots (1..15, 32 B each:
+  ;;                 +0 hdr, +8 sig_digest, +16 pkg_version, +24 cap_ceiling)
+  ;;                 hdr: active(0)|revoked(1)|sig_alg(2..3)|app_kind(4..7)|gen(8..23)|uid(32..55)
+  ;;                 kind: 1=AwaiHome 2=ItonamiStore 3=ManimaniBots 4=AwaiFS 5=Yotei 6=Torihiki 7=3rdParty
+  ;;     512..1023 : 16 live kotoba.grant app session slots (1..15, 32 B each:
+  ;;                 +0 hdr, +8 pkg_handle, +16 active_grants, +24 action_count)
+  ;;                 hdr: active(0)|state(2..3: 1=LAUNCHED 2=FG)|gen(8..23)|uid(32..55)
+  ;;     1024..1151: atomics (1024 spinlock, 1032 init, 1040 store_trust_floor,
+  ;;                 1048 default_home_pkg_h, 1056 reg_apps, 1064 next_pkg_gen,
+  ;;                 1072 live_sessions, 1080 next_sess_gen, 1088 fg_session_h,
+  ;;                 1096 actions_ok, 1104 denial_count, 1112 op_count,
+  ;;                 1120 sig_blocks, 1128 grant_blocks, 1136 safety_blocks,
+  ;;                 1144 next_cat_gen)
+  ;;   bss-addr-1-4096:
+  ;;     0..511    : 16 Store catalog / Gate K11 presence slots (1..15, 32 B each:
+  ;;                 +0 hdr, +8 min_version, +16 expected_sig, +24 policy_ceiling)
+  ;;                 hdr: active(0)|apk_present(1)|gc_reviewed(2)|gen(8..23)|app_kind(24..31)
+  (:export [o1_awa_init
+            o1_awa_catalog
+            o1_awa_register
+            o1_awa_grant
+            o1_awa_launch
+            o1_awa_route
+            o1_awa_ctl
+            o1_awa_query]))
+
+(defn- bss-addr-0-4096 [] 0)
+(defn- bss-addr-1-4096 [] 0)
+
+(defn- p0-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-0-4096) 4096 off))
+(defn- p0-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-0-4096) 4096 off v))
+(defn- p1-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-1-4096) 4096 off))
+(defn- p1-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-1-4096) 4096 off v))
+
+;; ---- Atomic SMP helpers ----
+(defn- spin-lock [rem :i64] :i64
+  (cond
+    (<= rem 0) -963
+    (= (kernel-atomic-cas64 (+ (bss-addr-0-4096) 1024) 0 1) 0) 0
+    :else (spin-lock (- rem 1))))
+
+(defn- spin-unlock [] :i64 (kernel-atomic-store-rel (+ (bss-addr-0-4096) 1024) 0))
+(defn- bump [off :i64] :i64 (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) 1))
+(defn- bump-by [off :i64 d :i64] :i64 (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) d))
+(defn- load-a [off :i64] :i64 (kernel-atomic-load-acq (+ (bss-addr-0-4096) off)))
+(defn- store-r [off :i64 v :i64] :i64 (kernel-atomic-store-rel (+ (bss-addr-0-4096) off) v))
+(defn- init-ok? [] :bool (= (load-a 1032) 1))
+(defn- priv-caller? [u :i64] :bool (or (= u 0) (= u 1000)))
+(defn- valid-slot15? [s :i64] :bool (and (>= s 1) (<= s 15)))
+(defn- valid-app-uid? [u :i64] :bool (and (>= u 10000) (<= u 19999)))
+(defn- valid-kind? [k :i64] :bool (and (>= k 1) (<= k 7)))
+
+(defn- zero-u64-arr [base :i64 idx :i64 cnt :i64] :i64
+  (if (>= idx cnt) 0
+    (let [w (kernel-store-u64-4k base 4096 (* idx 8) 0)]
+      (zero-u64-arr base (+ idx 1) cnt))))
+
+;; ---- Registered Awai/Meiji Package slots (bss0 0..511) ----
+(defn- pkg-off [s :i64] :i64 (* s 32))
+(defn- pkg-hdr-get [s :i64] :i64 (p0-get (pkg-off s)))
+(defn- pkg-hdr-set [s :i64 w :i64] :i64 (p0-set (pkg-off s) w))
+(defn- pkg-sig-set [s :i64 v :i64] :i64 (p0-set (+ (pkg-off s) 8) v))
+(defn- pkg-ver-set [s :i64 v :i64] :i64 (p0-set (+ (pkg-off s) 16) v))
+(defn- pkg-ceil-get [s :i64] :i64 (p0-get (+ (pkg-off s) 24)))
+(defn- pkg-ceil-set [s :i64 v :i64] :i64 (p0-set (+ (pkg-off s) 24) v))
+(defn- pkg-act [w :i64] :i64 (bit-and w 1))
+(defn- pkg-rev [w :i64] :i64 (bit-and (u64-shift-right w 1) 1))
+(defn- pkg-alg [w :i64] :i64 (bit-and (u64-shift-right w 2) 3))
+(defn- pkg-kind [w :i64] :i64 (bit-and (u64-shift-right w 4) 15))
+(defn- pkg-gen [w :i64] :i64 (bit-and (u64-shift-right w 8) 65535))
+(defn- pkg-uid [w :i64] :i64 (bit-and (u64-shift-right w 32) 16777215))
+(defn- pkg-pack [act :i64 rev :i64 alg :i64 kind :i64 gen :i64 uid :i64] :i64
+  (bit-or (bit-and act 1)
+    (bit-or (* (bit-and rev 1) 2)
+      (bit-or (* (bit-and alg 3) 4)
+        (bit-or (* (bit-and kind 15) 16)
+          (bit-or (* (bit-and gen 65535) 256)
+                  (* (bit-and uid 16777215) 4294967296)))))))
+
+(defn- find-free-pkg [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (pkg-act (pkg-hdr-get i)) 0) i
+    :else (find-free-pkg (+ i 1))))
+
+(defn- check-pkg-handle [h :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (pkg-hdr-get slot)]
+          (cond
+            (or (= (pkg-act w) 0) (not (= (pkg-gen w) hgen))) -9
+            :else slot)))))
+
+;; ---- Live kotoba.grant App Session slots (bss0 512..1023) ----
+(defn- sess-off [s :i64] :i64 (+ 512 (* s 32)))
+(defn- sess-hdr-get [s :i64] :i64 (p0-get (sess-off s)))
+(defn- sess-hdr-set [s :i64 w :i64] :i64 (p0-set (sess-off s) w))
+(defn- sess-pkg-get [s :i64] :i64 (p0-get (+ (sess-off s) 8)))
+(defn- sess-pkg-set [s :i64 v :i64] :i64 (p0-set (+ (sess-off s) 8) v))
+(defn- sess-gr-get [s :i64] :i64 (p0-get (+ (sess-off s) 16)))
+(defn- sess-gr-set [s :i64 v :i64] :i64 (p0-set (+ (sess-off s) 16) v))
+(defn- sess-ac-get [s :i64] :i64 (p0-get (+ (sess-off s) 24)))
+(defn- sess-ac-set [s :i64 v :i64] :i64 (p0-set (+ (sess-off s) 24) v))
+(defn- sess-act [w :i64] :i64 (bit-and w 1))
+(defn- sess-gen [w :i64] :i64 (bit-and (u64-shift-right w 8) 65535))
+(defn- sess-uid [w :i64] :i64 (bit-and (u64-shift-right w 32) 16777215))
+(defn- sess-pack [act :i64 st :i64 gen :i64 uid :i64] :i64
+  (bit-or (bit-and act 1)
+    (bit-or (* (bit-and st 3) 4)
+      (bit-or (* (bit-and gen 65535) 256)
+              (* (bit-and uid 16777215) 4294967296)))))
+(defn- sess-with-state [w :i64 st :i64] :i64
+  (sess-pack 1 st (sess-gen w) (sess-uid w)))
+
+(defn- find-free-sess [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (sess-act (sess-hdr-get i)) 0) i
+    :else (find-free-sess (+ i 1))))
+
+(defn- check-sess-handle [h :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (sess-hdr-get slot)]
+          (cond
+            (or (= (sess-act w) 0) (not (= (sess-gen w) hgen))) -9
+            :else slot)))))
+
+(defn- demote-prev-fg [new-h :i64] :i64
+  (let [old-h (load-a 1088)]
+    (if (or (= old-h 0) (= old-h new-h)) 0
+      (let [os (check-sess-handle old-h)]
+        (if (< os 0) 0
+          (sess-hdr-set os (sess-with-state (sess-hdr-get os) 1)))))))
+
+;; ---- Store Catalog / Gate K11 Presence slots (bss1 0..511) ----
+(defn- cat-off [s :i64] :i64 (* s 32))
+(defn- cat-hdr-get [s :i64] :i64 (p1-get (cat-off s)))
+(defn- cat-hdr-set [s :i64 w :i64] :i64 (p1-set (cat-off s) w))
+(defn- cat-ver-get [s :i64] :i64 (p1-get (+ (cat-off s) 8)))
+(defn- cat-ver-set [s :i64 v :i64] :i64 (p1-set (+ (cat-off s) 8) v))
+(defn- cat-sig-get [s :i64] :i64 (p1-get (+ (cat-off s) 16)))
+(defn- cat-sig-set [s :i64 v :i64] :i64 (p1-set (+ (cat-off s) 16) v))
+(defn- cat-ceil-get [s :i64] :i64 (p1-get (+ (cat-off s) 24)))
+(defn- cat-ceil-set [s :i64 v :i64] :i64 (p1-set (+ (cat-off s) 24) v))
+(defn- cat-act [w :i64] :i64 (bit-and w 1))
+(defn- cat-apk [w :i64] :i64 (bit-and (u64-shift-right w 1) 1))
+(defn- cat-gc [w :i64] :i64 (bit-and (u64-shift-right w 2) 1))
+(defn- cat-gen [w :i64] :i64 (bit-and (u64-shift-right w 8) 65535))
+(defn- cat-kind [w :i64] :i64 (bit-and (u64-shift-right w 24) 255))
+(defn- cat-pack [act :i64 apk :i64 gc :i64 gen :i64 kind :i64] :i64
+  (bit-or (bit-and act 1)
+    (bit-or (* (bit-and apk 1) 2)
+      (bit-or (* (bit-and gc 1) 4)
+        (bit-or (* (bit-and gen 65535) 256)
+                (* (bit-and kind 255) 16777216))))))
+
+(defn- find-free-cat [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (cat-act (cat-hdr-get i)) 0) i
+    :else (find-free-cat (+ i 1))))
+
+(defn- check-cat-handle [h :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (cat-hdr-get slot)]
+          (cond
+            (or (= (cat-act w) 0) (not (= (cat-gen w) hgen))) -9
+            :else slot)))))
+
+(defn- cat-find-kind [i :i64 kind :i64] :i64
+  (cond
+    (> i 15) -1
+    :else
+      (let [cw (cat-hdr-get i)]
+        (if (and (= (cat-act cw) 1) (= (cat-kind cw) kind))
+          i
+          (cat-find-kind (+ i 1) kind)))))
+
+(defn- compute-tier [rev :i64 blast :i64 egr-fl :i64 cred-fl :i64] :i64
+  (cond
+    (or (= rev 2) (= blast 2)
+        (not (= (bit-and egr-fl 1) 0))
+        (not (= (bit-and cred-fl 1) 0))) 3
+    (or (= rev 1) (= blast 1)) 2
+    :else 1))
+
+;; ---- Locked operations ----
+(defn- catalog-locked [op :i64 a0 :i64 a1 :i64 a2 :i64 cuid :i64] :i64
+  (cond
+    (not (priv-caller? cuid)) -1
+    (= op 1)
+      (let [mver (bit-and a1 65535)
+            apk (bit-and (u64-shift-right a1 16) 1)
+            gc (bit-and (u64-shift-right a1 17) 1)
+            pceil (bit-and (u64-shift-right a1 18) 65535)]
+        (cond
+          (or (not (valid-kind? a0)) (< mver 1) (<= a2 0)) -22
+          :else
+            (let [slot (find-free-cat 1)]
+              (if (< slot 0) -2105
+                (let [gen (bump 1144)
+                      a (cat-hdr-set slot (cat-pack 1 apk gc gen a0))
+                      b (cat-ver-set slot mver)
+                      c (cat-sig-set slot a2)
+                      e (cat-ceil-set slot pceil)
+                      o (bump 1112)]
+                  (+ slot (* gen 64)))))))
+    (= op 2)
+      (let [slot (check-cat-handle a0)]
+        (if (< slot 0) slot
+          (let [a (cat-hdr-set slot 0)
+                b (cat-ver-set slot 0)
+                c (cat-sig-set slot 0)
+                e (cat-ceil-set slot 0)
+                o (bump 1112)]
+            0)))
+    (= op 3)
+      (let [pslot (check-pkg-handle a0)]
+        (cond
+          (< pslot 0) pslot
+          :else
+            (let [pw (pkg-hdr-get pslot)
+                  k (pkg-kind pw)]
+              (cond
+                (= (pkg-rev pw) 1) (let [g (bump 1128) d (bump 1104)] -2120)
+                (and (not (= k 1)) (not (= k 3))) (let [g (bump 1128) d (bump 1104)] -2115)
+                :else (let [h (store-r 1048 a0) o (bump 1112)] a0)))))
+    :else -22))
+
+(defn- register-locked [uid :i64 kav :i64 sig :i64 cceil :i64 cuid :i64] :i64
+  (let [kind (bit-and kav 255)
+        sig-alg (bit-and (u64-shift-right kav 8) 15)
+        pver (bit-and (u64-shift-right kav 12) 65535)]
+    (cond
+      (not (priv-caller? cuid)) -1
+      (not (valid-app-uid? uid)) (let [d (bump 1104)] -2110)
+      (or (not (valid-kind? kind)) (< pver 1)) -22
+      ;; Mutant 1 (awa-pq-sig-bypass) unique target: require PQ-hybrid ML-DSA-65 + Ed25519 (sig-alg = 2).
+      (not (= sig-alg 2)) (let [s (bump 1120) d (bump 1104)] -2111)
+      (<= sig 0) (let [s (bump 1120) d (bump 1104)] -2111)
+      (not (= (bit-and cceil 65536) 0)) (let [s (bump 1136) d (bump 1104)] -2116)
+      (or (< cceil 0) (> cceil 65535)) -22
+      :else
+        (let [cslot (cat-find-kind 1 kind)]
+          (cond
+            (< cslot 0) (let [s (bump 1120) d (bump 1104)] -2112)
+            :else
+              (let [cw (cat-hdr-get cslot)]
+                (cond
+                  (= (cat-gc cw) 0) (let [s (bump 1136) d (bump 1104)] -2117)
+                  (= (cat-apk cw) 0) (let [s (bump 1136) d (bump 1104)] -2118)
+                  (not (= sig (cat-sig-get cslot))) (let [s (bump 1120) d (bump 1104)] -2111)
+                  (< pver (cat-ver-get cslot)) (let [s (bump 1120) d (bump 1104)] -2113)
+                  (> cceil (cat-ceil-get cslot)) (let [g (bump 1128) d (bump 1104)] -2119)
+                  :else
+                    (let [slot (find-free-pkg 1)]
+                      (if (< slot 0) -2114
+                        (let [gen (bump 1064)
+                              a (pkg-hdr-set slot (pkg-pack 1 0 sig-alg kind gen uid))
+                              b (pkg-sig-set slot sig)
+                              c (pkg-ver-set slot pver)
+                              e (pkg-ceil-set slot cceil)
+                              n (bump 1056)
+                              o (bump 1112)]
+                          (+ slot (* gen 64))))))))))))
+
+(defn- grant-locked [op :i64 th :i64 mask :i64 cuid :i64] :i64
+  (cond
+    (not (priv-caller? cuid)) -1
+    (= op 3)
+      (let [pslot (check-pkg-handle th)]
+        (if (< pslot 0) pslot
+          (let [pw (pkg-hdr-get pslot)
+                a (pkg-hdr-set pslot (pkg-pack 1 1 (pkg-alg pw) (pkg-kind pw) (pkg-gen pw) (pkg-uid pw)))
+                hm (if (= (load-a 1048) th) (store-r 1048 0) 0)
+                o (bump 1112)]
+            1)))
+    (or (< mask 1) (> mask 65535)) -22
+    (or (= op 1) (= op 2))
+      (let [sslot (check-sess-handle th)]
+        (cond
+          (< sslot 0) sslot
+          :else
+            (let [pslot (check-pkg-handle (sess-pkg-get sslot))]
+              (cond
+                (< pslot 0) (let [g (bump 1128) d (bump 1104)] -2120)
+                (= (pkg-rev (pkg-hdr-get pslot)) 1) (let [g (bump 1128) d (bump 1104)] -2120)
+                (= op 1)
+                  (if (not (= (bit-and mask (pkg-ceil-get pslot)) mask))
+                    (let [g (bump 1128) d (bump 1104)] -2121)
+                    (let [nm (bit-or (sess-gr-get sslot) mask)
+                          a (sess-gr-set sslot nm)
+                          o (bump 1112)]
+                      nm))
+                :else
+                  (let [nm (bit-and (sess-gr-get sslot) (bit-xor mask 65535))
+                        a (sess-gr-set sslot nm)
+                        o (bump 1112)]
+                    nm)))))
+    :else -22))
+
+(defn- launch-locked [ph :i64 trust :i64 req-g :i64 fl :i64 cuid :i64] :i64
+  (let [pslot (check-pkg-handle ph)]
+    (cond
+      (< pslot 0) pslot
+      :else
+        (let [pw (pkg-hdr-get pslot)
+              puid (pkg-uid pw)]
+          (cond
+            (and (not (= cuid puid)) (not (priv-caller? cuid))) -1
+            (or (< fl 0) (> fl 1) (< req-g 0) (> req-g 65535)) -22
+            (= (pkg-rev pw) 1) (let [g (bump 1128) d (bump 1104)] -2120)
+            (< trust (load-a 1040)) (let [s (bump 1120) d (bump 1104)] -2122)
+            (not (= (bit-and req-g (pkg-ceil-get pslot)) req-g)) (let [g (bump 1128) d (bump 1104)] -2121)
+            :else
+              (let [slot (find-free-sess 1)]
+                (if (< slot 0) -2123
+                  (let [gen (bump 1080)
+                        nh (+ slot (* gen 64))
+                        st (if (= fl 1) 2 1)
+                        dm (if (= fl 1) (demote-prev-fg nh) 0)
+                        a (sess-hdr-set slot (sess-pack 1 st gen puid))
+                        b (sess-pkg-set slot ph)
+                        c (sess-gr-set slot req-g)
+                        e (sess-ac-set slot 0)
+                        fg (if (= fl 1) (store-r 1088 nh) 0)
+                        n (bump 1072)
+                        o (bump 1112)]
+                    nh))))))))
+
+(defn- route-locked [sh :i64 aword :i64 rcap :i64 consent :i64 cuid :i64] :i64
+  (let [sslot (check-sess-handle sh)]
+    (cond
+      (< sslot 0) sslot
+      :else
+        (let [sw (sess-hdr-get sslot)
+              suid (sess-uid sw)
+              pslot (check-pkg-handle (sess-pkg-get sslot))
+              rev (bit-and aword 15)
+              blast (bit-and (u64-shift-right aword 4) 15)
+              egr-fl (bit-and (u64-shift-right aword 8) 255)
+              cred-fl (bit-and (u64-shift-right aword 16) 255)]
+          (cond
+            (and (not (= cuid suid)) (not (priv-caller? cuid))) -1
+            (or (< rcap 1) (> rcap 65535) (< consent 0) (> consent 3)
+                (> rev 2) (> blast 2) (> egr-fl 7) (> cred-fl 7)) -22
+            (or (< pslot 0) (= (pkg-rev (pkg-hdr-get pslot)) 1)) (let [g (bump 1128) d (bump 1104)] -2120)
+            (not (= (bit-and cred-fl 6) 0)) (let [s (bump 1136) d (bump 1104)] -2130)
+            (not (= (bit-and egr-fl 4) 0)) (let [s (bump 1136) d (bump 1104)] -2131)
+            (not (= (bit-and egr-fl 2) 0)) (let [s (bump 1136) d (bump 1104)] -2132)
+            :else
+              (let [eg-bit (if (not (= (bit-and egr-fl 1) 0)) 16 0)
+                    cr-bit (if (not (= (bit-and cred-fl 1) 0)) 32 0)
+                    needed-mask (bit-or rcap (bit-or eg-bit cr-bit))
+                    sess-grants (sess-gr-get sslot)
+                    tier (compute-tier rev blast egr-fl cred-fl)
+                    ac (sess-ac-get sslot)]
+                (cond
+                  ;; Mutant 2 (awa-grant-isolation-bypass) unique target: kotoba.grant intersection gate.
+                  (not (= (bit-and needed-mask sess-grants) needed-mask)) (let [g (bump 1128) d (bump 1104)] -2133)
+                  (< consent tier) (let [g (bump 1128) d (bump 1104)] -2134)
+                  (>= ac 64) (let [d (bump 1104)] -2135)
+                  :else
+                    (let [w (sess-ac-set sslot (+ ac 1))
+                          ok (bump 1096)
+                          o (bump 1112)]
+                      tier))))))))
+
+(defn- ctl-locked [op :i64 sh :i64 a0 :i64 cuid :i64] :i64
+  (let [sslot (check-sess-handle sh)]
+    (cond
+      (< sslot 0) sslot
+      :else
+        (let [sw (sess-hdr-get sslot)
+              suid (sess-uid sw)]
+          (cond
+            (and (not (= cuid suid)) (not (priv-caller? cuid))) -1
+            (= op 1)
+              (let [pslot (check-pkg-handle (sess-pkg-get sslot))]
+                (if (or (< pslot 0) (= (pkg-rev (pkg-hdr-get pslot)) 1))
+                  (let [g (bump 1128) d (bump 1104)] -2120)
+                  (let [dm (demote-prev-fg sh)
+                        a (sess-hdr-set sslot (sess-with-state sw 2))
+                        fg (store-r 1088 sh)
+                        o (bump 1112)]
+                    sh)))
+            (= op 2)
+              (let [fg (if (= (load-a 1088) sh) (store-r 1088 0) 0)
+                    a (sess-hdr-set sslot 0)
+                    b (sess-pkg-set sslot 0)
+                    c (sess-gr-set sslot 0)
+                    e (sess-ac-set sslot 0)
+                    n (bump-by 1072 -1)
+                    o (bump 1112)]
+                0)
+            :else -22)))))
+
+;; ---- Exported C-ABI Kernel Functions (8 exports, <= 5 :i64 params each) ----
+(defn o1_awa_init [min-trust :i64 default-egress :i64] :i64
+  (cond
+    (or (< min-trust 70) (> min-trust 100)) -22
+    (not (= default-egress 0)) -2101
+    :else
+      (let [z0 (zero-u64-arr (bss-addr-0-4096) 0 512)
+            z1 (zero-u64-arr (bss-addr-1-4096) 0 512)
+            tf (store-r 1040 min-trust)
+            pg (store-r 1064 1)
+            sg (store-r 1080 1)
+            cg (store-r 1144 1)
+            lk (store-r 1024 0)
+            in (store-r 1032 1)]
+        1)))
+
+(defn o1_awa_catalog [op :i64 a0 :i64 a1 :i64 a2 :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2100
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (catalog-locked op a0 a1 a2 caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_awa_register [uid :i64 kind-alg-ver :i64 sig-digest :i64 cap-ceil :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2100
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (register-locked uid kind-alg-ver sig-digest cap-ceil caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_awa_grant [op :i64 target-h :i64 mask :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2100
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (grant-locked op target-h mask caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_awa_launch [pkg-h :i64 trust-score :i64 req-grants :i64 flags :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2100
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (launch-locked pkg-h trust-score req-grants flags caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_awa_route [sess-h :i64 action-word :i64 req-cap :i64 host-consent :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2100
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (route-locked sess-h action-word req-cap host-consent caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_awa_ctl [op :i64 sess-h :i64 arg0 :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2100
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (ctl-locked op sess-h arg0 caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_awa_query [sel :i64 arg :i64] :i64
+  (cond
+    (= sel 0) (load-a 1056)
+    (= sel 1) (load-a 1072)
+    (= sel 2) (load-a 1088)
+    (= sel 3) (load-a 1048)
+    (= sel 4) (load-a 1096)
+    (= sel 5) (load-a 1104)
+    (= sel 6) (load-a 1112)
+    (= sel 7) (load-a 1024)
+    (= sel 8) (load-a 1120)
+    (= sel 9) (load-a 1128)
+    (= sel 10) (load-a 1136)
+    :else -22))
