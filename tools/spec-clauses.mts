@@ -86,6 +86,14 @@ export const SPEC_CLAUSES: readonly SpecClause[] = [
     ],
   },
   {
+    id: "operation-without-control-says-why", spec: "lib/kotoba.security/docs/shared-security-adoption-verifier.md",
+    says: "An entry without a reason, one for an operation that no longer exists and one that is also bound to a control are refused.",
+    code: [
+      { path: "lib/kotoba.security/src/kotoba/security/adoption.cljk", has: ["(conj :invalid-operation-without-control)", ":operations-with-and-without-control", "(distinct (concat (keys declared) (keys without)))"] },
+      { path: ".awai/ci.json", has: ["kotoba.security.adoption-test"] },
+    ],
+  },
+  {
     id: "digest-before-the-swap", spec: UPDATE,
     says: "for the received image and again for the staging file read back from disk, before the staging file becomes BOOTX64.EFI",
     code: [{ path: "lib/kotoba.aiueos/os/aiueos/native/update.kotoba", has: [

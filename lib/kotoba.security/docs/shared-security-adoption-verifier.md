@@ -55,6 +55,18 @@ in `:sensitive-operations`. Each operation is bound to controls already required
 by its entrypoint namespace. This detects sensitive code that attempts to avoid
 the central library entirely.
 
+Not every operation with such a name needs a shared control. One that has none
+is listed in `:operations-without-control` with the reason, and the reason says
+what decides instead:
+
+```clojure
+:operations-without-control
+{consumer.lease/revoke {:because "Sets the state of a lease value. The caller stores it."}}
+```
+
+An entry without a reason, one for an operation that no longer exists and one
+that is also bound to a control are refused.
+
 For effects, use `kotoba.security.effect/guard!`, or the lower-level one-shot
 `issue!` and `consume!` pair. Grants are opaque identity objects, bound to an
 action/resource/digest tuple, removed before validation, and cannot be replayed
