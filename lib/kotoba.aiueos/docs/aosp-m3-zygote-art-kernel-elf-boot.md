@@ -1079,3 +1079,33 @@ Bumps `kotoba`'s pinned Amu from `7f96480cd14804c1313c2f0710367f8f8f242323` to `
 | Local gates | `static-ratchets` `7/7`, `sonzai` `ok=true` (`40` mutants, `6/6` tests), `k1088` `2/2`, M3 non-live unit `8/8` (incl. Dual-ISA O1 `3/3`), `awaiFs` macOS arm64 gate PASS, `PASS_SOURCE_PIN_AUDIT`, `check-libraries.mjs` PASS |
 
 Boundary note: physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
+
+### 0.19 Wave 18 (`KOTOBA-1047`): Amu pin bump `82ca08cc` → `2d0978c2e6fb`, Dual-ISA M3 matrix (`13/14` live `.bss`), and `aiueos#148`/`#406` re-check (2027-01-01)
+
+Bumps `kotoba`'s pinned Amu from `82ca08ccff611789fca24fcb090d844c1f3ff35d` to `2d0978c2e6fb4fa7a0b649defef31cf0d5dcbcac` (`kotoba-lang/amu#2070` `f434f144` `.bss`/`.high_bss` arrays on `aarch64-aiueos-kernel-v1` + `kotoba-lang/amu#2072` `2d0978c2e6fb` dual-ISA `kernel-try-lock-u32`/`unlock-u32` and locked multi-module `--artifact object`; `10 / 41` files changed in `scripts/native-ci-inputs.json`, `AMU_PINNED_OK files=41`). Zero edits to `uefi/main.c`, `CUSTODY.md`, `ADR-0017`, `ADR 0400`, `_native/amu-sqlite`, `_native/contract`, `lib/kotoba.awaiFs/native-inputs.json`'s `x86FileCompiler`, `qwen35-matvec.o`, or `qwen35-matvec.o.provenance.edn`.
+
+#### Dual-ISA M3 Matrix (`x86_64-aiueos-kernel-v1` AND `aarch64-aiueos-kernel-v1`, Amu `2d0978c2e6fb`)
+- **`M3_MODULES`**: **`17 / 17`** dual-ISA PASS (`4` 7735HS HW + `10` AOSP L1–L9 + `3` O1 boundary).
+- **`DRIVER_SOURCES`**: **`15 / 18`** dual-ISA PASS, including **`13 / 14` live `.bss` engines** (`o1_smp_sched_live`, `o1_binder_ashmem_live`, `o1_selinux_keymint_live`, `o1_vfs_proc_sys_dev_live`, `o1_avb2_ab_live`, `o1_init_netstack_live`, `o1_bionic_linker_live`, `o1_zygote_art_apk_live`, `o1_treble_hal_live`, `o1_system_server_live`, `o1_webview_live`, `o1_awai_apps_live`, `o1_ext_native_libs_live`, plus `o1_avb_rsa2048` and `o1_pmm_vmm_cfree`).
+- **Total linked M3 sources**: **`32 / 35`** dual-ISA PASS.
+- Remaining `3` x86_64-only `DRIVER_SOURCES`: `o1_pmm_vmm_live.kotoba` (`E2101 kernel-fence-full` on `aarch64`), `o1_e1000e_driver.kotoba` (`E2101 kernel-out-u32`), `o1_kernel_codegen.kotoba` (`E7101 detail 16`). (`o1_a64_smp_kernel.kotoba` is `aarch64`-only with `E2101 kernel-dsb-sy` on `x86_64`.)
+- **ML-DSA-65 locked multi-module `--artifact object`**: **`3 / 3`** dual-ISA PASS (`mldsa_ntt` `15,177 B` x64 / `10,289 B` a64; `mldsa_sample` `47,682 B` x64 / `34,602 B` a64; `mldsa_verify` `88,161 B` x64 / `62,427 B` a64).
+
+#### Honest `aiueos#148` & `aiueos#406` Re-Check Under `2d0978c2e6fb`
+- `2 / 10` `value-*` compile dual-ISA: `value-handle-plan.kotoba` (`4,222 B` x64 / `3,371 B` a64), `value_runtime_syscall_plan.kotoba` (`2,978 B` x64 / `2,410 B` a64).
+- `value_handle_arena.kotoba`: `kernel-try-lock-u32` now admitted (`E2101` cleared); blocks at `E7106 detail 7` (`region extent source unknown` in `read-u32`/`find-handle-slot`, both ISAs).
+- `cid-v1-admit.kotoba`, `value_runtime_cas_verify.kotoba`, `value_runtime_provider_transport.kotoba`, `value_runtime_dispatch.kotoba`, `value_runtime_entry.kotoba`: locked multi-module loading clears `E2004`; all 5 block at `aiueos/sha256.kotoba:192 E2101 kernel-load-u8-64k` (`digest_equal.kotoba` also hits `E7106 detail 20`; single-file `sha256.kotoba` hits `E2108 >8 params`).
+- `value_runtime_capability_table.kotoba`, `value_runtime_provider_policy.kotoba`, `value_runtime_domain.kotoba`: block at `E2101` (`kernel-value-runtime-capability-table` / `kernel-register-value-domain`, both ISAs).
+- `qwen35-{vocab-index-build,tokenize,detokenize}.o` remain deterministic byte-drift (`27990 B fbdf119f...`, `73151 B 629cb238...`, `19081 B 51feaf84...` at `--fuel 250000000`); committed `.o` bytes preserved for `KERNEL.ELF` headroom.
+
+**Verification (2027-01-01, Amu `2d0978c2e6fb4fa7a0b649defef31cf0d5dcbcac`, `amu-full-root.macho` `sha256=f04282fa1d4804942e2b6348998b5e5db16153e80971a271c7e10797ade18d1a`).**
+
+| Gate | Result |
+|---|---|
+| `scripts/fetch-native-amu.sh` | `AMU_PINNED_OK revision=2d0978c2e6fb4fa7a0b649defef31cf0d5dcbcac files=41` |
+| `check-kernel-objects-reproduce.py` (+ `--self-test`) | `reproduced=156 notReproduced=7`, `AIUEOS_KERNEL_OBJECTS_REPRODUCE_OK`, `AIUEOS_KERNEL_OBJECTS_NEGATIVE_OK` |
+| `gad@gad` KVM M3 (`40` mutants, `18m52s`) | `exit=85`, `checks=907`, `AIUEOS_M3_EXT_NATIVE_LIBS_LIVE_OK exports=8`, `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=907`, `1,422,344 B` (`sha256=30e1beb26edb87707bdbc9d6cd8d25c1411d8c13e338b7c679b8772d7243f7f8`, byte-identical to `82ca08cc`), `aiueos_m3_bss_end=0x287000` (`1,508.00 KiB` headroom below `0x400000`), `99.93%` Kotoba `.text`, no-NIC `exit=87`, `40/40` mutants trapped (`elf-wx-rwx` `wxOk=false`) |
+| `gad@gad` x86_64 contract vectors (`1m37s`) | `13/13` tests PASS, `valid=true`, `executedCount=44`, `standaloneObjectsExecuted=105`, `totalReproducedObjectsVerified=150`, `ring0PrivilegedCount=6`, `totalObjectsVerified=150`, `otherReproducedObjectsNotYetWired=0`, `provenancePinnedFuelFollowup=[]`, `1407` vectors / `1821` steps / `932` memory assertions |
+| Local gates | `static-ratchets` `7/7`, `sonzai` `ok=true` (`40` mutants, `6/6` tests), `k1088` `2/2`, M3 non-live unit `8/8`, `awaiFs` macOS arm64 gate PASS, `PASS_SOURCE_PIN_AUDIT`, `check-libraries.mjs` PASS |
+
+Boundary note: physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).

@@ -1,4 +1,4 @@
-// Verify all 5 AIUEOS files unblocked by pinned Amu 82ca08cc (originally 7f96480c, KOTOBA-1088 4/4 Done, amu#2057)
+// Verify all 5 AIUEOS files unblocked by pinned Amu 2d0978c2 (originally 7f96480c, KOTOBA-1088 4/4 Done, amu#2057)
 // plus the fail-closed TOCTOU duplicate-load E7106 negative control.
 //
 // Run: AIUEOS_AMU_SOURCE=/path/to/amu node --test --test-concurrency=1 tools/aiueos-k1088-5files.test.mts
@@ -66,7 +66,7 @@ function assertEtRel(blob: Buffer, expectedMachine: number, label: string): void
   assert.equal(blob.readUInt16LE(18), expectedMachine, `${label}: unexpected e_machine`);
 }
 
-describe("KOTOBA-1088 5 previously blocked AIUEOS files under pinned Amu 82ca08cc", () => {
+describe("KOTOBA-1088 5 previously blocked AIUEOS files under pinned Amu 2d0978c2", () => {
   it("checks and compiles network_bootstrap.kotoba and session/live.kotoba while keeping scalar x86_64-linux fail-closed", () => {
     const { compilerPath } = resolvePinnedCompiler();
     const tmp = mkdtempSync(path.join(os.tmpdir(), "k1088-doc-"));

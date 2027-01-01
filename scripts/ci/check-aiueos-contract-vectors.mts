@@ -95,9 +95,9 @@ export const WIRED_STANDALONE_OBJECTS: readonly string[] = [...new Set(STANDALON
 export const CONTRACT_DRIFT_FROM_OBJECT: readonly { contract: string; reason: string }[] = [];
 
 export const BLOCKED_BY_COMPILER: readonly { contract: string; reason: string }[] = [
-  { contract: "cid-v1-admit-v1.edn", reason: "E2004: requires aiueos.sha256 (multi-module compile unsupported)" },
-  { contract: "value-runtime-cas-verify-v1.edn", reason: "E2004: requires other modules (single-file compile unsupported)" },
-  { contract: "value-handle-arena-v1.edn", reason: "E2101: unknown or unsupported form kernel-try-lock-u32" },
+  { contract: "cid-v1-admit-v1.edn", reason: "Locked multi-module --artifact object under Amu 2d0978c2e6fb clears E2004, blocks at aiueos/sha256.kotoba:192 E2101 kernel-load-u8-64k" },
+  { contract: "value-runtime-cas-verify-v1.edn", reason: "Locked multi-module --artifact object under Amu 2d0978c2e6fb clears E2004, blocks at aiueos/sha256.kotoba:192 E2101 kernel-load-u8-64k" },
+  { contract: "value-handle-arena-v1.edn", reason: "kernel-try-lock-u32 admitted under Amu 2d0978c2e6fb; blocks at E7106 detail 7 (region extent source unknown in read-u32/find-handle-slot)" },
 ];
 
 export const PROVENANCE_PINNED_FUEL_FOLLOWUP: readonly { contract: string; reason: string }[] = [];
@@ -105,15 +105,15 @@ export const PROVENANCE_PINNED_FUEL_FOLLOWUP: readonly { contract: string; reaso
 export const NOT_REPRODUCED_BYTE_DRIFT: readonly { contract: string; reason: string }[] = [
   {
     contract: "qwen35-vocab-index-build-v1.edn",
-    reason: "Deterministic under Amu 82ca08cc (27990 B vs 10872 B committed kotoba-compiler/1 .o, +17118 B, sha256 fbdf119f... at fuel 250000000); source still exports aiueos-qwen35-vocab-index-build + main and committed .o is kept to preserve KERNEL.ELF headroom",
+    reason: "Deterministic under Amu 2d0978c2e6fb (27990 B vs 10872 B committed kotoba-compiler/1 .o, +17118 B, sha256 fbdf119f... at fuel 250000000); source still exports aiueos-qwen35-vocab-index-build + main and committed .o is kept to preserve KERNEL.ELF headroom",
   },
   {
     contract: "qwen35-tokenize-v1.edn",
-    reason: "Deterministic under Amu 82ca08cc (73151 B vs 27856 B committed kotoba-compiler/1 .o, +45295 B, sha256 629cb238... at fuel 250000000); source still exports aiueos-qwen35-tokenize + cp-class + main and committed .o is kept to preserve KERNEL.ELF headroom",
+    reason: "Deterministic under Amu 2d0978c2e6fb (73151 B vs 27856 B committed kotoba-compiler/1 .o, +45295 B, sha256 629cb238... at fuel 250000000); source still exports aiueos-qwen35-tokenize + cp-class + main and committed .o is kept to preserve KERNEL.ELF headroom",
   },
   {
     contract: "qwen35-detokenize-v1.edn",
-    reason: "Deterministic under Amu 82ca08cc (19081 B vs 8008 B committed kotoba-compiler/1 .o, +11073 B, sha256 51feaf84... at fuel 250000000); source still exports aiueos-qwen35-detokenize + cp-byte + main and committed .o is kept to preserve KERNEL.ELF headroom",
+    reason: "Deterministic under Amu 2d0978c2e6fb (19081 B vs 8008 B committed kotoba-compiler/1 .o, +11073 B, sha256 51feaf84... at fuel 250000000); source still exports aiueos-qwen35-detokenize + cp-byte + main and committed .o is kept to preserve KERNEL.ELF headroom",
   },
 ];
 
