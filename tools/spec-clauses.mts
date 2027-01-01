@@ -45,6 +45,19 @@ export const SPEC_CLAUSES: readonly SpecClause[] = [
     ],
   },
   {
+    id: "financial-and-destructive-need-a-person", spec: "lib/kotoba.comWise/docs/adr/0001-architecture.md",
+    says: "`:financial`/`:destructive` actions always route through a human-approved gate, never execute directly from a library call or an agent's own judgment.",
+    code: [
+      { path: "lib/kotoba.kotobaIssue/src/kotoba/issue/gate.cljk", has: [
+        "#{:financial :destructive})",
+        "(and (contains? human-only-risks risk) (not= :human (:kind decider))) :human-approval-required",
+        "(contains? human-only-risks risk)\n       (not= :auto",
+        "(if-let [reason (merge-problem s p)]",
+      ] },
+      { path: ".awai/ci.json", has: ["--only kotoba.issue.gate-test,kotoba.issue.run-test kotoba.kotobaIssue"] },
+    ],
+  },
+  {
     id: "adoption-file-at-the-root", spec: "lib/kotoba.security/docs/shared-security-adoption-verifier.md",
     says: "A repository or library that adopts this verifier stores `security-adoption.edn` at its root. The verifier runs on the JVM and takes that root as its argument;",
     code: [

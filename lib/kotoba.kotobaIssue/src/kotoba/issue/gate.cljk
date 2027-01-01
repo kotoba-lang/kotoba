@@ -5,7 +5,10 @@
   An issue is the inbound thing to triage. A proposal is an agent's proposed
   action against an issue -- the 'PR': it carries a `rationale` (the
   human-readable diff: what would happen) and a `risk` tier. A review records
-  a verdict (:approve / :reject / :request-changes). `merge!` is the step
+  a verdict (:approve / :reject / :request-changes) and who decided it, as
+  {:id <text> :kind :human | :agent | :auto}. The risks in `human-only-risks`
+  are approved by a :human only. This namespace cannot know whether a :kind is
+  true: the caller, which handles the login, sets it. `merge!` is the step
   where an *approved* proposal is actually realized -- 'merging the PR runs
   the action' -- via caller-supplied handlers keyed by proposal kind. Every
   transition appends an audit record.
@@ -15,10 +18,36 @@
   (:require [kotoba.issue.store :as store]))
 
 (def risks #{:read-only :external-send :financial :destructive})
+(def human-only-risks
+  "Risks that only a decider of kind :human approves, whatever an autonomy table says."
+  #{:financial :destructive})
+(def decider-kinds #{:human :agent :auto})
 (def verdicts #{:approve :reject :request-changes})
 (def issue-states #{:open :triaged :closed})
-(def proposal-statuses #{:proposed :approved :rejected :changes-requested :merged :failed :cancelled})
+(def proposal-statuses #{:proposed :approved :merging :rejected :changes-requested :merged :failed :cancelled})
 (def terminal-statuses #{:merged :rejected :failed :cancelled})
+
+(defn- text
+  "X as EDN text. The print settings of the caller must not shorten an audit record."
+  [x]
+  (binding [*print-length* nil *print-level* nil *print-readably* true]
+    (pr-str x)))
+
+(defn- text? [x] (and (string? x) (some? (re-find #"\S" x))))
+
+(defn- plain
+  "A fresh copy of X, which is then data that nobody else can change: texts,
+  numbers, booleans, keywords, nil, and collections of them. Throws for others."
+  [x]
+  (cond
+    (map? x) (into {} (map (fn [[k v]] [(plain k) (plain v)])) x)
+    (set? x) (into #{} (map plain) x)
+    (sequential? x) (into [] (map plain) x)
+    (or (nil? x) (boolean? x) (string? x)
+        #?(:clj (or (integer? x) (float? x) (decimal? x) (ratio? x)) :default (number? x))
+        ;; printed into the audit as it is, so only the characters of a name
+        (and (keyword? x) (re-matches #"[^\s\",;(){}\[\]\\]+" (str x)))) x
+    :else (throw (ex-info "A proposal is plain data" {}))))
 
 (defn- now [] #?(:clj (java.util.Date.) :cljs (js/Date.)))
 
@@ -57,7 +86,7 @@
     (store/append-audit! s (audit {:id (str "issue:" id ":opened")
                                     :type :issue/opened
                                     :issue id
-                                    :source-event (pr-str i)}))
+                                    :source-event (text i)}))
     (store/get-entity s :issue id)))
 
 (defn close-issue!
@@ -81,24 +110,50 @@
            :kotoba.issue.proposal/risk risk
            :kotoba.issue.proposal/status :proposed}
     tool (assoc :kotoba.issue.proposal/tool tool)
-    payload (assoc :kotoba.issue.proposal/payload-edn (pr-str payload))
+    payload (assoc :kotoba.issue.proposal/payload-edn (text payload))
     rationale (assoc :kotoba.issue.proposal/rationale rationale)))
 
 (defn propose!
+  "Store a proposal, from the arguments of `proposal` or as a finished map. Its
+  id is a text and its values are plain data. It starts as :proposed.
+
+  Proposing an id again replaces the proposal and asks for a new review. That
+  is refused once the proposal has run or ended, and for a lower risk after one
+  of `human-only-risks`: that is another operation and takes another id."
   [s proposal-map]
-  (let [p (if (:kotoba.issue.proposal/id proposal-map) proposal-map (proposal proposal-map))
-        id (:kotoba.issue.proposal/id p)]
+  (let [p (plain (if (:kotoba.issue.proposal/id proposal-map) proposal-map (proposal proposal-map)))
+        id (:kotoba.issue.proposal/id p)
+        risk (:kotoba.issue.proposal/risk p)
+        status (:kotoba.issue.proposal/status p :proposed)
+        before (store/get-entity s :proposal id)
+        ;; put-entity! merges, so what the new proposal leaves out becomes nil
+        p (merge (zipmap (keys before) (repeat nil)) p {:kotoba.issue.proposal/status :proposed})]
+    (when-not (text? id)
+      (throw (ex-info "The id of a proposal is a text" {:proposal-id id})))
+    (when-not (contains? risks risk)
+      (throw (ex-info "Unknown proposal risk" {:risk risk})))
+    (when-not (= :proposed status)
+      (throw (ex-info "A new proposal has the status :proposed" {:proposal-id id :status status})))
+    (when (contains? (conj terminal-statuses :merging) (:kotoba.issue.proposal/status before))
+      (throw (ex-info "Proposal has already run or ended; use another id" {:proposal-id id})))
+    (when (and (contains? human-only-risks (:kotoba.issue.proposal/risk before))
+               (not (contains? human-only-risks risk)))
+      (throw (ex-info "A lower risk needs another id" {:proposal-id id :risk risk})))
     (store/put-entity! s :proposal id p)
     (store/append-audit! s (audit {:id (str "propose:" id)
                                     :type :proposal/proposed
                                     :issue (:kotoba.issue.proposal/issue p)
                                     :proposal id
-                                    :source-event (pr-str p)}))
+                                    :source-event (text p)}))
     (store/get-entity s :proposal id)))
 
 (defn approval-required?
+  "False only for a known risk outside `human-only-risks` that AUTONOMY maps to :auto."
   ([risk] (approval-required? {:read-only :auto} risk))
-  ([autonomy risk] (not= :auto (get autonomy risk :approve))))
+  ([autonomy risk]
+   (or (not (contains? risks risk))
+       (contains? human-only-risks risk)
+       (not= :auto (get autonomy risk :approve)))))
 
 (defn route
   "Return :auto-mergeable or :awaiting-review for a proposal under an autonomy policy."
@@ -110,6 +165,35 @@
 
 ;; ---------- review ----------
 
+(defn- decider? [d]
+  (and (map? d) (text? (:id d)) (contains? decider-kinds (:kind d))))
+
+(defn- grant?
+  "A grant is a person's permission given in advance: {:id <text> :used-by <decider>}.
+  The decider stays the person, and :used-by is the :agent or :auto that used it."
+  [grant decider]
+  (and (map? grant) (text? (:id grant))
+       (decider? (:used-by grant))
+       (not= :human (:kind (:used-by grant)))
+       (= :human (:kind decider))))
+
+(defn- verdict-problem
+  "Why DECIDER (with GRANT) cannot give VERDICT on a proposal of RISK, or nil."
+  [risk verdict decider grant]
+  (cond
+    (not (decider? decider)) :invalid-decider
+    (not (or (nil? grant) (grant? grant decider))) :invalid-grant
+    (not= :approve verdict) nil
+    (not (contains? risks risk)) :unknown-risk
+    (and (contains? human-only-risks risk) (not= :human (:kind decider))) :human-approval-required))
+
+(defn- content
+  "What a verdict is about: the stored proposal without its status."
+  [p]
+  (dissoc p :kotoba.issue.proposal/status))
+
+(defn- review-id [proposal-id status] (str "review:" proposal-id ":" (name status)))
+
 (defn- guard-not-terminal! [s proposal-id]
   (when (contains? terminal-statuses (:kotoba.issue.proposal/status (store/get-entity s :proposal proposal-id)))
     (throw (ex-info "Proposal is already terminal" {:proposal-id proposal-id}))))
@@ -118,28 +202,57 @@
   {:approve :approved :reject :rejected :request-changes :changes-requested})
 
 (defn review!
-  "Record a verdict on a proposal. verdict in #{:approve :reject :request-changes}."
-  [s proposal-id verdict {:keys [decider note]}]
+  "Record a verdict on a proposal. verdict in #{:approve :reject :request-changes}.
+
+  :decider  required, {:id <text> :kind :human | :agent | :auto}
+  :grant    optional, {:id <text> :used-by {:id <text> :kind :agent | :auto}}: the
+            person in :decider allowed this in advance, and :used-by used it
+
+  :seen     optional, the proposal as the person saw it: the verdict is refused
+            if another one is stored now
+  :note     optional text
+
+  A proposal that is :merging takes only a :reject by a :human, which ends one
+  whose process stopped.
+
+  An approval counts for the proposal as it is stored now. `merge!` refuses it
+  once the proposal has changed."
+  [s proposal-id verdict {:keys [decider grant note seen] :as opts}]
   (when-not (contains? verdicts verdict)
     (throw (ex-info "Unknown review verdict" {:verdict verdict})))
-  (guard-not-terminal! s proposal-id)
-  (let [p (store/get-entity s :proposal proposal-id)
+  (let [seen (plain seen)
+        _ (guard-not-terminal! s proposal-id)
+        p (store/get-entity s :proposal proposal-id)
         status (verdict->status verdict)
-        review-id (str "review:" proposal-id ":" (name status))]
+        review-id (review-id proposal-id status)
+        problem (cond
+                  (nil? p) :unknown-proposal
+                  (not (or (nil? note) (string? note))) :invalid-note
+                  (and (= :merging (:kotoba.issue.proposal/status p))
+                       (not (and (= :reject verdict) (= :human (:kind decider))))) :already-running
+                  (and (contains? opts :seen) (not= (content seen) (content p))) :changed-since-seen
+                  :else (verdict-problem (:kotoba.issue.proposal/risk p) verdict decider grant))
+        _ (when problem
+            (throw (ex-info "Review refused" {:reason problem :proposal-id proposal-id :verdict verdict})))
+        decider (select-keys decider [:id :kind])
+        grant (when grant {:id (:id grant) :used-by (select-keys (:used-by grant) [:id :kind])})]
     (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status status})
     (store/put-entity! s :review review-id
                         {:kotoba.issue.review/id review-id
                          :kotoba.issue.review/proposal proposal-id
                          :kotoba.issue.review/verdict verdict
                          :kotoba.issue.review/decider decider
+                         ;; written even when nil: put-entity! merges
+                         :kotoba.issue.review/grant grant
+                         :kotoba.issue.review/content (content p)
                          :kotoba.issue.review/decided-at (now)
                          :kotoba.issue.review/note note})
     (store/append-audit! s (audit {:id review-id
                                     :type (keyword "review" (name status))
                                     :issue (:kotoba.issue.proposal/issue p)
                                     :proposal proposal-id
-                                    :source-event (pr-str {:proposal-id proposal-id :verdict verdict
-                                                            :decider decider :note note})}))
+                                    :source-event (text {:proposal-id proposal-id :verdict verdict
+                                                            :decider decider :grant grant :note note})}))
     (store/get-entity s :proposal proposal-id)))
 
 (defn approve! [s proposal-id opts] (review! s proposal-id :approve opts))
@@ -162,11 +275,73 @@
 
 ;; ---------- merge (the "PR merge triggers the action" step) ----------
 
+(defn- merge-problem
+  "Why the stored review does not allow the stored proposal P to run, or nil."
+  [s p]
+  (let [proposal-id (:kotoba.issue.proposal/id p)
+        r (store/get-entity s :review (review-id proposal-id :approved))]
+    (cond
+      (not (and (= :approve (:kotoba.issue.review/verdict r))
+                (= proposal-id (:kotoba.issue.review/proposal r)))) :no-approval
+      (not= (content p) (:kotoba.issue.review/content r)) :changed-after-approval
+      :else (verdict-problem (:kotoba.issue.proposal/risk p) :approve
+                             (:kotoba.issue.review/decider r) (:kotoba.issue.review/grant r)))))
+
+(defn- refuse-merge!
+  "Ask for a new review instead of running P."
+  [s p reason]
+  (let [proposal-id (:kotoba.issue.proposal/id p)]
+    (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :proposed})
+    (store/append-audit! s (audit {:id (str "merge:" proposal-id ":refused")
+                                    :type :merge/refused
+                                    :issue (:kotoba.issue.proposal/issue p)
+                                    :proposal proposal-id
+                                    :source-event (text {:reason reason})}))
+    {:proposal-id proposal-id :status :refused :reason reason}))
+
+(defn- run-handler! [s handlers p]
+  (let [proposal-id (:kotoba.issue.proposal/id p)
+        kind (:kotoba.issue.proposal/kind p)
+        handler (or (get handlers kind) (get handlers :default))]
+    (try
+      (if-not handler
+        (do
+          (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :failed})
+          (store/append-audit! s (audit {:id (str "merge:" proposal-id ":failed")
+                                          :type :merge/failed
+                                          :issue (:kotoba.issue.proposal/issue p)
+                                          :proposal proposal-id
+                                          :source-event (text {:reason :missing-handler :kind kind})}))
+          {:proposal-id proposal-id :status :failed :reason :missing-handler})
+        (let [_ (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :merging})
+              result (handler p)]
+          (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :merged})
+          (store/append-audit! s (audit {:id (str "merge:" proposal-id ":merged")
+                                          :type :merge/merged
+                                          :issue (:kotoba.issue.proposal/issue p)
+                                          :proposal proposal-id
+                                          :source-event (text {:kind kind :result result})}))
+          {:proposal-id proposal-id :status :merged}))
+      (catch #?(:clj Throwable :cljs :default) t
+        (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :failed})
+        (store/append-audit! s (audit {:id (str "merge:" proposal-id ":failed")
+                                        :type :merge/failed
+                                        :issue (:kotoba.issue.proposal/issue p)
+                                        :proposal proposal-id
+                                        :source-event (text {:reason (ex-message t) :kind kind})}))
+        {:proposal-id proposal-id :status :failed :reason (ex-message t)}))))
+
 (defn merge!
   "Execute approved proposals through caller-supplied handlers keyed by
   :kotoba.issue.proposal/kind. merge! only owns the state machine + audit;
   handlers decide *how* a kind of proposal is realized. Missing handlers mark
   the proposal :failed instead of executing arbitrary work.
+
+  The status :approved is not enough: before a handler runs, the stored review
+  must approve exactly the stored proposal, with a decider that its risk
+  allows. Otherwise the result is :refused and the proposal waits for a new
+  review as :proposed. It is :merging while its handler runs, so one approval
+  runs it once; if the process ends in between it stays so, for a person to see.
 
   Without opts, this sweeps EVERY currently :approved proposal in the store
   -- pass {:proposal-id id} to scope it to just one (the caller's own),
@@ -176,45 +351,26 @@
   merge!)."
   ([s handlers] (merge! s handlers {}))
   ([s handlers opts]
-   (mapv
-    (fn [p]
-      (let [proposal-id (:kotoba.issue.proposal/id p)
-            kind (:kotoba.issue.proposal/kind p)
-            handler (or (get handlers kind) (get handlers :default))]
-        (try
-          (if-not handler
-            (do
-              (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :failed})
-              (store/append-audit! s (audit {:id (str "merge:" proposal-id ":failed")
-                                              :type :merge/failed
-                                              :issue (:kotoba.issue.proposal/issue p)
-                                              :proposal proposal-id
-                                              :source-event (pr-str {:reason :missing-handler :kind kind})}))
-              {:proposal-id proposal-id :status :failed :reason :missing-handler})
-            (let [result (handler p)]
-              (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :merged})
-              (store/append-audit! s (audit {:id (str "merge:" proposal-id ":merged")
-                                              :type :merge/merged
-                                              :issue (:kotoba.issue.proposal/issue p)
-                                              :proposal proposal-id
-                                              :source-event (pr-str {:kind kind :result result})}))
-              {:proposal-id proposal-id :status :merged}))
-          (catch #?(:clj Throwable :cljs :default) t
-            (store/put-entity! s :proposal proposal-id {:kotoba.issue.proposal/status :failed})
-            (store/append-audit! s (audit {:id (str "merge:" proposal-id ":failed")
-                                            :type :merge/failed
-                                            :issue (:kotoba.issue.proposal/issue p)
-                                            :proposal proposal-id
-                                            :source-event (pr-str {:reason (ex-message t) :kind kind})}))
-            {:proposal-id proposal-id :status :failed :reason (ex-message t)}))))
-    (approved-proposals s opts))))
+   (into []
+         (keep (fn [listed]
+                 ;; read again: an earlier handler of this sweep may have changed it
+                 (let [p (store/get-entity s :proposal (:kotoba.issue.proposal/id listed))]
+                   (when (= :approved (:kotoba.issue.proposal/status p))
+                     (if-let [reason (merge-problem s p)]
+                       (refuse-merge! s p reason)
+                       (run-handler! s handlers p))))))
+         (approved-proposals s opts))))
 
 (defn dry-run!
-  "Auto-approve every :proposed proposal, then merge! -- for tests/CLI only,
-  since it skips real review."
+  "Auto-approve the :proposed proposals, then merge! -- for tests/CLI only,
+  since it skips real review. Proposals with a risk in `human-only-risks` are
+  left for a person, whoever the decider is, and listed under :awaiting-human."
   ([s handlers] (dry-run! s handlers {}))
-  ([s handlers {:keys [decider note] :or {decider "kotoba-issue-dry-run" note "dry run"} :as opts}]
-   (let [pending (store/list-entities s :proposal #(= :proposed (:kotoba.issue.proposal/status %)))
+  ([s handlers {:keys [decider note] :or {decider {:id "kotoba-issue-dry-run" :kind :auto} note "dry run"} :as opts}]
+   (let [{pending false human true}
+         (group-by #(contains? human-only-risks (:kotoba.issue.proposal/risk %))
+                   (store/list-entities s :proposal #(= :proposed (:kotoba.issue.proposal/status %))))
          approved (mapv #(approve! s (:kotoba.issue.proposal/id %) {:decider decider :note note}) pending)]
      {:approved (mapv :kotoba.issue.proposal/id approved)
+      :awaiting-human (mapv :kotoba.issue.proposal/id human)
       :merged (merge! s handlers opts)})))
