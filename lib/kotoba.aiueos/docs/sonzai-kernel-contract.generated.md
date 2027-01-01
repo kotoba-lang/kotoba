@@ -1,14 +1,14 @@
 <!-- GENERATED FILE: DO NOT EDIT BY HAND.
      Source: lib/kotoba.aiueos/os/aiueos/sonzai-oac/aiueos_kernel_contract.kotoba
-     Ontology CID: bafyreigtyf7tpg4jd4y4wvdx2zpvwr3ikjk4ngyo2adyl7af5dr6itleru
+     Ontology CID: bafyreihe2nuccyerq6ivn6ptz2y2rx6b3xhlixkgqbnmngimy27uymidsm
      Driver: tools/sonzai-aiueos-driver.mts -->
 # AIUEOS M3 Kernel Contract (OaC-Driven Design Projection)
 
 - **Ontology Module**: `aiueos.kernel.m3.contract`
 - **Schema Version**: `kotoba/oac/v1`
-- **Ontology CID (`:cid/ontology`)**: `bafyreigtyf7tpg4jd4y4wvdx2zpvwr3ikjk4ngyo2adyl7af5dr6itleru` (`29023` DAG-CBOR bytes)
-- **Canonical Source SHA-256**: `cff3edad45d6c572679516464c424aec26f6d08c332811ec4b2991c2c911b961`
-- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `34` fail-closed negative mutation controls
+- **Ontology CID (`:cid/ontology`)**: `bafyreihe2nuccyerq6ivn6ptz2y2rx6b3xhlixkgqbnmngimy27uymidsm` (`29693` DAG-CBOR bytes)
+- **Canonical Source SHA-256**: `43e663cc3bb8e709d3295b9d2046af0072ac08ffb868d81b1c1de739648b9b47`
+- **M3 Scope**: `17` pure-Kotoba `ELF64 ET_REL` modules, `133` C-ABI exports, `36` fail-closed negative mutation controls
 - **Harness**: Amu-compiled Kotoba (`harness/*.kotoba`); C = `0/220` LOC, QEMU exit code = `85`, expected serial markers = `11`
 
 ## KOTOBA-296 Physical Claim Ceiling
@@ -62,7 +62,7 @@
 | `:aiueos/o1-smp-context-switch` | 5 | `:grant/smp-sched` | `:host-grant-intersection` | Preemptive SMP context-switch and affinity admission boundary. |
 | `:aiueos/o1-oac-stage-verdict` | 5 | `:grant/kernel-verdict` | `:host-grant-intersection` | Pure-Kotoba O1 kernel stage-verdict orchestrator replacing C verdict logic. |
 
-## 4. All 34 Mandatory Negative Mutation Controls
+## 4. All 36 Mandatory Negative Mutation Controls
 
 | # | Mutant ID | Target | Expected Fail Marker | Description |
 | ---: | --- | --- | --- | --- |
@@ -100,3 +100,5 @@
 | 32 | `thl-conn-egress-bypass` | `o1_treble_hal_live` | `AIUEOS_M3_TREBLE_HAL_LIVE_FAIL` | Weaken Connectivity HAL Green-Cross default-egress-off gate (-1820). |
 | 33 | `sys-pms-dangerous-bypass` | `o1_system_server_live` | `AIUEOS_M3_SYSTEM_SERVER_LIVE_FAIL` | Weaken PMS runtime dangerous permission default-deny refusal (-1913). |
 | 34 | `sys-wms-tapjack-bypass` | `o1_system_server_live` | `AIUEOS_M3_SYSTEM_SERVER_LIVE_FAIL` | Weaken WMS cross-UID overlay anti-tapjacking refusal (-1935). |
+| 35 | `wvw-egress-default-bypass` | `o1_webview_live` | `AIUEOS_M3_WEBVIEW_LIVE_FAIL` | Weaken WebView Green-Cross default-egress-off and origin allowlist gate (-2022). |
+| 36 | `wvw-ssrf-private-bypass` | `o1_webview_live` | `AIUEOS_M3_WEBVIEW_LIVE_FAIL` | Weaken WebView SSRF private/loopback/CGNAT/metadata IPv4 refusal (-2021). |
