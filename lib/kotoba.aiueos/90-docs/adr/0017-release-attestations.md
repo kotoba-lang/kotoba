@@ -67,9 +67,11 @@ Signing is Ed25519 over the canonical document form owned by
 and a bundle sign the same way. A second canonicalizer would be a
 signature-confusion hazard, not a convenience.
 
-The production key stays offline: `-main` emits unsigned documents and the
-caller signs them, the same split the release-receipt signing already uses.
-Tests sign with an ephemeral keypair, as the release-receipt signing gate does.
+No production signing or update key is configured yet; any future production
+key must stay offline and outside this repository. `-main` emits unsigned
+documents so signing stays strictly caller-side, and normal UEFI bootloader
+builds (`os/aiueos/uefi/main.c`) fail closed and refuse update volumes until a
+production update key is configured. The attestation tests sign with an ephemeral keypair.
 
 ### The artifact digest is an input
 
