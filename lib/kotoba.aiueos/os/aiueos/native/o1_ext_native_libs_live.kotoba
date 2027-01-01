@@ -1,0 +1,422 @@
+(ns aiueos.native.o1-ext-native-libs-live
+  ;; KOTOBA-1045 / KOTOBA-1050 / KOTOBA-1051 gap node os-ext-native-libs (stage bit 25):
+  ;; Live .bss-backed pure-Kotoba external native library admission, 7-bit ELF
+  ;; hardening gate, KOTOBA-262 Hermes/unapproved-runtime hard-deny, NDK public
+  ;; symbol allowlist, ADR-0093 secret-handoff guard, kill-switch revocation, and
+  ;; fuel-bounded seccomp/JNI sandbox runtime.
+  ;; Honest boundary: freestanding M3 policy & runtime containment layer ONLY —
+  ;; NOT loading or executing real third-party C/C++/Rust .so binaries (Skia,
+  ;; SQLite, BoringSSL, Vulkan ICDs, or codecs). Zero C, zero assembly, zero heap.
+  ;;
+  ;; Static memory (2 x 4096 B = 8 KiB .bss, Amu ADR 0385 / 0387):
+  ;;   bss-addr-0-4096:
+  ;;     0..511    : 16 admitted external .so library slots (1..15, 32 B each:
+  ;;                 +0 hdr, +8 sha_digest, +16 harden_flags, +24 ndk_cap_mask)
+  ;;                 hdr: active(0)|revoked(1)|abi(2..3)|kind(4..7)|gen(8..23)|owner_uid(32..55)
+  ;;                 abi: 1=x86_64 2=aarch64; kind: 1=codec 2=gfx 3=crypto 4=sqlite 5=ndk 6=ml 7=hermes(DENY)
+  ;;     512..1023 : 16 isolated foreign-lib sandbox / JNI ctx slots (1..15, 32 B each:
+  ;;                 +0 hdr, +8 lib_handle, +16 fuel_rem, +24 call_count)
+  ;;                 hdr: active(0)|seccomp_strict(1)|egress_blocked(2)|gen(8..23)|owner_uid(32..55)
+  ;;     1024..1143: atomics (1024 spinlock, 1032 init, 1040 min_ndk_api,
+  ;;                 1048 host_abi, 1056 live_libs, 1064 next_lib_gen,
+  ;;                 1072 live_ctx, 1080 next_ctx_gen, 1088 calls_ok,
+  ;;                 1096 denial_count, 1104 op_count, 1112 harden_blocks,
+  ;;                 1120 abi_sym_blocks, 1128 sandbox_blocks, 1136 next_sym_gen)
+  ;;   bss-addr-1-4096:
+  ;;     0..511    : 16 NDK public symbol allowlist slots (1..15, 32 B each:
+  ;;                 +0 hdr, +8 sym_hash, +16 cap_bit, +24 fuel_cost)
+  ;;                 hdr: active(0)|public_ndk(1)|tier(2..3)|gen(8..23)|min_api(24..31)
+  (:export [o1_enl_init
+            o1_enl_ndk_sym
+            o1_enl_admit
+            o1_enl_bind
+            o1_enl_call
+            o1_enl_fuel
+            o1_enl_revoke
+            o1_enl_query]))
+
+(defn- bss-addr-0-4096 [] 0)
+(defn- bss-addr-1-4096 [] 0)
+
+(defn- p0-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-0-4096) 4096 off))
+(defn- p0-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-0-4096) 4096 off v))
+(defn- p1-get [off :i64] :i64 (kernel-load-u64-4k (bss-addr-1-4096) 4096 off))
+(defn- p1-set [off :i64 v :i64] :i64 (kernel-store-u64-4k (bss-addr-1-4096) 4096 off v))
+
+;; ---- Atomic SMP helpers ----
+(defn- spin-lock [rem :i64] :i64
+  (cond
+    (<= rem 0) -963
+    (= (kernel-atomic-cas64 (+ (bss-addr-0-4096) 1024) 0 1) 0) 0
+    :else (spin-lock (- rem 1))))
+
+(defn- spin-unlock [] :i64 (kernel-atomic-store-rel (+ (bss-addr-0-4096) 1024) 0))
+(defn- bump [off :i64] :i64 (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) 1))
+(defn- bump-by [off :i64 d :i64] :i64 (kernel-atomic-fetch-add64 (+ (bss-addr-0-4096) off) d))
+(defn- load-a [off :i64] :i64 (kernel-atomic-load-acq (+ (bss-addr-0-4096) off)))
+(defn- store-r [off :i64 v :i64] :i64 (kernel-atomic-store-rel (+ (bss-addr-0-4096) off) v))
+(defn- init-ok? [] :bool (= (load-a 1032) 1))
+(defn- priv-caller? [u :i64] :bool (or (= u 0) (= u 1000)))
+(defn- valid-slot15? [s :i64] :bool (and (>= s 1) (<= s 15)))
+(defn- valid-app-uid? [u :i64] :bool (and (>= u 10000) (<= u 19999)))
+
+(defn- zero-u64-arr [base :i64 idx :i64 cnt :i64] :i64
+  (if (>= idx cnt) 0
+    (let [w (kernel-store-u64-4k base 4096 (* idx 8) 0)]
+      (zero-u64-arr base (+ idx 1) cnt))))
+
+;; ---- External .so library slots (bss0 0..511) ----
+(defn- lib-off [s :i64] :i64 (* s 32))
+(defn- lib-hdr-get [s :i64] :i64 (p0-get (lib-off s)))
+(defn- lib-hdr-set [s :i64 w :i64] :i64 (p0-set (lib-off s) w))
+(defn- lib-sha-set [s :i64 v :i64] :i64 (p0-set (+ (lib-off s) 8) v))
+(defn- lib-hrd-set [s :i64 v :i64] :i64 (p0-set (+ (lib-off s) 16) v))
+(defn- lib-cap-get [s :i64] :i64 (p0-get (+ (lib-off s) 24)))
+(defn- lib-cap-set [s :i64 v :i64] :i64 (p0-set (+ (lib-off s) 24) v))
+(defn- lib-act [w :i64] :i64 (bit-and w 1))
+(defn- lib-rev [w :i64] :i64 (bit-and (u64-shift-right w 1) 1))
+(defn- lib-abi [w :i64] :i64 (bit-and (u64-shift-right w 2) 3))
+(defn- lib-kind [w :i64] :i64 (bit-and (u64-shift-right w 4) 15))
+(defn- lib-gen [w :i64] :i64 (bit-and (u64-shift-right w 8) 65535))
+(defn- lib-uid [w :i64] :i64 (bit-and (u64-shift-right w 32) 16777215))
+(defn- lib-pack [act :i64 rev :i64 abi :i64 kind :i64 gen :i64 uid :i64] :i64
+  (bit-or (bit-and act 1)
+    (bit-or (* (bit-and rev 1) 2)
+      (bit-or (* (bit-and abi 3) 4)
+        (bit-or (* (bit-and kind 15) 16)
+          (bit-or (* (bit-and gen 65535) 256)
+                  (* (bit-and uid 16777215) 4294967296)))))))
+
+(defn- find-free-lib [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (lib-act (lib-hdr-get i)) 0) i
+    :else (find-free-lib (+ i 1))))
+
+(defn- check-lib-handle [h :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (lib-hdr-get slot)]
+          (cond
+            (or (= (lib-act w) 0) (not (= (lib-gen w) hgen))) -9
+            :else slot)))))
+
+;; ---- Sandbox / JNI context slots (bss0 512..1023) ----
+(defn- ctx-off [s :i64] :i64 (+ 512 (* s 32)))
+(defn- ctx-hdr-get [s :i64] :i64 (p0-get (ctx-off s)))
+(defn- ctx-hdr-set [s :i64 w :i64] :i64 (p0-set (ctx-off s) w))
+(defn- ctx-lib-get [s :i64] :i64 (p0-get (+ (ctx-off s) 8)))
+(defn- ctx-lib-set [s :i64 v :i64] :i64 (p0-set (+ (ctx-off s) 8) v))
+(defn- ctx-fuel-get [s :i64] :i64 (p0-get (+ (ctx-off s) 16)))
+(defn- ctx-fuel-set [s :i64 v :i64] :i64 (p0-set (+ (ctx-off s) 16) v))
+(defn- ctx-cnt-get [s :i64] :i64 (p0-get (+ (ctx-off s) 24)))
+(defn- ctx-cnt-set [s :i64 v :i64] :i64 (p0-set (+ (ctx-off s) 24) v))
+(defn- ctx-act [w :i64] :i64 (bit-and w 1))
+(defn- ctx-gen [w :i64] :i64 (bit-and (u64-shift-right w 8) 65535))
+(defn- ctx-uid [w :i64] :i64 (bit-and (u64-shift-right w 32) 16777215))
+(defn- ctx-pack [act :i64 scmp :i64 egrb :i64 gen :i64 uid :i64] :i64
+  (bit-or (bit-and act 1)
+    (bit-or (* (bit-and scmp 1) 2)
+      (bit-or (* (bit-and egrb 1) 4)
+        (bit-or (* (bit-and gen 65535) 256)
+                (* (bit-and uid 16777215) 4294967296))))))
+
+(defn- find-free-ctx [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (ctx-act (ctx-hdr-get i)) 0) i
+    :else (find-free-ctx (+ i 1))))
+
+(defn- check-ctx-handle [h :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (ctx-hdr-get slot)]
+          (cond
+            (or (= (ctx-act w) 0) (not (= (ctx-gen w) hgen))) -9
+            :else slot)))))
+
+;; ---- NDK Public Symbol Allowlist slots (bss1 0..511) ----
+(defn- sym-off [s :i64] :i64 (* s 32))
+(defn- sym-hdr-get [s :i64] :i64 (p1-get (sym-off s)))
+(defn- sym-hdr-set [s :i64 w :i64] :i64 (p1-set (sym-off s) w))
+(defn- sym-hash-get [s :i64] :i64 (p1-get (+ (sym-off s) 8)))
+(defn- sym-hash-set [s :i64 v :i64] :i64 (p1-set (+ (sym-off s) 8) v))
+(defn- sym-cap-get [s :i64] :i64 (p1-get (+ (sym-off s) 16)))
+(defn- sym-cap-set [s :i64 v :i64] :i64 (p1-set (+ (sym-off s) 16) v))
+(defn- sym-cost-get [s :i64] :i64 (p1-get (+ (sym-off s) 24)))
+(defn- sym-cost-set [s :i64 v :i64] :i64 (p1-set (+ (sym-off s) 24) v))
+(defn- sym-act [w :i64] :i64 (bit-and w 1))
+(defn- sym-gen [w :i64] :i64 (bit-and (u64-shift-right w 8) 65535))
+(defn- sym-pack [act :i64 pub :i64 tier :i64 gen :i64 min-api :i64] :i64
+  (bit-or (bit-and act 1)
+    (bit-or (* (bit-and pub 1) 2)
+      (bit-or (* (bit-and tier 3) 4)
+        (bit-or (* (bit-and gen 65535) 256)
+                (* (bit-and min-api 255) 16777216))))))
+
+(defn- find-free-sym [i :i64] :i64
+  (cond
+    (> i 15) -1
+    (= (sym-act (sym-hdr-get i)) 0) i
+    :else (find-free-sym (+ i 1))))
+
+(defn- check-sym-handle [h :i64] :i64
+  (let [slot (bit-and h 63)
+        hgen (u64-shift-right h 6)]
+    (cond
+      (or (not (valid-slot15? slot)) (<= hgen 0)) -9
+      :else
+        (let [w (sym-hdr-get slot)]
+          (cond
+            (or (= (sym-act w) 0) (not (= (sym-gen w) hgen))) -9
+            :else slot)))))
+
+(defn- sym-find [i :i64 shash :i64] :i64
+  (cond
+    (> i 15) -1
+    :else
+      (let [sw (sym-hdr-get i)]
+        (if (and (= (sym-act sw) 1) (= (sym-hash-get i) shash))
+          i
+          (sym-find (+ i 1) shash)))))
+
+;; ---- Locked operations ----
+(defn- ndk-sym-locked [op :i64 sh :i64 atp :i64 cc :i64 cuid :i64] :i64
+  (cond
+    (not (priv-caller? cuid)) -1
+    (= op 1)
+      (let [min-api (bit-and atp 255)
+            tier (bit-and (u64-shift-right atp 8) 15)
+            pub (bit-and (u64-shift-right atp 12) 1)
+            cbit (bit-and cc 65535)
+            cost (bit-and (u64-shift-right cc 16) 65535)]
+        (cond
+          (or (<= sh 0) (< min-api 29) (> min-api 40) (< tier 1) (> tier 3) (< cbit 1) (< cost 1)) -22
+          (= pub 0) (let [a (bump 1120) d (bump 1096)] -2205)
+          :else
+            (let [slot (find-free-sym 1)]
+              (if (< slot 0) -2206
+                (let [gen (bump 1136)
+                      a (sym-hdr-set slot (sym-pack 1 1 tier gen min-api))
+                      b (sym-hash-set slot sh)
+                      c (sym-cap-set slot cbit)
+                      e (sym-cost-set slot cost)
+                      o (bump 1104)]
+                  (+ slot (* gen 64)))))))
+    (= op 2)
+      (let [slot (check-sym-handle sh)]
+        (if (< slot 0) slot
+          (let [a (sym-hdr-set slot 0)
+                b (sym-hash-set slot 0)
+                c (sym-cap-set slot 0)
+                e (sym-cost-set slot 0)
+                o (bump 1104)]
+            0)))
+    :else -22))
+
+(defn- admit-locked [ouid :i64 meta :i64 sha :i64 cmask :i64 cuid :i64] :i64
+  (let [abi (bit-and meta 15)
+        kind (bit-and (u64-shift-right meta 4) 15)
+        napi (bit-and (u64-shift-right meta 8) 255)
+        harden (bit-and (u64-shift-right meta 16) 255)]
+    (cond
+      (not (priv-caller? cuid)) -1
+      (not (valid-app-uid? ouid)) (let [d (bump 1096)] -2210)
+      (= kind 7) (let [h (bump 1112) d (bump 1096)] -2211)
+      (or (< abi 1) (> abi 2) (< kind 1) (> kind 6)) -22
+      (<= sha 0) (let [h (bump 1112) d (bump 1096)] -2212)
+      (= (bit-and abi (load-a 1048)) 0) (let [a (bump 1120) d (bump 1096)] -2213)
+      (< napi (load-a 1040)) (let [a (bump 1120) d (bump 1096)] -2214)
+      ;; Mutant 1 (enl-hardening-bypass) unique target: require all 7 ELF/supply-chain hardening bits.
+      (not (= (bit-and harden 127) 127)) (let [h (bump 1112) d (bump 1096)] -2215)
+      (not (= (bit-and cmask 65536) 0)) (let [s (bump 1128) d (bump 1096)] -2216)
+      (or (< cmask 0) (> cmask 65535)) -22
+      :else
+        (let [slot (find-free-lib 1)]
+          (if (< slot 0) -2217
+            (let [gen (bump 1064)
+                  a (lib-hdr-set slot (lib-pack 1 0 abi kind gen ouid))
+                  b (lib-sha-set slot sha)
+                  c (lib-hrd-set slot harden)
+                  e (lib-cap-set slot cmask)
+                  n (bump 1056)
+                  o (bump 1104)]
+              (+ slot (* gen 64))))))))
+
+(defn- bind-locked [lh :i64 sfl :i64 fuel :i64 cuid :i64] :i64
+  (let [lslot (check-lib-handle lh)]
+    (cond
+      (< lslot 0) lslot
+      :else
+        (let [lw (lib-hdr-get lslot)
+              luid (lib-uid lw)]
+          (cond
+            (and (not (= cuid luid)) (not (priv-caller? cuid))) -1
+            (= (lib-rev lw) 1) (let [s (bump 1128) d (bump 1096)] -2220)
+            (= (bit-and sfl 1) 0) (let [s (bump 1128) d (bump 1096)] -2221)
+            (= (bit-and sfl 2) 0) (let [s (bump 1128) d (bump 1096)] -2222)
+            (or (< fuel 1) (> fuel 1048576)) (let [s (bump 1128) d (bump 1096)] -2223)
+            :else
+              (let [slot (find-free-ctx 1)]
+                (if (< slot 0) -2224
+                  (let [gen (bump 1080)
+                        a (ctx-hdr-set slot (ctx-pack 1 1 1 gen luid))
+                        b (ctx-lib-set slot lh)
+                        c (ctx-fuel-set slot fuel)
+                        e (ctx-cnt-set slot 0)
+                        n (bump 1072)
+                        o (bump 1104)]
+                    (+ slot (* gen 64))))))))))
+
+(defn- call-locked [ch :i64 shash :i64 sys-fl :i64 sec-fl :i64 cuid :i64] :i64
+  (let [cslot (check-ctx-handle ch)]
+    (cond
+      (< cslot 0) cslot
+      :else
+        (let [cw (ctx-hdr-get cslot)
+              cuid-own (ctx-uid cw)
+              lslot (check-lib-handle (ctx-lib-get cslot))]
+          (cond
+            (and (not (= cuid cuid-own)) (not (priv-caller? cuid))) -1
+            (or (< lslot 0) (= (lib-rev (lib-hdr-get lslot)) 1)) (let [s (bump 1128) d (bump 1096)] -2220)
+            (<= shash 0) -22
+            ;; Mutant 2 (enl-seccomp-escape-bypass) unique target: block execve/ptrace, raw socket, and /dev escape.
+            (not (= (bit-and sys-fl 7) 0)) (let [s (bump 1128) d (bump 1096)] -2230)
+            (not (= (bit-and sec-fl 1) 0)) (let [s (bump 1128) d (bump 1096)] -2231)
+            :else
+              (let [sslot (sym-find 1 shash)]
+                (cond
+                  (< sslot 0) (let [a (bump 1120) d (bump 1096)] -2232)
+                  (= (bit-and (sym-cap-get sslot) (lib-cap-get lslot)) 0) (let [a (bump 1120) d (bump 1096)] -2233)
+                  :else
+                    (let [frem (ctx-fuel-get cslot)
+                          cost (sym-cost-get sslot)]
+                      (if (< frem cost)
+                        (let [s (bump 1128) d (bump 1096)] -2234)
+                        (let [nf (- frem cost)
+                              w (ctx-fuel-set cslot nf)
+                              cc (ctx-cnt-set cslot (+ (ctx-cnt-get cslot) 1))
+                              ok (bump 1088)
+                              o (bump 1104)]
+                          nf))))))))))
+
+(defn- fuel-locked [ch :i64 add-f :i64 cuid :i64] :i64
+  (cond
+    (not (priv-caller? cuid)) -1
+    :else
+      (let [cslot (check-ctx-handle ch)]
+        (cond
+          (< cslot 0) cslot
+          :else
+            (let [lslot (check-lib-handle (ctx-lib-get cslot))]
+              (cond
+                (or (< lslot 0) (= (lib-rev (lib-hdr-get lslot)) 1)) (let [s (bump 1128) d (bump 1096)] -2220)
+                (or (< add-f 1) (> (+ (ctx-fuel-get cslot) add-f) 1048576)) (let [s (bump 1128) d (bump 1096)] -2223)
+                :else
+                  (let [nf (+ (ctx-fuel-get cslot) add-f)
+                        w (ctx-fuel-set cslot nf)
+                        o (bump 1104)]
+                    nf)))))))
+
+(defn- revoke-locked [op :i64 th :i64 cuid :i64] :i64
+  (cond
+    (= op 1)
+      (let [cslot (check-ctx-handle th)]
+        (cond
+          (< cslot 0) cslot
+          :else
+            (let [cw (ctx-hdr-get cslot)]
+              (if (and (not (= cuid (ctx-uid cw))) (not (priv-caller? cuid))) -1
+                (let [a (ctx-hdr-set cslot 0)
+                      b (ctx-lib-set cslot 0)
+                      c (ctx-fuel-set cslot 0)
+                      e (ctx-cnt-set cslot 0)
+                      n (bump-by 1072 -1)
+                      o (bump 1104)]
+                  0)))))
+    (not (priv-caller? cuid)) -1
+    (= op 2)
+      (let [lslot (check-lib-handle th)]
+        (if (< lslot 0) lslot
+          (let [lw (lib-hdr-get lslot)
+                a (lib-hdr-set lslot (lib-pack 1 1 (lib-abi lw) (lib-kind lw) (lib-gen lw) (lib-uid lw)))
+                o (bump 1104)]
+            1)))
+    (= op 3)
+      (let [lslot (check-lib-handle th)]
+        (if (< lslot 0) lslot
+          (let [a (lib-hdr-set lslot 0)
+                b (lib-sha-set lslot 0)
+                c (lib-hrd-set lslot 0)
+                e (lib-cap-set lslot 0)
+                n (bump-by 1056 -1)
+                o (bump 1104)]
+            0)))
+    :else -22))
+
+;; ---- Exported C-ABI Kernel Functions (8 exports, <= 5 :i64 params each) ----
+(defn o1_enl_init [min-ndk-api :i64 host-abi :i64] :i64
+  (cond
+    (or (< min-ndk-api 29) (> min-ndk-api 40) (< host-abi 1) (> host-abi 3)) -22
+    :else
+      (let [z0 (zero-u64-arr (bss-addr-0-4096) 0 512)
+            z1 (zero-u64-arr (bss-addr-1-4096) 0 512)
+            na (store-r 1040 min-ndk-api)
+            ha (store-r 1048 host-abi)
+            lg (store-r 1064 1)
+            cg (store-r 1080 1)
+            sg (store-r 1136 1)
+            lk (store-r 1024 0)
+            in (store-r 1032 1)]
+        1)))
+
+(defn o1_enl_ndk_sym [op :i64 sym-hash :i64 api-tier-pub :i64 cap-and-cost :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2200
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (ndk-sym-locked op sym-hash api-tier-pub cap-and-cost caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_enl_admit [owner-uid :i64 meta :i64 sha-digest :i64 cap-mask :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2200
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (admit-locked owner-uid meta sha-digest cap-mask caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_enl_bind [lib-h :i64 seccomp-fl :i64 fuel-budget :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2200
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (bind-locked lib-h seccomp-fl fuel-budget caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_enl_call [ctx-h :i64 sym-hash :i64 sys-flags :i64 secret-flags :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2200
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (call-locked ctx-h sym-hash sys-flags secret-flags caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_enl_fuel [ctx-h :i64 add-fuel :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2200
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (fuel-locked ctx-h add-fuel caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_enl_revoke [op :i64 target-h :i64 caller-uid :i64] :i64
+  (if (not (init-ok?)) -2200
+    (let [lk (spin-lock 64)]
+      (if (< lk 0) lk (let [r (revoke-locked op target-h caller-uid) u (spin-unlock)] r)))))
+
+(defn o1_enl_query [sel :i64 arg :i64] :i64
+  (cond
+    (= sel 0) (load-a 1056)
+    (= sel 1) (load-a 1072)
+    (= sel 2) (load-a 1088)
+    (= sel 3) (load-a 1040)
+    (= sel 4) (load-a 1048)
+    (= sel 5) (load-a 1096)
+    (= sel 6) (load-a 1104)
+    (= sel 7) (load-a 1024)
+    (= sel 8) (load-a 1112)
+    (= sel 9) (load-a 1120)
+    (= sel 10) (load-a 1128)
+    :else -22))

@@ -989,3 +989,68 @@ All `38 / 38` mutant SHA-256 digests (`gad@gad` KVM):
 - `awa-grant-isolation-bypass`: `cd6679abd4ce1fb90aa72e3a705ff06f393118c80cfd39645837d3caf597ebb5` (`exit=87`, `AIUEOS_M3_MISMATCH awa.rt_hno got=1 want=-2133`, `AIUEOS_M3_MISMATCH awa.rt_negr got=3 want=-2133`, `AIUEOS_M3_MISMATCH awa.rt_ncrd got=3 want=-2133`, `AIUEOS_M3_AWAI_APPS_LIVE_FAIL`)
 
 Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
+
+### 0.17 KOTOBA-1045 gap node `os-ext-native-libs`: live `.bss`-backed external native library admission, 7-bit hardening, Hermes deny & seccomp/JNI sandbox (2027-01-01)
+
+`native/o1_ext_native_libs_live.kotoba` (`422` lines, `39,500 B` `.o`, `37,835 B` `.text`, `8` exports: `o1_enl_init`, `o1_enl_ndk_sym`, `o1_enl_admit`, `o1_enl_bind`, `o1_enl_call`, `o1_enl_fuel`, `o1_enl_revoke`, `o1_enl_query`; `2 x 4096 B = 8 KiB` static `.bss` via Amu ADR 0385/0387) adds the final unblocked rank 29 FRT gap node on the M3 boot path with zero C and zero assembly (`m3_entry.S` unchanged at `214 / 220` code lines, `m3_kernel.ld` unchanged at `0x400000`): NDK public symbol allowlist (refusing private/grey-list symbols), `KOTOBA-262` hard-deny of Hermes/unapproved runtimes, SHA/ABI/API-floor validation, 7-bit ELF & supply-chain hardening gate (`WX_CLEAN|NX_STACK|FULL_RELRO|NO_TEXTREL|CFI_OR_BTI|PQ_SIG|LICENSE_OK`), ADR-0093 secret capability/pointer guards, strict seccomp + egress-off sandbox binding, bounded fuel accounting, and kill-switch revocation / unload with ABA generation bumps.
+
+**Honest boundary**: this module is the freestanding pure-Kotoba M3 external-native-library admission and sandbox containment *policy & runtime* layer only — it does **not** load or execute real third-party C/C++/Rust `.so` binaries (Skia, SQLite, BoringSSL, Vulkan ICDs, codecs, or hardware DSP/GPU blobs).
+
+Stage `enl` (`m3-enl-stage.mts` -> `harness/m3_harness_enl_a.kotoba`, `18,945 B` `.text`, stage bit `25`, required mask `67108863`, `65` sequential checks; `m3_harness_chain_a.kotoba` now holds `16 / 16` externs, so any future stage bit `26+` will add a second chain shim) brings the total to `checks=907` and prints `AIUEOS_M3_EXT_NATIVE_LIBS_LIVE_OK exports=8`. Execution spans `pt0 + pt1` (`aiueos_m3_bss_end = 0x287000`, `1,508.00 KiB` headroom below `0x400000`). `sonzai-aiueos-driver` is synced to all `40` mutants (`enl-hardening-bypass`, `enl-seccomp-escape-bypass` added; `ontologyCid`: `bafyreiffqselfoqvq6svz2n42pdy4mjwxos7btlrfb3bah4bactt345e6q`, `moduleCount=17`, `totalExports=133`, `mutantCount=40`, `drifted=[]`).
+
+**Runs (2027-01-01, `gad@gad` KVM `-enable-kvm -machine q35,accel=kvm -cpu host`, Amu `7f96480cd14804c1313c2f0710367f8f8f242323` `sha256=f1356065da72e372581d2596aab72a005ab154d7341d9054a2b231a572b71764`).**
+
+| Metric | Value |
+|---|---|
+| ELF size / `.bss` end | `1,422,344 B` / `aiueos_m3_bss_end = 0x287000` (`0x253000 + 0x33b00`, 4 KiB-aligned, `1,508.00 KiB` headroom below `0x400000`, live across `pt1`) |
+| Positive `KERNEL_M3_7735HS.ELF` SHA-256 | `30e1beb26edb87707bdbc9d6cd8d25c1411d8c13e338b7c679b8772d7243f7f8` |
+| Amu `.text` / entry `.text` | `333,740 + 1,048,659 B` (`99.93%`) / `980 B` |
+| Positive exit / checks | `85` PASS / `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=907` |
+| W^X segments | `LOAD[0]` `R E`, `LOAD[1]` `R`, `LOAD[2]` `RW`, `NOTE` `R` |
+| No-NIC negative control | TRAPPED, exit `87`, `drv.probe got=-1101` |
+| Dual-ISA O1 check | PASS (`x86_64=3`, `aarch64=3`, `mutantsDiverged=3/3`; `o1_ext_native_libs_live.kotoba` itself is x86_64-only under Amu `7f96480c`, reporting `E7102 detail 1` on `aarch64-aiueos-kernel-v1`) |
+| Mutants trapped on `gad@gad` KVM | `40 / 40` (`elf-wx-rwx` rejected pre-boot with `wxOk=false`; remaining `39` `exit=87`) |
+
+All `40 / 40` mutant SHA-256 digests (`gad@gad` KVM):
+- `zygote-uid-priv`: `ce3e6bd0f0ccbde60efdeaf6c3efafb9811a457b17d93f179c865ce45fe46b09` (`exit=87`)
+- `dex-unknown-op`: `c55c6ae2add836c43d7b4481d14fa15ad2d578f0686b80633f4dc2e6fc8d138b` (`exit=87`)
+- `dex-fuel-exhaust`: `f1ebf4ec36f727a339d817fb7c54e47b4ffafe639ab8957748f983d3bceb50ba` (`exit=87`)
+- `apk-v1-only`: `e603266a6279e51ae18ba39a1d9072a8bc03fe073a1c28704bad40480501bf83` (`exit=87`)
+- `treble-vintf-domain`: `a699d370d40e2b92b54a23242aa2f2c38be889dae707504bcb99f138be4dba0a` (`exit=87`)
+- `elf-wx-rwx`: `2dff8e392686b99ce035c97f9fbb3a231caabe6555aa3ad5103c711871bb2ce6` (pre-boot W^X reject, `wxOk=false`)
+- `gpt-crc32`: `0aa8eea5d34593e8636181dc37d94a07b4bb4bdfb5487b330c70eebc1b4c2a49` (`exit=87`)
+- `amdgpu-bar-wx`: `41816f267098f458ea489791a9d45337df92c87895feaa035d4a9c2fe14329ab` (`exit=87`)
+- `o1-pte-wx`: `e042a7b0c817132eca2531345e6797b4f91890d4be4491e40eda7d6b1424bd44` (`exit=87`)
+- `o1-irq-spurious`: `61d9465c4e03a8ec5f7a073be3fa9b61f4e89908bb7975380023a302a316dc07` (`exit=87`)
+- `o1-binder-wildcard`: `c74915a13ce9077ba9f66deba2c2d6b6bc3b97af53f5c176858376b6dc0fcbee` (`exit=87`)
+- `pmw-overlap-accept`: `ecbd7f441e46b804a31b3effc8b34da65d10ebfbbbab9653c072b56ad4137119` (`exit=87`)
+- `pml-sticky-w2x`: `12b1ee1f5881fe3f2f1bf15d070fd609a7d72c23c45a4491ffca1f50c97e504f` (`exit=87`)
+- `pml-cow-no-split`: `4ae482c10f1d14120a5b34aede2f3f80a8454ecf337c63a5671aac8f03a5a725` (`exit=87`)
+- `sxs-preempt-lock-holder`: `486150bde6e13ffcbf47e9ca96523c107ecd6eaaeed4335288f73d20332df79d` (`exit=87`)
+- `sxs-fd-aba-reuse`: `5941205c2a3a3abf457e58a73bce5aa4139c92a05475af075b2cc7e416f18479` (`exit=87`)
+- `bnd-grant-bypass`: `a3dc0d38d73e17585a492e76779689ab5da6ed870a8f0ec882f84f45b883b9a4` (`exit=87`)
+- `bnd-ashmem-purge-pinned`: `31ea21dfcfca1a935cf78481b61cbca64917027225b4d555cc8b6b0f712f3c53` (`exit=87`)
+- `skm-neverallow-bypass`: `e74fa1203ce846886e7519b475c2be93519175ffcec3191c090e545d1ad66072` (`exit=87`)
+- `skm-keymint-export-raw`: `6a3cdf0fb4a725fdba0f93df49cbe03c2e1a9a10a4f642553b0bca8747d3ea93` (`exit=87`)
+- `vfs-ro-write-bypass`: `53d935ae13ec6f3ea015951112483474d779da0b7d751ae62b265ea348e0c470` (`exit=87`)
+- `vfs-path-escape-bypass`: `5b9f090ffe0e7ff0e350d108a229f8668d82307b77ae32b569e763b9bb62c06d` (`exit=87`)
+- `avb-sig-verify-bypass`: `5c0773e001224008225ca2b5d8f2a0d5d623bbe257b94af143d8e26b12354f88` (`exit=87`)
+- `avb-rollback-floor-bypass`: `2bc6945e26a9b997a9cabc874e771e3aebab8cdc1d41a362a5637ee0e16f8167` (`exit=87`)
+- `ins-ro-prop-overwrite`: `f446768ef4d21f5a3039acc695c5ba0d10e5f0be186fadf2ef67b09854829b4a` (`exit=87`)
+- `ins-egress-default-bypass`: `a838b5dd2c70e4693bf113163c3c1afb4130eaaf1411f6770a6c4aed6f8d686f` (`exit=87`)
+- `bnk-textrel-bypass`: `56eb258e72aad89f6bd761a7e816220c57b8e9f7da372ad5fad02436a479c023` (`exit=87`)
+- `bnk-relro-write-bypass`: `093f81cd7ada3a3dc4f5c42da0d24b754e8d22b5ece14e3f9022fb5acebf6836` (`exit=87`)
+- `zaa-zygote-uid-priv-bypass`: `869791b27c112f0be3a13123ec418dc9928e74f09fcc38e44226e0a52cfca2de` (`exit=87`)
+- `zaa-apk-downgrade-bypass`: `c84a1f9b90d62e95b99d020ebe09dc14bd8c8d6283587d89cf71d85e373ad129` (`exit=87`)
+- `thl-dmabuf-wx-bypass`: `6f4856ccd569680f075b28e53a90fd3388c3fbd32bf07bb4563a54278d936eff` (`exit=87`)
+- `thl-conn-egress-bypass`: `39bfdd3d02291757e0185f69e3e03f8a28fcb367d18fcba587be7bce173a03e2` (`exit=87`)
+- `sys-pms-dangerous-bypass`: `9b64ad05de39d6a8f940514ef8341e82892a4a93abbaa3d1e324bcc05a971399` (`exit=87`)
+- `sys-wms-tapjack-bypass`: `302ed080b90f107c942f0fe565ae64974ca73ca7b0d6692633bea7c281a82736` (`exit=87`)
+- `wvw-egress-default-bypass`: `b2702d479c08ee72c126cdcb78c6d9c0f0cc36fb639fc3ad70f6a1998ea9b0ee` (`exit=87`)
+- `wvw-ssrf-private-bypass`: `27c9604712c4e6972054a724532f902b2282d8cde454a6797f1b6c46a05a286d` (`exit=87`)
+- `awa-pq-sig-bypass`: `9a16819e6f3c9a0c5ae00c2f8a02add821068ff9717c6df0c7a6c9d74272b260` (`exit=87`)
+- `awa-grant-isolation-bypass`: `ea5d84b49924a40add24de2203cb2dcb765cd17a6b7037949f908850ecf12aab` (`exit=87`)
+- `enl-hardening-bypass`: `a5cdaaa864abfff787d18b9cb71655ba21e1f18c2f18afb5aa7db1f498d87672` (`exit=87`, `AIUEOS_M3_MISMATCH enl.ad_wx got=65 want=-2215`, `AIUEOS_M3_MISMATCH enl.ad_nx got=130 want=-2215`, `AIUEOS_M3_MISMATCH enl.ad_rlr got=195 want=-2215`, `AIUEOS_M3_EXT_NATIVE_LIBS_LIVE_FAIL`)
+- `enl-seccomp-escape-bypass`: `e6443c4b157f1b073374363d0472bfff5d7613be50e7d07497f44141d020cd0a` (`exit=87`, `AIUEOS_M3_MISMATCH enl.cl_exec got=200 want=-2230`, `AIUEOS_M3_MISMATCH enl.cl_sock got=100 want=-2230`, `AIUEOS_M3_MISMATCH enl.cl_dev got=0 want=-2230`, `AIUEOS_M3_EXT_NATIVE_LIBS_LIVE_FAIL`)
+
+Boundary note: `scripts/native-ci-inputs.json` stays pinned at `7f96480cd14804c1313c2f0710367f8f8f242323`; ADR 0400 untouched; physical hardware remains untouched (`KOTOBA-296`: `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers <= 15`, `requiresOwnerPhysicalGate=true`).
