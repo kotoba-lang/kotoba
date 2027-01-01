@@ -4,21 +4,34 @@
             [aiueos.uefi.memory :as memory]
             [aiueos.uefi.fs :as fs]
             [aiueos.uefi.exit :as exit]
-            [aiueos.uefi.integrity :as integrity])
+            [aiueos.uefi.integrity :as integrity]
+            [aiueos.uefi.acpi :as acpi]
+            [aiueos.uefi.gop :as gop]
+            [aiueos.uefi.boot-info :as binfo]
+            [aiueos.uefi.update-gate :as ugate]
+            [aiueos.uefi.model-slots :as mslots])
   (:export [efi-main main]))
 
 ;; Multi-module BOOTX64.EFI loader built by native
 ;; --target x86_64-aiueos-uefi-v1 --source-path ... --source-lock ...
-;; (ADR 0434, os-uefi-pe32-boot, KOTOBA-1045).
+;; (ADR 0434, os-uefi-pe32-boot, KOTOBA-1045 / KOTOBA-1048).
 ;;
-;; Composes all seven unmodified kotoba-lang/kotoba UEFI loader modules:
-;;   os/aiueos/kotoba/aiueos/uefi/{console,elf,memory,fs,exit,integrity}.kotoba
+;; Composes twelve unmodified kotoba-lang/kotoba pure-Kotoba modules:
+;;   os/aiueos/kotoba/aiueos/uefi/{console,elf,memory,fs,exit,integrity,
+;;                                 acpi,gop,boot_info,update_gate,model_slots}.kotoba
 ;;   os/aiueos/kotoba/aiueos/lib/sha256_stream.kotoba
 ;;
-;; ADR 0400 output ports 0xe9 / 0xf4 remain untouched (loader-probe.kotoba stays
-;; refused with E7107), so every verdict prints on firmware ConOut before
-;; ExitBootServices, and exit transfers via kernel-jump-to to shutdown, which
-;; invokes RuntimeServices->ResetSystem(EfiResetShutdown, 0, 0, 0).
+;; Security & contract invariants:
+;;   - ADR 0400 output ports 0xe9 / 0xf4 remain untouched (loader-probe.kotoba
+;;     stays refused with E7107); verdicts print on firmware ConOut before
+;;     ExitBootServices, and exit invokes ResetSystem(EfiResetShutdown).
+;;   - Fail-closed pre-read guard: full ESP kernel read (fs/read-into) and
+;;     segment AllocateAddress / copy-mem execute ONLY when fadmit == 0,
+;;     0 < flen == klen <= 114688 (28-page buffer), and tfacts == 1.
+;;   - Live ESP header SHA-256 verification via integrity/verify on fbuf.
+;;   - KOTOBA-1129 fail-closed update gate: zero embedded public keys (no
+;;     production key, no test/qualification key); default returns reason 1
+;;     and test-key attempts return reason 2.
 ;;
 ;; Fixture header: the first 176 bytes of boot-fixture-firmware.kotoba compiled
 ;; with --target x86_64-aiueos-kernel-v1 --artifact image --fuel 32768
@@ -41,8 +54,9 @@
         n (console/put-number out r)]
     (if (= r expected) (+ 1 (* 0 (+ sp n))) 0)))
 
-(defn- digest-verdict [out src expected]
-  (let [r (integrity/verify (kernel-scratch-region) 16384 src 176 expected)
+(defn- digest-verdict [out src src-win expected]
+  (let [r (integrity/verify (kernel-scratch-region) 16384
+                            (kernel-subregion src src-win 0 176) 176 expected)
         sp (console/put out (ucs2 " "))
         n (console/put-number out r)]
     (+ r (* 0 (+ sp n)))))
@@ -52,7 +66,41 @@
         n (console/put-number out r)]
     (+ r (* 0 (+ sp n)))))
 
-(defn shutdown [system-table]
+(defn- zero-block [buf off i count]
+  (if (= i count) 1
+    (zero-block buf off (+ i 1 (* 0 (kernel-store-u64-4k buf 4096 (+ off (* i 8)) 0))) count)))
+
+(defn- write-anchor [buf off lba0 lba1 crc]
+  (let [z (zero-block buf off 0 64)
+        m0 (kernel-store-u32-4k buf 4096 off 1163217217)
+        m1 (kernel-store-u32-4k buf 4096 (+ off 4) 1294816079)
+        m2 (kernel-store-u32-4k buf 4096 (+ off 8) 1279607887)
+        m3 (kernel-store-u32-4k buf 4096 (+ off 12) 826425645)
+        v  (kernel-store-u32-4k buf 4096 (+ off 16) 1)
+        bb (kernel-store-u32-4k buf 4096 (+ off 20) 512)
+        pb (kernel-store-u64-4k buf 4096 (+ off 24) 512)
+        sb (kernel-store-u64-4k buf 4096 (+ off 32) 128)
+        d0 (kernel-store-u64-4k buf 4096 (+ off 40) lba0)
+        d1 (kernel-store-u64-4k buf 4096 (+ off 48) lba1)
+        cr (kernel-store-u32-4k buf 4096 (+ off 508) crc)]
+    (+ 1 (* 0 (+ z (+ m0 (+ m1 (+ m2 (+ m3 (+ v (+ bb (+ pb (+ sb (+ d0 (+ d1 cr)))))))))))))))
+
+(defn- write-record [buf off kind gen abytes slot state crc]
+  (let [z (zero-block buf off 0 64)
+        m0 (kernel-store-u32-4k buf 4096 off 1163217217)
+        m1 (kernel-store-u32-4k buf 4096 (+ off 4) 1294816079)
+        m2 (kernel-store-u32-4k buf 4096 (+ off 8) 1279607887)
+        m3 (kernel-store-u32-4k buf 4096 (+ off 12) 808538669)
+        v  (kernel-store-u32-4k buf 4096 (+ off 16) 1)
+        kd (kernel-store-u32-4k buf 4096 (+ off 20) kind)
+        gn (kernel-store-u64-4k buf 4096 (+ off 24) gen)
+        ab (kernel-store-u64-4k buf 4096 (+ off 32) abytes)
+        sl (kernel-store-u32-4k buf 4096 (+ off 40) slot)
+        st (kernel-store-u32-4k buf 4096 (+ off 44) state)
+        cr (kernel-store-u32-4k buf 4096 (+ off 508) crc)]
+    (+ 1 (* 0 (+ z (+ m0 (+ m1 (+ m2 (+ m3 (+ v (+ kd (+ gn (+ ab (+ sl (+ st cr)))))))))))))))
+
+(defn- shutdown [system-table]
   (let [rt (kernel-load-ptr system-table 88)]
     (kernel-uefi-call4 rt 104 2 0 0 0)))
 
@@ -83,9 +131,9 @@
         w3 (window-verdict out 68717379584 8192 16777216 6)
         w4 (window-verdict out 4294971392 4096 16777216 7)
         nl3 (console/put out (ucs2 "\r\ndigest"))
-        d0 (digest-verdict out (bytes-literal "7f454c4602010100000000000000000002003e00010000000010100000000000400000000000000018b0010000000000000000004000380002004000040003000100000005000000001000000000000000101000000000000010100000000000fd01000000000000fd0100000000000000100000000000000100000006000000008000000000000000801000000000000080100000000000003001000000000000300100000000000010000000000000")
+        d0 (digest-verdict out (bytes-literal "7f454c4602010100000000000000000002003e00010000000010100000000000400000000000000018b0010000000000000000004000380002004000040003000100000005000000001000000000000000101000000000000010100000000000fd01000000000000fd0100000000000000100000000000000100000006000000008000000000000000801000000000000080100000000000003001000000000000300100000000000010000000000000") 176
                            (bytes-literal "2750ab8e079a2f13978992639971437de20d728e381c6b953b73264c4041acdc"))
-        d1 (digest-verdict out (bytes-literal "7f454c4602010100000000000000000002003e00010000000010100000000000400000000000000018b0010000000000000000004000380002004000040003000100000005000000001000000000000000101000000000000010100000000000fd01000000000000fd0100000000000000100000000000000100000006000000008000000000000000801000000000000080100000000000003001000000000000300100000000000010000000000000")
+        d1 (digest-verdict out (bytes-literal "7f454c4602010100000000000000000002003e00010000000010100000000000400000000000000018b0010000000000000000004000380002004000040003000100000005000000001000000000000000101000000000000010100000000000fd01000000000000fd0100000000000000100000000000000100000006000000008000000000000000801000000000000080100000000000003001000000000000300100000000000010000000000000") 176
                            (bytes-literal "2750ab8e079a2f13978992639971437de20d728e381c6b953b73264c4041acdd"))
         fslots (kernel-uefi-alloc-region bs 40 0 2 1 0)
         fbuf (kernel-uefi-alloc-region bs 40 0 2 1 0)
@@ -105,6 +153,10 @@
         q3 (print-num out (fs/open-reason ffile))
         q4 (print-num out (fs/read-reason fstat 176 fgot))
         q5 (print-num out fadmit)
+        ;; Verify the live header bytes read from the ESP (not just the literal fixture).
+        nl4b (console/put out (ucs2 "\r\nesphdr"))
+        esphdr (digest-verdict out fbuf 4096
+                               (bytes-literal "2750ab8e079a2f13978992639971437de20d728e381c6b953b73264c4041acdc"))
         s0off (elf/segment-field fbuf 4096 64 2)
         s0addr (elf/segment-field fbuf 4096 64 3)
         s0size (elf/segment-field fbuf 4096 64 4)
@@ -114,22 +166,26 @@
         s1size (elf/segment-field fbuf 4096 120 4)
         s1mem (elf/segment-field fbuf 4096 120 5)
         kentry (elf/entry-point fbuf 4096)
-        tfacts (both (equals fadmit 0)
+        tfacts (both (both (equals fadmit 0) (equals esphdr 0))
                      (both (both (equals s0off 4096) (equals s1off 32768))
                            (both (equals kentry s0addr)
                                  (both (both (equals s0size s0mem) (equals s1size s1mem))
                                        (both (at-most s0mem 4096) (at-most s1mem 77824))))))
         kbuf (kernel-uefi-alloc-region bs 40 0 2 28 0)
-        kfile (fs/open-read froot (fs/kernel-path) fslots)
-        klen (fs/file-size kfile fslots)
-        kstat (fs/read-into kfile kbuf klen fslots)
-        kgot (fs/read-count fslots)
-        kclose (fs/close-file kfile)
-        s0 (kernel-uefi-alloc-region bs 40 2 2 1 s0addr)
-        s1 (kernel-uefi-alloc-region bs 40 2 2 19 s1addr)
-        c0 (if (= tfacts 1) (memory/copy-mem bs s0 (+ kbuf s0off) s0size) 0)
-        c1 (if (= tfacts 1) (memory/copy-mem bs s1 (+ kbuf s1off) s1size) 0)
-        uflags (both tfacts
+        ;; Fail-closed pre-read guard: open/measure/read ONLY when tfacts == 1 and
+        ;; 0 < klen == flen <= 114688 (28 pages), preventing oversized ESP reads.
+        kfile (if (= tfacts 1) (fs/open-read froot (fs/kernel-path) fslots) 0)
+        klen (if (= tfacts 1) (fs/file-size kfile fslots) flen)
+        safe-read (both tfacts (both (if (> klen 0) 1 0) (both (equals klen flen) (at-most klen 114688))))
+        kstat (if (= safe-read 1) (fs/read-into kfile kbuf klen fslots) 1)
+        kgot (if (= safe-read 1) (fs/read-count fslots) 0)
+        kclose (if (= tfacts 1) (fs/close-file kfile) 0)
+        ;; Gate AllocateAddress and CopyMem strictly on safe-read == 1.
+        s0 (if (= safe-read 1) (kernel-uefi-alloc-region bs 40 2 2 1 s0addr) 0)
+        s1 (if (= safe-read 1) (kernel-uefi-alloc-region bs 40 2 2 19 s1addr) 0)
+        c0 (if (= safe-read 1) (memory/copy-mem bs s0 (+ kbuf s0off) s0size) 0)
+        c1 (if (= safe-read 1) (memory/copy-mem bs s1 (+ kbuf s1off) s1size) 0)
+        uflags (both safe-read
                      (both (both (equals kstat 0)
                                  (both (equals kgot klen) (at-most klen 114688)))
                            (both (both (equals s0 s0addr) (equals s1 s1addr))
@@ -144,6 +200,52 @@
         b6 (print-num out s1)
         b7 (print-num out c0)
         b8 (print-num out c1)
+        ;; ACPI RSDP v2 validation verdicts (0 valid, 2 bad sig, 3 bad rev, 5 bad csum, 1 low-id ok)
+        nl-acpi (console/put out (ucs2 "\r\nacpi"))
+        a0 (print-num out (acpi/rsdp-reason (bytes-literal "525344205054522019414955454f530200000000240000000000100000000000cc000000") 36))
+        a1 (print-num out (acpi/rsdp-reason (bytes-literal "585344205054522019414955454f530200000000240000000000100000000000cc000000") 36))
+        a2 (print-num out (acpi/rsdp-reason (bytes-literal "525344205054522019414955454f530100000000240000000000100000000000cc000000") 36))
+        a3 (print-num out (acpi/rsdp-reason (bytes-literal "525344205054522019414855454f530200000000240000000000100000000000cc000000") 36))
+        a4 (print-num out (acpi/low-identity-ok 1048576 34))
+        ;; GOP framebuffer mode validation verdicts (0 1 2 3 4 5 6)
+        nl-gop (console/put out (ucs2 "\r\ngop"))
+        g0 (print-num out (gop/mode-reason 2147483648 3145728 1024 768 1024 1))
+        g1 (print-num out (gop/mode-reason 0 3145728 1024 768 1024 1))
+        g2 (print-num out (gop/mode-reason 2147483648 0 1024 768 1024 1))
+        g3 (print-num out (gop/mode-reason 2147483648 3145728 0 768 1024 1))
+        g4 (print-num out (gop/mode-reason 2147483648 3145728 1024 768 512 1))
+        g5 (print-num out (gop/mode-reason 2147483648 3145728 1024 768 1024 2))
+        g6 (print-num out (gop/mode-reason 2147483648 1024 1024 768 1024 1))
+        ;; KOTOBA-1129 fail-closed update gate (1 no-key, 2 test-key, 3 bad-mnf, 4 bad-sig, 0 ready; manifest 0 2 3 4)
+        nl-upd (console/put out (ucs2 "\r\nupdate"))
+        u0 (print-num out (ugate/update-reason 0 0 100 256))
+        u1 (print-num out (ugate/update-reason 1 1 100 256))
+        u2 (print-num out (ugate/update-reason 1 0 0 256))
+        u3 (print-num out (ugate/update-reason 1 0 100 128))
+        u4 (print-num out (ugate/update-reason 1 0 100 256))
+        u5 (print-num out (ugate/manifest-line-reason (bytes-literal "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161204b45524e454c2e454c46") 75 0 75))
+        u6 (print-num out (ugate/manifest-line-reason (bytes-literal "41414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141204b45524e454c2e454c46") 75 0 75))
+        u7 (print-num out (ugate/manifest-line-reason (bytes-literal "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161613a4b45524e454c2e454c46") 75 0 75))
+        u8 (print-num out (ugate/manifest-line-reason (bytes-literal "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161204556494c2e4546492020") 75 0 75))
+        ;; Pure-Kotoba model_slots.c parity verdicts
+        spage (kernel-uefi-alloc-region bs 40 0 2 1 0)
+        wa0 (write-anchor spage 0 16 256 3809561622)
+        wr0 (write-record spage 512 2 1 3 0 1 3267236595)
+        wr1 (write-record spage 1024 2 2 11 1 1 3267236594)
+        wa1 (write-anchor spage 1536 16 64 88433889)
+        wa2 (write-anchor spage 2048 16 256 3809561621)
+        nl-slots (console/put out (ucs2 "\r\nslots"))
+        scrc (print-num out (equals (mslots/crc32-range (bytes-literal "313233343536373839") 9 0 9) 3421780262))
+        sa0 (print-num out (mslots/anchor-reason spage 4096 0 512))
+        sa1 (print-num out (mslots/anchor-reason spage 4096 1536 512))
+        sa2 (print-num out (mslots/anchor-reason spage 4096 2048 512))
+        sr0 (print-num out (mslots/record-reason spage 4096 512 2 0))
+        sr1 (print-num out (mslots/record-reason spage 4096 1024 2 1))
+        sb0 (print-num out (mslots/begin-decision 11 65536 0 0 0 0))
+        sb1 (print-num out (mslots/begin-decision 11 65536 1 0 1 0))
+        sb2 (print-num out (mslots/begin-decision 11 65536 1 0 1 1))
+        ssel (print-num out (mslots/select-generation (equals sr0 0) 1 (equals sr1 0) 2))
+        ;; Memory map + live 232-byte aiueos_boot_info build & validation
         mslots (kernel-uefi-alloc-region bs 40 0 2 1 0)
         mmap (kernel-uefi-alloc-region bs 40 0 2 32 0)
         minit (kernel-store-u64-4k mslots 4096 0 131072)
@@ -155,7 +257,17 @@
                                    (kernel-subregion mslots 4096 24 8))
         msize (kernel-load-u64-4k mslots 4096 0)
         mdesc (kernel-load-u64-4k mslots 4096 16)
+        mver (kernel-load-u64-4k mslots 4096 24)
         mreason (exit/map-reason mstat msize mdesc)
+        bz (binfo/zero-info (kernel-subregion spage 4096 2560 232) 232)
+        bp0 (binfo/populate-base (kernel-subregion spage 4096 2560 232) 232 3 mmap msize mdesc mver 1048576)
+        bp1 (binfo/populate-handoff (kernel-subregion spage 4096 2560 232) 232 2147483648 3145728 (+ 1024 (* 768 4294967296)) (+ 1024 (* 1 4294967296)) 0 0)
+        nl-binfo (console/put out (ucs2 "\r\nbinfo"))
+        bi0 (print-num out (binfo/validate-base (kernel-subregion spage 4096 2560 232) 232 0))
+        bi-bad-ver (kernel-store-u64-4k spage 4096 2568 9)
+        bi1 (print-num out (binfo/validate-base (kernel-subregion spage 4096 2560 232) 232 0))
+        bi-bad-mag (kernel-store-u64-4k spage 4096 2560 0)
+        bi2 (print-num out (binfo/validate-base (kernel-subregion spage 4096 2560 232) 232 0))
         nl6 (console/put out (ucs2 "\r\nmap"))
         q6 (print-num out mreason)
         q7 (print-num out msize)

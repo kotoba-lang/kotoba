@@ -1,0 +1,199 @@
+(ns aiueos.uefi.model-slots
+  (:export [block-bytes slot-version record-header record-selector state-committed
+            crc32-byte crc32-update crc32-range crc32-zeroed-tail
+            anchor-magic-ok record-magic-ok
+            anchor-reason record-reason
+            select-generation begin-decision]))
+
+;; Pure-Kotoba decision & integrity core for `os/aiueos/uefi/model_slots.c`.
+;;
+;; Matches the exact on-disk layout (`AIUEOS_MODEL_SLOT_BLOCK_BYTES = 512`),
+;; IEEE 802.3 CRC32 (reflected polynomial 0xedb88320), anchor & record clauses,
+;; A/B selector generation fallback, and begin-write transition planning.
+;;
+;; Anchor layout (512 bytes, LBA 0):
+;;     0  magic[16]          "AIUEOS-MODEL-AB1"
+;;    16  u32 version        1
+;;    20  u32 block_bytes    512
+;;    24  u64 partition_blocks
+;;    32  u64 slot_blocks
+;;    40  u64 data_lba[0]
+;;    48  u64 data_lba[1]
+;;    56  reserved[452]
+;;   508  u32 crc32          (computed with bytes 508..511 treated as 0)
+;;
+;; Record layout (512 bytes, selectors LBA 1..2, headers LBA 3..4):
+;;     0  magic[16]          "AIUEOS-MODEL-R10"
+;;    16  u32 version        1
+;;    20  u32 kind           1 = header, 2 = selector
+;;    24  u64 generation
+;;    32  u64 artifact_bytes
+;;    40  u32 slot           0 or 1
+;;    44  u32 state          1 = committed
+;;    48  artifact_sha256[32]
+;;    80  reserved[428]
+;;   508  u32 crc32          (computed with bytes 508..511 treated as 0)
+
+(defn block-bytes [] 512)
+(defn slot-version [] 1)
+(defn record-header [] 1)
+(defn record-selector [] 2)
+(defn state-committed [] 1)
+
+;; IEEE 802.3 reflected CRC32 step (polynomial 0xedb88320 = 3988292384).
+;; Avoids shifts for portability: `quot c 2` is logical shift right on u32.
+(defn crc32-bit [crc]
+  (if (= (bit-and crc 1) 1)
+    (bit-xor (quot crc 2) 3988292384)
+    (quot crc 2)))
+
+(defn crc32-bits [crc n]
+  (if (= n 0) crc
+    (crc32-bits (crc32-bit crc) (- n 1))))
+
+(defn crc32-byte [crc b]
+  (crc32-bits (bit-xor crc (bit-and b 255)) 8))
+
+(defn crc32-update [base win off len i crc]
+  (if (= i len) crc
+    (crc32-update base win off len (+ i 1)
+                  (crc32-byte crc (kernel-load-u8-4k base win (+ off i))))))
+
+;; Standard finalized IEEE 802.3 CRC32 over [off, off+len).
+(defn crc32-range [base win off len]
+  (bit-xor (crc32-update base win off len 0 4294967295) 4294967295))
+
+;; CRC32 over a 512-byte anchor or record with its trailing 4-byte CRC32
+;; field (bytes 508..511) fed as four zero bytes — matching model_slots.c
+;; without mutating the buffer.
+(defn crc32-zeroed-tail [base win off]
+  (let [c0 (crc32-update base win off 508 0 4294967295)
+        c1 (crc32-byte c0 0)
+        c2 (crc32-byte c1 0)
+        c3 (crc32-byte c2 0)
+        c4 (crc32-byte c3 0)]
+    (bit-xor c4 4294967295)))
+
+;; "AIUEOS-MODEL-AB1" as 4 LE u32s:
+;;   "AIUE" = 0x45554941 = 1163217217
+;;   "OS-M" = 0x4d2d534f = 1294816079
+;;   "ODEL" = 0x4c45444f = 1279607887
+;;   "-AB1" = 0x3142412d =  826425645
+(defn anchor-magic-ok [base win off]
+  (if (= (kernel-load-u32-4k base win off) 1163217217)
+    (if (= (kernel-load-u32-4k base win (+ off 4)) 1294816079)
+      (if (= (kernel-load-u32-4k base win (+ off 8)) 1279607887)
+        (if (= (kernel-load-u32-4k base win (+ off 12)) 826425645) 1 0)
+        0)
+      0)
+    0))
+
+;; "AIUEOS-MODEL-R10" as 4 LE u32s:
+;;   "AIUE" = 1163217217
+;;   "OS-M" = 1294816079
+;;   "ODEL" = 1279607887
+;;   "-R10" = 0x3031522d = 808538669
+(defn record-magic-ok [base win off]
+  (if (= (kernel-load-u32-4k base win off) 1163217217)
+    (if (= (kernel-load-u32-4k base win (+ off 4)) 1294816079)
+      (if (= (kernel-load-u32-4k base win (+ off 8)) 1279607887)
+        (if (= (kernel-load-u32-4k base win (+ off 12)) 808538669) 1 0)
+        0)
+      0)
+    0))
+
+;; Validate a 512-byte anchor block against `io-block-count`.
+;;   0  admitted
+;;   1  window too small
+;;   2  magic mismatch
+;;   3  version != 1 or block_bytes != 512
+;;   4  CRC32 mismatch
+;;   5  partition_blocks != io-block-count or slot_blocks == 0 or io-block-count <= 4
+;;   6  slot 0 or slot 1 data_lba <= 4 or out of partition bounds
+;;   7  slot 0 and slot 1 ranges overlap
+(defn anchor-reason [base win off io-block-count]
+  (if (< off 0) 1
+    (if (> (+ off 512) win) 1
+      (if (= (anchor-magic-ok base win off) 0) 2
+        (let [ver (kernel-load-u32-4k base win (+ off 16))
+              bbytes (kernel-load-u32-4k base win (+ off 20))
+              pblocks (kernel-load-u64-4k base win (+ off 24))
+              sblocks (kernel-load-u64-4k base win (+ off 32))
+              lba0 (kernel-load-u64-4k base win (+ off 40))
+              lba1 (kernel-load-u64-4k base win (+ off 48))
+              stored-crc (kernel-load-u32-4k base win (+ off 508))]
+          (if (= ver 1)
+            (if (= bbytes 512)
+              (if (= stored-crc (crc32-zeroed-tail base win off))
+                (if (<= io-block-count 4) 5
+                  (if (= pblocks io-block-count)
+                    (if (<= sblocks 0) 5
+                      (if (<= lba0 4) 6
+                        (if (>= lba0 io-block-count) 6
+                          (if (> sblocks (- io-block-count lba0)) 6
+                            (if (<= lba1 4) 6
+                              (if (>= lba1 io-block-count) 6
+                                (if (> sblocks (- io-block-count lba1)) 6
+                                  (if (<= (+ lba0 sblocks) lba1) 0
+                                    (if (<= (+ lba1 sblocks) lba0) 0 7)))))))))
+                    5))
+                4)
+              3)
+            3))))))
+
+;; Validate a 512-byte selector or header record.
+;;   0  admitted
+;;   1  window too small
+;;   2  magic mismatch
+;;   3  version != 1 or kind != expected-kind
+;;   4  slot != expected-slot or slot >= 2
+;;   5  state != 1 (not committed)
+;;   6  generation == 0 or artifact_bytes == 0
+;;   7  CRC32 mismatch
+(defn record-reason [base win off expected-kind expected-slot]
+  (if (> (+ off 512) win) 1
+    (if (= (record-magic-ok base win off) 0) 2
+      (let [ver (kernel-load-u32-4k base win (+ off 16))
+            kind (kernel-load-u32-4k base win (+ off 20))
+            gen (kernel-load-u64-4k base win (+ off 24))
+            abytes (kernel-load-u64-4k base win (+ off 32))
+            slot (kernel-load-u32-4k base win (+ off 40))
+            state (kernel-load-u32-4k base win (+ off 44))
+            stored-crc (kernel-load-u32-4k base win (+ off 508))]
+        (if (= ver 1)
+          (if (= kind expected-kind)
+            (if (< slot 2)
+              (if (= slot expected-slot)
+                (if (= state 1)
+                  (if (<= gen 0) 6
+                    (if (<= abytes 0) 6
+                      (if (= stored-crc (crc32-zeroed-tail base win off)) 0 7)))
+                  5)
+                4)
+              4)
+            3)
+          3)))))
+
+;; Compare two valid selector copies (gen0/valid0 vs gen1/valid1).
+;; Returns: -1 none valid, 0 copy 0 active, 1 copy 1 active (strictly higher gen wins).
+(defn select-generation [valid0 gen0 valid1 gen1]
+  (if (= valid0 1)
+    (if (= valid1 1)
+      (if (> gen1 gen0) 1 0)
+      0)
+    (if (= valid1 1) 1 -1)))
+
+;; Plan a model-slot write transition, matching `aiueos_model_slot_begin`.
+;; Encodes:
+;;   0   ERROR (zero bytes, oversize, or generation wrap)
+;;   10  WRITE to inactive slot 0 (10 + 0)
+;;   11  WRITE to inactive slot 1 (10 + 1)
+;;   2   ALREADY_ACTIVE (same identity as current active slot)
+(defn begin-decision [req-bytes slot-cap-bytes active active-slot cur-gen same-id]
+  (if (<= req-bytes 0) 0
+    (if (> req-bytes slot-cap-bytes) 0
+      (if (= active 1)
+        (if (= same-id 1) 2
+          (if (= cur-gen 9223372036854775807) 0
+            (if (= active-slot 0) 11 10)))
+        10))))

@@ -1,6 +1,8 @@
-// Multi-module AIUEOS UEFI PE32+ loader verification (os-uefi-pe32-boot, KOTOBA-1045 / KOTOBA-1088).
+// Multi-module AIUEOS UEFI PE32+ loader verification (os-uefi-pe32-boot, KOTOBA-1045 / KOTOBA-1048 / KOTOBA-1088).
 // Uses pinned Amu (scripts/native-ci-inputs.json) via AIUEOS_AMU_SOURCE or _native/amu.
+// Supports both darwin/arm64 (amu-full-root.macho) and linux/x86_64 (bin/amu-linux-x86_64).
 // Preserves ADR 0400 owner-hold: uefi/loader-probe.kotoba (0xe9 / 0xf4) stays refused with E7107.
+// Preserves KOTOBA-1129 fail-closed update gate: zero embedded public/test keys in source or EFI binary.
 //
 // Run: AIUEOS_AMU_SOURCE=/path/to/amu node --test --test-concurrency=1 tools/aiueos-uefi-pe32-boot.test.mts
 
@@ -17,40 +19,78 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const AIUEOS_DIR = path.join(ROOT, "lib/kotoba.aiueos/os/aiueos");
 const PINS_PATH = path.join(ROOT, "scripts/native-ci-inputs.json");
 
+const ORIGINAL_7_MODULES = [
+  "aiueos/uefi/console.kotoba",
+  "aiueos/uefi/elf.kotoba",
+  "aiueos/uefi/exit.kotoba",
+  "aiueos/uefi/fs.kotoba",
+  "aiueos/uefi/integrity.kotoba",
+  "aiueos/uefi/memory.kotoba",
+  "aiueos/lib/sha256_stream.kotoba",
+] as const;
+
+const NEW_5_MODULES = [
+  "aiueos/uefi/acpi.kotoba",
+  "aiueos/uefi/gop.kotoba",
+  "aiueos/uefi/boot_info.kotoba",
+  "aiueos/uefi/update_gate.kotoba",
+  "aiueos/uefi/model_slots.kotoba",
+] as const;
+
+const ALL_12_MODULES = [...ORIGINAL_7_MODULES, ...NEW_5_MODULES] as const;
+
+// Leading 16 bytes of the qualification/test RSA-2048 modulus in legacy uefi/main.c.
+// Must never appear in pure-Kotoba loader sources or the emitted BOOTX64.EFI (KOTOBA-1129).
+const FORBIDDEN_TEST_MODULUS_PREFIX = Buffer.from([
+  0xb2, 0xf3, 0x95, 0x6b, 0xa4, 0x1f, 0x54, 0xce,
+  0xc4, 0x8b, 0x46, 0x45, 0x59, 0x07, 0xf7, 0xaa,
+]);
+
 function sha256(data: Buffer | string): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
-function resolvePinnedCompiler(): { compilerPath: string; revision: string } {
+function resolvePinnedCompiler(): { compilerPath: string; revision: string; isLinuxX64: boolean } {
   const pins = JSON.parse(readFileSync(PINS_PATH, "utf8")) as {
     amu: { revision: string; files: Record<string, { bytes: number; sha256: string }> };
   };
   const amuRoot = process.env.AIUEOS_AMU_SOURCE || path.join(ROOT, "_native/amu");
-  if (process.platform !== "darwin" || process.arch !== "arm64") {
-    throw new Error(`Expected darwin/arm64 host for pinned macOS root (got ${process.platform}/${process.arch})`);
+  const isLinuxX64 = process.platform === "linux" && process.arch === "x64";
+  const isDarwinArm64 = process.platform === "darwin" && process.arch === "arm64";
+  if (!isLinuxX64 && !isDarwinArm64) {
+    throw new Error(`Expected darwin/arm64 or linux/x64 host for pinned Amu (got ${process.platform}/${process.arch})`);
   }
-  const rel = "seed/bootstrap/aarch64-macos/amu-full-root.macho";
+  const rel = isLinuxX64 ? "bin/amu-linux-x86_64" : "seed/bootstrap/aarch64-macos/amu-full-root.macho";
   const compilerPath = path.join(amuRoot, rel);
   assert.ok(existsSync(compilerPath), `Pinned Amu compiler missing at ${compilerPath}`);
   const actual = readFileSync(compilerPath);
   const expected = pins.amu.files[rel];
   assert.equal(actual.length, expected.bytes, `Pinned Amu compiler byte size mismatch for ${rel}`);
   assert.equal(sha256(actual), expected.sha256, `Pinned Amu compiler SHA-256 mismatch for ${rel}`);
-  return { compilerPath, revision: pins.amu.revision };
+  return { compilerPath, revision: pins.amu.revision, isLinuxX64 };
 }
 
 function runAmu(
   compilerPath: string,
+  isLinuxX64: boolean,
   cwd: string,
   args: readonly string[],
 ): { status: number; stdout: string; stderr: string } {
-  const res = spawnSync("/bin/sh", ["-c", 'exec 3<.; exec "$@"', "amu", compilerPath, ...args], {
-    cwd,
-    env: { PATH: "/usr/bin:/bin" },
-    encoding: "utf8",
-    timeout: 120_000,
-    maxBuffer: 32 * 1024 * 1024,
-  });
+  const res = isLinuxX64
+    ? spawnSync(compilerPath, [...args], {
+        cwd,
+        env: { PATH: "/nonexistent", KEXE_STACK_BYTES: "8388608", KEXE_CAP_RESOURCES_35: cwd },
+        encoding: "utf8",
+        timeout: 120_000,
+        maxBuffer: 32 * 1024 * 1024,
+      })
+    : spawnSync("/bin/sh", ["-c", 'exec 3<.; exec "$@"', "amu", compilerPath, ...args], {
+        cwd,
+        env: { PATH: "/usr/bin:/bin" },
+        encoding: "utf8",
+        timeout: 120_000,
+        maxBuffer: 32 * 1024 * 1024,
+      });
   return {
     status: res.status ?? 1,
     stdout: res.stdout ?? "",
@@ -58,38 +98,38 @@ function runAmu(
   };
 }
 
-function findLlvmObjdump(): string {
+function findObjdump(): string {
   for (const cand of [
     "llvm-objdump",
     "/opt/homebrew/Cellar/llvm@20/20.1.8/bin/llvm-objdump",
     "/opt/homebrew/opt/llvm/bin/llvm-objdump",
+    "objdump",
   ]) {
     const r = spawnSync(cand, ["--version"], { encoding: "utf8", timeout: 10_000 });
     if (r.status === 0) return cand;
   }
-  throw new Error("llvm-objdump not found");
+  throw new Error("llvm-objdump / objdump not found");
 }
 
-function buildLock(work: string, entryRel: string, fileRels: readonly string[]): { lockFile: string; lockSha: string } {
+function buildLock(
+  work: string,
+  isLinuxX64: boolean,
+  entryRel: string,
+  fileRels: readonly string[],
+): { lockFile: string; lockSha: string; entryArg: string; libArg: string } {
+  const mapPath = (rel: string) => (isLinuxX64 ? path.join(work, rel.slice(1)) : rel);
+  const entryArg = mapPath(entryRel);
+  const libArg = mapPath("/lib");
   const all = [entryRel, ...fileRels].sort();
   const body =
-    `KSL1\nentry ${entryRel}\nroot /lib\n` +
-    all.map((rel) => `file ${sha256(readFileSync(path.join(work, rel.slice(1))))} ${rel}\n`).join("");
-  const lockFile = `lock-${sha256(entryRel).slice(0, 8)}.ksl`;
-  writeFileSync(path.join(work, lockFile), body);
-  return { lockFile, lockSha: sha256(body) };
+    `KSL1\nentry ${entryArg}\nroot ${libArg}\n` +
+    all.map((rel) => `file ${sha256(readFileSync(path.join(work, rel.slice(1))))} ${mapPath(rel)}\n`).join("");
+  const lockFile = mapPath(`/lock-${sha256(entryRel).slice(0, 8)}.ksl`);
+  writeFileSync(path.join(work, `lock-${sha256(entryRel).slice(0, 8)}.ksl`), body);
+  return { lockFile, lockSha: sha256(body), entryArg, libArg };
 }
 
-function stageModules(work: string): readonly string[] {
-  const rels = [
-    "aiueos/uefi/console.kotoba",
-    "aiueos/uefi/elf.kotoba",
-    "aiueos/uefi/exit.kotoba",
-    "aiueos/uefi/fs.kotoba",
-    "aiueos/uefi/integrity.kotoba",
-    "aiueos/uefi/memory.kotoba",
-    "aiueos/lib/sha256_stream.kotoba",
-  ];
+function stageModules(work: string, rels: readonly string[]): readonly string[] {
   const staged: string[] = [];
   for (const rel of rels) {
     const dst = path.join(work, "lib", rel);
@@ -100,16 +140,57 @@ function stageModules(work: string): readonly string[] {
   return staged;
 }
 
-function bootOnGadOvmf(efiPath: string, kernelPath: string): { status: number | string; log: string } {
+function bootOnOvmf(efiPath: string, kernelPath: string): { status: number | string; log: string } {
+  const isLocalGad = process.platform === "linux" && existsSync("/usr/share/OVMF/OVMF_CODE_4M.fd");
+  if (isLocalGad) {
+    const d = mkdtempSync(path.join(os.tmpdir(), "aiueos-uefi-pe32-"));
+    try {
+      mkdirSync(path.join(d, "boot/EFI/BOOT"), { recursive: true });
+      mkdirSync(path.join(d, "boot/EFI/AIUEOS"), { recursive: true });
+      copyFileSync(efiPath, path.join(d, "boot/EFI/BOOT/BOOTX64.EFI"));
+      copyFileSync(kernelPath, path.join(d, "boot/EFI/AIUEOS/KERNEL.ELF"));
+      copyFileSync("/usr/share/OVMF/OVMF_VARS_4M.fd", path.join(d, "vars.fd"));
+      const r = spawnSync(
+        "qemu-system-x86_64",
+        [
+          "-enable-kvm",
+          "-m",
+          "256",
+          "-machine",
+          "q35",
+          "-drive",
+          "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+          "-drive",
+          `if=pflash,format=raw,file=${path.join(d, "vars.fd")}`,
+          "-drive",
+          `format=raw,file=fat:rw:${path.join(d, "boot")}`,
+          "-display",
+          "none",
+          "-serial",
+          `file:${path.join(d, "serial.log")}`,
+          "-net",
+          "none",
+          "-no-reboot",
+        ],
+        { timeout: 60_000 },
+      );
+      const log = existsSync(path.join(d, "serial.log"))
+        ? readFileSync(path.join(d, "serial.log")).toString("latin1")
+        : "";
+      return { status: r.status ?? "timeout", log };
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  }
   const remoteDir = execFileSync(
     "ssh",
-    ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "gad", "mktemp -d /tmp/aiueos-uefi-pe32.XXXXXX"],
+    ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "gad@gad", "mktemp -d /tmp/aiueos-uefi-pe32.XXXXXX"],
     { encoding: "utf8", timeout: 25_000 },
   ).trim();
   assert.ok(remoteDir.startsWith("/tmp/aiueos-uefi-pe32."), `unexpected remoteDir: ${remoteDir}`);
   try {
-    execFileSync("scp", ["-q", "-o", "BatchMode=yes", efiPath, `gad:${remoteDir}/BOOTX64.EFI`], { timeout: 60_000 });
-    execFileSync("scp", ["-q", "-o", "BatchMode=yes", kernelPath, `gad:${remoteDir}/KERNEL.ELF`], { timeout: 60_000 });
+    execFileSync("scp", ["-q", "-o", "BatchMode=yes", efiPath, `gad@gad:${remoteDir}/BOOTX64.EFI`], { timeout: 60_000 });
+    execFileSync("scp", ["-q", "-o", "BatchMode=yes", kernelPath, `gad@gad:${remoteDir}/KERNEL.ELF`], { timeout: 60_000 });
     const py = [
       "import json, shutil, subprocess",
       "from pathlib import Path",
@@ -131,30 +212,31 @@ function bootOnGadOvmf(efiPath: string, kernelPath: string): { status: number | 
       "log = (d / 'serial.log').read_bytes().decode('latin-1')",
       "print(json.dumps({'status': status, 'log': log}))",
     ].join("\n");
-    const raw = execFileSync("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=25", "gad", "python3 -"], {
+    const raw = execFileSync("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=25", "gad@gad", "python3 -"], {
       input: py,
       encoding: "utf8",
       timeout: 120_000,
     });
     return JSON.parse(raw) as { status: number | string; log: string };
   } finally {
-    spawnSync("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "gad", `rm -rf ${remoteDir}`], {
+    spawnSync("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "gad@gad", `rm -rf ${remoteDir}`], {
       timeout: 25_000,
     });
   }
 }
 
-describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1088)", () => {
+describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 / KOTOBA-1088)", () => {
   it("compiles aosp_avb2_ab.kotoba on both x86_64 and aarch64 kernel targets", () => {
-    const { compilerPath } = resolvePinnedCompiler();
+    const { compilerPath, isLinuxX64 } = resolvePinnedCompiler();
     const work = mkdtempSync(path.join(os.tmpdir(), "kotoba-avb2-dual-"));
     try {
-      copyFileSync(path.join(AIUEOS_DIR, "native/aosp_avb2_ab.kotoba"), path.join(work, "aosp_avb2_ab.kotoba"));
+      const srcPath = path.join(work, "aosp_avb2_ab.kotoba");
+      copyFileSync(path.join(AIUEOS_DIR, "native/aosp_avb2_ab.kotoba"), srcPath);
       for (const target of ["x86_64-aiueos-kernel-v1", "aarch64-aiueos-kernel-v1"] as const) {
-        const outName = `avb2-${target}.o`;
-        const r = runAmu(compilerPath, work, [
+        const outName = isLinuxX64 ? path.join(work, `avb2-${target}.o`) : `avb2-${target}.o`;
+        const r = runAmu(compilerPath, isLinuxX64, work, [
           "compile",
-          "aosp_avb2_ab.kotoba",
+          isLinuxX64 ? srcPath : "aosp_avb2_ab.kotoba",
           "--target",
           target,
           "--artifact",
@@ -165,7 +247,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1088)
           outName,
         ]);
         assert.equal(r.status, 0, `${target} failed: ${r.stderr}`);
-        const obj = readFileSync(path.join(work, outName));
+        const obj = readFileSync(path.isAbsolute(outName) ? outName : path.join(work, outName));
         assert.equal(obj.subarray(0, 4).toString("latin1"), "\x7fELF");
         assert.equal(obj.readUInt16LE(16), 1, `${target} must be ET_REL`);
         console.log(`AVB2_DUAL_ISA target=${target} bytes=${obj.length} sha256=${sha256(obj)}`);
@@ -175,12 +257,13 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1088)
     }
   });
 
-  it("builds port-stripped loader, enforces negative controls, and boots positive + corrupt-ELF on gad OVMF KVM", () => {
-    const { compilerPath, revision } = resolvePinnedCompiler();
-    const objdump = findLlvmObjdump();
+  it("builds 12-module port-stripped loader, enforces KOTOBA-1129 & negative controls, and boots on OVMF KVM", () => {
+    const { compilerPath, revision, isLinuxX64 } = resolvePinnedCompiler();
+    const objdump = findObjdump();
     const work = mkdtempSync(path.join(os.tmpdir(), "kotoba-uefi-pe32-"));
     try {
-      const libRels = stageModules(work);
+      const libRels = stageModules(work, ALL_12_MODULES);
+      const orig7Rels = ORIGINAL_7_MODULES.map((r) => `/lib/${r}`);
       copyFileSync(path.join(AIUEOS_DIR, "uefi/loader-firmware.kotoba"), path.join(work, "loader-firmware.kotoba"));
       copyFileSync(
         path.join(AIUEOS_DIR, "uefi/boot-fixture-firmware.kotoba"),
@@ -188,9 +271,11 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1088)
       );
       copyFileSync(path.join(AIUEOS_DIR, "uefi/loader-probe.kotoba"), path.join(work, "loader-probe.kotoba"));
 
-      const rk = runAmu(compilerPath, work, [
+      const kernelSrc = isLinuxX64 ? path.join(work, "boot-fixture-firmware.kotoba") : "/boot-fixture-firmware.kotoba";
+      const kernelOut = isLinuxX64 ? path.join(work, "KERNEL.ELF") : "KERNEL.ELF";
+      const rk = runAmu(compilerPath, isLinuxX64, work, [
         "compile",
-        "/boot-fixture-firmware.kotoba",
+        kernelSrc,
         "--target",
         "x86_64-aiueos-kernel-v1",
         "--artifact",
@@ -198,7 +283,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1088)
         "--fuel",
         "32768",
         "--output",
-        "KERNEL.ELF",
+        kernelOut,
       ]);
       assert.equal(rk.status, 0, rk.stderr);
       const kernelBytes = readFileSync(path.join(work, "KERNEL.ELF"));
@@ -206,14 +291,15 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1088)
       const hdrSha = sha256(kernelBytes.subarray(0, 176));
       assert.equal(hdrSha, "2750ab8e079a2f13978992639971437de20d728e381c6b953b73264c4041acdc");
 
-      const loaderLock = buildLock(work, "/loader-firmware.kotoba", libRels);
-      const rl = runAmu(compilerPath, work, [
+      const loaderLock = buildLock(work, isLinuxX64, "/loader-firmware.kotoba", libRels);
+      const efiOut = isLinuxX64 ? path.join(work, "BOOTX64.EFI") : "BOOTX64.EFI";
+      const rl = runAmu(compilerPath, isLinuxX64, work, [
         "compile",
-        "/loader-firmware.kotoba",
+        loaderLock.entryArg,
         "--target",
         "x86_64-aiueos-uefi-v1",
         "--source-path",
-        "/lib",
+        loaderLock.libArg,
         "--source-lock",
         loaderLock.lockFile,
         "--source-lock-sha256",
@@ -221,7 +307,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1088)
         "--fuel",
         "16777216",
         "--output",
-        "BOOTX64.EFI",
+        efiOut,
       ]);
       assert.equal(rl.status, 0, rl.stderr);
       const efiBytes = readFileSync(path.join(work, "BOOTX64.EFI"));
@@ -231,29 +317,37 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1088)
       assert.equal(efiBytes.readUInt16LE(peOff + 24 + 68), 10, "EFI_APPLICATION subsystem");
       assert.equal(efiBytes.readUInt32LE(peOff + 24 + 16), 0x1000, "AddressOfEntryPoint=0x1000");
 
+      // KOTOBA-1129: no embedded qualification/test RSA modulus bytes in binary
+      assert.equal(
+        efiBytes.indexOf(FORBIDDEN_TEST_MODULUS_PREFIX),
+        -1,
+        "BOOTX64.EFI must not contain qualification/test RSA public modulus",
+      );
+
       const dis = spawnSync(objdump, ["-d", path.join(work, "BOOTX64.EFI")], {
         encoding: "utf8",
         maxBuffer: 32 * 1024 * 1024,
       });
       assert.equal(dis.status, 0, dis.stderr);
-      assert.doesNotMatch(dis.stdout, /callq\s+\*0x38\(%rdi\)/, "must not call xr-str");
+      assert.doesNotMatch(dis.stdout, /callq?\s+\*0x38\(%rdi\)/, "must not call xr-str");
 
       for (const entry of readdirSync(work, { recursive: true }) as string[]) {
         assert.doesNotMatch(entry, /\.(c|S|o|obj|a|so)$/, `foreign artifact found: ${entry}`);
       }
 
       // Compile-time negative controls: ADR 0400 ports and source-lock enforcement
-      const probeLock = buildLock(work, "/loader-probe.kotoba", libRels);
+      const probeLock = buildLock(work, isLinuxX64, "/loader-probe.kotoba", orig7Rels);
+      const negOut = (name: string) => (isLinuxX64 ? path.join(work, name) : name);
       const negs: ReadonlyArray<[string, readonly string[], RegExp, string]> = [
         [
           "adr0400-port-refusal",
           [
             "compile",
-            "/loader-probe.kotoba",
+            probeLock.entryArg,
             "--target",
             "x86_64-aiueos-uefi-v1",
             "--source-path",
-            "/lib",
+            probeLock.libArg,
             "--source-lock",
             probeLock.lockFile,
             "--source-lock-sha256",
@@ -261,14 +355,14 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1088)
             "--fuel",
             "16777216",
             "--output",
-            "PROBE.EFI",
+            negOut("PROBE.EFI"),
           ],
           /E7107/,
           "PROBE.EFI",
         ],
         [
           "missing-lock",
-          ["compile", "/loader-firmware.kotoba", "--target", "x86_64-aiueos-uefi-v1", "--source-path", "/lib", "--output", "n1.efi"],
+          ["compile", loaderLock.entryArg, "--target", "x86_64-aiueos-uefi-v1", "--source-path", loaderLock.libArg, "--output", negOut("n1.efi")],
           /E6015/,
           "n1.efi",
         ],
@@ -276,17 +370,17 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1088)
           "bad-lock-digest",
           [
             "compile",
-            "/loader-firmware.kotoba",
+            loaderLock.entryArg,
             "--target",
             "x86_64-aiueos-uefi-v1",
             "--source-path",
-            "/lib",
+            loaderLock.libArg,
             "--source-lock",
             loaderLock.lockFile,
             "--source-lock-sha256",
             "0".repeat(64),
             "--output",
-            "n2.efi",
+            negOut("n2.efi"),
           ],
           /E6015/,
           "n2.efi",
@@ -295,34 +389,34 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1088)
           "unpinned-lock",
           [
             "compile",
-            "/loader-firmware.kotoba",
+            loaderLock.entryArg,
             "--target",
             "x86_64-aiueos-uefi-v1",
             "--source-path",
-            "/lib",
+            loaderLock.libArg,
             "--source-lock",
             loaderLock.lockFile,
             "--unpinned",
             "--output",
-            "n3.efi",
+            negOut("n3.efi"),
           ],
           /E6015/,
           "n3.efi",
         ],
       ];
       for (const [label, args, pattern, outFile] of negs) {
-        const res = runAmu(compilerPath, work, args);
+        const res = runAmu(compilerPath, isLinuxX64, work, args);
         assert.notEqual(res.status, 0, `${label} must be refused`);
         assert.match(res.stderr, pattern, `${label}: ${res.stderr}`);
         assert.ok(!existsSync(path.join(work, outFile)), `${label} wrote ${outFile}`);
       }
 
       console.log(
-        `UEFI_BUILD amu=${revision.slice(0, 8)} efiBytes=${efiBytes.length} efiSha256=${sha256(efiBytes)} kernelBytes=${kernelBytes.length} kernelSha256=${sha256(kernelBytes)}`,
+        `UEFI_BUILD amu=${revision.slice(0, 8)} modules=${ALL_12_MODULES.length} efiBytes=${efiBytes.length} efiSha256=${sha256(efiBytes)} kernelBytes=${kernelBytes.length} kernelSha256=${sha256(kernelBytes)}`,
       );
 
       // Live gad OVMF 2024.02 KVM positive boot
-      const pos = bootOnGadOvmf(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"));
+      const pos = bootOnOvmf(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"));
       assert.equal(pos.status, 0, pos.log);
       assert.doesNotMatch(pos.log, /xstat/, `unexpected xstat in positive boot:\n${pos.log}`);
       for (const expected of [
@@ -333,7 +427,13 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1088)
         "window 0 4 3 6 7",
         "digest 0 4",
         "esp 0 0 3 0 0 0",
+        "esphdr 0",
         "boot 1 1 0 110872 110872 1052672 1081344 1052672 1081344",
+        "acpi 0 2 3 5 1",
+        "gop 0 1 2 3 4 5 6",
+        "update 1 2 3 4 0 0 2 3 4",
+        "slots 1 0 7 4 0 7 10 11 2 0",
+        "binfo 0 3 2",
         "map 0 ",
         "parked 1",
       ]) {
@@ -342,18 +442,38 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1088)
       const posStart = pos.log.indexOf("AIUEOS LOADER");
       console.log("OVMF_POSITIVE_VERDICTS:\n" + pos.log.slice(posStart).trim());
 
-      // Live gad OVMF 2024.02 KVM corrupt-ELF negative control (flip e_ident[1] 'E' -> 'F')
+      // Negative control 1: corrupt ELF magic (e_ident[1] 'E' -> 'F')
       const badKernelPath = path.join(work, "KERNEL-CORRUPT.ELF");
       const badKernel = Buffer.from(kernelBytes);
       badKernel[1] = 0x46;
       writeFileSync(badKernelPath, badKernel);
-      const neg = bootOnGadOvmf(path.join(work, "BOOTX64.EFI"), badKernelPath);
-      assert.equal(neg.status, 0, neg.log);
-      assert.doesNotMatch(neg.log, /xstat/, `unexpected xstat in corrupt-ELF boot:\n${neg.log}`);
-      assert.ok(neg.log.includes("esp 0 0 3 0 0 2"), `corrupt ELF magic clause 2 missing:\n${neg.log}`);
-      assert.ok(neg.log.includes("boot 0 "), `corrupt ELF boot placement must fail:\n${neg.log}`);
-      const negStart = neg.log.indexOf("AIUEOS LOADER");
-      console.log("OVMF_CORRUPT_ELF_VERDICTS:\n" + neg.log.slice(negStart).trim());
+      const neg1 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), badKernelPath);
+      assert.equal(neg1.status, 0, neg1.log);
+      assert.doesNotMatch(neg1.log, /xstat/, `unexpected xstat in corrupt-ELF boot:\n${neg1.log}`);
+      assert.ok(neg1.log.includes("esp 0 0 3 0 0 2"), `corrupt ELF magic clause 2 missing:\n${neg1.log}`);
+      assert.ok(neg1.log.includes("esphdr 4"), `corrupt ELF esphdr clause 4 missing:\n${neg1.log}`);
+      assert.ok(neg1.log.includes("boot 0 0 1 0 110872 0 0 0 0"), `corrupt ELF must skip read/alloc/copy:\n${neg1.log}`);
+
+      // Negative control 2: valid ELF structure with tampered header byte (esphdr must refuse)
+      const badHdrPath = path.join(work, "KERNEL-BAD-HDR-SHA.ELF");
+      const badHdr = Buffer.from(kernelBytes);
+      badHdr[15] ^= 1;
+      writeFileSync(badHdrPath, badHdr);
+      const neg2 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), badHdrPath);
+      assert.equal(neg2.status, 0, neg2.log);
+      assert.doesNotMatch(neg2.log, /xstat/, `unexpected xstat in tampered-hdr boot:\n${neg2.log}`);
+      assert.ok(neg2.log.includes("esp 0 0 3 0 0 0"), neg2.log);
+      assert.ok(neg2.log.includes("esphdr 4"), `tampered header esphdr clause 4 missing:\n${neg2.log}`);
+      assert.ok(neg2.log.includes("boot 0 0 1 0 110872 0 0 0 0"), `tampered header must skip read/alloc/copy:\n${neg2.log}`);
+
+      // Negative control 3: oversized KERNEL.ELF (114,689 B = 28-page buffer + 1 byte)
+      const bigKernelPath = path.join(work, "KERNEL-BIG.ELF");
+      writeFileSync(bigKernelPath, Buffer.concat([kernelBytes, Buffer.alloc(114689 - kernelBytes.length)]));
+      const neg3 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), bigKernelPath);
+      assert.equal(neg3.status, 0, neg3.log);
+      assert.doesNotMatch(neg3.log, /xstat/, `unexpected xstat in oversized-ELF boot:\n${neg3.log}`);
+      assert.ok(neg3.log.includes("esphdr 0"), neg3.log);
+      assert.ok(neg3.log.includes("boot 1 0 1 0 114689 0 0 0 0"), `oversized ELF must refuse before read/alloc/copy:\n${neg3.log}`);
     } finally {
       rmSync(work, { recursive: true, force: true });
     }
