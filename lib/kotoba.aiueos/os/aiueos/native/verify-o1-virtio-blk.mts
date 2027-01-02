@@ -23,7 +23,14 @@ export const DISK_WORD1_SECTOR0 = 5426648775395442688n;
 export const DISK_FNV0_I64 = 3545912506488583954n;
 export const DISK_FNV7_I64 = 3712291707837058045n;
 
-export const EXPECTED_OK_PREFIX = "AIUEOS_O1_VIRTIO_BLK_OK cap=64 fnv0=3545912506488583954 fnv7=3712291707837058045 checks=17";
+export const WRITE_TEST_SECTOR = 15;
+export const WRITE_MAGIC = "AIUEWBLK";
+export const WRITE_MAGIC_U64 = 5425784593667410241n;
+export const WRITE_WORD1_U64 = 4702111234609727817n;
+export const WRITE_WORD63_U64 = 4702111242963860281n;
+export const WRITE_FNV_I64 = -5936161326109510699n;
+
+export const EXPECTED_OK_PREFIX = "AIUEOS_O1_VIRTIO_BLK_OK cap=64 fnv0=3545912506488583954 fnv7=3712291707837058045 wfnv=-5936161326109510699 checks=38";
 export const EXPECTED_FAIL_MARKER = "AIUEOS_O1_VIRTIO_BLK_FAIL";
 
 export const DRIVER_EXPORTS = [
@@ -34,6 +41,7 @@ export const DRIVER_EXPORTS = [
   "o1_virtio_blk_read_sector",
   "o1_virtio_blk_sector_word",
   "o1_virtio_blk_sector_fnv1a",
+  "o1_virtio_blk_op",
 ] as const;
 
 export const CLAIM_CEILING = {
@@ -48,6 +56,8 @@ export interface MutantSpec {
   readonly name: string;
   readonly target: string;
   readonly replacement: string;
+  /** Which KVM fixture triggers this mutant ("rw" default, "ro" readonly=on, "no-flush" flush=off). */
+  readonly mode?: "rw" | "ro" | "no-flush";
 }
 
 export const VIRTIO_BLK_MUTANTS: readonly MutantSpec[] = [
@@ -63,13 +73,13 @@ export const VIRTIO_BLK_MUTANTS: readonly MutantSpec[] = [
   },
   {
     name: "skip-capacity-oob",
-    target: "(or (< sector 0) (>= sector cap)) -1230",
-    replacement: "(or (< sector 0) (>= sector (+ cap 1000))) -1230",
+    target: "(cond\n      (not (= ready 1)) -1236\n      (or (< sector 0) (>= sector cap)) -1230",
+    replacement: "(cond\n      (not (= ready 1)) -1236\n      (or (< sector 0) (>= sector (+ cap 1000))) -1230",
   },
   {
     name: "corrupt-status-check",
-    target: "(not (= st-b 0)) -1233",
-    replacement: "(not (= st-b 1)) -1233",
+    target: "(cond\n              (or (not (= u-id 0)) (not (= u-len 513))) -1234\n              (not (= st-b 0)) -1233",
+    replacement: "(cond\n              (or (not (= u-id 0)) (not (= u-len 513))) -1234\n              (not (= st-b 1)) -1233",
   },
   {
     name: "skip-bar-ram-guard",
@@ -86,7 +96,71 @@ export const VIRTIO_BLK_MUTANTS: readonly MutantSpec[] = [
     target: "(or (not (= u-id 0)) (not (= u-len 513))) -1234",
     replacement: "(or (not (= u-id 0)) (not (= u-len 512))) -1234",
   },
+  {
+    name: "skip-ro-write-guard",
+    target: "(not (= is-ro 0)) -1240",
+    replacement: "(= is-ro 99) -1240",
+    mode: "ro",
+  },
+  {
+    name: "skip-write-oob-guard",
+    target: "(not (= is-ro 0)) -1240\n      (or (< sector 0) (>= sector cap)) -1230",
+    replacement: "(not (= is-ro 0)) -1240\n      (or (< sector 0) (>= sector (+ cap 1000))) -1230",
+  },
+  {
+    name: "skip-write-len-guard",
+    target: "(or (<= byte-len 0) (> byte-len 512) (not (= (rem byte-len 512) 0))) -1241",
+    replacement: "(or (< byte-len 0) (> byte-len 65536)) -1241",
+  },
+  {
+    name: "skip-write-buf-guard",
+    target: "(or (not (= buf-off 512))\n          (not (dma-buf-safe? data-addr byte-len bar bar-len))) -1243",
+    replacement: "(< buf-off -1) -1243",
+  },
+  {
+    name: "skip-write-status-check",
+    target: "(or (not (= u-id 0)) (not (= u-len 1))) -1234\n              (not (= st-b 0)) -1233\n              :else 512",
+    replacement: "(or (not (= u-id 0)) (not (= u-len 1))) -1234\n              (not (= st-b 1)) -1233\n              :else 512",
+  },
+  {
+    name: "skip-flush-status-check",
+    target: "(or (not (= u-id 0)) (not (= u-len 1))) -1234\n              (not (= st-b 0)) -1233\n              :else 0",
+    replacement: "(or (not (= u-id 0)) (not (= u-len 1))) -1234\n              (not (= st-b 1)) -1233\n              :else 0",
+  },
+  {
+    name: "skip-flush-feature-check",
+    target: "(not (= has-flush 1)) -1242",
+    replacement: "(= has-flush 99) -1242",
+    mode: "no-flush",
+  },
+  {
+    name: "corrupt-write-used-len-check",
+    target: "(or (not (= u-id 0)) (not (= u-len 1))) -1234\n              (not (= st-b 0)) -1233\n              :else 512",
+    replacement: "(or (not (= u-id 0)) (not (= u-len 513))) -1234\n              (not (= st-b 0)) -1233\n              :else 512",
+  },
+  {
+    name: "corrupt-write-byte",
+    target: "(let [w (kernel-store-u64-4k (bss-addr-3-4096) 4096 (+ 512 offset) v)]",
+    replacement: "(let [w (kernel-store-u64-4k (bss-addr-3-4096) 4096 (+ 512 offset) (bit-xor v 1))]",
+  },
 ];
+
+export function makeWrittenSector(): Buffer {
+  const buf = Buffer.alloc(DISK_SECTOR_BYTES);
+  for (let off = 0; off <= 504; off += 8) {
+    const v = off === 0
+      ? Buffer.from(WRITE_MAGIC, "ascii").readBigUInt64LE(0)
+      : 4702111234474983745n + BigInt(off) * 16843009n;
+    buf.writeBigUInt64LE(v, off);
+  }
+  return buf;
+}
+
+export function makeExpectedPostWriteDisk(sectorCount: number = DISK_SECTOR_COUNT): Buffer {
+  const disk = makeDiskImage(sectorCount);
+  makeWrittenSector().copy(disk, WRITE_TEST_SECTOR * DISK_SECTOR_BYTES);
+  return disk;
+}
 
 export function makeSector(idx: number): Buffer {
   const buf = Buffer.alloc(DISK_SECTOR_BYTES);
@@ -176,9 +250,16 @@ export function auditVirtioBlkSources(nativeDir: string = dirname(fileURLToPath(
   if (s0.readBigUInt64LE(8) !== DISK_WORD1_SECTOR0) errors.push("sector 0 word1 mismatch");
   if (fnv1aI64(s0) !== DISK_FNV0_I64) errors.push("sector 0 FNV-1a mismatch");
   if (fnv1aI64(s7) !== DISK_FNV7_I64) errors.push("sector 7 FNV-1a mismatch");
-  for (const lit of [DISK_MAGIC_U64, DISK_WORD1_SECTOR0, DISK_FNV0_I64, DISK_FNV7_I64]) {
+  for (const lit of [DISK_MAGIC_U64, DISK_WORD1_SECTOR0, DISK_FNV0_I64, DISK_FNV7_I64, WRITE_MAGIC_U64, WRITE_WORD1_U64, WRITE_WORD63_U64, WRITE_FNV_I64]) {
     if (!hrn.includes(lit.toString())) errors.push(`harness missing constant ${lit}`);
   }
+
+  const ws = makeWrittenSector();
+  if (ws.readBigUInt64LE(0) !== WRITE_MAGIC_U64) errors.push("written sector magic mismatch");
+  if (ws.readBigUInt64LE(8) !== WRITE_WORD1_U64) errors.push("written sector word1 mismatch");
+  if (ws.readBigUInt64LE(504) !== WRITE_WORD63_U64) errors.push("written sector word63 mismatch");
+  if (fnv1aI64(ws) !== WRITE_FNV_I64) errors.push("written sector FNV-1a mismatch");
+  if (fnv1aI64(ws) === fnv1aI64(makeSector(WRITE_TEST_SECTOR))) errors.push("written sector collides with initial sector 15");
 
   // Harness extern ceiling (<= 16 per Amu object route).
   const externCount = [...hrn.matchAll(/^\(defn- extern-[a-z0-9_]+ /gm)].length;
