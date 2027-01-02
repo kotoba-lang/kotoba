@@ -10,16 +10,18 @@
             [aiueos.uefi.gop :as gop]
             [aiueos.uefi.boot-info :as binfo]
             [aiueos.uefi.update-gate :as ugate]
-            [aiueos.uefi.model-slots :as mslots])
+            [aiueos.uefi.model-slots :as mslots]
+            [aiueos.uefi.block-io :as bio])
   (:export [efi-main main]))
 
 ;; Multi-module BOOTX64.EFI loader built by native
 ;; --target x86_64-aiueos-uefi-v1 --source-path ... --source-lock ...
 ;; (ADR 0434, os-uefi-pe32-boot, KOTOBA-1045 / KOTOBA-1048).
 ;;
-;; Composes twelve unmodified kotoba-lang/kotoba pure-Kotoba modules:
+;; Composes thirteen unmodified kotoba-lang/kotoba pure-Kotoba modules:
 ;;   os/aiueos/kotoba/aiueos/uefi/{console,elf,memory,fs,exit,integrity,
-;;                                 acpi,gop,boot_info,update_gate,model_slots}.kotoba
+;;                                 acpi,gop,boot_info,update_gate,model_slots,
+;;                                 block_io}.kotoba
 ;;   os/aiueos/kotoba/aiueos/lib/sha256_stream.kotoba
 ;;
 ;; Security & contract invariants:
@@ -28,14 +30,22 @@
 ;;     ExitBootServices, and exit invokes ResetSystem(EfiResetShutdown).
 ;;   - Fail-closed pre-read guard: full ESP kernel read (fs/read-into) and
 ;;     segment AllocateAddress / copy-mem execute ONLY when fadmit == 0,
-;;     0 < flen == klen <= 114688 (28-page buffer), and tfacts == 1.
+;;     0 < flen == klen <= 4194304 (1024-page / 4 MiB buffer matching main.c
+;;     KERNEL_BUFFER_SIZE), and tfacts == 1.
 ;;   - Live ESP header SHA-256 verification via integrity/verify on fbuf, plus
 ;;     full-payload streaming SHA-256 verification (4 KiB chunks -> 64-byte blocks
 ;;     -> remainder tail) via unmodified aiueos.lib.sha256-stream over the exact
 ;;     kbuf bytes before AllocateAddress or memory/copy-mem executes.
+;;   - Optional \EFI\AIUEOS\STREAM4M.BIN (when present) reuses the same 4 MiB
+;;     kbuf + read-chunks-loop + verify-stream-payload to prove full 4 MiB
+;;     streaming SHA-256 end-to-end on live OVMF KVM (absent -> s4m 0 0 0).
 ;;   - KOTOBA-1129 fail-closed update gate: zero embedded public keys (no
 ;;     production key, no test/qualification key); default returns reason 1
 ;;     and test-key attempts return reason 2.
+;;   - Pure-Kotoba EFI_BLOCK_IO_PROTOCOL & EFI_DEVICE_PATH_PROTOCOL validation
+;;     (bio, bio2, dp) covering live OVMF BlockIo->Media, 512e/4Kn policy,
+;;     LBA/byte-count overflow, buffer alignment, MediaId/MediaPresent/ReadOnly,
+;;     and bounded DevicePath traversal with zero OOB reads.
 ;;
 ;; Fixture: boot-fixture-firmware.kotoba compiled with
 ;; --target x86_64-aiueos-kernel-v1 --artifact image --fuel 32768
@@ -76,7 +86,7 @@
 (defn- read-chunk-step [kfile kbuf klen fslots off]
   (let [rem (- klen off)
         ask (if (> rem 4096) 4096 rem)
-        st (fs/read-into kfile (kernel-subregion kbuf 114688 off ask) ask fslots)
+        st (fs/read-into kfile (kernel-subregion kbuf 4194304 off ask) ask fslots)
         got (fs/read-count fslots)]
     (if (= (fs/read-reason st ask got) 0) ask 0)))
 
@@ -86,15 +96,15 @@
       (if (= n 0) off
         (read-chunks-loop kfile kbuf klen fslots (+ off n))))))
 
-;; Full-payload streaming SHA-256 over [0, total-len) in kbuf (114,688 B window)
+;; Full-payload streaming SHA-256 over [0, total-len) in kbuf (4,194,304 B / 4 MiB window)
 ;; using unmodified aiueos.lib.sha256-stream (O(1) stack baseline loops).
 ;;   0  full payload matches expected 32-byte digest
 ;;   1  state region smaller than 512 bytes
 ;;   2  total-len <= 0
-;;   3  total-len > 114688 (28-page buffer ceiling)
+;;   3  total-len > 4194304 (1024-page / 4 MiB buffer ceiling matching main.c)
 ;;   4  digest differs (any byte tampered anywhere in payload)
 (defn- hash-chunk-step [st kbuf off]
-  (sha/sha-blocks st (kernel-subregion kbuf 114688 off 4096) 4096 0 64))
+  (sha/sha-blocks st (kernel-subregion kbuf 4194304 off 4096) 4096 0 64))
 
 (defn- hash-full-chunks [st kbuf off full-chunk-end]
   (if (= off full-chunk-end) 1
@@ -103,7 +113,7 @@
                       full-chunk-end)))
 
 (defn- hash-tail-step [st kbuf off]
-  (sha/sha-absorb st (kernel-subregion kbuf 114688 off 64)))
+  (sha/sha-absorb st (kernel-subregion kbuf 4194304 off 64)))
 
 (defn- hash-tail-blocks [st kbuf off full-end]
   (if (= off full-end) 1
@@ -112,7 +122,7 @@
                       full-end)))
 
 (defn- copy-tail-1b-step [st kbuf full-end i]
-  (sha/ss st (+ 360 i) (kernel-load-u8 (kernel-subregion kbuf 114688 (+ full-end i) 1) 1 0)))
+  (sha/ss st (+ 360 i) (kernel-load-u8 (kernel-subregion kbuf 4194304 (+ full-end i) 1) 1 0)))
 
 (defn- copy-tail-1b [st kbuf full-end i rem]
   (if (= i rem) 1
@@ -163,7 +173,7 @@
 (defn- verify-stream-payload [st st-len kbuf total-len expected]
   (if (< st-len 512) 1
     (if (<= total-len 0) 2
-      (if (> total-len 114688) 3
+      (if (> total-len 4194304) 3
         (let [full-chunks (quot total-len 4096)
               full-chunk-end (* full-chunks 4096)
               full-blocks (quot total-len 64)
@@ -175,6 +185,25 @@
               f0 (stream-finish st kbuf total-len full-end rem)]
           (+ (* 0 (+ i0 (+ c0 (+ c1 f0))))
              (if (= (integrity/digest-differs st expected 0) 0) 0 4)))))))
+
+(defn- write-dp-node-hdr [buf off ntype sub nlen]
+  (let [s0 (kernel-store-u8-4k buf 4096 off ntype)
+        s1 (kernel-store-u8-4k buf 4096 (+ off 1) sub)
+        s2 (kernel-store-u8-4k buf 4096 (+ off 2) (bit-and nlen 255))
+        s3 (kernel-store-u8-4k buf 4096 (+ off 3) (bit-and (quot nlen 256) 255))]
+    (+ 1 (* 0 (+ s0 (+ s1 (+ s2 s3)))))))
+
+(defn- write-media [buf off mid rem pres logp ro bs ioa lastb]
+  (let [z (zero-block buf off 0 6)
+        s0 (kernel-store-u32-4k buf 4096 off mid)
+        s1 (kernel-store-u8-4k buf 4096 (+ off 4) rem)
+        s2 (kernel-store-u8-4k buf 4096 (+ off 5) pres)
+        s3 (kernel-store-u8-4k buf 4096 (+ off 6) logp)
+        s4 (kernel-store-u8-4k buf 4096 (+ off 7) ro)
+        s5 (kernel-store-u32-4k buf 4096 (+ off 12) bs)
+        s6 (kernel-store-u32-4k buf 4096 (+ off 16) ioa)
+        s7 (kernel-store-u64-4k buf 4096 (+ off 24) lastb)]
+    (+ 1 (* 0 (+ z (+ s0 (+ s1 (+ s2 (+ s3 (+ s4 (+ s5 (+ s6 s7))))))))))))
 
 (defn- zero-block [buf off i count]
   (if (= i count) 1
@@ -281,16 +310,16 @@
                            (both (equals kentry s0addr)
                                  (both (both (equals s0size s0mem) (equals s1size s1mem))
                                        (both (at-most s0mem 4096) (at-most s1mem 77824))))))
-        kbuf (kernel-uefi-alloc-region bs 40 0 2 28 0)
+        kbuf (kernel-uefi-alloc-region bs 40 0 2 1024 0)
         ;; Fail-closed pre-read guard: open/measure/chunk-read ONLY when tfacts == 1 and
-        ;; 0 < klen == flen <= 114688 (28 pages), preventing oversized ESP reads.
+        ;; 0 < klen == flen <= 4194304 (1024-page / 4 MiB buffer matching main.c), preventing oversized ESP reads.
         kfile (if (= tfacts 1) (fs/open-read froot (fs/kernel-path) fslots) 0)
         klen (if (= tfacts 1) (fs/file-size kfile fslots) flen)
-        safe-read (both tfacts (both (if (> klen 0) 1 0) (both (equals klen flen) (at-most klen 114688))))
+        safe-read (both tfacts (both (if (> klen 0) 1 0) (both (equals klen flen) (at-most klen 4194304))))
         kgot (if (= safe-read 1) (read-chunks-loop kfile kbuf klen fslots 0) 0)
         kstat (if (= safe-read 1) (if (= kgot klen) 0 1) 1)
         kclose (if (= tfacts 1) (fs/close-file kfile) 0)
-        read-ok (both safe-read (both (equals kstat 0) (both (equals kgot klen) (at-most klen 114688))))
+        read-ok (both safe-read (both (equals kstat 0) (both (equals kgot klen) (at-most klen 4194304))))
         ;; Verify full-payload streaming SHA-256 over the exact bytes in kbuf (zero TOCTOU)
         ;; BEFORE AllocateAddress or CopyMem.
         espsha (if (= read-ok 1)
@@ -318,6 +347,25 @@
         b6 (print-num out s1)
         b7 (print-num out c0)
         b8 (print-num out c1)
+        ;; Optional 4 MiB streaming SHA-256 verification reusing kbuf AFTER KERNEL.ELF copy.
+        ;; Absent -> s4m 0 0 0; oversized (> 4 MiB) -> s4m 1 0 3; valid -> s4m 1 4194304 0;
+        ;; any single-byte tamper -> s4m 1 4194304 4.
+        s4file (fs/open-read froot (ucs2 "\\EFI\\AIUEOS\\STREAM4M.BIN") fslots)
+        s4open (present s4file)
+        s4len (if (= s4open 1) (fs/file-size s4file fslots) 0)
+        s4safe (both s4open (both (if (> s4len 0) 1 0) (at-most s4len 4194304)))
+        s4got (if (= s4safe 1) (read-chunks-loop s4file kbuf s4len fslots 0) 0)
+        s4cl (if (= s4open 1) (fs/close-file s4file) 0)
+        s4rc (if (= s4open 0) 0
+               (if (= s4safe 0) 3
+                 (if (= s4got s4len)
+                   (verify-stream-payload (kernel-scratch-region) 16384 kbuf s4len
+                                          (bytes-literal "50c3d1c16b221e55ad8f1d5e05a63641d833307608c0d4d05822baed414a850b"))
+                   2)))
+        nl-s4m (console/put out (ucs2 "\r\ns4m"))
+        s4p0 (print-num out s4open)
+        s4p1 (print-num out s4got)
+        s4p2 (print-num out s4rc)
         ;; ACPI RSDP v2 validation verdicts (0 valid, 2 bad sig, 3 bad rev, 5 bad csum, 1 low-id ok)
         nl-acpi (console/put out (ucs2 "\r\nacpi"))
         a0 (print-num out (acpi/rsdp-reason (bytes-literal "525344205054522019414955454f530200000000240000000000100000000000cc000000") 36))
@@ -372,6 +420,81 @@
         se3 (print-num out (mslots/begin-decision 0 65536 0 0 0 0))
         se4 (print-num out (mslots/begin-decision 65537 65536 0 0 0 0))
         se5 (print-num out (mslots/begin-decision 11 65536 1 0 9223372036854775807 0))
+        ;; Pure-Kotoba EFI_BLOCK_IO_PROTOCOL & EFI_DEVICE_PATH_PROTOCOL verdicts.
+        ;; Live probe against the boot DeviceHandle's BlockIo->Media (copied 48 B to spage+3072).
+        bio-proto (bio/block-io-handle bs fdev fslots)
+        dp-proto (bio/device-path-handle bs fdev fslots)
+        live-media-ptr (if (= bio-proto 0) 0 (kernel-load-ptr bio-proto 8))
+        live-cp (if (= live-media-ptr 0) 0
+                  (memory/copy-mem bs (kernel-subregion spage 4096 3072 48) live-media-ptr 48))
+        live-mr (if (= live-media-ptr 0) 8 (bio/media-reason spage 4096 3072 512 0))
+        live-mid (if (= live-media-ptr 0) 0 (kernel-load-u32-4k spage 4096 3072))
+        live-bs (if (= live-media-ptr 0) 0 (kernel-load-u32-4k spage 4096 3084))
+        live-ioa (if (= live-media-ptr 0) 0 (kernel-load-u32-4k spage 4096 3088))
+        live-last (if (= live-media-ptr 0) -1 (kernel-load-u64-4k spage 4096 3096))
+        live-rng (bio/io-range-reason 0 1 live-last live-bs live-ioa 4096)
+        nl-bio (console/put out (ucs2 "\r\nbio"))
+        bio-p0 (print-num out live-mr)
+        bio-p1 (print-num out (present dp-proto))
+        bio-p2 (print-num out live-rng)
+        bio-p3 (print-num out (bio/block-size-reason 512 512))
+        bio-p4 (print-num out (bio/block-size-reason 4096 0))
+        bio-p5 (print-num out (bio/block-size-reason 4096 512))
+        bio-p6 (print-num out (bio/block-size-reason 0 0))
+        bio-p7 (print-num out (bio/block-size-reason 1536 0))
+        bio-p8 (print-num out (bio/block-size-reason 131072 0))
+        bio-p9 (print-num out (bio/io-range-reason 0 8 100 512 512 4096))
+        bio-p10 (print-num out (bio/io-range-reason 100 2 100 512 0 4096))
+        bio-p11 (print-num out (bio/io-range-reason 10 9223372036854775807 100 512 0 4096))
+        bio-p12 (print-num out (bio/io-range-reason 0 18014398509481985 9223372036854775806 512 0 4096))
+        bio-p13 (print-num out (bio/io-range-reason 0 1 100 512 512 4100))
+        ;; Media flags & synthetic EFI_BLOCK_IO_MEDIA edge cases (spage+3200).
+        mw0 (write-media spage 3200 7 0 1 1 0 512 512 -1)
+        m-lastmax (bio/media-reason spage 4096 3200 512 3)
+        mw1 (write-media spage 3200 7 0 0 1 0 512 512 1023)
+        m-absent (bio/media-reason spage 4096 3200 512 3)
+        mw2 (write-media spage 3200 7 0 1 1 1 512 512 1023)
+        m-ro (bio/media-reason spage 4096 3200 512 3)
+        mw3 (write-media spage 3200 7 0 1 1 0 4096 512 1023)
+        m-4kn (bio/media-reason spage 4096 3200 512 3)
+        m-4kn-ok (bio/media-reason spage 4096 3200 4096 3)
+        nl-bio2 (console/put out (ucs2 "\r\nbio2"))
+        b2-0 (print-num out (bio/transfer-reason live-mid live-mid 1 0 0))
+        b2-1 (print-num out (bio/transfer-reason 7 8 1 0 0))
+        b2-2 (print-num out (bio/transfer-reason 7 7 0 0 0))
+        b2-3 (print-num out (bio/transfer-reason 7 7 1 1 1))
+        b2-4 (print-num out (bio/transfer-reason 7 7 1 1 0))
+        b2-5 (print-num out m-lastmax)
+        b2-6 (print-num out m-absent)
+        b2-7 (print-num out m-ro)
+        b2-8 (print-num out m-4kn)
+        b2-9 (print-num out m-4kn-ok)
+        ;; Bounded EFI_DEVICE_PATH_PROTOCOL traversal verdicts (spage+3328..3455).
+        dpz (zero-block spage 3328 0 16)
+        dpn0 (write-dp-node-hdr spage 3328 2 1 4)
+        dpn1 (write-dp-node-hdr spage 3332 3 23 16)
+        dpn2 (write-dp-node-hdr spage 3348 4 1 42)
+        dpn3 (write-dp-node-hdr spage 3390 127 255 4)
+        dp-non0 (write-dp-node-hdr spage 3400 2 1 4)
+        dp-non1 (write-dp-node-hdr spage 3404 127 255 4)
+        dp-badl (write-dp-node-hdr spage 3408 2 1 2)
+        dp-trunc (write-dp-node-hdr spage 3412 3 23 16)
+        dp-badend (write-dp-node-hdr spage 3416 127 2 4)
+        dp-badendlen (write-dp-node-hdr spage 3420 127 255 6)
+        dp-short-hd (write-dp-node-hdr spage 3428 4 1 20)
+        dp-short-nv (write-dp-node-hdr spage 3452 3 23 4)
+        nl-dp (console/put out (ucs2 "\r\ndp"))
+        dp-0 (print-num out (bio/dp-reason spage 4096 3328 66 32))
+        dp-1 (print-num out (bio/dp-nvme-reason spage 4096 3328 66 32))
+        dp-2 (print-num out (bio/dp-reason spage 4096 3328 66 2))
+        dp-3 (print-num out (bio/dp-reason spage 4096 3328 62 32))
+        dp-4 (print-num out (bio/dp-reason spage 4096 3408 4 32))
+        dp-5 (print-num out (bio/dp-reason spage 4096 3412 4 32))
+        dp-6 (print-num out (bio/dp-reason spage 4096 3416 4 32))
+        dp-7 (print-num out (bio/dp-reason spage 4096 3420 6 32))
+        dp-8 (print-num out (bio/dp-nvme-reason spage 4096 3400 8 32))
+        dp-9 (print-num out (bio/dp-reason spage 4096 3428 20 32))
+        dp-10 (print-num out (bio/dp-reason spage 4096 3452 4 32))
         ;; Memory map + live 232-byte aiueos_boot_info build & validation
         mslots (kernel-uefi-alloc-region bs 40 0 2 1 0)
         mmap (kernel-uefi-alloc-region bs 40 0 2 32 0)
