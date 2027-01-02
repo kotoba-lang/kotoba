@@ -40,17 +40,6 @@ const NEW_6_MODULES = [
 
 const ALL_13_MODULES = [...ORIGINAL_7_MODULES, ...NEW_6_MODULES] as const;
 
-const STREAM_4M_BYTES = 4 * 1024 * 1024;
-const STREAM_4M_SHA256 = "50c3d1c16b221e55ad8f1d5e05a63641d833307608c0d4d05822baed414a850b";
-
-function makeStream4mPayload(): Buffer {
-  const buf = Buffer.allocUnsafe(STREAM_4M_BYTES);
-  for (let i = 0; i < STREAM_4M_BYTES; i++) {
-    buf[i] = (i * 37 + 13) & 0xff;
-  }
-  return buf;
-}
-
 // Leading 16 bytes of the qualification/test RSA-2048 modulus in legacy uefi/main.c.
 // Must never appear in pure-Kotoba loader sources or the emitted BOOTX64.EFI (KOTOBA-1129).
 const FORBIDDEN_TEST_MODULUS_PREFIX = Buffer.from([
@@ -152,11 +141,18 @@ function stageModules(work: string, rels: readonly string[]): readonly string[] 
   return staged;
 }
 
-function bootOnOvmf(
-  efiPath: string,
-  kernelPath: string,
-  stream4mPath?: string,
-): { status: number | string; log: string } {
+const MAX_STREAM_BYTES = 4 * 1024 * 1024; // 4 MiB (1,024 pages), matches uefi/main.c KERNEL_BUFFER_SIZE
+const EXPECTED_INITRD_SHA256 = "d6b734cd2581e7fccc799deeca2267ab031370be8355002f02527277935eaf28";
+
+function makeDeterministicInitrd4M(): Buffer {
+  const buf = Buffer.allocUnsafe(MAX_STREAM_BYTES);
+  for (let i = 0; i < buf.length; i++) {
+    buf[i] = (i * 37 + (i >>> 8) * 13 + (i >>> 16) * 7) & 0xff;
+  }
+  return buf;
+}
+
+function bootOnOvmf(efiPath: string, kernelPath: string, initrdPath?: string): { status: number | string; log: string } {
   const isLocalGad = process.platform === "linux" && existsSync("/usr/share/OVMF/OVMF_CODE_4M.fd");
   if (isLocalGad) {
     const d = mkdtempSync(path.join(os.tmpdir(), "aiueos-uefi-pe32-"));
@@ -165,8 +161,8 @@ function bootOnOvmf(
       mkdirSync(path.join(d, "boot/EFI/AIUEOS"), { recursive: true });
       copyFileSync(efiPath, path.join(d, "boot/EFI/BOOT/BOOTX64.EFI"));
       copyFileSync(kernelPath, path.join(d, "boot/EFI/AIUEOS/KERNEL.ELF"));
-      if (stream4mPath) {
-        copyFileSync(stream4mPath, path.join(d, "boot/EFI/AIUEOS/STREAM4M.BIN"));
+      if (initrdPath) {
+        copyFileSync(initrdPath, path.join(d, "boot/EFI/AIUEOS/INITRD.IMG"));
       }
       copyFileSync("/usr/share/OVMF/OVMF_VARS_4M.fd", path.join(d, "vars.fd"));
       const r = spawnSync(
@@ -210,9 +206,6 @@ function bootOnOvmf(
   try {
     execFileSync("scp", ["-q", "-o", "BatchMode=yes", efiPath, `gad@gad:${remoteDir}/BOOTX64.EFI`], { timeout: 60_000 });
     execFileSync("scp", ["-q", "-o", "BatchMode=yes", kernelPath, `gad@gad:${remoteDir}/KERNEL.ELF`], { timeout: 60_000 });
-    if (stream4mPath) {
-      execFileSync("scp", ["-q", "-o", "BatchMode=yes", stream4mPath, `gad@gad:${remoteDir}/STREAM4M.BIN`], { timeout: 120_000 });
-    }
     const py = [
       "import json, shutil, subprocess",
       "from pathlib import Path",
@@ -221,7 +214,6 @@ function bootOnOvmf(
       "(d / 'boot/EFI/AIUEOS').mkdir(parents=True)",
       "shutil.copy(d / 'BOOTX64.EFI', d / 'boot/EFI/BOOT/BOOTX64.EFI')",
       "shutil.copy(d / 'KERNEL.ELF', d / 'boot/EFI/AIUEOS/KERNEL.ELF')",
-      "if (d / 'STREAM4M.BIN').exists(): shutil.copy(d / 'STREAM4M.BIN', d / 'boot/EFI/AIUEOS/STREAM4M.BIN')",
       "shutil.copy('/usr/share/OVMF/OVMF_VARS_4M.fd', d / 'vars.fd')",
       "cmd = ['qemu-system-x86_64', '-enable-kvm', '-m', '256', '-machine', 'q35',",
       "  '-drive', 'if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd',",
@@ -248,7 +240,7 @@ function bootOnOvmf(
   }
 }
 
-function bootOnOvmfQmp(efiPath: string, kernelPath: string, stream4mPath?: string): {
+function bootOnOvmfQmp(efiPath: string, kernelPath: string, initrdPath: string): {
   haltedInKernel: boolean;
   exitedRc: number | string;
   log: string;
@@ -271,8 +263,11 @@ function bootOnOvmfQmp(efiPath: string, kernelPath: string, stream4mPath?: strin
     fbH: number;
     fbStride: number;
     fbFmt: number;
+    initrdBase: number;
+    initrdSize: number;
     rt: number;
   } | null;
+  initrdSamples: { head16: string; mid16: string; tail16: string } | null;
   rsdp: { sig: string; rev: number; len: number; csum20: number; csumExt: number } | null;
 } {
   const isLocalGad = process.platform === "linux" && existsSync("/usr/share/OVMF/OVMF_CODE_4M.fd");
@@ -283,9 +278,7 @@ function bootOnOvmfQmp(efiPath: string, kernelPath: string, stream4mPath?: strin
     mkdirSync(path.join(d, "boot/EFI/AIUEOS"), { recursive: true });
     copyFileSync(efiPath, path.join(d, "boot/EFI/BOOT/BOOTX64.EFI"));
     copyFileSync(kernelPath, path.join(d, "boot/EFI/AIUEOS/KERNEL.ELF"));
-    if (stream4mPath) {
-      copyFileSync(stream4mPath, path.join(d, "boot/EFI/AIUEOS/STREAM4M.BIN"));
-    }
+    copyFileSync(initrdPath, path.join(d, "boot/EFI/AIUEOS/INITRD.IMG"));
     copyFileSync("/usr/share/OVMF/OVMF_VARS_4M.fd", path.join(d, "vars.fd"));
     const py = [
       "import json, re, socket, struct, subprocess, time",
@@ -319,7 +312,7 @@ function bootOnOvmfQmp(efiPath: string, kernelPath: string, stream4mPath?: strin
       "  '-display', 'none', '-serial', 'file:' + str(serial),",
       "  '-qmp', 'unix:' + str(qmp_sock) + ',server,nowait', '-net', 'none', '-no-reboot']",
       "p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)",
-      "res = {'haltedInKernel': False, 'exitedRc': 'running', 'log': '', 'rip': '', 'rax': '', 'rdi': '', 'rsp': '', 'savedBinfoPtr': '', 'binfo': None, 'rsdp': None}",
+      "res = {'haltedInKernel': False, 'exitedRc': 'running', 'log': '', 'rip': '', 'rax': '', 'rdi': '', 'rsp': '', 'savedBinfoPtr': '', 'binfo': None, 'initrdSamples': None, 'rsdp': None}",
       "try:",
       "  t0 = time.time()",
       "  while not qmp_sock.exists() and time.time() - t0 < 15 and p.poll() is None: time.sleep(0.05)",
@@ -350,7 +343,12 @@ function bootOnOvmfQmp(efiPath: string, kernelPath: string, stream4mPath?: strin
       "          qmp_cmd(s, 'pmemsave', {'val': baddr, 'size': 232, 'filename': str(d / 'binfo.bin')})",
       "          bi = (d / 'binfo.bin').read_bytes()",
       "          magic, ver, mmap, msize, dsize, dver, rsdp, fb_base, fb_size, fw, fh, fs, ff, ib, isz, rt = struct.unpack_from('<QQQQQQQQQIIIIQQQ', bi, 0)",
-      "          res['binfo'] = {'magic': f'{magic:016x}', 'version': ver, 'mmap': mmap, 'msize': msize, 'dsize': dsize, 'dver': dver, 'rsdp': rsdp, 'fbBase': fb_base, 'fbSize': fb_size, 'fbW': fw, 'fbH': fh, 'fbStride': fs, 'fbFmt': ff, 'rt': rt}",
+      "          res['binfo'] = {'magic': f'{magic:016x}', 'version': ver, 'mmap': mmap, 'msize': msize, 'dsize': dsize, 'dver': dver, 'rsdp': rsdp, 'fbBase': fb_base, 'fbSize': fb_size, 'fbW': fw, 'fbH': fh, 'fbStride': fs, 'fbFmt': ff, 'initrdBase': ib, 'initrdSize': isz, 'rt': rt}",
+      "          if ib and isz == 4194304:",
+      "            qmp_cmd(s, 'pmemsave', {'val': ib, 'size': 16, 'filename': str(d / 'ih.bin')})",
+      "            qmp_cmd(s, 'pmemsave', {'val': ib + 2097152, 'size': 16, 'filename': str(d / 'im.bin')})",
+      "            qmp_cmd(s, 'pmemsave', {'val': ib + isz - 16, 'size': 16, 'filename': str(d / 'it.bin')})",
+      "            res['initrdSamples'] = {'head16': (d / 'ih.bin').read_bytes().hex(), 'mid16': (d / 'im.bin').read_bytes().hex(), 'tail16': (d / 'it.bin').read_bytes().hex()}",
       "          if rsdp:",
       "            qmp_cmd(s, 'pmemsave', {'val': rsdp, 'size': 36, 'filename': str(d / 'rsdp.bin')})",
       "            rb = (d / 'rsdp.bin').read_bytes()",
@@ -369,7 +367,7 @@ function bootOnOvmfQmp(efiPath: string, kernelPath: string, stream4mPath?: strin
       "res['log'] = serial.read_bytes().decode('latin-1') if serial.exists() else ''",
       "print(json.dumps(res))",
     ].join("\n");
-    const raw = execFileSync("python3", ["-"], { input: py, encoding: "utf8", timeout: 75_000 });
+    const raw = execFileSync("python3", ["-"], { input: py, encoding: "utf8", timeout: 45_000 });
     return JSON.parse(raw);
   } finally {
     rmSync(d, { recursive: true, force: true });
@@ -408,7 +406,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
     }
   });
 
-  it("builds 13-module port-stripped loader (4 MiB streaming SHA-256 + BlockIO/DevicePath), enforces KOTOBA-1129 & negative controls, and boots on OVMF KVM", () => {
+  it("builds 13-module port-stripped loader (4 MiB INITRD.IMG handoff + BlockIO/DevicePath), enforces KOTOBA-1129 & negative controls, and boots on OVMF KVM", () => {
     const { compilerPath, revision, isLinuxX64 } = resolvePinnedCompiler();
     const objdump = findObjdump();
     const work = mkdtempSync(path.join(os.tmpdir(), "kotoba-uefi-pe32-"));
@@ -568,9 +566,14 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
         `UEFI_BUILD amu=${revision.slice(0, 8)} modules=${ALL_13_MODULES.length} efiBytes=${efiBytes.length} efiSha256=${sha256(efiBytes)} kernelBytes=${kernelBytes.length} kernelSha256=${sha256(kernelBytes)}`,
       );
 
-      // Live gad OVMF 2024.02 KVM positive boot (110 KiB fixture, no STREAM4M.BIN)
-      // with real kernel-jump-to handoff verified over QMP
-      const pos = bootOnOvmfQmp(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"));
+      const initrdBytes = makeDeterministicInitrd4M();
+      assert.equal(initrdBytes.length, MAX_STREAM_BYTES);
+      assert.equal(sha256(initrdBytes), EXPECTED_INITRD_SHA256);
+      const initrdPath = path.join(work, "INITRD.IMG");
+      writeFileSync(initrdPath, initrdBytes);
+
+      // Live gad OVMF 2024.02 KVM positive boot with 4 MiB INITRD.IMG + real kernel-jump-to handoff verified over QMP
+      const pos = bootOnOvmfQmp(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"), initrdPath);
       assert.equal(pos.haltedInKernel, true, `expected kernel halt:\n${pos.log}`);
       assert.doesNotMatch(pos.log, /xstat/, `unexpected xstat in positive boot:\n${pos.log}`);
       for (const expected of [
@@ -584,7 +587,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
         "esphdr 0",
         "espsha 0",
         "boot 1 1 0 110872 110872 1052672 1081344 1052672 1081344",
-        "s4m 0 0 0",
+        "initrd 1 0 4194304 4194304 0",
         "acpi 0 2 3 5 1",
         "gop 0 1 2 3 4 5 6",
         "update 1 2 3 4 0 0 2 3 4",
@@ -616,6 +619,12 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       assert.ok(pos.binfo.mmap > 0 && pos.binfo.msize > 0 && pos.binfo.dsize >= 48);
       assert.equal(pos.binfo.msize % pos.binfo.dsize, 0);
       assert.equal(pos.binfo.dver, 1, "descriptor_version must be masked u32 == 1 (no firmware pool poison)");
+      assert.ok(pos.binfo.initrdBase > 0, "live verified INITRD.IMG base must be populated in boot_info");
+      assert.equal(pos.binfo.initrdSize, MAX_STREAM_BYTES, "live verified INITRD.IMG size == 4 MiB in boot_info");
+      assert.ok(pos.initrdSamples, "INITRD.IMG RAM samples must be dumped");
+      assert.equal(pos.initrdSamples.head16, initrdBytes.subarray(0, 16).toString("hex"));
+      assert.equal(pos.initrdSamples.mid16, initrdBytes.subarray(2097152, 2097168).toString("hex"));
+      assert.equal(pos.initrdSamples.tail16, initrdBytes.subarray(MAX_STREAM_BYTES - 16).toString("hex"));
       assert.ok(pos.binfo.rsdp > 0 && pos.binfo.rsdp < 0x40000000, "live ACPI RSDP below 1 GiB");
       assert.ok(pos.rsdp, "live ACPI RSDP must be dumped");
       assert.equal(pos.rsdp.sig, "RSD PTR ");
@@ -628,7 +637,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       assert.ok(pos.binfo.rt > 0, "live EFI_RUNTIME_SERVICES pointer must be populated");
       const posStart = pos.log.indexOf("AIUEOS LOADER");
       console.log(
-        `OVMF_KERNEL_HANDOFF_OK rip=0x${pos.rip} rax=0x${pos.rax} rdi=0x${pos.rdi} dver=${pos.binfo.dver} rsdp=0x${pos.binfo.rsdp.toString(16)} fb=${pos.binfo.fbW}x${pos.binfo.fbH}@${pos.binfo.fbStride} fmt=${pos.binfo.fbFmt} rt=0x${pos.binfo.rt.toString(16)}`,
+        `OVMF_KERNEL_HANDOFF_OK rip=0x${pos.rip} rax=0x${pos.rax} rdi=0x${pos.rdi} dver=${pos.binfo.dver} initrd=0x${pos.binfo.initrdBase.toString(16)}/${pos.binfo.initrdSize} rsdp=0x${pos.binfo.rsdp.toString(16)} fb=${pos.binfo.fbW}x${pos.binfo.fbH}@${pos.binfo.fbStride} fmt=${pos.binfo.fbFmt} rt=0x${pos.binfo.rt.toString(16)}`,
       );
       console.log("OVMF_POSITIVE_VERDICTS:\n" + pos.log.slice(posStart).trim());
 
@@ -699,60 +708,57 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
         console.log(`NEG_CTRL_${label} PASS espsha=4 alloc=0 copy=0 handoff=0`);
       }
 
-      // Negative control 8: oversized KERNEL.ELF (4,194,305 B = 4 MiB KERNEL_BUFFER_SIZE + 1 byte)
+      // Negative control 8: oversized KERNEL.ELF (4,194,305 B = 4 MiB + 1 byte)
       const bigKernelPath = path.join(work, "KERNEL-BIG.ELF");
-      writeFileSync(bigKernelPath, Buffer.concat([kernelBytes, Buffer.alloc(STREAM_4M_BYTES + 1 - kernelBytes.length)]));
-      const neg3 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), bigKernelPath);
+      writeFileSync(bigKernelPath, Buffer.concat([kernelBytes, Buffer.alloc(MAX_STREAM_BYTES + 1 - kernelBytes.length)]));
+      const neg3 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), bigKernelPath, initrdPath);
       assert.equal(neg3.status, 0, neg3.log);
       assert.doesNotMatch(neg3.log, /xstat/, `unexpected xstat in oversized-ELF boot:\n${neg3.log}`);
       assert.ok(neg3.log.includes("esphdr 0"), neg3.log);
       assert.ok(neg3.log.includes("espsha 1"), `oversized ELF must skip payload hash:\n${neg3.log}`);
-      assert.ok(neg3.log.includes(`boot 1 0 1 0 ${STREAM_4M_BYTES + 1} 0 0 0 0`), `oversized ELF must refuse before read/alloc/copy:\n${neg3.log}`);
+      assert.ok(neg3.log.includes("boot 1 0 1 0 4194305 0 0 0 0"), `oversized ELF must refuse before read/alloc/copy:\n${neg3.log}`);
+      assert.ok(neg3.log.includes("initrd 0 1 0 0 1"), `oversized ELF must skip INITRD.IMG:\n${neg3.log}`);
       assert.ok(neg3.log.includes("handoff 0"), `oversized ELF must refuse handoff:\n${neg3.log}`);
 
-      // Full 4 MiB streaming SHA-256 verification (positive QMP handoff + chunk/mid/tail tampers + oversize)
-      const s4mBytes = makeStream4mPayload();
-      assert.equal(s4mBytes.length, STREAM_4M_BYTES);
-      assert.equal(sha256(s4mBytes), STREAM_4M_SHA256);
-      const s4mPath = path.join(work, "STREAM4M.BIN");
-      writeFileSync(s4mPath, s4mBytes);
-      const pos4m = bootOnOvmfQmp(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"), s4mPath);
-      assert.equal(pos4m.haltedInKernel, true, `4 MiB positive boot must hand off to kernel:\n${pos4m.log}`);
-      assert.doesNotMatch(pos4m.log, /xstat/, `unexpected xstat in 4 MiB positive boot:\n${pos4m.log}`);
-      assert.ok(pos4m.log.includes(`s4m 1 ${STREAM_4M_BYTES} 0`), `4 MiB streaming SHA-256 must pass:\n${pos4m.log}`);
-      assert.ok(pos4m.log.includes("espsha 0"), pos4m.log);
-      assert.ok(pos4m.log.includes("handoff 1"), pos4m.log);
-      assert.equal(pos4m.rax, "414955454f534f4b", "4 MiB boot must reach kernel AIUEOSOK");
-      console.log(`STREAM_4M_POSITIVE PASS bytes=${STREAM_4M_BYTES} sha256=${STREAM_4M_SHA256} handoff=1`);
+      // Negative control 9: missing INITRD.IMG
+      const negI0 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"));
+      assert.equal(negI0.status, 0, negI0.log);
+      assert.doesNotMatch(negI0.log, /xstat/, negI0.log);
+      assert.ok(negI0.log.includes("espsha 0"), negI0.log);
+      assert.ok(negI0.log.includes("initrd 0 1 0 0 1"), `missing INITRD.IMG verdict:\n${negI0.log}`);
+      assert.ok(negI0.log.includes("binfo 9 3 2"), `missing INITRD.IMG must trip require-initrd clause 9:\n${negI0.log}`);
+      assert.ok(negI0.log.includes("handoff 0"), negI0.log);
+      console.log("NEG_CTRL_initrd-missing PASS initrd=0 binfo_clause=9 handoff=0");
 
+      // Negative control 10: oversized INITRD.IMG (4,194,305 B = 4 MiB + 1 byte)
+      const bigInitrdPath = path.join(work, "INITRD-BIG.IMG");
+      writeFileSync(bigInitrdPath, Buffer.concat([initrdBytes, Buffer.from([0xaa])]));
+      const negI1 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"), bigInitrdPath);
+      assert.equal(negI1.status, 0, negI1.log);
+      assert.doesNotMatch(negI1.log, /xstat/, negI1.log);
+      assert.ok(negI1.log.includes("initrd 1 1 0 4194305 1"), `oversized INITRD.IMG must refuse pre-read:\n${negI1.log}`);
+      assert.ok(negI1.log.includes("binfo 9 3 2"), negI1.log);
+      assert.ok(negI1.log.includes("handoff 0"), negI1.log);
+      console.log("NEG_CTRL_initrd-oversized-4m-plus-1 PASS pre_read_refused=1 handoff=0");
+
+      // Negative controls 11-13: 4 MiB INITRD.IMG single-byte tampers (head, mid 2 MiB, final byte)
       for (const [label, offset] of [
-        ["4m-chunk1-4096", 4096],
-        ["4m-mid-2097152", 2097152],
-        ["4m-tail-4194303", STREAM_4M_BYTES - 1],
+        ["initrd-head-0", 0],
+        ["initrd-mid-2m", 2097152],
+        ["initrd-tail-4m", MAX_STREAM_BYTES - 1],
       ] as const) {
-        const bad4mPath = path.join(work, `STREAM4M-${label}.BIN`);
-        const bad4m = Buffer.from(s4mBytes);
-        bad4m[offset] ^= 1;
-        writeFileSync(bad4mPath, bad4m);
-        const neg4m = bootOnOvmf(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"), bad4mPath);
-        assert.equal(neg4m.status, 0, `${label}: ${neg4m.log}`);
-        assert.doesNotMatch(neg4m.log, /xstat/, `unexpected xstat in ${label} boot:\n${neg4m.log}`);
-        assert.ok(
-          neg4m.log.includes(`s4m 1 ${STREAM_4M_BYTES} 4`),
-          `${label} must fail closed with clause 4:\n${neg4m.log}`,
-        );
-        assert.ok(neg4m.log.includes("handoff 0"), `${label} must refuse handoff:\n${neg4m.log}`);
-        console.log(`NEG_CTRL_${label} PASS s4m=1/${STREAM_4M_BYTES}/4 handoff=0`);
+        const badIPath = path.join(work, `INITRD-BAD-${label}.IMG`);
+        const badI = Buffer.from(initrdBytes);
+        badI[offset] ^= 1;
+        writeFileSync(badIPath, badI);
+        const neg = bootOnOvmf(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"), badIPath);
+        assert.equal(neg.status, 0, `${label}: ${neg.log}`);
+        assert.doesNotMatch(neg.log, /xstat/, neg.log);
+        assert.ok(neg.log.includes("initrd 1 0 4194304 4194304 4"), `${label} must fail SHA-256 with clause 4:\n${neg.log}`);
+        assert.ok(neg.log.includes("binfo 9 3 2"), `${label} must trip require-initrd clause 9:\n${neg.log}`);
+        assert.ok(neg.log.includes("handoff 0"), `${label} must refuse handoff:\n${neg.log}`);
+        console.log(`NEG_CTRL_${label} PASS ishar=4 binfo_clause=9 handoff=0`);
       }
-
-      const big4mPath = path.join(work, "STREAM4M-OVER.BIN");
-      writeFileSync(big4mPath, Buffer.concat([s4mBytes, Buffer.from([0])]));
-      const negOver4m = bootOnOvmf(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"), big4mPath);
-      assert.equal(negOver4m.status, 0, negOver4m.log);
-      assert.doesNotMatch(negOver4m.log, /xstat/, `unexpected xstat in 4 MiB oversize boot:\n${negOver4m.log}`);
-      assert.ok(negOver4m.log.includes("s4m 1 0 3"), `4 MiB + 1 B must refuse pre-read with clause 3:\n${negOver4m.log}`);
-      assert.ok(negOver4m.log.includes("handoff 0"), `4 MiB + 1 B must refuse handoff:\n${negOver4m.log}`);
-      console.log(`NEG_CTRL_4m-oversize PASS s4m=1/0/3 handoff=0`);
     } finally {
       rmSync(work, { recursive: true, force: true });
     }

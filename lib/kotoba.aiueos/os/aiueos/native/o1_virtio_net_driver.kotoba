@@ -1,0 +1,657 @@
+(ns aiueos.native.o1-virtio-net-driver
+  ;; KOTOBA-1048 (AIUEOS O1 C-free drivers, virtio-net): a modern VirtIO 1.x
+  ;; PCI network driver in pure Kotoba, compiled by the Amu object route
+  ;; (x86_64-aiueos-kernel-v1) with zero C and zero new assembly.
+  ;;
+  ;; Machine access uses ONLY:
+  ;;   - PCI configuration through the unchanged ADR 0400 allowlisted ports
+  ;;     0xcf8 / 0xcfc (3320 / 3324);
+  ;;   - device registers through bounded MMIO windows narrowed with
+  ;;     kernel-subregion (ADR 0373 / 0401);
+  ;;   - RX/TX descriptor tables, avail/used rings, packet DMA buffers, and
+  ;;     PCI cap snapshot in this object's own .bss arrays (ADR 0385 / 0387).
+  ;;
+  ;; Error codes (negative; >= 0 is a value):
+  ;;   -1301 no modern virtio-net (1af4:1041) on PCI bus 0
+  ;;   -1302 PCI BAR is I/O space or unassigned (base == 0)
+  ;;   -1303 64-bit PCI BAR has non-zero high dword (above 4 GiB aperture)
+  ;;   -1304 PCI capabilities missing, malformed, looped, or missing common/notify/device cfg
+  ;;   -1305 capability offset/length overflows u32 or crosses a 4 KiB page boundary
+  ;;   -1306 notify doorbell offset overflows notify capability length
+  ;;   -1310 BAR outside the device aperture [3 GiB, 4 GiB) or misaligned
+  ;;   -1311 BAR range crosses its 2 MiB page or size not in 1 .. 2 MiB
+  ;;   -1312 the page-directory slot already maps something else
+  ;;   -1313 device page-directory window is not one 4 KiB page
+  ;;   -1320 device status reset did not return to 0 within budget
+  ;;   -1321 device does not advertise VIRTIO_F_VERSION_1 (bit 32)
+  ;;   -1322 device rejected FEATURES_OK or flagged FAILED/NEEDS_RESET
+  ;;   -1323 virtqueue 0 or 1 max size < 4
+  ;;   -1324 virtqueue 0 or 1 already enabled
+  ;;   -1325 device MAC address is zero or multicast/broadcast
+  ;;   -1326 virtqueue DMA buffer misaligned
+  ;;   -1327 device failed DRIVER_OK or flagged FAILED/NEEDS_RESET
+  ;;   -1328 device does not advertise VIRTIO_NET_F_MAC (bit 5)
+  ;;   -1329 link down (VIRTIO_NET_S_LINK_UP bit 0 not set)
+  ;;   -1330 invalid or mismatched guest MAC passed by caller
+  ;;   -1331 used.idx poll timed out (RX or TX)
+  ;;   -1332 used.idx overshot expected target
+  ;;   -1333 received frame is not a valid ARP reply from 10.0.2.2 to guest MAC
+  ;;   -1334 used ring element id != 0
+  ;;   -1335 received frame length out of bounds (< 54 or > 1526 bytes)
+  ;;   -1336 driver not initialized
+  (:export [o1_virtio_net_probe
+            o1_virtio_net_map_bar
+            o1_virtio_net_init
+            o1_virtio_net_mac
+            o1_virtio_net_link
+            o1_virtio_net_arp
+            o1_virtio_net_validate_arp]))
+
+;; Own DMA & state memory (each page cleanly aligned for virtqueue/subregion safety).
+;;   bss-0 (4096 B): RX queue 0 rings:
+;;     [0..64)      virtq_desc  (queue size 4 * 16 B = 64 B, 16 B aligned)
+;;     [1024..1038) virtq_avail (6 + 4 * 2 B = 14 B, 2 B aligned)
+;;     [2048..2086) virtq_used  (6 + 4 * 8 B = 38 B, 4 B aligned)
+;;   bss-1 (4096 B): TX queue 1 rings (same layout as bss-0).
+;;   bss-2 (4096 B):
+;;     [0..2048)    RX DMA buffer (12 B virtio_net_hdr + up to 1514 B Ethernet frame)
+;;     [2048..2216) driver state slots (i64 words):
+;;       [0]  ready (1 after successful init)
+;;       [1]  guest MAC (48-bit little-endian, mac[0] in low byte)
+;;       [2]  has_status (1 if VIRTIO_NET_F_STATUS negotiated)
+;;       [3]  notify_len
+;;       [4]  notify_mult
+;;       [5]  q0_notify_off (RX)
+;;       [6]  q1_notify_off (TX)
+;;       [7]  rx_avail_idx
+;;       [8]  rx_used_idx
+;;       [9]  common_bar_base
+;;       [10] common_off
+;;       [11] device_bar_base
+;;       [12] device_off
+;;       [13] notify_bar_base
+;;       [14] notify_off
+;;       [15] tx_avail_idx
+;;       [16] tx_used_idx
+;;       [17] dev (PCI slot 0..31)
+;;       [18] common_len
+;;       [19] device_len
+;;       [20] last_rx_len
+;;   bss-3 (4096 B):
+;;     [0..2048)    TX DMA buffer (12 B virtio_net_hdr + Ethernet frame)
+;;   bss-4 (256 B): PCI configuration header snapshot (bounded cap walk).
+(defn- bss-addr-0-4096 [] 0)
+(defn- bss-addr-1-4096 [] 0)
+(defn- bss-addr-2-4096 [] 0)
+(defn- bss-addr-3-4096 [] 0)
+(defn- bss-addr-4-256 [] 0)
+
+(defn- st-get [idx :i64] :i64
+  (kernel-load-u64-4k (bss-addr-2-4096) 4096 (+ 2048 (* idx 8))))
+
+(defn- st-set [idx :i64 v :i64] :i64
+  (kernel-store-u64-4k (bss-addr-2-4096) 4096 (+ 2048 (* idx 8)) v))
+
+;; ---------------------------------------------------------------------------
+;; PCI configuration access (bus 0, function 0, ports 0xcf8/0xcfc only)
+;; ---------------------------------------------------------------------------
+
+(defn- cfg-addr [dev :i64 off :i64] :i64
+  (+ 2147483648 (* dev 2048) (bit-and off 252)))
+
+(defn- cfg-read [dev :i64 off :i64] :i64
+  (let [a (kernel-out-u32 3320 (cfg-addr dev off))]
+    (kernel-in-u32 3324)))
+
+(defn- cfg-write [dev :i64 off :i64 v :i64] :i64
+  (let [a (kernel-out-u32 3320 (cfg-addr dev off))]
+    (kernel-out-u32 3324 v)))
+
+(defn- snap-pci [dev :i64 off :i64] :i64
+  (if (>= off 256)
+    0
+    (let [v (cfg-read dev off)
+          w (kernel-store-u32 (bss-addr-4-256) 256 off v)]
+      (snap-pci dev (+ off 4)))))
+
+(defn- c8 [off :i64] :i64
+  (kernel-load-u8 (bss-addr-4-256) 256 (bit-and off 255)))
+
+(defn- c32 [off :i64] :i64
+  (kernel-load-u32 (bss-addr-4-256) 256 (bit-and off 252)))
+
+(defn- find-dev [dev :i64] :i64
+  ;; Modern virtio-net PCI ID: vendor 0x1af4, device 0x1041 -> 0x10411af4 (272702196).
+  (cond
+    (>= dev 32) -1301
+    (= (cfg-read dev 0) 272702196) dev
+    :else (find-dev (+ dev 1))))
+
+(defn- bar-base [dev :i64 bar-idx :i64] :i64
+  ;; Decode PCI BAR[bar-idx] (32-bit or 64-bit memory BAR below 4 GiB).
+  (if (or (< bar-idx 0) (>= bar-idx 6))
+    -1302
+    (let [off (+ 16 (* bar-idx 4))
+          raw (cfg-read dev off)
+          is-io (bit-and raw 1)
+          btype (bit-and (quot raw 2) 3)
+          base (bit-and raw 4294967280)]
+      (cond
+        (not (= is-io 0)) -1302
+        (= base 0) -1302
+        (= btype 0) base
+        (= btype 2)
+        (if (>= bar-idx 5)
+          -1302
+          (let [hi (cfg-read dev (+ off 4))]
+            (if (= hi 0) base -1303)))
+        :else -1302))))
+
+;; ---------------------------------------------------------------------------
+;; Bounded VirtIO PCI capability walk (over the 256-byte snapshot in bss-4)
+;; ---------------------------------------------------------------------------
+
+(defn- pow2 [k :i64 acc :i64] :i64
+  (if (<= k 0) acc (pow2 (- k 1) (* acc 2))))
+
+(defn- cap-valid? [p :i64] :bool
+  (let [len (c8 (+ p 2))
+        bar (c8 (+ p 4))
+        off (c32 (+ p 8))
+        ext (c32 (+ p 12))]
+    (and (>= p 64)
+         (<= p 252)
+         (>= len 16)
+         (<= len (- 256 p))
+         (< bar 6)
+         (> ext 0)
+         (<= ext (- 4294967295 off)))))
+
+(defn- cap-field [packed :i64 shift :i64] :i64
+  (bit-and (u64-shift-right packed shift) 255))
+
+(defn- walk-caps [seen :i64 p :i64 steps :i64 found :i64] :i64
+  ;; found packs last pointer of each kind: common bits 0..7, notify 8..15, device 16..23.
+  (cond
+    (= p 0) found
+    (>= steps 48) -1304
+    (or (< p 64) (> p 252) (not (= (bit-and p 3) 0))) -1304
+    :else
+    (let [bit (pow2 (u64-shift-right (- p 64) 2) 1)
+          id (c8 p)
+          nxt (bit-and (c8 (+ p 1)) 252)
+          kind (c8 (+ p 3))
+          is-v (and (= id 9) (or (= kind 1) (= kind 2) (= kind 4)))
+          bad (or (not (= (bit-and seen bit) 0))
+                  (and is-v (not (cap-valid? p))))
+          f1 (cond
+               (and is-v (= kind 1)) (+ (- found (cap-field found 0)) p)
+               (and is-v (= kind 2)) (+ (- found (* (cap-field found 8) 256)) (* p 256))
+               (and is-v (= kind 4)) (+ (- found (* (cap-field found 16) 65536)) (* p 65536))
+               :else found)]
+      (if bad
+        -1304
+        (walk-caps (+ seen bit) nxt (+ steps 1) f1)))))
+
+(defn- win-fits-4k? [off :i64 need :i64] :bool
+  (and (>= off 0)
+       (<= off 4294967295)
+       (> need 0)
+       (<= (+ (rem off 4096) need) 4096)))
+
+(defn o1_virtio_net_probe [] :i64
+  ;; Discover modern virtio-net (1af4:1041) on PCI bus 0, enable MMIO + bus
+  ;; mastering, walk capabilities, decode BARs, and store state in bss-2.
+  ;; Returns the common-cfg BAR base address (>= 0) or a negative error code.
+  (let [dev (find-dev 0)]
+    (if (< dev 0)
+      dev
+      (let [cmd (cfg-read dev 4)
+            w (cfg-write dev 4 (bit-or (bit-and cmd 65535) 6))
+            sn (snap-pci dev 0)
+            status (+ (c8 6) (* 256 (c8 7)))]
+        (if (= (bit-and status 16) 0)
+          -1304
+          (let [start (bit-and (c8 52) 252)
+                found (walk-caps 0 start 0 0)]
+            (if (< found 0)
+              found
+              (let [pc (cap-field found 0)
+                    pn (cap-field found 8)
+                    pd (cap-field found 16)]
+                (if (or (= pc 0) (= pn 0) (= pd 0))
+                  -1304
+                  (let [c-len (c32 (+ pc 12))
+                        n-len (c32 (+ pn 12))
+                        d-len (c32 (+ pd 12))
+                        n-cap-len (c8 (+ pn 2))
+                        n-mult (if (>= n-cap-len 20) (c32 (+ pn 16)) 0)
+                        c-off (c32 (+ pc 8))
+                        n-off (c32 (+ pn 8))
+                        d-off (c32 (+ pd 8))
+                        c-bar-idx (c8 (+ pc 4))
+                        n-bar-idx (c8 (+ pn 4))
+                        d-bar-idx (c8 (+ pd 4))]
+                    (cond
+                      (or (< c-len 56) (< n-cap-len 20) (< n-len 2) (= n-mult 0) (< d-len 8)) -1304
+                      (or (not (win-fits-4k? c-off 56))
+                          (not (win-fits-4k? d-off 8))
+                          (not (win-fits-4k? n-off 2))) -1305
+                      :else
+                      (let [cb (bar-base dev c-bar-idx)
+                            nb (bar-base dev n-bar-idx)
+                            db (bar-base dev d-bar-idx)]
+                        (cond
+                          (< cb 0) cb
+                          (< nb 0) nb
+                          (< db 0) db
+                          :else
+                          (let [s0 (st-set 0 0)
+                                s1 (st-set 1 0)
+                                s2 (st-set 2 0)
+                                s3 (st-set 3 n-len)
+                                s4 (st-set 4 n-mult)
+                                s9 (st-set 9 cb)
+                                s10 (st-set 10 c-off)
+                                s11 (st-set 11 db)
+                                s12 (st-set 12 d-off)
+                                s13 (st-set 13 nb)
+                                s14 (st-set 14 n-off)
+                                s17 (st-set 17 dev)
+                                s18 (st-set 18 c-len)
+                                s19 (st-set 19 d-len)]
+                            cb))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; MMIO BAR admission (matches o1_virtio_blk_driver.kotoba: [3 GiB, 4 GiB), RW+NX+UC)
+;; ---------------------------------------------------------------------------
+
+(defn o1_virtio_net_map_bar [pd :i64 pd-len :i64 bar :i64 size :i64] :i64
+  ;; Admit a device BAR into the [3 GiB, 4 GiB) device page directory as one
+  ;; 2 MiB entry: Present | RW | PWT | PCD | PS (155), and NX (bit 63).
+  (let [in-page (rem bar 2097152)
+        page (- bar in-page)
+        slot (quot (- bar 3221225472) 2097152)
+        entry (bit-or (bit-or page 155) -9223372036854775808)]
+    (cond
+      (not (= pd-len 4096)) -1313
+      (or (< bar 3221225472) (> bar 4294967295) (not (= (rem bar 4096) 0))) -1310
+      (or (<= size 0) (> size 2097152) (> (+ in-page size) 2097152)) -1311
+      :else
+      (let [old (kernel-load-u64-4k pd pd-len (* slot 8))]
+        (cond
+          (= old entry) slot
+          (not (= old 0)) -1312
+          :else (let [w (kernel-store-u64-4k pd pd-len (* slot 8) entry)] slot))))))
+
+;; ---------------------------------------------------------------------------
+;; Common/device/notify MMIO helpers (subregion-bounded 4 KiB pages)
+;; ---------------------------------------------------------------------------
+
+(defn- page-down [off :i64] :i64
+  (- off (rem off 4096)))
+
+(defn- wait-status-zero [w :i64 n :i64 off :i64 budget :i64] :i64
+  (cond
+    (= (kernel-load-u8-4k w n (+ off 20)) 0) 0
+    (<= budget 0) -1320
+    :else (wait-status-zero w n off (- budget 1))))
+
+(defn- zero-u64s [buf :i64 buf-len :i64 off :i64 count :i64] :i64
+  (if (<= count 0)
+    0
+    (let [w (kernel-store-u64-4k buf buf-len off 0)]
+      (zero-u64s buf buf-len (+ off 8) (- count 1)))))
+
+(defn- write-u64-mmio [w :i64 n :i64 off :i64 v :i64] :i64
+  (let [lo (bit-and v 4294967295)
+        hi (bit-and (u64-shift-right v 32) 4294967295)
+        w0 (kernel-store-u32-4k w n off lo)]
+    (kernel-store-u32-4k w n (+ off 4) hi)))
+
+(defn- get-mac [b :i64 n :i64 off :i64 i :i64 acc :i64 scale :i64] :i64
+  (if (>= i 6)
+    acc
+    (get-mac b n off (+ i 1) (+ acc (* (kernel-load-u8-4k b n (+ off i)) scale)) (* scale 256))))
+
+(defn- put-mac [b :i64 n :i64 off :i64 v :i64 i :i64] :i64
+  (if (>= i 6)
+    0
+    (let [w (kernel-store-u8-4k b n (+ off i) (bit-and v 255))]
+      (put-mac b n off (quot v 256) (+ i 1)))))
+
+(defn- put-be32 [b :i64 n :i64 off :i64 v :i64] :i64
+  (let [a (kernel-store-u8-4k b n off (bit-and (quot v 16777216) 255))
+        c (kernel-store-u8-4k b n (+ off 1) (bit-and (quot v 65536) 255))
+        d (kernel-store-u8-4k b n (+ off 2) (bit-and (quot v 256) 255))]
+    (kernel-store-u8-4k b n (+ off 3) (bit-and v 255))))
+
+(defn- get-be16 [b :i64 n :i64 off :i64] :i64
+  (+ (* (kernel-load-u8-4k b n off) 256) (kernel-load-u8-4k b n (+ off 1))))
+
+(defn- get-be32 [b :i64 n :i64 off :i64] :i64
+  (+ (* (get-be16 b n off) 65536) (get-be16 b n (+ off 2))))
+
+(defn- valid-unicast-mac? [mac :i64] :bool
+  (and (> mac 0)
+       (<= mac 281474976710655)
+       (= (bit-and mac 1) 0)))
+
+(defn- setup-queue [cw :i64 clen :i64 co :i64 qidx :i64 ring-page :i64 rlen :i64] :i64
+  ;; Configure one virtqueue (size 4, polling / no MSI-X) and enable it.
+  ;; Returns q_notify_off (>= 0) or a negative error code.
+  (let [n-len (st-get 3)
+        n-mult (st-get 4)
+        n-off (st-get 14)
+        desc-addr ring-page
+        avail-addr (+ ring-page 1024)
+        used-addr (+ ring-page 2048)
+        qs (kernel-store-u16-4k cw clen (+ co 22) qidx)
+        qmax (kernel-load-u16-4k cw clen (+ co 24))
+        qen (kernel-load-u16-4k cw clen (+ co 28))]
+    (cond
+      (< qmax 4) -1323
+      (not (= qen 0)) -1324
+      :else
+      (let [z0 (zero-u64s ring-page rlen 0 16)
+            z1 (zero-u64s ring-page rlen 1024 8)
+            z2 (zero-u64s ring-page rlen 2048 8)
+            wqs (kernel-store-u16-4k cw clen (+ co 24) 4)
+            wqm (kernel-store-u16-4k cw clen (+ co 26) 65535)
+            wqd (write-u64-mmio cw clen (+ co 32) desc-addr)
+            wqa (write-u64-mmio cw clen (+ co 40) avail-addr)
+            wqu (write-u64-mmio cw clen (+ co 48) used-addr)
+            qno (kernel-load-u16-4k cw clen (+ co 30))
+            db-delta (* qno n-mult)
+            db-in-page (+ (rem n-off 4096) db-delta)]
+        (if (or (> (+ db-delta 2) n-len) (> (+ db-in-page 2) 4096))
+          -1306
+          (let [wqen (kernel-store-u16-4k cw clen (+ co 28) 1)]
+            qno))))))
+
+(defn o1_virtio_net_init [bar :i64 bar-len :i64] :i64
+  ;; Reset, negotiate VIRTIO_F_VERSION_1 (bit 32), VIRTIO_NET_F_MAC (bit 5),
+  ;; and VIRTIO_NET_F_STATUS (bit 16, if advertised), verify FEATURES_OK,
+  ;; configure RX queue 0 and TX queue 1 (size 4, polling / no MSI-X),
+  ;; set DRIVER_OK, verify link (if STATUS offered), and read the 48-bit MAC.
+  ;; Returns guest 48-bit MAC (mac[0] in low byte) or a negative error code.
+  (let [c-base (st-get 9)
+        c-off (st-get 10)
+        d-base (st-get 11)
+        d-off (st-get 12)
+        n-base (st-get 13)
+        n-off (st-get 14)
+        n-len (st-get 3)
+        n-mult (st-get 4)
+        rx-ring (bss-addr-0-4096)
+        tx-ring (bss-addr-1-4096)]
+    (cond
+      (or (<= c-base 0) (<= d-base 0) (<= n-base 0) (<= n-mult 0)) -1304
+      (or (not (= bar c-base)) (not (= d-base c-base)) (not (= n-base c-base))) -1310
+      (or (not (= (rem rx-ring 16) 0)) (not (= (rem tx-ring 16) 0))) -1326
+      (or (> (+ (page-down c-off) 4096) bar-len)
+          (> (+ (page-down d-off) 4096) bar-len)
+          (> (+ (page-down n-off) 4096) bar-len)) -1305
+      :else
+      (let [cw (kernel-subregion bar bar-len (page-down c-off) 4096)
+            co (rem c-off 4096)
+            ;; 1. Reset device
+            r0 (kernel-store-u8-4k cw 4096 (+ co 20) 0)
+            rz (wait-status-zero cw 4096 co 1000000)]
+        (if (< rz 0)
+          rz
+          (let [;; 2. ACKNOWLEDGE | DRIVER
+                s1 (kernel-store-u8-4k cw 4096 (+ co 20) 1)
+                s2 (kernel-store-u8-4k cw 4096 (+ co 20) 3)
+                ;; 3. Check feature word 0 (VIRTIO_NET_F_MAC = bit 5, STATUS = bit 16)
+                fs0 (kernel-store-u32-4k cw 4096 (+ co 0) 0)
+                flo (kernel-load-u32-4k cw 4096 (+ co 4))
+                ;;    Check feature word 1 (VIRTIO_F_VERSION_1 = bit 0)
+                fs1 (kernel-store-u32-4k cw 4096 (+ co 0) 1)
+                fhi (kernel-load-u32-4k cw 4096 (+ co 4))
+                has-status (if (= (bit-and flo 65536) 0) 0 1)
+                drv-flo (if (= has-status 1) 65568 32)]
+            (cond
+              (= (bit-and fhi 1) 0) -1321
+              (= (bit-and flo 32) 0) -1328
+              :else
+              (let [;; 4. Accept only MAC (+ STATUS if offered) and VERSION_1
+                    df0 (kernel-store-u32-4k cw 4096 (+ co 8) 0)
+                    df1 (kernel-store-u32-4k cw 4096 (+ co 12) drv-flo)
+                    df2 (kernel-store-u32-4k cw 4096 (+ co 8) 1)
+                    df3 (kernel-store-u32-4k cw 4096 (+ co 12) 1)
+                    ;; 5. FEATURES_OK and verify device kept it without error bits
+                    s3 (kernel-store-u8-4k cw 4096 (+ co 20) 11)
+                    srb (kernel-load-u8-4k cw 4096 (+ co 20))]
+                (if (or (= (bit-and srb 8) 0) (not (= (bit-and srb 192) 0)))
+                  -1322
+                  (let [;; 6. Configure RX queue 0 and TX queue 1
+                        q0no (setup-queue cw 4096 co 0 rx-ring 4096)]
+                    (if (< q0no 0)
+                      q0no
+                      (let [q1no (setup-queue cw 4096 co 1 tx-ring 4096)]
+                        (if (< q1no 0)
+                          q1no
+                          (let [;; 7. DRIVER_OK
+                                s4 (kernel-store-u8-4k cw 4096 (+ co 20) 15)
+                                s4rb (kernel-load-u8-4k cw 4096 (+ co 20))]
+                            (if (or (= (bit-and s4rb 4) 0)
+                                    (not (= (bit-and s4rb 192) 0)))
+                              -1327
+                              (let [;; 8. Read MAC and link status from device config space
+                                    dw (kernel-subregion bar bar-len (page-down d-off) 4096)
+                                    doff (rem d-off 4096)
+                                    mac (get-mac dw 4096 doff 0 0 1)
+                                    link-st (if (= has-status 1)
+                                              (kernel-load-u16-4k dw 4096 (+ doff 6))
+                                              1)]
+                                (cond
+                                  (not (valid-unicast-mac? mac)) -1325
+                                  (= (bit-and link-st 1) 0) -1329
+                                  :else
+                                  (let [p0 (st-set 0 1)
+                                        p1 (st-set 1 mac)
+                                        p2 (st-set 2 has-status)
+                                        p5 (st-set 5 q0no)
+                                        p6 (st-set 6 q1no)
+                                        p7 (st-set 7 0)
+                                        p8 (st-set 8 0)
+                                        p15 (st-set 15 0)
+                                        p16 (st-set 16 0)
+                                        p20 (st-set 20 0)]
+                                    mac))))))))))))))))))
+
+(defn o1_virtio_net_mac [] :i64
+  (if (= (st-get 0) 1) (st-get 1) -1336))
+
+(defn o1_virtio_net_link [bar :i64 bar-len :i64] :i64
+  (if (not (= (st-get 0) 1))
+    -1336
+    (if (= (st-get 2) 0)
+      1
+      (let [d-base (st-get 11)
+            d-off (st-get 12)
+            d-len (st-get 19)]
+        (cond
+          (not (= bar d-base)) -1310
+          (< d-len 8) -1304
+          (> (+ (page-down d-off) 4096) bar-len) -1305
+          :else
+          (let [dw (kernel-subregion bar bar-len (page-down d-off) 4096)
+                doff (rem d-off 4096)
+                st (kernel-load-u16-4k dw 4096 (+ doff 6))]
+            (if (= (bit-and st 1) 1) 1 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; ARP exchange & fail-closed frame validation
+;; ---------------------------------------------------------------------------
+
+(defn- validate-arp-buf [b :i64 blen :i64 rx-len :i64 guest-mac :i64] :i64
+  ;; Validate an incoming virtio_net_hdr (12 B) + Ethernet + ARP reply frame
+  ;; in buffer [b, b+blen). Returns replying gateway MAC or negative error.
+  (cond
+    (not (valid-unicast-mac? guest-mac)) -1330
+    (or (< rx-len 54) (> rx-len 1526)) -1335
+    :else
+    (let [hdr-flags (kernel-load-u8-4k b blen 0)
+          hdr-gso (kernel-load-u8-4k b blen 1)
+          hdr-nbufs (kernel-load-u16-4k b blen 10)
+          eth-dst (get-mac b blen 12 0 0 1)
+          eth-src (get-mac b blen 18 0 0 1)
+          eth-type (get-be16 b blen 24)
+          htype (get-be16 b blen 26)
+          ptype (get-be16 b blen 28)
+          hlen (kernel-load-u8-4k b blen 30)
+          plen (kernel-load-u8-4k b blen 31)
+          oper (get-be16 b blen 32)
+          sha (get-mac b blen 34 0 0 1)
+          spa (get-be32 b blen 40)
+          tha (get-mac b blen 44 0 0 1)
+          tpa (get-be32 b blen 50)]
+      (if (and (= hdr-flags 0)
+               (= hdr-gso 0)
+               (<= hdr-nbufs 1)
+               (= eth-dst guest-mac)
+               (= eth-src sha)
+               (= eth-type 2054)
+               (= htype 1)
+               (= ptype 2048)
+               (= hlen 6)
+               (= plen 4)
+               (= oper 2)
+               (valid-unicast-mac? sha)
+               (= spa 167772674)
+               (= tha guest-mac)
+               (= tpa 167772687))
+        sha
+        -1333))))
+
+(defn o1_virtio_net_validate_arp [rx-len :i64 guest-mac :i64] :i64
+  ;; Validate an incoming virtio_net_hdr (12 B) + Ethernet + ARP reply frame
+  ;; currently sitting in bss-2[0..2048). Returns replying gateway MAC or error.
+  (validate-arp-buf (bss-addr-2-4096) 4096 rx-len guest-mac))
+
+(defn- wait-used [used-addr :i64 ulen :i64 target :i64 cw :i64 clen :i64 co :i64 budget :i64] :i64
+  ;; Poll used.idx (u16 @ used + 2). Reading device_status yields to QEMU.
+  (let [fl (kernel-fence-load)
+        cur (kernel-load-u16-4k used-addr ulen 2050)]
+    (cond
+      (= cur target) 0
+      (> cur target) -1332
+      (<= budget 0) -1331
+      :else (let [s (kernel-load-u8-4k cw clen (+ co 20))]
+              (wait-used used-addr ulen target cw clen co (- budget 1))))))
+
+(defn- build-arp-request [tx-buf :i64 tx-cap :i64 mac :i64] :i64
+  ;; 12-byte zeroed virtio_net_hdr + 60-byte Ethernet/ARP request frame = 72 bytes.
+  ;; Who has 10.0.2.2 (167772674)? Tell 10.0.2.15 (167772687).
+  (let [z (zero-u64s tx-buf tx-cap 0 12)
+        d0 (put-be32 tx-buf tx-cap 12 4294967295)
+        d1 (kernel-store-u8-4k tx-buf tx-cap 16 255)
+        d2 (kernel-store-u8-4k tx-buf tx-cap 17 255)
+        src (put-mac tx-buf tx-cap 18 mac 0)
+        et0 (kernel-store-u8-4k tx-buf tx-cap 24 8)
+        et1 (kernel-store-u8-4k tx-buf tx-cap 25 6)
+        h0 (put-be32 tx-buf tx-cap 26 67584)
+        h1 (put-be32 tx-buf tx-cap 30 100925441)
+        sha (put-mac tx-buf tx-cap 34 mac 0)
+        spa (put-be32 tx-buf tx-cap 40 167772687)
+        tpa (put-be32 tx-buf tx-cap 50 167772674)]
+    72))
+
+(defn o1_virtio_net_arp [bar :i64 bar-len :i64 guest-mac :i64] :i64
+  ;; Post one RX descriptor on queue 0, send a real ARP request on queue 1 for
+  ;; gateway 10.0.2.2 from 10.0.2.15, wait for TX + RX completion, and validate
+  ;; the ARP reply fail-closed. Returns gateway 48-bit MAC (LE) or negative error.
+  (let [ready (st-get 0)
+        my-mac (st-get 1)
+        c-base (st-get 9)
+        c-off (st-get 10)
+        n-base (st-get 13)
+        n-off (st-get 14)
+        n-len (st-get 3)
+        n-mult (st-get 4)
+        q0no (st-get 5)
+        q1no (st-get 6)
+        db0-delta (* q0no n-mult)
+        db1-delta (* q1no n-mult)
+        db0-in-page (+ (rem n-off 4096) db0-delta)
+        db1-in-page (+ (rem n-off 4096) db1-delta)]
+    (cond
+      (not (= ready 1)) -1336
+      (or (not (= bar c-base)) (not (= bar n-base))) -1310
+      (or (not (valid-unicast-mac? guest-mac)) (not (= guest-mac my-mac))) -1330
+      (or (> (+ db0-delta 2) n-len) (> (+ db0-in-page 2) 4096)
+          (> (+ db1-delta 2) n-len) (> (+ db1-in-page 2) 4096)) -1306
+      (or (> (+ (page-down c-off) 4096) bar-len)
+          (> (+ (page-down n-off) 4096) bar-len)) -1305
+      :else
+      (let [rx-ring (bss-addr-0-4096)
+            tx-ring (bss-addr-1-4096)
+            rx-buf (bss-addr-2-4096)
+            tx-buf (bss-addr-3-4096)
+            nw (kernel-subregion bar bar-len (page-down n-off) 4096)
+            cw (kernel-subregion bar bar-len (page-down c-off) 4096)
+            co (rem c-off 4096)
+            ;; 1. Zero RX buffer [0..2048) only (preserves state slots at [2048..))
+            zr (zero-u64s rx-buf 4096 0 256)
+            ;; 2. Post RX descriptor 0 (writable, 2048 bytes)
+            rd0a (kernel-store-u64-4k rx-ring 4096 0 rx-buf)
+            rd0l (kernel-store-u32-4k rx-ring 4096 8 2048)
+            rd0f (kernel-store-u16-4k rx-ring 4096 12 2)
+            rd0n (kernel-store-u16-4k rx-ring 4096 14 0)
+            raidx (st-get 7)
+            ruidx (st-get 8)
+            raslot (rem raidx 4)
+            ruslot (rem ruidx 4)
+            rx-target (bit-and (+ ruidx 1) 65535)
+            rx-next-a (bit-and (+ raidx 1) 65535)
+            ra0 (kernel-store-u16-4k rx-ring 4096 (+ 1028 (* raslot 2)) 0)
+            rfs0 (kernel-fence-store)
+            rai0 (kernel-store-u16-4k rx-ring 4096 1026 rx-next-a)
+            rfs1 (kernel-fence-store)
+            rdb (kernel-store-u16-4k nw 4096 db0-in-page 0)
+            ;; 3. Build ARP request and post TX descriptor 0 (device-readable, 72 bytes)
+            tx-len (build-arp-request tx-buf 4096 guest-mac)
+            td0a (kernel-store-u64-4k tx-ring 4096 0 tx-buf)
+            td0l (kernel-store-u32-4k tx-ring 4096 8 tx-len)
+            td0f (kernel-store-u16-4k tx-ring 4096 12 0)
+            td0n (kernel-store-u16-4k tx-ring 4096 14 0)
+            taidx (st-get 15)
+            tuidx (st-get 16)
+            taslot (rem taidx 4)
+            tuslot (rem tuidx 4)
+            tx-target (bit-and (+ tuidx 1) 65535)
+            tx-next-a (bit-and (+ taidx 1) 65535)
+            ta0 (kernel-store-u16-4k tx-ring 4096 (+ 1028 (* taslot 2)) 0)
+            tfs0 (kernel-fence-store)
+            tai0 (kernel-store-u16-4k tx-ring 4096 1026 tx-next-a)
+            tfs1 (kernel-fence-store)
+            tdb (kernel-store-u16-4k nw 4096 db1-in-page 1)
+            ;; 4. Wait for TX completion
+            twu (wait-used tx-ring 4096 tx-target cw 4096 co 2000000)]
+        (if (< twu 0)
+          twu
+          (let [tx-r2 (bss-addr-1-4096)
+                tfl (kernel-fence-load)
+                tu-id (kernel-load-u32-4k tx-r2 4096 (+ 2052 (* tuslot 8)))
+                sta (st-set 15 tx-next-a)
+                stu (st-set 16 tx-target)]
+            (if (not (= tu-id 0))
+              -1334
+              (let [;; 5. Wait for RX completion (ARP reply)
+                    rx-r2 (bss-addr-0-4096)
+                    cw2 (kernel-subregion bar bar-len (page-down c-off) 4096)
+                    rwu (wait-used rx-r2 4096 rx-target cw2 4096 co 20000000)]
+                (if (< rwu 0)
+                  rwu
+                  (let [rx-r3 (bss-addr-0-4096)
+                        rfl (kernel-fence-load)
+                        ru-id (kernel-load-u32-4k rx-r3 4096 (+ 2052 (* ruslot 8)))
+                        ru-len (kernel-load-u32-4k rx-r3 4096 (+ 2056 (* ruslot 8)))
+                        sra (st-set 7 rx-next-a)
+                        sru (st-set 8 rx-target)
+                        srlen (st-set 20 ru-len)]
+                    (if (not (= ru-id 0))
+                      -1334
+                      (validate-arp-buf (bss-addr-2-4096) 4096 ru-len guest-mac))))))))))))

@@ -5,6 +5,7 @@
             [kotoba.codebase-compile :as compile]
             [kotoba.codebase-effects :as effects]
             [kotoba.codebase-typed :as typed-cli]
+            [kotoba.codebase.semantic-code :as semantic]
             [kotoba.codebase.store :as store]
             [kotoba.codebase.typed-code :as typed]
             [kotoba.compiler.module-lock :as module-lock]
@@ -204,11 +205,102 @@
 ;; Toolchain identity
 
 (deftest the-cache-key-binds-the-revisions-that-decide-the-bytes
-  (let [{:keys [revisions bound?]} (compile/contract compile/wasm-target)]
+  (let [{:keys [revisions bound? cid] :as c1} (compile/contract compile/wasm-target)
+        c2 (compile/contract compile/wasm-target)]
     (is (true? bound?))
     (is (= #{:compiler :wasm-emitter} (set (keys revisions))))
-    (is (every? #(re-matches #"[0-9a-f]{40}" %) (vals revisions))
-        "read from where the code came from, not from a declared pin")))
+    (is (every? #(and (string? %)
+                      (re-matches #"(?:[0-9a-f]{40}|sha256:[0-9a-f]{64})" %))
+                (vals revisions))
+        "read from where the code came from: a 40-hex git commit or a sha256 source-tree digest")
+    (is (string? cid))
+    (is (= c1 c2) "repeated contract checks over unchanged sources stay identical")))
+
+#?(:clj
+   (deftest bundled-source-revision-tracks-source-bytes-and-fails-closed
+     (let [dir-a (temp-dir "kotoba-src-a-")
+           dir-b (temp-dir "kotoba-src-b-")
+           rel "kotoba/wasm/core.cljk"
+           write! (fn [root path content]
+                    (let [f (kio/file root path)]
+                      (.mkdirs (.getParentFile ^java.io.File f))
+                      (spit f content)
+                      f))
+           url-of (fn [^java.io.File f] (.toURL (.toURI f)))
+           rev-of (fn [url path] (#'compile/resource-revision-for-url url path))]
+       (try
+         (let [core-a (write! dir-a rel "(ns kotoba.wasm.core) (def x 1)\n")
+               typed-a (write! dir-a "kotoba/wasm/typed.cljk" "(ns kotoba.wasm.typed) (def y 2)\n")
+               _ (write! dir-b rel "(ns kotoba.wasm.core) (def x 1)\n")
+               _ (write! dir-b "kotoba/wasm/typed.cljk" "(ns kotoba.wasm.typed) (def y 2)\n")
+               core-b (kio/file dir-b rel)
+               baseline (rev-of (url-of core-a) rel)]
+           (is (re-matches #"sha256:[0-9a-f]{64}" baseline))
+           (is (= baseline (rev-of (url-of core-b) rel))
+               "identical source trees hash the same regardless of absolute path")
+
+           (testing "git-pin 40-hex commits take precedence unchanged"
+             (let [sha "0123456789abcdef0123456789abcdef01234567"
+                   pin-url (java.net.URL. (str "file:/gitlibs/libs/org/amu/" sha "/src/" rel))]
+               (is (= sha (rev-of pin-url rel)))))
+
+           (testing "modifying the primary or sibling source file changes the revision"
+             (spit core-a "(ns kotoba.wasm.core) (def x 2)\n")
+             (let [after-core (rev-of (url-of core-a) rel)]
+               (is (not= baseline after-core))
+               (spit typed-a "(ns kotoba.wasm.typed) (def y 3)\n")
+               (let [after-sibling (rev-of (url-of core-a) rel)]
+                 (is (not= after-core after-sibling))
+                 (testing "adding a file changes the revision"
+                   (let [extra (write! dir-a "kotoba/wasm/extra.cljk" "(ns kotoba.wasm.extra)\n")
+                         after-add (rev-of (url-of core-a) rel)]
+                     (is (not= after-sibling after-add))
+                     (testing "renaming a file changes the revision"
+                       (let [renamed (kio/file dir-a "kotoba/wasm/extra2.cljk")]
+                         (.renameTo ^java.io.File extra renamed)
+                         (is (not= after-add (rev-of (url-of core-a) rel))))))))))
+
+           (testing "missing, mismatched, traversal, symlinked, or non-file URLs fail closed to nil"
+             (is (nil? (rev-of (url-of core-b) "other/wasm/core.cljk")))
+             (is (nil? (rev-of (url-of core-b) "../wasm/core.cljk")))
+             (is (nil? (rev-of (url-of core-b) "/kotoba/wasm/core.cljk")))
+             (is (nil? (rev-of (java.net.URL. "jar:file:/tmp/unpinned.jar!/kotoba/wasm/core.cljk") rel)))
+             (let [outside (write! (temp-dir "kotoba-outside-") "leak.cljk" "(def leak 1)\n")]
+               (try
+                 (let [sym (.toPath (kio/file dir-b "kotoba/wasm/link.cljk"))]
+                   (java.nio.file.Files/createSymbolicLink sym (.toPath outside)
+                                                           (make-array java.nio.file.attribute.FileAttribute 0))
+                   (is (nil? (rev-of (url-of core-b) rel))
+                       "a symlink inside the source tree fails closed"))
+                 (finally (delete-tree (.getParentFile ^java.io.File outside)))))
+             (.delete ^java.io.File core-b)
+             (is (nil? (rev-of (url-of core-b) rel))
+                 "a deleted/missing file fails closed")))
+         (finally
+           (delete-tree dir-a)
+           (delete-tree dir-b))))))
+
+(deftest a-changed-toolchain-contract-invalidates-cached-artifacts
+  (with-store
+    (fn [root]
+      (let [cid (get-in (add! root module-source) [:bindings "quadruple"])
+            base (compile/contract compile/wasm-target)
+            src-a "contract-a"
+            src-b "contract-b"
+            rev-a (assoc base :revisions {:compiler "aaaa" :wasm-emitter "sha256:1111"}
+                         :source src-a :cid (semantic/source-cid src-a))
+            rev-b (assoc base :revisions {:compiler "aaaa" :wasm-emitter "sha256:2222"}
+                         :source src-b :cid (semantic/source-cid src-b))
+            first-run (with-redefs [compile/contract (fn [_] rev-a)]
+                        (compile/compile! root cid wasm))
+            hit-run (with-redefs [compile/contract (fn [_] rev-a)]
+                      (compile/compile! root cid wasm))
+            miss-run (with-redefs [compile/contract (fn [_] rev-b)]
+                       (compile/compile! root cid wasm))]
+        (is (false? (:cached? first-run)))
+        (is (true? (:cached? hit-run)))
+        (is (false? (:cached? miss-run))
+            "a changed bundled source digest must miss cache rather than return stale bytes")))))
 
 (deftest nothing-is-reused-under-a-toolchain-that-cannot-say-what-it-is
   (with-store

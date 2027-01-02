@@ -27,7 +27,12 @@
             [kotoba.codebase.store :as store]
             [kotoba.codebase.typed-eval :as typed-eval]
             [kotoba.wasm.core :as wasm]
-            [kotoba.sema :as sema]))
+            [kotoba.sema :as sema])
+  #?(:clj (:import [java.io File]
+                   [java.net URL]
+                   [java.nio.charset StandardCharsets]
+                   [java.nio.file Files]
+                   [java.security MessageDigest])))
 
 (def wasm-target :wasm32-kotoba-v1)
 
@@ -81,14 +86,151 @@
     (fail! :compile/unsupported-target
            {:target requested :allowed (vec (keys target-names))})))
 
+(defn- git-revision
+  "The 40-hex Git commit segment in a resource URL, if any."
+  [url]
+  (second (re-find #"/([0-9a-f]{40})/" (str url))))
+
+(defn- valid-resource-segments
+  "Split a relative POSIX classpath path into validated segments, or nil."
+  [resource-path]
+  (when (and (string? resource-path)
+             (pos? (count resource-path))
+             (not (.startsWith ^String resource-path "/"))
+             (not (.endsWith ^String resource-path "/"))
+             (not (.contains ^String resource-path "\\")))
+    (let [segments (vec (str/split resource-path #"/"))]
+      (when (and (seq segments)
+                 (every? #(and (pos? (count %)) (not= "." %) (not= ".." %)) segments))
+        segments))))
+
+#?(:clj
+   (defn- bytes->hex [^bytes value]
+     (let [digits "0123456789abcdef"
+           out (StringBuilder. (* 2 (alength value)))]
+       (dotimes [i (alength value)]
+         (let [b (bit-and (int (aget value i)) 0xff)]
+           (.append out (.charAt digits (unsigned-bit-shift-right b 4)))
+           (.append out (.charAt digits (bit-and b 0x0f)))))
+       (.toString out))))
+
+#?(:clj
+   (defn- resolve-source-root
+     "Derive the classpath source root directory from a `file:` URL and its
+     expected relative segments. Returns nil if the URL is not a readable local
+     regular file whose trailing path segments match `segments` exactly."
+     [^URL url resource-path]
+     (when (and url (= "file" (.getProtocol url)))
+       (when-let [segments (valid-resource-segments resource-path)]
+         (let [file (File. (.toURI url))]
+           (when (and (.isFile file)
+                      (.canRead file)
+                      (not (Files/isSymbolicLink (.toPath file))))
+             (loop [p (.toPath file)
+                    remaining (rseq segments)]
+               (if-let [seg (first remaining)]
+                 (when (and p
+                            (.getFileName p)
+                            (= seg (str (.getFileName p))))
+                   (recur (.getParent p) (next remaining)))
+                 (when p
+                   (let [root (.toFile p)]
+                     (when (and (.isDirectory root)
+                                (.canRead root)
+                                (not (Files/isSymbolicLink (.toPath root))))
+                       root)))))))))))
+
+#?(:clj
+   (defn- collect-source-files
+     "Collect `[relative-posix-path ^File file]` pairs for every regular file
+     under `root`. Fails closed (returns nil) on unreadable directories,
+     unreadable files, symlinks, or special files."
+     [^File root]
+     (let [walk (fn walk [^File dir prefix acc]
+                  (when-let [entries (.listFiles dir)]
+                    (reduce
+                     (fn [state ^File entry]
+                       (cond
+                         (nil? state) (reduced nil)
+                         (Files/isSymbolicLink (.toPath entry)) (reduced nil)
+                         (.isDirectory entry)
+                         (let [rel (if (empty? prefix)
+                                     (.getName entry)
+                                     (str prefix "/" (.getName entry)))]
+                           (or (walk entry rel state) (reduced nil)))
+                         (.isFile entry)
+                         (if (.canRead entry)
+                           (let [rel (if (empty? prefix)
+                                       (.getName entry)
+                                       (str prefix "/" (.getName entry)))]
+                             (conj state [rel entry]))
+                           (reduced nil))
+                         :else (reduced nil)))
+                     acc
+                     entries)))]
+       (let [files (walk root "" [])]
+         (when (seq files)
+           (sort-by first files))))))
+
+#?(:clj
+   (defn- source-tree-digest
+     "Deterministic `sha256:<64-hex>` digest of every regular file under `root`,
+     ordered by normalized relative POSIX path. Each entry binds its path, byte
+     length, and exact bytes so renames, boundary shifts, additions, deletions,
+     or single-byte edits all produce a different digest. Returns nil on any
+     missing, unreadable, symlinked, or concurrently resized entry."
+     [^File root]
+     (when-let [entries (collect-source-files root)]
+       (let [md (MessageDigest/getInstance "SHA-256")
+             buf (byte-array 16384)]
+         (loop [remaining entries]
+           (if-let [[rel ^File f] (first remaining)]
+             (let [expected-len (.length f)
+                   rel-bytes (.getBytes (str rel "\u0000") StandardCharsets/UTF_8)
+                   len-bytes (.getBytes (str expected-len "\u0000") StandardCharsets/UTF_8)]
+               (.update md rel-bytes)
+               (.update md len-bytes)
+               (let [actual-len
+                     (with-open [in (io/input-stream f)]
+                       (loop [total 0]
+                         (let [n (.read in buf)]
+                           (if (neg? n)
+                             total
+                             (do (.update md buf 0 n)
+                                 (recur (+ total n)))))))]
+                 (when (= actual-len expected-len)
+                   (recur (next remaining)))))
+             (str "sha256:" (bytes->hex (.digest md)))))))))
+
+(defn- bundled-source-revision
+  "Content-addressed digest of a bundled library's source tree, or nil."
+  [url resource-path]
+  #?(:clj
+     (try
+       (when-let [root (resolve-source-root url resource-path)]
+         (source-tree-digest root))
+       (catch Exception _ nil))
+     :default nil))
+
+(defn- resource-revision-for-url
+  "The revision identified by a loaded resource URL and its classpath-relative
+  path, or nil when neither a 40-hex Git pin nor a readable local source tree
+  can be verified."
+  [url resource-path]
+  (when url
+    (or (git-revision url)
+        (bundled-source-revision url resource-path))))
+
 (defn- resource-revision
-  "The git revision a namespace was loaded from, or nil.
+  "The revision a namespace was loaded from, or nil.
 
   Read from where the code actually came from rather than from a declared pin:
-  a deps.edn says what was ASKED for, and the question here is what is running."
+  a deps.edn says what was ASKED for, and the question here is what is running.
+  Git-pinned dependencies return their 40-hex commit; bundled local libraries
+  return a deterministic `sha256:<64-hex>` digest of their source tree."
   [resource-path]
   (when-let [url (io/resource resource-path)]
-    (second (re-find #"/([0-9a-f]{40})/" (str url)))))
+    (resource-revision-for-url url resource-path)))
 
 (defn contract
   "The identity of the toolchain that will emit, and whether it is fully known.

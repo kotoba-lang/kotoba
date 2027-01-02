@@ -30,15 +30,15 @@
 ;;     ExitBootServices, and exit invokes ResetSystem(EfiResetShutdown).
 ;;   - Fail-closed pre-read guard: full ESP kernel read (fs/read-into) and
 ;;     segment AllocateAddress / copy-mem execute ONLY when fadmit == 0,
-;;     0 < flen == klen <= 4194304 (1024-page / 4 MiB buffer matching main.c
-;;     KERNEL_BUFFER_SIZE), and tfacts == 1.
+;;     0 < flen == klen <= 4194304 (1024-page / 4 MiB buffer), and tfacts == 1.
 ;;   - Live ESP header SHA-256 verification via integrity/verify on fbuf, plus
 ;;     full-payload streaming SHA-256 verification (4 KiB chunks -> 64-byte blocks
 ;;     -> remainder tail) via unmodified aiueos.lib.sha256-stream over the exact
-;;     kbuf bytes before AllocateAddress or memory/copy-mem executes.
-;;   - Optional \EFI\AIUEOS\STREAM4M.BIN (when present) reuses the same 4 MiB
-;;     kbuf + read-chunks-loop + verify-stream-payload to prove full 4 MiB
-;;     streaming SHA-256 end-to-end on live OVMF KVM (absent -> s4m 0 0 0).
+;;     4 MiB kbuf (KERNEL.ELF) and ibuf (INITRD.IMG) bytes before AllocateAddress,
+;;     CopyMem, or aiueos_boot_info handoff.
+;;   - Verified INITRD.IMG (up to 4 MiB) is retained in LoaderData across
+;;     ExitBootServices and populated into aiueos_boot_info.initramfs_{base,size}
+;;     with validate-base require-initrd=1.
 ;;   - KOTOBA-1129 fail-closed update gate: zero embedded public keys (no
 ;;     production key, no test/qualification key); default returns reason 1
 ;;     and test-key attempts return reason 2.
@@ -48,12 +48,7 @@
 ;;     loop (max 8 tries, zero firmware calls between GetMemoryMap and
 ;;     ExitBootServices), and real kernel-jump-to into KERNEL.ELF with live
 ;;     aiueos_boot_info pointer in RDI on positive boot. Negative controls
-;;     (including tampered/oversized STREAM4M.BIN) never jump to kentry and
-;;     exit cleanly via ResetSystem(EfiResetShutdown).
-;;   - Pure-Kotoba EFI_BLOCK_IO_PROTOCOL & EFI_DEVICE_PATH_PROTOCOL validation
-;;     (bio, bio2, dp) covering live OVMF BlockIo->Media, 512e/4Kn policy,
-;;     LBA/byte-count overflow, buffer alignment, MediaId/MediaPresent/ReadOnly,
-;;     and bounded DevicePath traversal with zero OOB reads.
+;;     never jump to kentry and exit cleanly via ResetSystem(EfiResetShutdown).
 ;;
 ;; Fixture: boot-fixture-firmware.kotoba compiled with
 ;; --target x86_64-aiueos-kernel-v1 --artifact image --fuel 32768
@@ -88,53 +83,53 @@
         n (console/put-number out r)]
     (+ r (* 0 (+ sp n)))))
 
-;; Chunked ESP read honoring fs/page-window (4096 B per EFI_FILE_PROTOCOL.Read).
-;; Returns total verified bytes read; stops immediately on any error or short read.
-(defn- read-chunk-step [kfile kbuf klen fslots off]
-  (let [rem (- klen off)
+;; Chunked ESP read honoring fs/page-window (4096 B per EFI_FILE_PROTOCOL.Read)
+;; into a 4 MiB (1024-page) buffer. Stops immediately on any error or short read.
+(defn- read-chunk-step [kfile buf flen fslots off]
+  (let [rem (- flen off)
         ask (if (> rem 4096) 4096 rem)
-        st (fs/read-into kfile (kernel-subregion kbuf 4194304 off ask) ask fslots)
+        st (fs/read-into kfile (kernel-subregion buf 4194304 off ask) ask fslots)
         got (fs/read-count fslots)]
     (if (= (fs/read-reason st ask got) 0) ask 0)))
 
-(defn- read-chunks-loop [kfile kbuf klen fslots off]
-  (if (>= off klen) off
-    (let [n (read-chunk-step kfile kbuf klen fslots off)]
+(defn- read-chunks-loop [kfile buf flen fslots off]
+  (if (>= off flen) off
+    (let [n (read-chunk-step kfile buf flen fslots off)]
       (if (= n 0) off
-        (read-chunks-loop kfile kbuf klen fslots (+ off n))))))
+        (read-chunks-loop kfile buf flen fslots (+ off n))))))
 
-;; Full-payload streaming SHA-256 over [0, total-len) in kbuf (4,194,304 B / 4 MiB window)
-;; using unmodified aiueos.lib.sha256-stream (O(1) stack baseline loops).
+;; Full-payload streaming SHA-256 over [0, total-len) in a 4 MiB (4,194,304 B)
+;; buffer using unmodified aiueos.lib.sha256-stream (O(1) stack baseline loops).
 ;;   0  full payload matches expected 32-byte digest
 ;;   1  state region smaller than 512 bytes
 ;;   2  total-len <= 0
-;;   3  total-len > 4194304 (1024-page / 4 MiB buffer ceiling matching main.c)
+;;   3  total-len > 4194304 (1024-page / 4 MiB buffer ceiling)
 ;;   4  digest differs (any byte tampered anywhere in payload)
-(defn- hash-chunk-step [st kbuf off]
-  (sha/sha-blocks st (kernel-subregion kbuf 4194304 off 4096) 4096 0 64))
+(defn- hash-chunk-step [st buf off]
+  (sha/sha-blocks st (kernel-subregion buf 4194304 off 4096) 4096 0 64))
 
-(defn- hash-full-chunks [st kbuf off full-chunk-end]
+(defn- hash-full-chunks [st buf off full-chunk-end]
   (if (= off full-chunk-end) 1
-    (hash-full-chunks st kbuf
-                      (+ off 4096 (* 0 (hash-chunk-step st kbuf off)))
+    (hash-full-chunks st buf
+                      (+ off 4096 (* 0 (hash-chunk-step st buf off)))
                       full-chunk-end)))
 
-(defn- hash-tail-step [st kbuf off]
-  (sha/sha-absorb st (kernel-subregion kbuf 4194304 off 64)))
+(defn- hash-tail-step [st buf off]
+  (sha/sha-absorb st (kernel-subregion buf 4194304 off 64)))
 
-(defn- hash-tail-blocks [st kbuf off full-end]
+(defn- hash-tail-blocks [st buf off full-end]
   (if (= off full-end) 1
-    (hash-tail-blocks st kbuf
-                      (+ off 64 (* 0 (hash-tail-step st kbuf off)))
+    (hash-tail-blocks st buf
+                      (+ off 64 (* 0 (hash-tail-step st buf off)))
                       full-end)))
 
-(defn- copy-tail-1b-step [st kbuf full-end i]
-  (sha/ss st (+ 360 i) (kernel-load-u8 (kernel-subregion kbuf 4194304 (+ full-end i) 1) 1 0)))
+(defn- copy-tail-1b-step [st buf full-end i]
+  (sha/ss st (+ 360 i) (kernel-load-u8 (kernel-subregion buf 4194304 (+ full-end i) 1) 1 0)))
 
-(defn- copy-tail-1b [st kbuf full-end i rem]
+(defn- copy-tail-1b [st buf full-end i rem]
   (if (= i rem) 1
-    (copy-tail-1b st kbuf full-end
-                  (+ i 1 (* 0 (copy-tail-1b-step st kbuf full-end i)))
+    (copy-tail-1b st buf full-end
+                  (+ i 1 (* 0 (copy-tail-1b-step st buf full-end i)))
                   rem)))
 
 (defn- zero-tail-from [st i]
@@ -177,7 +172,7 @@
         r0 (if (< rem 56) (stream-final-short st bits) (stream-final-long st bits))]
     (+ 1 (* 0 (+ t0 (+ z0 (+ m0 (+ r0 (emit-digest-loop st 0)))))))))
 
-(defn- verify-stream-payload [st st-len kbuf total-len expected]
+(defn- verify-stream-payload [st st-len buf total-len expected]
   (if (< st-len 512) 1
     (if (<= total-len 0) 2
       (if (> total-len 4194304) 3
@@ -187,9 +182,9 @@
               full-end (* full-blocks 64)
               rem (- total-len full-end)
               i0 (sha/sha-init st)
-              c0 (hash-full-chunks st kbuf 0 full-chunk-end)
-              c1 (hash-tail-blocks st kbuf full-chunk-end full-end)
-              f0 (stream-finish st kbuf total-len full-end rem)]
+              c0 (hash-full-chunks st buf 0 full-chunk-end)
+              c1 (hash-tail-blocks st buf full-chunk-end full-end)
+              f0 (stream-finish st buf total-len full-end rem)]
           (+ (* 0 (+ i0 (+ c0 (+ c1 f0))))
              (if (= (integrity/digest-differs st expected 0) 0) 0 4)))))))
 
@@ -502,14 +497,14 @@
                                        (both (at-most s0mem 4096) (at-most s1mem 77824))))))
         kbuf (kernel-uefi-alloc-region bs 40 0 2 1024 0)
         ;; Fail-closed pre-read guard: open/measure/chunk-read ONLY when tfacts == 1 and
-        ;; 0 < klen == flen <= 4194304 (1024-page / 4 MiB buffer matching main.c), preventing oversized ESP reads.
+        ;; 0 < klen == flen <= 4194304 (1024 pages / 4 MiB), preventing oversized ESP reads.
         kfile (if (= tfacts 1) (fs/open-read froot (fs/kernel-path) fslots) 0)
         klen (if (= tfacts 1) (fs/file-size kfile fslots) flen)
-        safe-read (both tfacts (both (if (> klen 0) 1 0) (both (equals klen flen) (at-most klen 4194304))))
+        safe-read (both tfacts (both (if (> klen 0) 1 0) (both (equals klen flen) (at-most klen (fs/max-kernel-bytes)))))
         kgot (if (= safe-read 1) (read-chunks-loop kfile kbuf klen fslots 0) 0)
         kstat (if (= safe-read 1) (if (= kgot klen) 0 1) 1)
         kclose (if (= tfacts 1) (fs/close-file kfile) 0)
-        read-ok (both safe-read (both (equals kstat 0) (both (equals kgot klen) (at-most klen 4194304))))
+        read-ok (both safe-read (both (equals kstat 0) (both (equals kgot klen) (at-most klen (fs/max-kernel-bytes)))))
         ;; Verify full-payload streaming SHA-256 over the exact bytes in kbuf (zero TOCTOU)
         ;; BEFORE AllocateAddress or CopyMem.
         espsha (if (= read-ok 1)
@@ -537,25 +532,27 @@
         b6 (print-num out s1)
         b7 (print-num out c0)
         b8 (print-num out c1)
-        ;; Optional 4 MiB streaming SHA-256 verification reusing kbuf AFTER KERNEL.ELF copy.
-        ;; Absent -> s4m 0 0 0; oversized (> 4 MiB) -> s4m 1 0 3; valid -> s4m 1 4194304 0;
-        ;; any single-byte tamper -> s4m 1 4194304 4.
-        s4file (fs/open-read froot (ucs2 "\\EFI\\AIUEOS\\STREAM4M.BIN") fslots)
-        s4open (present s4file)
-        s4len (if (= s4open 1) (fs/file-size s4file fslots) 0)
-        s4safe (both s4open (both (if (> s4len 0) 1 0) (at-most s4len 4194304)))
-        s4got (if (= s4safe 1) (read-chunks-loop s4file kbuf s4len fslots 0) 0)
-        s4cl (if (= s4open 1) (fs/close-file s4file) 0)
-        s4rc (if (= s4open 0) 0
-               (if (= s4safe 0) 3
-                 (if (= s4got s4len)
-                   (verify-stream-payload (kernel-scratch-region) 16384 kbuf s4len
-                                          (bytes-literal "50c3d1c16b221e55ad8f1d5e05a63641d833307608c0d4d05822baed414a850b"))
-                   2)))
-        nl-s4m (console/put out (ucs2 "\r\ns4m"))
-        s4p0 (print-num out s4open)
-        s4p1 (print-num out s4got)
-        s4p2 (print-num out s4rc)
+        ;; Verified 4 MiB INITRD.IMG read + streaming SHA-256 (strictly gated on payload-ok == 1).
+        ibuf (kernel-uefi-alloc-region bs 40 0 2 1024 0)
+        ifile (if (= payload-ok 1) (fs/open-read froot (fs/initramfs-path) fslots) 0)
+        ifound (present ifile)
+        ilen (if (= ifound 1) (fs/file-size ifile fslots) 0)
+        safe-iread (both payload-ok (both ifound (both (if (> ilen 0) 1 0) (at-most ilen (fs/max-initramfs-bytes)))))
+        igot (if (= safe-iread 1) (read-chunks-loop ifile ibuf ilen fslots 0) 0)
+        istat (if (= safe-iread 1) (if (= igot ilen) 0 1) 1)
+        iclose (if (= ifound 1) (fs/close-file ifile) 0)
+        iread-ok (both safe-iread (both (equals istat 0) (both (equals igot ilen) (at-most ilen (fs/max-initramfs-bytes)))))
+        ishar (if (= iread-ok 1)
+                (verify-stream-payload (kernel-scratch-region) 16384 ibuf ilen
+                                       (bytes-literal "d6b734cd2581e7fccc799deeca2267ab031370be8355002f02527277935eaf28"))
+                1)
+        initrd-ok (both iread-ok (equals ishar 0))
+        nl-initrd (console/put out (ucs2 "\r\ninitrd"))
+        ir0 (print-num out ifound)
+        ir1 (print-num out istat)
+        ir2 (print-num out igot)
+        ir3 (print-num out ilen)
+        ir4 (print-num out ishar)
         ;; ACPI RSDP v2 validation verdicts (0 valid, 2 bad sig, 3 bad rev, 5 bad csum, 1 low-id ok)
         nl-acpi (console/put out (ucs2 "\r\nacpi"))
         a0 (print-num out (acpi/rsdp-reason (bytes-literal "525344205054522019414955454f530200000000240000000000100000000000cc000000") 36))
@@ -681,9 +678,9 @@
         mreason (exit/map-reason mstat msize mdesc)
         bz (binfo/zero-info (kernel-subregion spage 4096 2560 232) 232)
         bp0 (binfo/populate-base (kernel-subregion spage 4096 2560 232) 232 3 mmap msize mdesc mver live-rsdp)
-        bp1 (binfo/populate-handoff (kernel-subregion spage 4096 2560 232) 232 gop-fb-base gop-fb-size (+ gop-w (* gop-h 4294967296)) (+ gop-stride (* gop-fmt 4294967296)) 0 0)
+        bp1 (binfo/populate-handoff (kernel-subregion spage 4096 2560 232) 232 gop-fb-base gop-fb-size (+ gop-w (* gop-h 4294967296)) (+ gop-stride (* gop-fmt 4294967296)) (if (= initrd-ok 1) ibuf 0) (if (= initrd-ok 1) ilen 0))
         bp2 (binfo/populate-runtime (kernel-subregion spage 4096 2560 232) 232 rt-ptr 0)
-        bi-live-r (binfo/validate-base (kernel-subregion spage 4096 2560 232) 232 0)
+        bi-live-r (binfo/validate-base (kernel-subregion spage 4096 2560 232) 232 1)
         bi-rt-r (binfo/validate-runtime (kernel-subregion spage 4096 2560 232) 232)
         ;; Negative-control scratch copy at spage+3072 (never mutates real binfo at spage+2560).
         s-cp (memory/copy-mem bs (+ spage 3072) (+ spage 2560) 232)
@@ -705,8 +702,8 @@
                                       (both (equals esphdr 0)
                                             (both tfacts
                                                   (both (equals espsha 0)
-                                                        (both (equals s4rc 0)
-                                                              (both uflags
+                                                        (both uflags
+                                                              (both initrd-ok
                                                                     (both (equals mreason 0)
                                                                           (both live-acpi-ok
                                                                                 (both live-gop-ok
