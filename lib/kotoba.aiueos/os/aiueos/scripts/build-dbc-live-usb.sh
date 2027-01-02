@@ -16,6 +16,14 @@ if [ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ] &&
   exit 1
 fi
 
+case "${AIUEOS_ALLOW_TEST_UPDATE_KEY:-0}" in
+  ''|0) ;;
+  *)
+    echo "error: AIUEOS_ALLOW_TEST_UPDATE_KEY must be empty or 0 in build-dbc-live-usb.sh" >&2
+    exit 1
+    ;;
+esac
+
 mkdir -p "$out"
 AIUEOS_OUT="$core_out" SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0} \
   "$aiueos/scripts/build-uefi.sh" >/dev/null

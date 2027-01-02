@@ -305,6 +305,7 @@ persistent_boot_cflags=
 qualification_link=
 qualification_gc_link=
 gop_discovery_cflags=
+update_key_cflags=
 loader_failure_test_cflags=
 loader_hang_test_cflags=
 qualification_watchdog_cflags=
@@ -385,6 +386,28 @@ fi
 if [ "${AIUEOS_GOP_FORCE_PROTOCOL_SCAN:-0}" = 1 ]; then
   gop_discovery_cflags="-DAIUEOS_GOP_FORCE_PROTOCOL_SCAN=1"
 fi
+case "${AIUEOS_ALLOW_TEST_UPDATE_KEY:-0}" in
+  0) ;;
+  1)
+    [ "${AIUEOS_PHYSICAL_QUALIFICATION:-0}" != 1 ] || {
+      echo "error: AIUEOS_ALLOW_TEST_UPDATE_KEY=1 is refused in physical qualification builds" >&2
+      exit 1
+    }
+    [ "${AIUEOS_EMBEDDED_RELEASE:-0}" != 1 ] || {
+      echo "error: AIUEOS_ALLOW_TEST_UPDATE_KEY=1 is refused in embedded builds" >&2
+      exit 1
+    }
+    [ "${AIUEOS_PERSISTENT_BOOT:-0}" != 1 ] || {
+      echo "error: AIUEOS_ALLOW_TEST_UPDATE_KEY=1 is refused in persistent boot builds" >&2
+      exit 1
+    }
+    update_key_cflags="-DAIUEOS_ALLOW_TEST_UPDATE_KEY=1"
+    ;;
+  *)
+    echo "error: AIUEOS_ALLOW_TEST_UPDATE_KEY must be 0 or 1" >&2
+    exit 1
+    ;;
+esac
 if [ -n "${AIUEOS_QUALIFICATION_FORCE_LOADER_FAILURE_CODE:-}" ]; then
   loader_failure_test_cflags="-DAIUEOS_QUALIFICATION_FORCE_LOADER_FAILURE_CODE=${AIUEOS_QUALIFICATION_FORCE_LOADER_FAILURE_CODE}"
 fi
@@ -1817,6 +1840,7 @@ zig cc -target x86_64-windows-gnu -std=c11 -O2 \
   $loader_hang_test_cflags $qualification_watchdog_cflags \
   $embedded_release_cflags $netboot_qualification_cflags \
   $persistent_boot_cflags $model_handoff_cflags $model_slots_cflags \
+  $update_key_cflags \
   -c -o "$object" "$aiueos/uefi/main.c"
 zig lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /timestamp:0 \
   /fixed:no "/out:$efi" "$object" "$identity_object" \
