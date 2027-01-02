@@ -194,3 +194,28 @@ Built with pinned `amu 4ca9a625ac38b53ef312ce60d9d8c11c724257a6` (`bin/amu-linux
   - Slice 3 mutant battery (`7/7` killed live on OVMF KVM + QMP): `M17-initrd-skip-sha`, `M18-initrd-no-binfo`, `M19-max-1m-cap`, `M13-skip-kernel-jump`, `M14-binfo-no-rt`, `M15-dver-unmasked-poison` (`dver=0xafafafaf00000001`), `M16-binfo-corrupt-live` (`magic=0`).
 - **Honest remaining blockers** (`os-uefi-pe32-boot` stays `open` for full production parity, `KOTOBA-296` `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareGateScore=0`, `hardwareDrivers<=15`):
   - Full `~2.1 MiB` `KERNEL.ELF` segment loading/boot (raising `elf.kotoba` clause 5 `memsz` / `loader-firmware.kotoba` `s0`/`s1` segment limits beyond the `110,872 B` boot fixture), NVMe BlockIO/DevicePath protocol wiring (open `#1544` `block_io.kotoba` needs rebase over `#1542`), production update key provisioning & H1/H2/H3 write paths (`KOTOBA-1129` stays fail-closed), `uefi/main.c` (`#1538` updated) + `uefi/model_slots.{c,h}` cutover, and physical 7735HS P5 hardware verification.
+
+## KOTOBA-1048 Pure-Kotoba `EFI_BLOCK_IO_PROTOCOL` & `DevicePath` Layered on `#1548` (2027-01-02)
+
+Merged cleanly with `origin/main` (`#1548` 4 MiB `kbuf`/`ibuf` + verified `INITRD.IMG` handoff, `#1545`, `#1547`, pinned Amu `4ca9a625ac38b53ef312ce60d9d8c11c724257a6`, `bin/amu-linux-x86_64`, `sha256=52235cd18ee6ad9a32f25d0a0e43e3d3ed288b7bc080b2afe8e42e96a8969f62`, `--fuel 1610612736`; zero new C, zero new asm, zero new `.sh`/`.mjs`, zero embedded public/test keys, ADR 0400 `E7107` unchanged, zero duplicate 4 MiB buffers — redundant `STREAM4M.BIN` dropped in favor of `#1548`'s `INITRD.IMG`):
+
+- **Added 13th pure-Kotoba module `os/aiueos/kotoba/aiueos/uefi/block_io.kotoba`** (mirroring `uefi/main.c:145-198, 1347-1420`, `uefi/model_slots.c`, `hw-probe/main.c:22-25, 344-352`):
+  - `block-size-reason` (strict pow2 `512`/`4096`, parameterized `required-block-size`, fails closed on 4Kn under 512e with clause `5`, rejects `<= 0`/`> 65536`/non-pow2).
+  - `media-id-reason`, `transfer-reason`, `media-fields-reason`, `media-reason` (`MediaId`, `MediaPresent`, `logical_partition`, `removable_media`, `ReadOnly` write refusal, overflow-free `last_block` & `io_align`).
+  - `io-range-reason` (overflow-free LBA range, signed 64-bit byte-count overflow, buffer alignment).
+  - `dp-node-length`, `dp-walk`, `dp-reason`, `dp-nvme-reason` (max `4096 B`, max depth, node len `>= 4`, HD `>= 42 B`, NVMe NS `>= 16 B`, `0x7f/0xff` terminator, `0x7f/0x01` End Instance, zero OOB read).
+  - `block-io-handle`, `device-path-handle` (`HandleProtocol` wrappers for `964E5B21-6459-11D2-8E39-00A0C969723B` and `09576E91-6D3F-11D2-8E39-00A0C969723B`).
+- **Integrated into `os/aiueos/uefi/loader-firmware.kotoba`**:
+  - Extracted `run-bio-dp-checks` (keeps `efi-main` below Amu's 256-local `E2120` limit) on disjoint scratch `spage+3328..3583` (separate from `#1548` `aiueos_boot_info` `spage+2560..2791` and negative-control scratch `spage+3072..3303`).
+  - Gated `handoff-pre` on `live-bio-ok == 1` alongside `#1548`'s `initrd-ok == 1`, `live-acpi-ok`, `live-gop-ok`, `bi-live-r == 0`, and `bi-rt-r == 0`.
+- **Artifacts (`amu 4ca9a625ac38`)**:
+  - `BOOTX64.EFI`: `308,224 B`, `sha256=ee086f6c4c6606638ab18875adcc9a406045c05cfa7991c61f50067345001410` (PE32+ Subsystem=10, Entry=`0x1000`, zero `call *0x38(%rdi)`, zero qualification/test RSA modulus bytes — `KOTOBA-1129` clean).
+  - `KERNEL.ELF` fixture: `110,872 B`, `sha256=f26c3536deabfd5abfed76a831d42e2d054abedcf685c1d2e5ff508f5a647b9e`.
+  - `INITRD.IMG` fixture (4 MiB): `4,194,304 B`, `sha256=d6b734cd2581e7fccc799deeca2267ab031370be8355002f02527277935eaf28`.
+- **Live `gad@gad` OVMF 2024.02 KVM + QMP receipt (`tools/aiueos-uefi-pe32-boot.test.mts`, `2/2` PASS in `28.9 s`)**:
+  - `AVB2_DUAL_ISA`: `x86_64` `18,486 B` (`9164accb...`) and `aarch64` `14,932 B` (`af92c218...`).
+  - Positive QMP handoff: `RIP=0x000000000010104b`, `RSP=0x000000000011b000`, `RAX=0x414955454f534f4b`, `RDI=0x000000000d7dba00`, `dver=1`, `initrd=0xd7dc000/4194304`, `initrd 1 0 4194304 4194304 0`, `liveacpi 1 0 0 6 1`, `livegop 1 0 0 1280 800 1280 1`, `bio 0 1 0 0 0 5 1 3 2 0 4 4 5 6`, `bio2 0 1 2 3 0 6 1 4 5 0`, `dp 0 0 5 2 3 4 6 6 7 4 4`, `binfo 0 3 2`, `map 0 6144 48`, `parked 1`, `handoff 1`, zero `xstat`.
+  - Negative controls: `13/13` live OVMF KVM (`8/8` `KERNEL.ELF` incl. `4,194,305 B` oversize + `5/5` `INITRD.IMG`: missing, `4,194,305 B` oversize, head-0, mid-2m, tail-4m -> `handoff 0`, `QEMU_RC=0`) + `4/4` compile-time refusals (`E7107`, `3x E6015`).
+  - Mutants: `8/8` combined live OVMF KVM mutants killed (`M-bio-pow2`, `M-bio-4kn-512e`, `M-bio-lba-wrap`, `M-bio-ro-write`, `M-dp-oob-len`, `M-dp-missing-term`, `M-initrd-skip-mid`, `M-handoff-ignores-bio`), plus prior `19/19` pre-rebase (`2d0978c2`) and `7/7` Slice 3 (`#1548`).
+- **Honest remaining blockers** (`os-uefi-pe32-boot` stays `open`, zero score change, `KOTOBA-296` `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareGateScore=0`, `hardwareDrivers<=15`):
+  - Full `~2.1 MiB` `KERNEL.ELF` segment loading/boot (raising `elf.kotoba` clause 5 `memsz` / `loader-firmware.kotoba` `s0`/`s1` limits beyond the `110,872 B` boot fixture), live `DevicePath` bytes walk (beyond `BlockIo->Media`), production update key provisioning & H1/H2/H3 write paths (`KOTOBA-1129` stays fail-closed), `uefi/main.c` (`#1538`) + `uefi/model_slots.{c,h}` cutover, and physical 7735HS P5 hardware verification.

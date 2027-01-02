@@ -1,0 +1,299 @@
+(ns aiueos.uefi.block-io
+  (:export [block-size-min block-size-max max-device-path-bytes max-device-path-depth
+            media-struct-bytes
+            is-pow2 io-align-ok block-size-reason
+            media-id-reason media-fields-reason media-reason
+            io-range-reason transfer-reason
+            dp-node-length dp-walk dp-reason dp-nvme-reason
+            block-io-handle device-path-handle]))
+
+;; Pure-Kotoba EFI_BLOCK_IO_PROTOCOL & EFI_DEVICE_PATH_PROTOCOL validator.
+;;
+;; Mirrors the real firmware admission contracts in:
+;;   os/aiueos/uefi/main.c       (:145-198, :1347-1420)
+;;   os/aiueos/uefi/model_slots.c
+;;   os/aiueos/hw-probe/main.c   (:22-25, :344-352)
+;;
+;; Protocol GUIDs (for firmware wrapper callers):
+;;   EFI_BLOCK_IO_PROTOCOL     964E5B21-6459-11D2-8E39-00A0C969723B
+;;   EFI_DEVICE_PATH_PROTOCOL  09576E91-6D3F-11D2-8E39-00A0C969723B
+;;
+;; EFI_BLOCK_IO_MEDIA layout (48 bytes):
+;;    0  u32 media_id
+;;    4  u8  removable_media
+;;    5  u8  media_present
+;;    6  u8  logical_partition
+;;    7  u8  read_only
+;;    8  u8  write_caching
+;;    9  u8  padding[3]
+;;   12  u32 block_size
+;;   16  u32 io_align
+;;   24  u64 last_block
+;;   32  u64 lowest_aligned_lba
+;;   40  u32 logical_blocks_per_physical_block
+;;   44  u32 optimal_transfer_length_granularity
+;;
+;; EFI_DEVICE_PATH_NODE header (4 bytes minimum):
+;;    0  u8  type      (3=Messaging, 4=Media, 0x7f=End)
+;;    1  u8  subtype   (3/23=NVMe NS, 4/1=HardDrive len>=42, 0x7f/0xff=EndEntire)
+;;    2  u16 length    (little-endian, >= 4; End node must have length == 4)
+;;
+;; Zero is admitted everywhere; every non-zero value names the exact clause
+;; that refused so callers fail closed without collapsing distinct errors.
+;; Every loop is baseline tail-recursive (no `let` around self-call) so Amu
+;; lowers it to a jump with O(1) stack usage.
+
+(defn block-size-min [] 512)
+(defn block-size-max [] 65536)
+(defn max-device-path-bytes [] 4096)
+(defn max-device-path-depth [] 32)
+(defn media-struct-bytes [] 48)
+
+;; True (1) iff x > 0 and x has exactly one bit set.
+(defn is-pow2 [x]
+  (if (<= x 0) 0
+    (if (= (bit-and x (- x 1)) 0) 1 0)))
+
+;; Per UEFI spec 13.9, IoAlign of 0 or 1 means no alignment requirement;
+;; otherwise it must be a power of two <= 65536.
+(defn io-align-ok [io-align]
+  (if (= io-align 0) 1
+    (if (= io-align 1) 1
+      (if (> io-align 65536) 0
+        (is-pow2 io-align)))))
+
+;; Validate BlockSize against supported sector sizes (512 / 4096) and an
+;; explicit contract parameter `required-block-size`:
+;;   required-block-size == 0     allow either 512 or 4096
+;;   required-block-size == 512   enforce 512e (refuses 4Kn with clause 5)
+;;   required-block-size == 4096  enforce 4Kn  (refuses 512e with clause 5)
+;;
+;; Return codes:
+;;   0  admitted
+;;   1  block-size <= 0
+;;   2  block-size > 65536
+;;   3  block-size is not a power of two
+;;   4  block-size unsupported (neither 512 nor 4096)
+;;   5  block-size does not match required-block-size contract
+(defn block-size-reason [bs required-bs]
+  (if (<= bs 0) 1
+    (if (> bs 65536) 2
+      (if (= (is-pow2 bs) 0) 3
+        (if (= bs 512)
+          (if (= required-bs 0) 0
+            (if (= required-bs 512) 0 5))
+          (if (= bs 4096)
+            (if (= required-bs 0) 0
+              (if (= required-bs 4096) 0 5))
+            4))))))
+
+;; Enforce MediaId consistency across block I/O calls (stale handle refusal).
+;;   0  media ids match
+;;   1  media id mismatch
+(defn media-id-reason [expected-id actual-id]
+  (if (= expected-id actual-id) 0 1))
+
+;; Validate policy flags for a read or write transfer against an active media.
+;;   0  transfer permitted
+;;   1  media-id mismatch
+;;   2  media not present
+;;   3  write refused on read-only media
+(defn transfer-reason [expected-id actual-id present read-only is-write]
+  (if (= expected-id actual-id)
+    (if (= present 1)
+      (if (= is-write 1)
+        (if (= read-only 0) 0 3)
+        0)
+      2)
+    1))
+
+;; Validate EFI_BLOCK_IO_MEDIA scalar fields (mirrors main.c:1401-1405).
+;; `policy-flags` bitmask:
+;;   bit 0 (1)  require-writable (refuse read_only != 0)
+;;   bit 1 (2)  require-logical-fixed (require logical_partition==1, removable==0)
+;;
+;; Return codes:
+;;   0  admitted
+;;   1  media_present != 1
+;;   2  logical_partition != 1 when require-logical-fixed
+;;   3  removable_media != 0 when require-logical-fixed
+;;   4  read_only != 0 when require-writable
+;;   5  invalid block_size (see block-size-reason)
+;;   6  last_block negative (incl. UINT64_MAX) or INT64_MAX (last_block+1 wrap)
+;;   7  invalid io_align (not 0/1 or power-of-two <= 65536)
+(defn media-fields-reason [present logical removable read-only bs-and-align last-block]
+  ;; Packed helper kept <= 6 args; prefer `media-reason` for buffer reads.
+  (let [req-bs (bit-and bs-and-align 131071)
+        bs (bit-and (quot bs-and-align 131072) 131071)
+        io-align (bit-and (quot bs-and-align 17179869184) 131071)
+        policy (quot bs-and-align 2251799813685248)
+        req-wr (bit-and policy 1)
+        req-lf (bit-and (quot policy 2) 1)]
+    (if (= present 1)
+      (if (= (if (= req-lf 1) (if (= logical 1) 1 0) 1) 1)
+        (if (= (if (= req-lf 1) (if (= removable 0) 1 0) 1) 1)
+          (if (= (if (= req-wr 1) (if (= read-only 0) 1 0) 1) 1)
+            (if (= (block-size-reason bs req-bs) 0)
+              (if (< last-block 0) 6
+                (if (= last-block 9223372036854775807) 6
+                  (if (= (io-align-ok io-align) 1) 0 7)))
+              5)
+            4)
+          3)
+        2)
+      1)))
+
+;; Validate a 48-byte EFI_BLOCK_IO_MEDIA struct in [off, off+48).
+;; Returns 0..7 as in media-fields-reason, or 8 if window/offset is out of bounds.
+(defn media-reason [base win off required-bs policy-flags]
+  (if (< off 0) 8
+    (if (> off win) 8
+      (if (> 48 (- win off)) 8
+      (let [rem (kernel-load-u8-4k base win (+ off 4))
+            pres (kernel-load-u8-4k base win (+ off 5))
+            logp (kernel-load-u8-4k base win (+ off 6))
+            ro (kernel-load-u8-4k base win (+ off 7))
+            bs (kernel-load-u32-4k base win (+ off 12))
+            ioa (kernel-load-u32-4k base win (+ off 16))
+            lastb (kernel-load-u64-4k base win (+ off 24))
+            req-wr (bit-and policy-flags 1)
+            req-lf (bit-and (quot policy-flags 2) 1)]
+        (if (= pres 1)
+          (if (= (if (= req-lf 1) (if (= logp 1) 1 0) 1) 1)
+            (if (= (if (= req-lf 1) (if (= rem 0) 1 0) 1) 1)
+              (if (= (if (= req-wr 1) (if (= ro 0) 1 0) 1) 1)
+                (if (= (block-size-reason bs required-bs) 0)
+                  (if (< lastb 0) 6
+                    (if (= lastb 9223372036854775807) 6
+                      (if (= (io-align-ok ioa) 1) 0 7)))
+                  5)
+                4)
+              3)
+            2)
+          1))))))
+
+;; Overflow-free LBA range, byte-count, and transfer-buffer alignment check.
+;; Zero is admitted; non-zero names the clause that refused:
+;;   1  invalid block-size (512 or 4096 required)
+;;   2  invalid lba or last-block (< 0, last-block == INT64_MAX, or lba > last-block)
+;;   3  count <= 0
+;;   4  LBA range exceeds last-block (overflow-free: count - 1 > last-block - lba)
+;;   5  byte count (count * block-size) would overflow signed 64-bit integer
+;;   6  invalid io-align or null/negative/unaligned transfer buffer address
+(defn io-range-reason [lba count last-block block-size io-align buf-addr]
+  (if (= (block-size-reason block-size 0) 0)
+    (if (< lba 0) 2
+      (if (< last-block 0) 2
+        (if (= last-block 9223372036854775807) 2
+          (if (> lba last-block) 2
+            (if (<= count 0) 3
+              (if (> (- count 1) (- last-block lba)) 4
+                (if (> count (quot 9223372036854775807 block-size)) 5
+                  (if (= (io-align-ok io-align) 0) 6
+                    (if (<= buf-addr 0) 6
+                      (if (> io-align 1)
+                        (if (= (bit-and buf-addr (- io-align 1)) 0) 0 6)
+                        0))))))))))
+    1))
+
+;; Little-endian u16 node length at offset `off + 2` (caller must bound-check off + 4 <= win).
+(defn dp-node-length [base win off]
+  (+ (kernel-load-u8-4k base win (+ off 2))
+     (* (kernel-load-u8-4k base win (+ off 3)) 256)))
+
+;; Internal bounded walk helper (6 args, baseline tail-recursive -> O(1) stack).
+;; `state` packs:
+;;   depth     = (bit-and state 255)
+;;   seen-nvme = (bit-and (quot state 256) 1)
+;;   req-nvme  = (bit-and (quot state 512) 1)
+;;   max-depth = (bit-and (quot state 1024) 255)
+(defn- dp-check-node-and-step [base win off limit state]
+  (let [ntype (kernel-load-u8-4k base win off)
+        sub (kernel-load-u8-4k base win (+ off 1))
+        nlen (dp-node-length base win off)
+        depth (bit-and state 255)
+        seen (bit-and (quot state 256) 1)
+        req (bit-and (quot state 512) 1)
+        maxd (bit-and (quot state 1024) 255)]
+    (if (< nlen 4) 3
+      (if (> nlen (- limit off)) 4
+        (if (= ntype 127)
+          (if (= nlen 4)
+            (if (= sub 255)
+              (if (= req 1) (if (= seen 1) 0 7) 0)
+              (if (= sub 1)
+                (if (>= (+ depth 1) maxd) 5
+                  (+ 100 (+ off nlen)))
+                6))
+            6)
+          ;; HardDrive media node (type 4, subtype 1) must be >= 42 bytes (hw-probe/main.c:25,350).
+          (if (= (if (= ntype 4) (if (= sub 1) (if (< nlen 42) 1 0) 0) 0) 1) 4
+            ;; NVMe namespace node (type 3, subtype 23) must be >= 16 bytes (UEFI 10.3.5.18).
+            (if (= (if (= ntype 3) (if (= sub 23) (if (< nlen 16) 1 0) 0) 0) 1) 4
+              (if (>= (+ depth 1) maxd) 5
+                (+ (if (= ntype 3) (if (= sub 23) 200000 100000) 100000)
+                   (+ off nlen))))))))))
+
+;; Return codes for dp-walk / dp-reason / dp-nvme-reason:
+;;   0  valid terminated DevicePath
+;;   1  negative offset or invalid bound (limit <= 0, limit > win, limit > 4096)
+;;   2  truncated node header (< 4 bytes remaining before limit)
+;;   3  invalid node length (< 4)
+;;   4  node length exceeds remaining buffer (or undersized HD/NVMe node) — zero OOB read
+;;   5  max traversal depth exceeded
+;;   6  malformed End node (length != 4 or subtype not 0xff/0x01)
+;;   7  required NVMe namespace node (type=3, subtype=23) missing before terminator
+(defn dp-walk [base win off limit state]
+  (if (>= off limit) 2
+    (if (> 4 (- limit off)) 2
+      (let [r (dp-check-node-and-step base win off limit state)]
+        (if (< r 100) r
+          (if (< r 100000)
+            (dp-walk base win (- r 100) limit (+ state 1))
+            (if (< r 200000)
+              (dp-walk base win (- r 100000) limit (+ state 1))
+              (dp-walk base win (- r 200000) limit
+                       (+ (bit-or state 256) 1)))))))))
+
+;; Validate any bounded EFI_DEVICE_PATH_PROTOCOL buffer in [off, off+len).
+(defn dp-reason [base win off len max-depth]
+  (if (< off 0) 1
+    (if (<= len 0) 1
+      (if (> len 4096) 1
+        (if (> off win) 1
+          (if (> len (- win off)) 1
+            (if (<= max-depth 0) 5
+              (if (> max-depth 255) 5
+                (dp-walk base win off (+ off len) (* max-depth 1024))))))))))
+
+;; Validate a bounded EFI_DEVICE_PATH_PROTOCOL buffer AND require an NVMe
+;; namespace node (type=3, subtype=23) before the 0x7f/0xff terminator.
+(defn dp-nvme-reason [base win off len max-depth]
+  (if (< off 0) 1
+    (if (<= len 0) 1
+      (if (> len 4096) 1
+        (if (> off win) 1
+          (if (> len (- win off)) 1
+            (if (<= max-depth 0) 5
+              (if (> max-depth 255) 5
+                (dp-walk base win off (+ off len) (+ 512 (* max-depth 1024)))))))))))
+
+;; HandleProtocol(DeviceHandle, &EFI_BLOCK_IO_PROTOCOL, &slots[48]).
+;; Uses caller's slots page at offset 48 (after fs.kotoba offsets 0..40).
+(defn block-io-handle [bs device slots]
+  (let [c (kernel-store-u64-4k slots 4096 48 0)
+        h (kernel-uefi-call4 bs 152 device
+                             (guid "964E5B21-6459-11D2-8E39-00A0C969723B")
+                             (kernel-subregion slots 4096 48 8)
+                             (* 0 c))]
+    (kernel-load-u64-4k slots 4096 48)))
+
+;; HandleProtocol(DeviceHandle, &EFI_DEVICE_PATH_PROTOCOL, &slots[56]).
+;; Uses caller's slots page at offset 56.
+(defn device-path-handle [bs device slots]
+  (let [c (kernel-store-u64-4k slots 4096 56 0)
+        h (kernel-uefi-call4 bs 152 device
+                             (guid "09576E91-6D3F-11D2-8E39-00A0C969723B")
+                             (kernel-subregion slots 4096 56 8)
+                             (* 0 c))]
+    (kernel-load-u64-4k slots 4096 56)))
