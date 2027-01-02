@@ -38,13 +38,32 @@
   ;;   -1234 used ring element id != 0 or written length != 513
   ;;   -1235 sector buffer magic / payload check failed
   ;;   -1236 driver not initialized (no active queue/notify mapping)
+  ;;   -1240 device is read-only (VIRTIO_BLK_F_RO advertised; write refused)
+  ;;   -1241 invalid, misaligned, or oversized write length (must be 512 B)
+  ;;   -1242 device does not advertise VIRTIO_BLK_F_FLUSH (flush refused)
+  ;;   -1243 invalid, misaligned, out-of-range, or overlapping DMA buffer
+  ;;   -1244 unknown o1_virtio_blk_op opcode (fail closed)
+  ;;
+  ;; M3 integration readiness interface (zero mutation to m3_entry.S / checks=907):
+  ;;   1. Link o1_virtio_blk_driver.o alongside existing M3 objects (same
+  ;;      x86_64-aiueos-kernel-v1 ABI, 8 exports max, own .bss rings + DMA page).
+  ;;   2. Call o1_virtio_blk_probe() -> bar (or <0), then
+  ;;      o1_virtio_blk_map_bar(m3_mmio_pd(), 4096, bar, bar_len) -> slot, then
+  ;;      o1_virtio_blk_init(bar, bar_len) -> capacity (sectors).
+  ;;   3. Inspect o1_virtio_blk_op(1, bar, bar_len, 0, 0) (is_readonly) and
+  ;;      o1_virtio_blk_op(7, bar, bar_len, 0, 0) (has_flush) before issuing
+  ;;      writes (op=2 stage word, op=3 write, op=4 write-with-buf-off, op=5 flush,
+  ;;      op=6 last status byte).
+  ;;   4. Polling-only (no MSI-X/IRQ). For physical NVMe / AHCI or async IRQ
+  ;;      completion, a separate queue/IRQ backend is required.
   (:export [o1_virtio_blk_probe
             o1_virtio_blk_map_bar
             o1_virtio_blk_init
             o1_virtio_blk_capacity
             o1_virtio_blk_read_sector
             o1_virtio_blk_sector_word
-            o1_virtio_blk_sector_fnv1a]))
+            o1_virtio_blk_sector_fnv1a
+            o1_virtio_blk_op]))
 
 ;; Own DMA & state memory (each 4096 B for clean alignment and subregion safety).
 ;;   bss-0: virtq_desc  (queue size 4 * 16 B = 64 B)
@@ -54,7 +73,7 @@
 ;;            [0..16)     struct virtio_blk_req (u32 type, u32 reserved, u64 sector)
 ;;            [512..1024) 512-byte sector data buffer
 ;;            [1024..1025) status byte (preset to 0xff before each I/O)
-;;            [2048..2176) driver state slots (i64 words):
+;;            [2048..2240) driver state slots (i64 words):
 ;;              [0]  ready (1 after successful init)
 ;;              [8]  capacity (512-byte sectors)
 ;;              [16] notify_base (mapped VA of notify capability BAR + offset)
@@ -75,6 +94,10 @@
 ;;              [136] device_bar_idx
 ;;              [144] common_len
 ;;              [152] device_len
+;;              [160] is_ro (1 if VIRTIO_BLK_F_RO advertised)
+;;              [168] has_flush (1 if VIRTIO_BLK_F_FLUSH advertised)
+;;              [176] last_status (last virtio_blk status byte)
+;;              [184] last_used_len (last used.ring[slot].len)
 ;;   bss-4: 256-byte snapshot of PCI configuration header (for bounded cap walk).
 (defn- bss-addr-0-4096 [] 0)
 (defn- bss-addr-1-4096 [] 0)
@@ -350,16 +373,22 @@
           (let [;; 2. ACKNOWLEDGE | DRIVER
                 s1 (kernel-store-u8-4k cw 4096 (+ co 20) 1)
                 s2 (kernel-store-u8-4k cw 4096 (+ co 20) 3)
-                ;; 3. Check VIRTIO_F_VERSION_1 (feature word 1, bit 0)
+                ;; 3. Check feature word 0 (VIRTIO_BLK_F_RO bit 5, VIRTIO_BLK_F_FLUSH bit 9)
+                ;;    and VIRTIO_F_VERSION_1 (feature word 1, bit 0)
+                fl0 (kernel-store-u32-4k cw 4096 (+ co 0) 0)
+                flo (kernel-load-u32-4k cw 4096 (+ co 4))
+                is-ro (if (not (= (bit-and flo 32) 0)) 1 0)
+                has-flush (if (not (= (bit-and flo 512) 0)) 1 0)
                 f0 (kernel-store-u32-4k cw 4096 (+ co 0) 1)
                 fhi (kernel-load-u32-4k cw 4096 (+ co 4))]
             (if (= (bit-and fhi 1) 0)
               -1221
-              (let [;; 4. Accept only VIRTIO_F_VERSION_1
+              (let [;; 4. Accept VIRTIO_F_VERSION_1 plus offered RO/FLUSH bits
+                    drv-feat0 (+ (if (= has-flush 1) 512 0) (if (= is-ro 1) 32 0))
                     df0 (kernel-store-u32-4k cw 4096 (+ co 8) 1)
                     df1 (kernel-store-u32-4k cw 4096 (+ co 12) 1)
                     df2 (kernel-store-u32-4k cw 4096 (+ co 8) 0)
-                    df3 (kernel-store-u32-4k cw 4096 (+ co 12) 0)
+                    df3 (kernel-store-u32-4k cw 4096 (+ co 12) drv-feat0)
                     ;; 5. FEATURES_OK and verify device kept it
                     s3 (kernel-store-u8-4k cw 4096 (+ co 20) 11)
                     srb (kernel-load-u8-4k cw 4096 (+ co 20))]
@@ -404,7 +433,11 @@
                                         p2 (st-set 2 (+ bar n-off db-delta))
                                         p5 (st-set 5 qno)
                                         p6 (st-set 6 0)
-                                        p7 (st-set 7 0)]
+                                        p7 (st-set 7 0)
+                                        p20 (st-set 20 is-ro)
+                                        p21 (st-set 21 has-flush)
+                                        p22 (st-set 22 255)
+                                        p23 (st-set 23 0)]
                                     cap))))))))))))))))))
 
 (defn o1_virtio_blk_capacity [] :i64
@@ -521,3 +554,217 @@
   ;; FNV-1a 64-bit digest of the 512-byte sector in bss-3[512..1024).
   ;; Offset basis 0xcbf29ce484222325 = -3750763034362895579 (signed i64).
   (fnv-step (bss-addr-3-4096) 4096 512 1024 -3750763034362895579))
+
+;; ---------------------------------------------------------------------------
+;; Sector write (VIRTIO_BLK_T_OUT = 1) & flush (VIRTIO_BLK_T_FLUSH = 4)
+;; ---------------------------------------------------------------------------
+
+(defn- ranges-overlap? [a :i64 alen :i64 b :i64 blen :i64] :bool
+  (and (< a (+ b blen)) (< b (+ a alen))))
+
+(defn- dma-buf-safe? [data-addr :i64 byte-len :i64 bar :i64 bar-len :i64] :bool
+  ;; Ensure DMA buffer lies strictly in kernel RAM [1 MiB, 3 GiB) and does not
+  ;; overlap request header, status byte, state slots, virtqueue rings, or BAR.
+  (let [scratch (bss-addr-3-4096)
+        desc (bss-addr-0-4096)
+        avail (bss-addr-1-4096)
+        used (bss-addr-2-4096)]
+    (and (>= data-addr 1048576)
+         (< data-addr 3221225472)
+         (<= byte-len (- 3221225472 data-addr))
+         (not (ranges-overlap? data-addr byte-len scratch 16))
+         (not (ranges-overlap? data-addr byte-len (+ scratch 1024) 1))
+         (not (ranges-overlap? data-addr byte-len (+ scratch 2048) 2048))
+         (not (ranges-overlap? data-addr byte-len desc 4096))
+         (not (ranges-overlap? data-addr byte-len avail 4096))
+         (not (ranges-overlap? data-addr byte-len used 4096))
+         (not (ranges-overlap? data-addr byte-len bar bar-len)))))
+
+(defn- set-sector-word [offset :i64 v :i64] :i64
+  ;; Stage a little-endian u64 word into the write buffer bss-3[512..1024).
+  ;; Enforces 8-byte alignment and strict bounds [0..504].
+  (if (or (< offset 0) (> offset 504) (not (= (rem offset 8) 0)))
+    -1235
+    (let [w (kernel-store-u64-4k (bss-addr-3-4096) 4096 (+ 512 offset) v)]
+      0)))
+
+(defn- write-sector [bar :i64 bar-len :i64 sector :i64 buf-off :i64 byte-len :i64] :i64
+  ;; Submit a single 512-byte VIRTIO_BLK_T_OUT write for `sector` from
+  ;; bss-3[buf-off .. buf-off+byte-len). Fail closed on uninitialized driver,
+  ;; VIRTIO_BLK_F_RO, OOB sector, misaligned/oversized length, invalid or
+  ;; overlapping buffer, non-1 used.len, or non-OK VIRTIO_BLK_S_* status.
+  ;; Returns 512 on success, or a negative error code.
+  (let [ready (st-get 0)
+        cap (st-get 1)
+        is-ro (st-get 20)
+        c-off (st-get 10)
+        n-off (st-get 14)
+        qno (st-get 5)
+        n-mult (st-get 4)
+        n-len (st-get 3)
+        db-delta (* qno n-mult)
+        db-in-page (+ (rem n-off 4096) db-delta)
+        desc-addr (bss-addr-0-4096)
+        avail-addr (bss-addr-1-4096)
+        used-addr (bss-addr-2-4096)
+        scratch (bss-addr-3-4096)
+        data-addr (+ scratch buf-off)]
+    (cond
+      (not (= ready 1)) -1236
+      (not (= is-ro 0)) -1240
+      (or (< sector 0) (>= sector cap)) -1230
+      (or (<= byte-len 0) (> byte-len 512) (not (= (rem byte-len 512) 0))) -1241
+      (or (not (= buf-off 512))
+          (not (dma-buf-safe? data-addr byte-len bar bar-len))) -1243
+      (or (> (+ db-delta 2) n-len) (> (+ db-in-page 2) 4096)) -1206
+      (or (> (+ (page-down c-off) 4096) bar-len)
+          (> (+ (page-down n-off) 4096) bar-len)) -1205
+      :else
+      (let [req-addr scratch
+            stat-addr (+ scratch 1024)
+            ;; Prepare request header (type=1 VIRTIO_BLK_T_OUT, reserved=0, sector)
+            rq0 (kernel-store-u32-4k scratch 4096 0 1)
+            rq1 (kernel-store-u32-4k scratch 4096 4 0)
+            rq2 (kernel-store-u64-4k scratch 4096 8 sector)
+            ;; Poison status byte to 0xff
+            ps (kernel-store-u8-4k scratch 4096 1024 255)
+            ;; Descriptor 0: request header (device reads 16 B)
+            d0a (kernel-store-u64-4k desc-addr 4096 0 req-addr)
+            d0l (kernel-store-u32-4k desc-addr 4096 8 16)
+            d0f (kernel-store-u16-4k desc-addr 4096 12 1)
+            d0n (kernel-store-u16-4k desc-addr 4096 14 1)
+            ;; Descriptor 1: sector buffer (device reads 512 B; NO VRING_DESC_F_WRITE)
+            d1a (kernel-store-u64-4k desc-addr 4096 16 data-addr)
+            d1l (kernel-store-u32-4k desc-addr 4096 24 512)
+            d1f (kernel-store-u16-4k desc-addr 4096 28 1)
+            d1n (kernel-store-u16-4k desc-addr 4096 30 2)
+            ;; Descriptor 2: status byte (device writes 1 B)
+            d2a (kernel-store-u64-4k desc-addr 4096 32 stat-addr)
+            d2l (kernel-store-u32-4k desc-addr 4096 40 1)
+            d2f (kernel-store-u16-4k desc-addr 4096 44 2)
+            d2n (kernel-store-u16-4k desc-addr 4096 46 0)
+            ;; Publish head 0 in avail ring
+            aidx (st-get 6)
+            uidx (st-get 7)
+            aslot (rem aidx 4)
+            uslot (rem uidx 4)
+            target (bit-and (+ uidx 1) 65535)
+            ar0 (kernel-store-u16-4k avail-addr 4096 (+ 4 (* aslot 2)) 0)
+            fs0 (kernel-fence-store)
+            ai0 (kernel-store-u16-4k avail-addr 4096 2 (bit-and (+ aidx 1) 65535))
+            fs1 (kernel-fence-store)
+            ;; Ring queue 0 doorbell
+            nw (kernel-subregion bar bar-len (page-down n-off) 4096)
+            cw (kernel-subregion bar bar-len (page-down c-off) 4096)
+            co (rem c-off 4096)
+            db (kernel-store-u16-4k nw 4096 db-in-page 0)
+            ;; Wait for completion
+            wu (wait-used used-addr 4096 target cw 4096 co 20000000)]
+        (if (< wu 0)
+          wu
+          (let [fl (kernel-fence-load)
+                u-id (kernel-load-u32-4k used-addr 4096 (+ 4 (* uslot 8)))
+                u-len (kernel-load-u32-4k used-addr 4096 (+ 8 (* uslot 8)))
+                st-b (kernel-load-u8-4k scratch 4096 1024)
+                sa (st-set 6 (bit-and (+ aidx 1) 65535))
+                su (st-set 7 target)
+                ls (st-set 22 st-b)
+                ll (st-set 23 u-len)]
+            (cond
+              (or (not (= u-id 0)) (not (= u-len 1))) -1234
+              (not (= st-b 0)) -1233
+              :else 512)))))))
+
+(defn- flush-blk [bar :i64 bar-len :i64] :i64
+  ;; Submit a VIRTIO_BLK_T_FLUSH (type=4, sector=0) command over a 2-descriptor
+  ;; chain (header + 1-byte status). Requires VIRTIO_BLK_F_FLUSH negotiated.
+  ;; Returns 0 on success (VIRTIO_BLK_S_OK == 0 and used.len == 1), else < 0.
+  (let [ready (st-get 0)
+        has-flush (st-get 21)
+        c-off (st-get 10)
+        n-off (st-get 14)
+        qno (st-get 5)
+        n-mult (st-get 4)
+        n-len (st-get 3)
+        db-delta (* qno n-mult)
+        db-in-page (+ (rem n-off 4096) db-delta)]
+    (cond
+      (not (= ready 1)) -1236
+      (not (= has-flush 1)) -1242
+      (or (> (+ db-delta 2) n-len) (> (+ db-in-page 2) 4096)) -1206
+      (or (> (+ (page-down c-off) 4096) bar-len)
+          (> (+ (page-down n-off) 4096) bar-len)) -1205
+      :else
+      (let [desc-addr (bss-addr-0-4096)
+            avail-addr (bss-addr-1-4096)
+            used-addr (bss-addr-2-4096)
+            scratch (bss-addr-3-4096)
+            req-addr scratch
+            stat-addr (+ scratch 1024)
+            ;; Prepare request header (type=4 VIRTIO_BLK_T_FLUSH, reserved=0, sector=0)
+            rq0 (kernel-store-u32-4k scratch 4096 0 4)
+            rq1 (kernel-store-u32-4k scratch 4096 4 0)
+            rq2 (kernel-store-u64-4k scratch 4096 8 0)
+            ;; Poison status byte to 0xff
+            ps (kernel-store-u8-4k scratch 4096 1024 255)
+            ;; Descriptor 0: request header (device reads 16 B)
+            d0a (kernel-store-u64-4k desc-addr 4096 0 req-addr)
+            d0l (kernel-store-u32-4k desc-addr 4096 8 16)
+            d0f (kernel-store-u16-4k desc-addr 4096 12 1)
+            d0n (kernel-store-u16-4k desc-addr 4096 14 1)
+            ;; Descriptor 1: status byte (device writes 1 B)
+            d1a (kernel-store-u64-4k desc-addr 4096 16 stat-addr)
+            d1l (kernel-store-u32-4k desc-addr 4096 24 1)
+            d1f (kernel-store-u16-4k desc-addr 4096 28 2)
+            d1n (kernel-store-u16-4k desc-addr 4096 30 0)
+            ;; Publish head 0 in avail ring
+            aidx (st-get 6)
+            uidx (st-get 7)
+            aslot (rem aidx 4)
+            uslot (rem uidx 4)
+            target (bit-and (+ uidx 1) 65535)
+            ar0 (kernel-store-u16-4k avail-addr 4096 (+ 4 (* aslot 2)) 0)
+            fs0 (kernel-fence-store)
+            ai0 (kernel-store-u16-4k avail-addr 4096 2 (bit-and (+ aidx 1) 65535))
+            fs1 (kernel-fence-store)
+            ;; Ring queue 0 doorbell
+            nw (kernel-subregion bar bar-len (page-down n-off) 4096)
+            cw (kernel-subregion bar bar-len (page-down c-off) 4096)
+            co (rem c-off 4096)
+            db (kernel-store-u16-4k nw 4096 db-in-page 0)
+            ;; Wait for completion
+            wu (wait-used used-addr 4096 target cw 4096 co 20000000)]
+        (if (< wu 0)
+          wu
+          (let [fl (kernel-fence-load)
+                u-id (kernel-load-u32-4k used-addr 4096 (+ 4 (* uslot 8)))
+                u-len (kernel-load-u32-4k used-addr 4096 (+ 8 (* uslot 8)))
+                st-b (kernel-load-u8-4k scratch 4096 1024)
+                sa (st-set 6 (bit-and (+ aidx 1) 65535))
+                su (st-set 7 target)
+                ls (st-set 22 st-b)
+                ll (st-set 23 u-len)]
+            (cond
+              (or (not (= u-id 0)) (not (= u-len 1))) -1234
+              (not (= st-b 0)) -1233
+              :else 0)))))))
+
+(defn o1_virtio_blk_op [op :i64 bar :i64 bar-len :i64 arg0 :i64 arg1 :i64] :i64
+  ;; Multiplexed control/write/flush entry point (keeps driver at exact 8-export
+  ;; Amu x86_64-aiueos-kernel-v1 object-route ceiling):
+  ;;   op=1: is_readonly      -> 1 if RO, 0 if RW, -1236 if uninit
+  ;;   op=2: set_sector_word  -> arg0=offset (0..504, 8B aligned), arg1=value
+  ;;   op=3: write_sector     -> arg0=sector, arg1=byte-len (uses buf-off=512)
+  ;;   op=4: write_sector_buf -> arg0=sector, arg1=buf-off  (uses byte-len=512)
+  ;;   op=5: flush            -> VIRTIO_BLK_T_FLUSH (0 on OK)
+  ;;   op=6: last_status      -> last virtio_blk_status byte observed
+  ;;   op=7: has_flush        -> 1 if VIRTIO_BLK_F_FLUSH offered, 0 if not
+  (cond
+    (= op 1) (if (= (st-get 0) 1) (st-get 20) -1236)
+    (= op 2) (set-sector-word arg0 arg1)
+    (= op 3) (write-sector bar bar-len arg0 512 arg1)
+    (= op 4) (write-sector bar bar-len arg0 arg1 512)
+    (= op 5) (flush-blk bar bar-len)
+    (= op 6) (if (= (st-get 0) 1) (st-get 22) -1236)
+    (= op 7) (if (= (st-get 0) 1) (st-get 21) -1236)
+    :else -1244))
