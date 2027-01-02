@@ -1,0 +1,523 @@
+(ns aiueos.native.o1-virtio-blk-driver
+  ;; KOTOBA-1048 (AIUEOS O1 C-free drivers, virtio-blk): a modern VirtIO 1.x
+  ;; PCI block driver in pure Kotoba, compiled by the Amu object route
+  ;; (x86_64-aiueos-kernel-v1) with zero C and zero new assembly.
+  ;;
+  ;; Machine access uses ONLY:
+  ;;   - PCI configuration through the unchanged ADR 0400 allowlisted ports
+  ;;     0xcf8 / 0xcfc (3320 / 3324);
+  ;;   - device registers through bounded MMIO windows narrowed with
+  ;;     kernel-subregion (ADR 0373 / 0401);
+  ;;   - descriptor table, avail ring, used ring, request header, status byte
+  ;;     and 512-byte sector buffer in this object's own .bss arrays
+  ;;     (ADR 0385 / 0387).
+  ;;
+  ;; Error codes (negative; >= 0 is a value):
+  ;;   -1201 no modern virtio-blk (1af4:1042) on PCI bus 0
+  ;;   -1202 PCI BAR is I/O space or unassigned (base == 0)
+  ;;   -1203 64-bit PCI BAR has non-zero high dword (above 4 GiB aperture)
+  ;;   -1204 PCI capabilities missing, malformed, looped, or missing common/notify/device cfg
+  ;;   -1205 capability offset/length overflows u32 or crosses a 4 KiB page boundary
+  ;;   -1206 notify doorbell offset overflows notify capability length
+  ;;   -1210 BAR outside the device aperture [3 GiB, 4 GiB) or misaligned
+  ;;   -1211 BAR range crosses its 2 MiB page or size not in 1 .. 2 MiB
+  ;;   -1212 the page-directory slot already maps something else
+  ;;   -1213 device page-directory window is not one 4 KiB page
+  ;;   -1220 device status reset did not return to 0 within budget
+  ;;   -1221 device does not advertise VIRTIO_F_VERSION_1 (bit 32)
+  ;;   -1222 device rejected FEATURES_OK
+  ;;   -1223 virtqueue 0 max size < 4
+  ;;   -1224 virtqueue 0 already enabled
+  ;;   -1225 device reported zero sector capacity
+  ;;   -1226 virtqueue DMA buffer misaligned
+  ;;   -1227 device failed DRIVER_OK or flagged FAILED/NEEDS_RESET
+  ;;   -1230 sector index out of bounds (sector < 0 or sector >= capacity)
+  ;;   -1231 used.idx poll timed out
+  ;;   -1232 used.idx overshot expected target
+  ;;   -1233 virtio-blk status byte != VIRTIO_BLK_S_OK (0)
+  ;;   -1234 used ring element id != 0 or written length != 513
+  ;;   -1235 sector buffer magic / payload check failed
+  ;;   -1236 driver not initialized (no active queue/notify mapping)
+  (:export [o1_virtio_blk_probe
+            o1_virtio_blk_map_bar
+            o1_virtio_blk_init
+            o1_virtio_blk_capacity
+            o1_virtio_blk_read_sector
+            o1_virtio_blk_sector_word
+            o1_virtio_blk_sector_fnv1a]))
+
+;; Own DMA & state memory (each 4096 B for clean alignment and subregion safety).
+;;   bss-0: virtq_desc  (queue size 4 * 16 B = 64 B)
+;;   bss-1: virtq_avail (6 + 4 * 2 B = 14 B)
+;;   bss-2: virtq_used  (6 + 4 * 8 B = 38 B)
+;;   bss-3: scratch DMA page:
+;;            [0..16)     struct virtio_blk_req (u32 type, u32 reserved, u64 sector)
+;;            [512..1024) 512-byte sector data buffer
+;;            [1024..1025) status byte (preset to 0xff before each I/O)
+;;            [2048..2176) driver state slots (i64 words):
+;;              [0]  ready (1 after successful init)
+;;              [8]  capacity (512-byte sectors)
+;;              [16] notify_base (mapped VA of notify capability BAR + offset)
+;;              [24] notify_len
+;;              [32] notify_mult
+;;              [40] q_notify_off
+;;              [48] avail_idx
+;;              [56] used_idx
+;;              [64] dev (PCI slot 0..31)
+;;              [72] common_bar_base
+;;              [80] common_off
+;;              [88] device_bar_base
+;;              [96] device_off
+;;              [104] notify_bar_base
+;;              [112] notify_off
+;;              [120] common_bar_idx
+;;              [128] notify_bar_idx
+;;              [136] device_bar_idx
+;;              [144] common_len
+;;              [152] device_len
+;;   bss-4: 256-byte snapshot of PCI configuration header (for bounded cap walk).
+(defn- bss-addr-0-4096 [] 0)
+(defn- bss-addr-1-4096 [] 0)
+(defn- bss-addr-2-4096 [] 0)
+(defn- bss-addr-3-4096 [] 0)
+(defn- bss-addr-4-256 [] 0)
+
+(defn- st-get [idx :i64] :i64
+  (kernel-load-u64-4k (bss-addr-3-4096) 4096 (+ 2048 (* idx 8))))
+
+(defn- st-set [idx :i64 v :i64] :i64
+  (kernel-store-u64-4k (bss-addr-3-4096) 4096 (+ 2048 (* idx 8)) v))
+
+;; ---------------------------------------------------------------------------
+;; PCI configuration access (bus 0, function 0, ports 0xcf8/0xcfc only)
+;; ---------------------------------------------------------------------------
+
+(defn- cfg-addr [dev :i64 off :i64] :i64
+  (+ 2147483648 (* dev 2048) (bit-and off 252)))
+
+(defn- cfg-read [dev :i64 off :i64] :i64
+  (let [a (kernel-out-u32 3320 (cfg-addr dev off))]
+    (kernel-in-u32 3324)))
+
+(defn- cfg-write [dev :i64 off :i64 v :i64] :i64
+  (let [a (kernel-out-u32 3320 (cfg-addr dev off))]
+    (kernel-out-u32 3324 v)))
+
+(defn- snap-pci [dev :i64 off :i64] :i64
+  (if (>= off 256)
+    0
+    (let [v (cfg-read dev off)
+          w (kernel-store-u32 (bss-addr-4-256) 256 off v)]
+      (snap-pci dev (+ off 4)))))
+
+(defn- c8 [off :i64] :i64
+  (kernel-load-u8 (bss-addr-4-256) 256 (bit-and off 255)))
+
+(defn- c32 [off :i64] :i64
+  (kernel-load-u32 (bss-addr-4-256) 256 (bit-and off 252)))
+
+(defn- find-dev [dev :i64] :i64
+  ;; Modern virtio-blk PCI ID: vendor 0x1af4, device 0x1042 -> 0x10421af4 (272767732).
+  (cond
+    (>= dev 32) -1201
+    (= (cfg-read dev 0) 272767732) dev
+    :else (find-dev (+ dev 1))))
+
+(defn- bar-base [dev :i64 bar-idx :i64] :i64
+  ;; Decode PCI BAR[bar-idx] (32-bit or 64-bit memory BAR below 4 GiB).
+  (if (or (< bar-idx 0) (>= bar-idx 6))
+    -1202
+    (let [off (+ 16 (* bar-idx 4))
+          raw (cfg-read dev off)
+          is-io (bit-and raw 1)
+          btype (bit-and (quot raw 2) 3)
+          base (bit-and raw 4294967280)]
+      (cond
+        (not (= is-io 0)) -1202
+        (= base 0) -1202
+        (= btype 0) base
+        (= btype 2)
+        (if (>= bar-idx 5)
+          -1202
+          (let [hi (cfg-read dev (+ off 4))]
+            (if (= hi 0) base -1203)))
+        :else -1202))))
+
+;; ---------------------------------------------------------------------------
+;; Bounded VirtIO PCI capability walk (over the 256-byte snapshot in bss-4)
+;; ---------------------------------------------------------------------------
+
+(defn- pow2 [k :i64 acc :i64] :i64
+  (if (<= k 0) acc (pow2 (- k 1) (* acc 2))))
+
+(defn- cap-valid? [p :i64] :bool
+  (let [len (c8 (+ p 2))
+        bar (c8 (+ p 4))
+        off (c32 (+ p 8))
+        ext (c32 (+ p 12))]
+    (and (>= p 64)
+         (<= p 252)
+         (>= len 16)
+         (<= len (- 256 p))
+         (< bar 6)
+         (> ext 0)
+         (<= ext (- 4294967295 off)))))
+
+(defn- cap-field [packed :i64 shift :i64] :i64
+  (bit-and (u64-shift-right packed shift) 255))
+
+(defn- walk-caps [seen :i64 p :i64 steps :i64 found :i64] :i64
+  ;; found packs last pointer of each kind: common bits 0..7, notify 8..15, device 16..23.
+  (cond
+    (= p 0) found
+    (>= steps 48) -1204
+    (or (< p 64) (> p 252) (not (= (bit-and p 3) 0))) -1204
+    :else
+    (let [bit (pow2 (u64-shift-right (- p 64) 2) 1)
+          id (c8 p)
+          nxt (bit-and (c8 (+ p 1)) 252)
+          kind (c8 (+ p 3))
+          is-v (and (= id 9) (or (= kind 1) (= kind 2) (= kind 4)))
+          bad (or (not (= (bit-and seen bit) 0))
+                  (and is-v (not (cap-valid? p))))
+          f1 (cond
+               (and is-v (= kind 1)) (+ (- found (cap-field found 0)) p)
+               (and is-v (= kind 2)) (+ (- found (* (cap-field found 8) 256)) (* p 256))
+               (and is-v (= kind 4)) (+ (- found (* (cap-field found 16) 65536)) (* p 65536))
+               :else found)]
+      (if bad
+        -1204
+        (walk-caps (+ seen bit) nxt (+ steps 1) f1)))))
+
+(defn- win-fits-4k? [off :i64 need :i64] :bool
+  (and (>= off 0)
+       (<= off 4294967295)
+       (> need 0)
+       (<= (+ (rem off 4096) need) 4096)))
+
+(defn o1_virtio_blk_probe [] :i64
+  ;; Discover modern virtio-blk (1af4:1042) on PCI bus 0, enable MMIO + bus
+  ;; mastering, walk capabilities, decode BARs, and store state in bss-3.
+  ;; Returns the common-cfg BAR base address (>= 0) or a negative error code.
+  (let [dev (find-dev 0)]
+    (if (< dev 0)
+      dev
+      (let [cmd (cfg-read dev 4)
+            w (cfg-write dev 4 (bit-or (bit-and cmd 65535) 6))
+            sn (snap-pci dev 0)
+            status (+ (c8 6) (* 256 (c8 7)))]
+        (if (= (bit-and status 16) 0)
+          -1204
+          (let [start (bit-and (c8 52) 252)
+                found (walk-caps 0 start 0 0)]
+            (if (< found 0)
+              found
+              (let [pc (cap-field found 0)
+                    pn (cap-field found 8)
+                    pd (cap-field found 16)]
+                (if (or (= pc 0) (= pn 0) (= pd 0))
+                  -1204
+                  (let [c-len (c32 (+ pc 12))
+                        n-len (c32 (+ pn 12))
+                        d-len (c32 (+ pd 12))
+                        n-cap-len (c8 (+ pn 2))
+                        n-mult (if (>= n-cap-len 20) (c32 (+ pn 16)) 0)
+                        c-off (c32 (+ pc 8))
+                        n-off (c32 (+ pn 8))
+                        d-off (c32 (+ pd 8))
+                        c-bar-idx (c8 (+ pc 4))
+                        n-bar-idx (c8 (+ pn 4))
+                        d-bar-idx (c8 (+ pd 4))]
+                    (cond
+                      (or (< c-len 56) (< n-cap-len 20) (< n-len 2) (= n-mult 0) (< d-len 8)) -1204
+                      (or (not (win-fits-4k? c-off 56))
+                          (not (win-fits-4k? d-off 8))
+                          (not (win-fits-4k? n-off 2))) -1205
+                      :else
+                      (let [cb (bar-base dev c-bar-idx)
+                            nb (bar-base dev n-bar-idx)
+                            db (bar-base dev d-bar-idx)]
+                        (cond
+                          (< cb 0) cb
+                          (< nb 0) nb
+                          (< db 0) db
+                          :else
+                          (let [s0 (st-set 0 0)
+                                s8 (st-set 8 dev)
+                                s9 (st-set 9 cb)
+                                s10 (st-set 10 c-off)
+                                s11 (st-set 11 db)
+                                s12 (st-set 12 d-off)
+                                s13 (st-set 13 nb)
+                                s14 (st-set 14 n-off)
+                                s15 (st-set 15 c-bar-idx)
+                                s16 (st-set 16 n-bar-idx)
+                                s17 (st-set 17 d-bar-idx)
+                                s18 (st-set 18 c-len)
+                                s19 (st-set 19 d-len)
+                                s3 (st-set 3 n-len)
+                                s4 (st-set 4 n-mult)]
+                            cb))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; MMIO BAR admission (matches o1_e1000e_driver.kotoba: [3 GiB, 4 GiB), RW+NX+UC)
+;; ---------------------------------------------------------------------------
+
+(defn o1_virtio_blk_map_bar [pd :i64 pd-len :i64 bar :i64 size :i64] :i64
+  ;; Admit a device BAR into the [3 GiB, 4 GiB) device page directory as one
+  ;; 2 MiB entry: Present | RW | PWT | PCD | PS (155), and NX (bit 63).
+  ;; Refuses kernel RAM (< 3 GiB), misalignment, crossing a 2 MiB page,
+  ;; invalid PD length, or conflicting occupied slot.
+  (let [in-page (rem bar 2097152)
+        page (- bar in-page)
+        slot (quot (- bar 3221225472) 2097152)
+        entry (bit-or (bit-or page 155) -9223372036854775808)]
+    (cond
+      (not (= pd-len 4096)) -1213
+      (or (< bar 3221225472) (> bar 4294967295) (not (= (rem bar 4096) 0))) -1210
+      (or (<= size 0) (> size 2097152) (> (+ in-page size) 2097152)) -1211
+      :else
+      (let [old (kernel-load-u64-4k pd pd-len (* slot 8))]
+        (cond
+          (= old entry) slot
+          (not (= old 0)) -1212
+          :else (let [w (kernel-store-u64-4k pd pd-len (* slot 8) entry)] slot))))))
+
+;; ---------------------------------------------------------------------------
+;; Common/device/notify MMIO helpers (subregion-bounded 4 KiB pages)
+;; ---------------------------------------------------------------------------
+
+(defn- page-down [off :i64] :i64
+  (- off (rem off 4096)))
+
+(defn- wait-status-zero [w :i64 n :i64 off :i64 budget :i64] :i64
+  (cond
+    (= (kernel-load-u8-4k w n (+ off 20)) 0) 0
+    (<= budget 0) -1220
+    :else (wait-status-zero w n off (- budget 1))))
+
+(defn- zero-u64s [buf :i64 buf-len :i64 off :i64 count :i64] :i64
+  (if (<= count 0)
+    0
+    (let [w (kernel-store-u64-4k buf buf-len off 0)]
+      (zero-u64s buf buf-len (+ off 8) (- count 1)))))
+
+(defn- read-u64-mmio [w :i64 n :i64 off :i64] :i64
+  (let [lo (kernel-load-u32-4k w n off)
+        hi (kernel-load-u32-4k w n (+ off 4))]
+    (+ lo (* hi 4294967296))))
+
+(defn- write-u64-mmio [w :i64 n :i64 off :i64 v :i64] :i64
+  (let [lo (bit-and v 4294967295)
+        hi (bit-and (u64-shift-right v 32) 4294967295)
+        w0 (kernel-store-u32-4k w n off lo)]
+    (kernel-store-u32-4k w n (+ off 4) hi)))
+
+(defn o1_virtio_blk_init [bar :i64 bar-len :i64] :i64
+  ;; Reset, negotiate VIRTIO_F_VERSION_1 (bit 32), verify FEATURES_OK,
+  ;; configure virtqueue 0 (size 4, polling / no MSI-X), set DRIVER_OK,
+  ;; and read device capacity in 512-byte sectors.
+  ;; Caller must have probed and mapped the BARs covering common/notify/device cfg.
+  ;; Returns capacity (> 0) or a negative error code.
+  (let [c-base (st-get 9)
+        c-off (st-get 10)
+        d-base (st-get 11)
+        d-off (st-get 12)
+        n-base (st-get 13)
+        n-off (st-get 14)
+        n-len (st-get 3)
+        n-mult (st-get 4)
+        desc-addr (bss-addr-0-4096)
+        avail-addr (bss-addr-1-4096)
+        used-addr (bss-addr-2-4096)]
+    (cond
+      (or (<= c-base 0) (<= d-base 0) (<= n-base 0) (<= n-mult 0)) -1204
+      (or (not (= bar c-base)) (not (= d-base c-base)) (not (= n-base c-base))) -1210
+      (or (not (= (rem desc-addr 16) 0))
+          (not (= (rem avail-addr 2) 0))
+          (not (= (rem used-addr 4) 0))) -1226
+      (or (> (+ (page-down c-off) 4096) bar-len)
+          (> (+ (page-down d-off) 4096) bar-len)
+          (> (+ (page-down n-off) 4096) bar-len)) -1205
+      :else
+      (let [cw (kernel-subregion bar bar-len (page-down c-off) 4096)
+            co (rem c-off 4096)
+            ;; 1. Reset device
+            r0 (kernel-store-u8-4k cw 4096 (+ co 20) 0)
+            rz (wait-status-zero cw 4096 co 1000000)]
+        (if (< rz 0)
+          rz
+          (let [;; 2. ACKNOWLEDGE | DRIVER
+                s1 (kernel-store-u8-4k cw 4096 (+ co 20) 1)
+                s2 (kernel-store-u8-4k cw 4096 (+ co 20) 3)
+                ;; 3. Check VIRTIO_F_VERSION_1 (feature word 1, bit 0)
+                f0 (kernel-store-u32-4k cw 4096 (+ co 0) 1)
+                fhi (kernel-load-u32-4k cw 4096 (+ co 4))]
+            (if (= (bit-and fhi 1) 0)
+              -1221
+              (let [;; 4. Accept only VIRTIO_F_VERSION_1
+                    df0 (kernel-store-u32-4k cw 4096 (+ co 8) 1)
+                    df1 (kernel-store-u32-4k cw 4096 (+ co 12) 1)
+                    df2 (kernel-store-u32-4k cw 4096 (+ co 8) 0)
+                    df3 (kernel-store-u32-4k cw 4096 (+ co 12) 0)
+                    ;; 5. FEATURES_OK and verify device kept it
+                    s3 (kernel-store-u8-4k cw 4096 (+ co 20) 11)
+                    srb (kernel-load-u8-4k cw 4096 (+ co 20))]
+                (if (= (bit-and srb 8) 0)
+                  -1222
+                  (let [;; 6. Configure virtqueue 0
+                        qs (kernel-store-u16-4k cw 4096 (+ co 22) 0)
+                        qmax (kernel-load-u16-4k cw 4096 (+ co 24))
+                        qen (kernel-load-u16-4k cw 4096 (+ co 28))]
+                    (cond
+                      (< qmax 4) -1223
+                      (not (= qen 0)) -1224
+                      :else
+                      (let [z0 (zero-u64s desc-addr 4096 0 16)
+                            z1 (zero-u64s avail-addr 4096 0 8)
+                            z2 (zero-u64s used-addr 4096 0 8)
+                            wqs (kernel-store-u16-4k cw 4096 (+ co 24) 4)
+                            wqm (kernel-store-u16-4k cw 4096 (+ co 26) 65535)
+                            wqd (write-u64-mmio cw 4096 (+ co 32) desc-addr)
+                            wqa (write-u64-mmio cw 4096 (+ co 40) avail-addr)
+                            wqu (write-u64-mmio cw 4096 (+ co 48) used-addr)
+                            qno (kernel-load-u16-4k cw 4096 (+ co 30))
+                            db-delta (* qno n-mult)
+                            db-in-page (+ (rem n-off 4096) db-delta)]
+                        (if (or (> (+ db-delta 2) n-len) (> (+ db-in-page 2) 4096))
+                          -1206
+                          (let [wqen (kernel-store-u16-4k cw 4096 (+ co 28) 1)
+                                ;; 7. DRIVER_OK
+                                s4 (kernel-store-u8-4k cw 4096 (+ co 20) 15)
+                                s4rb (kernel-load-u8-4k cw 4096 (+ co 20))]
+                            (if (or (= (bit-and s4rb 4) 0)
+                                    (not (= (bit-and s4rb 192) 0)))
+                              -1227
+                              (let [;; 8. Read device capacity (sectors of 512 B)
+                                    dw (kernel-subregion bar bar-len (page-down d-off) 4096)
+                                    doff (rem d-off 4096)
+                                    cap (read-u64-mmio dw 4096 doff)]
+                                (if (<= cap 0)
+                                  -1225
+                                  (let [p0 (st-set 0 1)
+                                        p1 (st-set 1 cap)
+                                        p2 (st-set 2 (+ bar n-off db-delta))
+                                        p5 (st-set 5 qno)
+                                        p6 (st-set 6 0)
+                                        p7 (st-set 7 0)]
+                                    cap))))))))))))))))))
+
+(defn o1_virtio_blk_capacity [] :i64
+  (if (= (st-get 0) 1) (st-get 1) -1236))
+
+;; ---------------------------------------------------------------------------
+;; Sector read (VIRTIO_BLK_T_IN = 0) over 3-descriptor chain
+;; ---------------------------------------------------------------------------
+
+(defn- wait-used [used-addr :i64 ulen :i64 target :i64 cw :i64 clen :i64 co :i64 budget :i64] :i64
+  ;; Poll used.idx (u16 @ used + 2). Reading device_status yields to QEMU.
+  (let [fl (kernel-fence-load)
+        cur (kernel-load-u16-4k used-addr ulen 2)]
+    (cond
+      (= cur target) 0
+      (> cur target) -1232
+      (<= budget 0) -1231
+      :else (let [s (kernel-load-u8-4k cw clen (+ co 20))]
+              (wait-used used-addr ulen target cw clen co (- budget 1))))))
+
+(defn o1_virtio_blk_read_sector [bar :i64 bar-len :i64 sector :i64] :i64
+  ;; Submit a single 512-byte VIRTIO_BLK_T_IN read for `sector` into bss-3[512..1024).
+  ;; Returns 512 on success, or a negative error code.
+  (let [ready (st-get 0)
+        cap (st-get 1)
+        c-off (st-get 10)
+        n-off (st-get 14)
+        qno (st-get 5)
+        n-mult (st-get 4)
+        n-len (st-get 3)
+        db-delta (* qno n-mult)
+        db-in-page (+ (rem n-off 4096) db-delta)]
+    (cond
+      (not (= ready 1)) -1236
+      (or (< sector 0) (>= sector cap)) -1230
+      (or (> (+ db-delta 2) n-len) (> (+ db-in-page 2) 4096)) -1206
+      (or (> (+ (page-down c-off) 4096) bar-len)
+          (> (+ (page-down n-off) 4096) bar-len)) -1205
+      :else
+      (let [desc-addr (bss-addr-0-4096)
+            avail-addr (bss-addr-1-4096)
+            used-addr (bss-addr-2-4096)
+            scratch (bss-addr-3-4096)
+            req-addr scratch
+            data-addr (+ scratch 512)
+            stat-addr (+ scratch 1024)
+            ;; Prepare request header (type=0, reserved=0, sector)
+            rq0 (kernel-store-u32-4k scratch 4096 0 0)
+            rq1 (kernel-store-u32-4k scratch 4096 4 0)
+            rq2 (kernel-store-u64-4k scratch 4096 8 sector)
+            ;; Zero 512-byte data buffer & poison status byte to 0xff
+            zd (zero-u64s scratch 4096 512 64)
+            ps (kernel-store-u8-4k scratch 4096 1024 255)
+            ;; Descriptor 0: request header (device reads 16 B)
+            d0a (kernel-store-u64-4k desc-addr 4096 0 req-addr)
+            d0l (kernel-store-u32-4k desc-addr 4096 8 16)
+            d0f (kernel-store-u16-4k desc-addr 4096 12 1)
+            d0n (kernel-store-u16-4k desc-addr 4096 14 1)
+            ;; Descriptor 1: sector buffer (device writes 512 B)
+            d1a (kernel-store-u64-4k desc-addr 4096 16 data-addr)
+            d1l (kernel-store-u32-4k desc-addr 4096 24 512)
+            d1f (kernel-store-u16-4k desc-addr 4096 28 3)
+            d1n (kernel-store-u16-4k desc-addr 4096 30 2)
+            ;; Descriptor 2: status byte (device writes 1 B)
+            d2a (kernel-store-u64-4k desc-addr 4096 32 stat-addr)
+            d2l (kernel-store-u32-4k desc-addr 4096 40 1)
+            d2f (kernel-store-u16-4k desc-addr 4096 44 2)
+            d2n (kernel-store-u16-4k desc-addr 4096 46 0)
+            ;; Publish head 0 in avail ring
+            aidx (st-get 6)
+            uidx (st-get 7)
+            aslot (rem aidx 4)
+            uslot (rem uidx 4)
+            target (bit-and (+ uidx 1) 65535)
+            ar0 (kernel-store-u16-4k avail-addr 4096 (+ 4 (* aslot 2)) 0)
+            fs0 (kernel-fence-store)
+            ai0 (kernel-store-u16-4k avail-addr 4096 2 (bit-and (+ aidx 1) 65535))
+            fs1 (kernel-fence-store)
+            ;; Ring queue 0 doorbell
+            nw (kernel-subregion bar bar-len (page-down n-off) 4096)
+            cw (kernel-subregion bar bar-len (page-down c-off) 4096)
+            co (rem c-off 4096)
+            db (kernel-store-u16-4k nw 4096 db-in-page 0)
+            ;; Wait for completion
+            wu (wait-used used-addr 4096 target cw 4096 co 20000000)]
+        (if (< wu 0)
+          wu
+          (let [fl (kernel-fence-load)
+                u-id (kernel-load-u32-4k used-addr 4096 (+ 4 (* uslot 8)))
+                u-len (kernel-load-u32-4k used-addr 4096 (+ 8 (* uslot 8)))
+                st-b (kernel-load-u8-4k scratch 4096 1024)
+                sa (st-set 6 (bit-and (+ aidx 1) 65535))
+                su (st-set 7 target)]
+            (cond
+              (or (not (= u-id 0)) (not (= u-len 513))) -1234
+              (not (= st-b 0)) -1233
+              :else 512)))))))
+
+(defn o1_virtio_blk_sector_word [offset :i64] :i64
+  ;; Read a little-endian u64 word from the last read sector (offset 0..504, 8-byte aligned).
+  (if (or (< offset 0) (> offset 504) (not (= (rem offset 8) 0)))
+    -1235
+    (kernel-load-u64-4k (bss-addr-3-4096) 4096 (+ 512 offset))))
+
+(defn- fnv-step [buf :i64 blen :i64 off :i64 end :i64 h :i64] :i64
+  (if (>= off end)
+    h
+    (let [b (kernel-load-u8-4k buf blen off)
+          x (bit-xor h b)
+          nh (* x 1099511628211)]
+      (fnv-step buf blen (+ off 1) end nh))))
+
+(defn o1_virtio_blk_sector_fnv1a [] :i64
+  ;; FNV-1a 64-bit digest of the 512-byte sector in bss-3[512..1024).
+  ;; Offset basis 0xcbf29ce484222325 = -3750763034362895579 (signed i64).
+  (fnv-step (bss-addr-3-4096) 4096 512 1024 -3750763034362895579))
