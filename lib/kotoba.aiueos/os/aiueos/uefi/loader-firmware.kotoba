@@ -5,6 +5,7 @@
             [aiueos.uefi.fs :as fs]
             [aiueos.uefi.exit :as exit]
             [aiueos.uefi.integrity :as integrity]
+            [aiueos.lib.sha256-stream :as sha]
             [aiueos.uefi.acpi :as acpi]
             [aiueos.uefi.gop :as gop]
             [aiueos.uefi.boot-info :as binfo]
@@ -28,14 +29,18 @@
 ;;   - Fail-closed pre-read guard: full ESP kernel read (fs/read-into) and
 ;;     segment AllocateAddress / copy-mem execute ONLY when fadmit == 0,
 ;;     0 < flen == klen <= 114688 (28-page buffer), and tfacts == 1.
-;;   - Live ESP header SHA-256 verification via integrity/verify on fbuf.
+;;   - Live ESP header SHA-256 verification via integrity/verify on fbuf, plus
+;;     full-payload streaming SHA-256 verification (4 KiB chunks -> 64-byte blocks
+;;     -> remainder tail) via unmodified aiueos.lib.sha256-stream over the exact
+;;     kbuf bytes before AllocateAddress or memory/copy-mem executes.
 ;;   - KOTOBA-1129 fail-closed update gate: zero embedded public keys (no
 ;;     production key, no test/qualification key); default returns reason 1
 ;;     and test-key attempts return reason 2.
 ;;
-;; Fixture header: the first 176 bytes of boot-fixture-firmware.kotoba compiled
-;; with --target x86_64-aiueos-kernel-v1 --artifact image --fuel 32768
-;; (110,872 bytes, header SHA-256 2750ab8e079a2f13978992639971437de20d728e381c6b953b73264c4041acdc).
+;; Fixture: boot-fixture-firmware.kotoba compiled with
+;; --target x86_64-aiueos-kernel-v1 --artifact image --fuel 32768
+;; (110,872 bytes, header SHA-256 2750ab8e079a2f13978992639971437de20d728e381c6b953b73264c4041acdc,
+;;  full-payload SHA-256 e8cbf5f80a582e8b28a63f361c413fcb1164c39e55a18bec50b4025907169491).
 
 (defn- present [word] (if (= word 0) 0 1))
 (defn- both [a b] (if (= a 1) (if (= b 1) 1 0) 0))
@@ -65,6 +70,111 @@
   (let [sp (console/put out (ucs2 " "))
         n (console/put-number out r)]
     (+ r (* 0 (+ sp n)))))
+
+;; Chunked ESP read honoring fs/page-window (4096 B per EFI_FILE_PROTOCOL.Read).
+;; Returns total verified bytes read; stops immediately on any error or short read.
+(defn- read-chunk-step [kfile kbuf klen fslots off]
+  (let [rem (- klen off)
+        ask (if (> rem 4096) 4096 rem)
+        st (fs/read-into kfile (kernel-subregion kbuf 114688 off ask) ask fslots)
+        got (fs/read-count fslots)]
+    (if (= (fs/read-reason st ask got) 0) ask 0)))
+
+(defn- read-chunks-loop [kfile kbuf klen fslots off]
+  (if (>= off klen) off
+    (let [n (read-chunk-step kfile kbuf klen fslots off)]
+      (if (= n 0) off
+        (read-chunks-loop kfile kbuf klen fslots (+ off n))))))
+
+;; Full-payload streaming SHA-256 over [0, total-len) in kbuf (114,688 B window)
+;; using unmodified aiueos.lib.sha256-stream (O(1) stack baseline loops).
+;;   0  full payload matches expected 32-byte digest
+;;   1  state region smaller than 512 bytes
+;;   2  total-len <= 0
+;;   3  total-len > 114688 (28-page buffer ceiling)
+;;   4  digest differs (any byte tampered anywhere in payload)
+(defn- hash-chunk-step [st kbuf off]
+  (sha/sha-blocks st (kernel-subregion kbuf 114688 off 4096) 4096 0 64))
+
+(defn- hash-full-chunks [st kbuf off full-chunk-end]
+  (if (= off full-chunk-end) 1
+    (hash-full-chunks st kbuf
+                      (+ off 4096 (* 0 (hash-chunk-step st kbuf off)))
+                      full-chunk-end)))
+
+(defn- hash-tail-step [st kbuf off]
+  (sha/sha-absorb st (kernel-subregion kbuf 114688 off 64)))
+
+(defn- hash-tail-blocks [st kbuf off full-end]
+  (if (= off full-end) 1
+    (hash-tail-blocks st kbuf
+                      (+ off 64 (* 0 (hash-tail-step st kbuf off)))
+                      full-end)))
+
+(defn- copy-tail-1b-step [st kbuf full-end i]
+  (sha/ss st (+ 360 i) (kernel-load-u8 (kernel-subregion kbuf 114688 (+ full-end i) 1) 1 0)))
+
+(defn- copy-tail-1b [st kbuf full-end i rem]
+  (if (= i rem) 1
+    (copy-tail-1b st kbuf full-end
+                  (+ i 1 (* 0 (copy-tail-1b-step st kbuf full-end i)))
+                  rem)))
+
+(defn- zero-tail-from [st i]
+  (if (= i 64) 1
+    (zero-tail-from st (+ i 1 (* 0 (sha/ss st (+ 360 i) 0))))))
+
+(defn- put-len-byte [bits p]
+  (if (= p 0) (bit-and (quot bits 72057594037927936) 255)
+  (if (= p 1) (bit-and (quot bits 281474976710656) 255)
+  (if (= p 2) (bit-and (quot bits 1099511627776) 255)
+  (if (= p 3) (bit-and (quot bits 4294967296) 255)
+  (if (= p 4) (bit-and (quot bits 16777216) 255)
+  (if (= p 5) (bit-and (quot bits 65536) 255)
+  (if (= p 6) (bit-and (quot bits 256) 255)
+    (bit-and bits 255)))))))))
+
+(defn- put-tail-len [st bits i]
+  (if (= i 8) 1
+    (put-tail-len st bits (+ i 1 (* 0 (sha/ss st (+ 416 i) (put-len-byte bits i)))))))
+
+(defn- emit-digest-loop [st i]
+  (if (= i 8) 1
+    (emit-digest-loop st (+ i 1 (* 0 (sha/store32 st (+ 106 i) (sha/load32 st (+ 64 i))))))))
+
+(defn- stream-final-short [st bits]
+  (+ 1 (* 0 (+ (put-tail-len st bits 0)
+               (sha/sha-block st (kernel-subregion st 512 360 64))))))
+
+(defn- stream-final-long [st bits]
+  (let [b1 (sha/sha-block st (kernel-subregion st 512 360 64))
+        z (zero-tail-from st 0)
+        l (put-tail-len st bits 0)]
+    (+ 1 (* 0 (+ b1 (+ z (+ l (sha/sha-block st (kernel-subregion st 512 360 64)))))))))
+
+(defn- stream-finish [st kbuf total-len full-end rem]
+  (let [bits (* total-len 8)
+        t0 (copy-tail-1b st kbuf full-end 0 rem)
+        z0 (zero-tail-from st rem)
+        m0 (sha/ss st (+ 360 rem) 128)
+        r0 (if (< rem 56) (stream-final-short st bits) (stream-final-long st bits))]
+    (+ 1 (* 0 (+ t0 (+ z0 (+ m0 (+ r0 (emit-digest-loop st 0)))))))))
+
+(defn- verify-stream-payload [st st-len kbuf total-len expected]
+  (if (< st-len 512) 1
+    (if (<= total-len 0) 2
+      (if (> total-len 114688) 3
+        (let [full-chunks (quot total-len 4096)
+              full-chunk-end (* full-chunks 4096)
+              full-blocks (quot total-len 64)
+              full-end (* full-blocks 64)
+              rem (- total-len full-end)
+              i0 (sha/sha-init st)
+              c0 (hash-full-chunks st kbuf 0 full-chunk-end)
+              c1 (hash-tail-blocks st kbuf full-chunk-end full-end)
+              f0 (stream-finish st kbuf total-len full-end rem)]
+          (+ (* 0 (+ i0 (+ c0 (+ c1 f0))))
+             (if (= (integrity/digest-differs st expected 0) 0) 0 4)))))))
 
 (defn- zero-block [buf off i count]
   (if (= i count) 1
@@ -172,24 +282,32 @@
                                  (both (both (equals s0size s0mem) (equals s1size s1mem))
                                        (both (at-most s0mem 4096) (at-most s1mem 77824))))))
         kbuf (kernel-uefi-alloc-region bs 40 0 2 28 0)
-        ;; Fail-closed pre-read guard: open/measure/read ONLY when tfacts == 1 and
+        ;; Fail-closed pre-read guard: open/measure/chunk-read ONLY when tfacts == 1 and
         ;; 0 < klen == flen <= 114688 (28 pages), preventing oversized ESP reads.
         kfile (if (= tfacts 1) (fs/open-read froot (fs/kernel-path) fslots) 0)
         klen (if (= tfacts 1) (fs/file-size kfile fslots) flen)
         safe-read (both tfacts (both (if (> klen 0) 1 0) (both (equals klen flen) (at-most klen 114688))))
-        kstat (if (= safe-read 1) (fs/read-into kfile kbuf klen fslots) 1)
-        kgot (if (= safe-read 1) (fs/read-count fslots) 0)
+        kgot (if (= safe-read 1) (read-chunks-loop kfile kbuf klen fslots 0) 0)
+        kstat (if (= safe-read 1) (if (= kgot klen) 0 1) 1)
         kclose (if (= tfacts 1) (fs/close-file kfile) 0)
-        ;; Gate AllocateAddress and CopyMem strictly on safe-read == 1.
-        s0 (if (= safe-read 1) (kernel-uefi-alloc-region bs 40 2 2 1 s0addr) 0)
-        s1 (if (= safe-read 1) (kernel-uefi-alloc-region bs 40 2 2 19 s1addr) 0)
-        c0 (if (= safe-read 1) (memory/copy-mem bs s0 (+ kbuf s0off) s0size) 0)
-        c1 (if (= safe-read 1) (memory/copy-mem bs s1 (+ kbuf s1off) s1size) 0)
-        uflags (both safe-read
-                     (both (both (equals kstat 0)
-                                 (both (equals kgot klen) (at-most klen 114688)))
-                           (both (both (equals s0 s0addr) (equals s1 s1addr))
-                                 (both (equals c0 s0) (equals c1 s1)))))
+        read-ok (both safe-read (both (equals kstat 0) (both (equals kgot klen) (at-most klen 114688))))
+        ;; Verify full-payload streaming SHA-256 over the exact bytes in kbuf (zero TOCTOU)
+        ;; BEFORE AllocateAddress or CopyMem.
+        espsha (if (= read-ok 1)
+                 (verify-stream-payload (kernel-scratch-region) 16384 kbuf klen
+                                        (bytes-literal "e8cbf5f80a582e8b28a63f361c413fcb1164c39e55a18bec50b4025907169491"))
+                 1)
+        nl4c (console/put out (ucs2 "\r\nespsha"))
+        espsha-p (print-num out espsha)
+        payload-ok (both read-ok (equals espsha 0))
+        ;; Gate AllocateAddress and CopyMem strictly on payload-ok == 1.
+        s0 (if (= payload-ok 1) (kernel-uefi-alloc-region bs 40 2 2 1 s0addr) 0)
+        s1 (if (= payload-ok 1) (kernel-uefi-alloc-region bs 40 2 2 19 s1addr) 0)
+        c0 (if (= payload-ok 1) (memory/copy-mem bs s0 (+ kbuf s0off) s0size) 0)
+        c1 (if (= payload-ok 1) (memory/copy-mem bs s1 (+ kbuf s1off) s1size) 0)
+        uflags (both payload-ok
+                     (both (both (equals s0 s0addr) (equals s1 s1addr))
+                           (both (equals c0 s0) (equals c1 s1))))
         nl5 (console/put out (ucs2 "\r\nboot"))
         b0 (print-num out tfacts)
         b1 (print-num out uflags)
@@ -245,6 +363,15 @@
         sb1 (print-num out (mslots/begin-decision 11 65536 1 0 1 0))
         sb2 (print-num out (mslots/begin-decision 11 65536 1 0 1 1))
         ssel (print-num out (mslots/select-generation (equals sr0 0) 1 (equals sr1 0) 2))
+        ;; Extra model_slots.c parity edge cases: negative offset, dual-valid gen select,
+        ;; none-valid select, zero/oversize/INT64_MAX-gen begin refusals.
+        nl-slots2 (console/put out (ucs2 "\r\nslots2"))
+        se0 (print-num out (mslots/record-reason spage 4096 -1 2 0))
+        se1 (print-num out (mslots/select-generation 1 1 1 2))
+        se2 (print-num out (equals (mslots/select-generation 0 1 0 2) -1))
+        se3 (print-num out (mslots/begin-decision 0 65536 0 0 0 0))
+        se4 (print-num out (mslots/begin-decision 65537 65536 0 0 0 0))
+        se5 (print-num out (mslots/begin-decision 11 65536 1 0 9223372036854775807 0))
         ;; Memory map + live 232-byte aiueos_boot_info build & validation
         mslots (kernel-uefi-alloc-region bs 40 0 2 1 0)
         mmap (kernel-uefi-alloc-region bs 40 0 2 32 0)
@@ -287,7 +414,7 @@
         all-ok (both (both (equals v0 0) (equals d0 0))
                      (both (equals d1 4)
                            (both (equals fadmit 0)
-                                 (both tfacts (both uflags (both (equals mreason 0) (equals xstat 0)))))))
+                                 (both tfacts (both (equals espsha 0) (both uflags (both (equals mreason 0) (equals xstat 0))))))))
         printed (if (= xstat 0) 0
                   (let [x0 (console/put out (ucs2 "xstat"))
                         x1 (print-num out xstat)

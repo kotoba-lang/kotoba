@@ -117,3 +117,30 @@ Built with pinned `amu 2d0978c2e6fb4fa7a0b649defef31cf0d5dcbcac` (`bin/amu-linux
 - Honest remaining blockers (`os-uefi-pe32-boot` stays `open`, zero score change, `KOTOBA-296` `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareGateScore=0`, `hardwareDrivers<=15`):
   - `uefi/main.c` (`1,805 L`) and `uefi/model_slots.{c,h}` (`397 + 79 = 476 L`) remain in place while `build-uefi.sh` links the full `KERNEL.ELF` smoke profile and `local/kotoba-1129-fail-closed-update-key` lands separately.
   - Full-file streaming SHA-256 over the full 110,872 B (and 4 MiB) ESP payload, NVMe BlockIO/DevicePath protocol wiring, H1/H2/H3 write paths with production key provisioning, and physical 7735HS P5 hardware verification remain open.
+
+## KOTOBA-1048 Full-Payload Streaming SHA-256 & Parity Hardening Slice (2027-01-02)
+
+Built with pinned `amu 2d0978c2e6fb4fa7a0b649defef31cf0d5dcbcac` (`bin/amu-linux-x86_64` on `gad@gad`, `--fuel 134217728`; zero new C, zero new asm, zero new `.sh`/`.mjs`, zero embedded public/test keys, ADR 0400 `E7107` unchanged; all 11 unmodified library modules incl. `sha256_stream.kotoba` and `integrity.kotoba` left untouched):
+
+- **4 KiB chunked ESP read (`fs/page-window`)**: `read-chunks-loop` / `read-chunk-step` reads `\EFI\AIUEOS\KERNEL.ELF` into the 28-page (`114,688 B`) `kbuf` in `<= 4096 B` calls, validating every chunk with `fs/read-reason` and failing closed on any error or short read.
+- **Full-payload streaming SHA-256 (`espsha <r>`)**: `verify-stream-payload` hashes the exact `kbuf[0..klen)` bytes in place (zero TOCTOU re-read) using unmodified `aiueos.lib.sha256-stream` (`sha/sha-init` -> O(1)-stack `hash-full-chunks` 4 KiB / 64-block loop -> `hash-tail-blocks` 64-byte blocks -> 1-byte `copy-tail-1b` tail into `st+360` -> FIPS 180-4 short/long padding -> `sha/sha-block` -> `integrity/digest-differs`). `AllocateAddress` (`s0`, `s1`) and `memory/copy-mem` (`c0`, `c1`) are strictly gated on `payload-ok = read-ok && espsha == 0`.
+  - Note: initial `--fuel 16777216` exhausted fuel (`#UD`) during the 1,733-block full-payload SHA-256; `--fuel 134217728` passes comfortably (`~11.9 s` for build + 9 live OVMF KVM boots).
+- **`model_slots` parity tightening**: added `(< off 0) 1` negative-offset guard in `model_slots.kotoba:record-reason` (matching `anchor-reason`; without it `off = -1` trapped OVMF instead of returning clause `1`), plus `slots2` verdicts covering negative offset, dual-valid generation selection, none-valid `-1` sentinel, and zero / oversize / `INT64_MAX` generation begin-write refusals.
+- **Artifacts**:
+  - `BOOTX64.EFI`: `237,568 B`, `sha256=d82326c24d0cef673fe2514e809ca2a1dd5abb0e57455f837c8665ee2fdfa6e5` (PE32+ Subsystem=10, Entry=`0x1000`, zero `call *0x38(%rdi)`, zero qualification/test RSA modulus bytes).
+  - `KERNEL.ELF` fixture: `110,872 B`, `sha256=e8cbf5f80a582e8b28a63f361c413fcb1164c39e55a18bec50b4025907169491` (header 176 B SHA-256 `2750ab8e079a2f13978992639971437de20d728e381c6b953b73264c4041acdc`).
+- **Live `gad@gad` OVMF 2024.02 KVM receipt** (`QEMU_RC=0`, zero `xstat`):
+  - Positive boot: `esp 0 0 3 0 0 0`, `esphdr 0`, `espsha 0`, `boot 1 1 0 110872 110872 1052672 1081344 1052672 1081344`, `acpi 0 2 3 5 1`, `gop 0 1 2 3 4 5 6`, `update 1 2 3 4 0 0 2 3 4`, `slots 1 0 7 4 0 7 10 11 2 0`, `slots2 1 1 1 0 0 0`, `binfo 0 3 2`, `map 0 6144 48`, `parked 1`.
+  - Negative controls (all fail closed):
+    - First byte (`[0] ^= 1`): `esp 0 0 3 0 0 2`, `esphdr 4`, `espsha 1`, `boot 0 0 1 0 110872 0 0 0 0`.
+    - ELF magic (`[1] = 'F'`): `esp 0 0 3 0 0 2`, `esphdr 4`, `espsha 1`, `boot 0 0 1 0 110872 0 0 0 0`.
+    - Header byte (`[15] ^= 1`): `esp 0 0 3 0 0 0`, `esphdr 4`, `espsha 1`, `boot 0 0 1 0 110872 0 0 0 0`.
+    - Post-header chunk 0 (`[176] ^= 1`): `esphdr 0`, `espsha 4`, `boot 1 0 0 110872 110872 0 0 0 0`.
+    - Mid-payload (`[55436] ^= 1`): `esphdr 0`, `espsha 4`, `boot 1 0 0 110872 110872 0 0 0 0`.
+    - Tail partial-chunk start (`[110592] ^= 1`): `esphdr 0`, `espsha 4`, `boot 1 0 0 110872 110872 0 0 0 0`.
+    - Final byte (`[110871] ^= 1`): `esphdr 0`, `espsha 4`, `boot 1 0 0 110872 110872 0 0 0 0`.
+    - Oversized (`114,689 B`): `esphdr 0`, `espsha 1`, `boot 1 0 1 0 114689 0 0 0 0`.
+  - Compile-time negative controls: `loader-probe.kotoba` refused `E7107`; missing/wrong/`--unpinned` source-lock refused `E6015`.
+  - Mutant battery (`12/12` killed on live OVMF KVM): `M1-elf-magic`, `M2-update-testkey`, `M3-update-nokey`, `M4-slots-crc`, `M5-acpi-csum`, `M6-gop-stride`, `M7-binfo-magic`, `M8-payload-header-only` (missed mid-payload tamper, returned `espsha 0` on `KERNEL-MID.ELF`), `M9-payload-skip-tail` (`espsha 4` on positive), `M10-payload-skip-tail-blocks` (`espsha 4` on positive), `M11-payload-skip-mid-chunk` (`espsha 4` on positive), `M12-slots-neg-offset` (trapped/timed out on `off = -1` without `(< off 0) 1`).
+- **Honest remaining blockers** (`os-uefi-pe32-boot` stays `open`, `KOTOBA-296` `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareGateScore=0`, `hardwareDrivers<=15`):
+  - Full 4 MiB ESP payload streaming (current `kbuf` is 28 pages = `114,688 B`), NVMe BlockIO/DevicePath protocol wiring, H1/H2/H3 production write paths (and `local/kotoba-1129-fail-closed-update-key` owner gate on `item:1806`), `uefi/main.c` (`1,805 L`) + `uefi/model_slots.{c,h}` (`397 + 79 = 476 L`) cutover, and physical 7735HS P5 hardware verification.

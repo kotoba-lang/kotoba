@@ -290,6 +290,8 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       assert.equal(kernelBytes.length, 110872);
       const hdrSha = sha256(kernelBytes.subarray(0, 176));
       assert.equal(hdrSha, "2750ab8e079a2f13978992639971437de20d728e381c6b953b73264c4041acdc");
+      const fullSha = sha256(kernelBytes);
+      assert.equal(fullSha, "e8cbf5f80a582e8b28a63f361c413fcb1164c39e55a18bec50b4025907169491");
 
       const loaderLock = buildLock(work, isLinuxX64, "/loader-firmware.kotoba", libRels);
       const efiOut = isLinuxX64 ? path.join(work, "BOOTX64.EFI") : "BOOTX64.EFI";
@@ -305,7 +307,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
         "--source-lock-sha256",
         loaderLock.lockSha,
         "--fuel",
-        "16777216",
+        "134217728",
         "--output",
         efiOut,
       ]);
@@ -428,11 +430,13 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
         "digest 0 4",
         "esp 0 0 3 0 0 0",
         "esphdr 0",
+        "espsha 0",
         "boot 1 1 0 110872 110872 1052672 1081344 1052672 1081344",
         "acpi 0 2 3 5 1",
         "gop 0 1 2 3 4 5 6",
         "update 1 2 3 4 0 0 2 3 4",
         "slots 1 0 7 4 0 7 10 11 2 0",
+        "slots2 1 1 1 0 0 0",
         "binfo 0 3 2",
         "map 0 ",
         "parked 1",
@@ -442,7 +446,20 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       const posStart = pos.log.indexOf("AIUEOS LOADER");
       console.log("OVMF_POSITIVE_VERDICTS:\n" + pos.log.slice(posStart).trim());
 
-      // Negative control 1: corrupt ELF magic (e_ident[1] 'E' -> 'F')
+      // Negative control 1: corrupt first byte (e_ident[0] 0x7f -> 0x7e)
+      const badFirstPath = path.join(work, "KERNEL-BAD-FIRST.ELF");
+      const badFirst = Buffer.from(kernelBytes);
+      badFirst[0] ^= 1;
+      writeFileSync(badFirstPath, badFirst);
+      const neg0 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), badFirstPath);
+      assert.equal(neg0.status, 0, neg0.log);
+      assert.doesNotMatch(neg0.log, /xstat/, `unexpected xstat in corrupt-first-byte boot:\n${neg0.log}`);
+      assert.ok(neg0.log.includes("esp 0 0 3 0 0 2"), `corrupt first byte clause 2 missing:\n${neg0.log}`);
+      assert.ok(neg0.log.includes("esphdr 4"), `corrupt first byte esphdr clause 4 missing:\n${neg0.log}`);
+      assert.ok(neg0.log.includes("espsha 1"), `corrupt first byte must skip payload hash:\n${neg0.log}`);
+      assert.ok(neg0.log.includes("boot 0 0 1 0 110872 0 0 0 0"), `corrupt first byte must skip read/alloc/copy:\n${neg0.log}`);
+
+      // Negative control 2: corrupt ELF magic (e_ident[1] 'E' -> 'F')
       const badKernelPath = path.join(work, "KERNEL-CORRUPT.ELF");
       const badKernel = Buffer.from(kernelBytes);
       badKernel[1] = 0x46;
@@ -452,9 +469,10 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       assert.doesNotMatch(neg1.log, /xstat/, `unexpected xstat in corrupt-ELF boot:\n${neg1.log}`);
       assert.ok(neg1.log.includes("esp 0 0 3 0 0 2"), `corrupt ELF magic clause 2 missing:\n${neg1.log}`);
       assert.ok(neg1.log.includes("esphdr 4"), `corrupt ELF esphdr clause 4 missing:\n${neg1.log}`);
+      assert.ok(neg1.log.includes("espsha 1"), `corrupt ELF must skip payload hash:\n${neg1.log}`);
       assert.ok(neg1.log.includes("boot 0 0 1 0 110872 0 0 0 0"), `corrupt ELF must skip read/alloc/copy:\n${neg1.log}`);
 
-      // Negative control 2: valid ELF structure with tampered header byte (esphdr must refuse)
+      // Negative control 3: valid ELF structure with tampered header byte (esphdr must refuse)
       const badHdrPath = path.join(work, "KERNEL-BAD-HDR-SHA.ELF");
       const badHdr = Buffer.from(kernelBytes);
       badHdr[15] ^= 1;
@@ -464,15 +482,41 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       assert.doesNotMatch(neg2.log, /xstat/, `unexpected xstat in tampered-hdr boot:\n${neg2.log}`);
       assert.ok(neg2.log.includes("esp 0 0 3 0 0 0"), neg2.log);
       assert.ok(neg2.log.includes("esphdr 4"), `tampered header esphdr clause 4 missing:\n${neg2.log}`);
+      assert.ok(neg2.log.includes("espsha 1"), `tampered header must skip payload hash:\n${neg2.log}`);
       assert.ok(neg2.log.includes("boot 0 0 1 0 110872 0 0 0 0"), `tampered header must skip read/alloc/copy:\n${neg2.log}`);
 
-      // Negative control 3: oversized KERNEL.ELF (114,689 B = 28-page buffer + 1 byte)
+      // Negative controls 4-7: valid header, single-byte tamper in payload (post-header, middle, tail chunk start, final byte)
+      for (const [label, offset] of [
+        ["post-header-176", 176],
+        ["mid-payload-55436", 55436],
+        ["tail-chunk-start-110592", 110592],
+        ["final-byte-110871", kernelBytes.length - 1],
+      ] as const) {
+        const tamperedPath = path.join(work, `KERNEL-TAMPER-${label}.ELF`);
+        const tampered = Buffer.from(kernelBytes);
+        tampered[offset] ^= 1;
+        writeFileSync(tamperedPath, tampered);
+        const neg = bootOnOvmf(path.join(work, "BOOTX64.EFI"), tamperedPath);
+        assert.equal(neg.status, 0, `${label}: ${neg.log}`);
+        assert.doesNotMatch(neg.log, /xstat/, `unexpected xstat in ${label} boot:\n${neg.log}`);
+        assert.ok(neg.log.includes("esp 0 0 3 0 0 0"), `${label}:\n${neg.log}`);
+        assert.ok(neg.log.includes("esphdr 0"), `${label} header unchanged:\n${neg.log}`);
+        assert.ok(neg.log.includes("espsha 4"), `${label} full-payload SHA-256 must refuse with 4:\n${neg.log}`);
+        assert.ok(
+          neg.log.includes("boot 1 0 0 110872 110872 0 0 0 0"),
+          `${label} must refuse before AllocateAddress/CopyMem:\n${neg.log}`,
+        );
+        console.log(`NEG_CTRL_${label} PASS espsha=4 alloc=0 copy=0`);
+      }
+
+      // Negative control 8: oversized KERNEL.ELF (114,689 B = 28-page buffer + 1 byte)
       const bigKernelPath = path.join(work, "KERNEL-BIG.ELF");
       writeFileSync(bigKernelPath, Buffer.concat([kernelBytes, Buffer.alloc(114689 - kernelBytes.length)]));
       const neg3 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), bigKernelPath);
       assert.equal(neg3.status, 0, neg3.log);
       assert.doesNotMatch(neg3.log, /xstat/, `unexpected xstat in oversized-ELF boot:\n${neg3.log}`);
       assert.ok(neg3.log.includes("esphdr 0"), neg3.log);
+      assert.ok(neg3.log.includes("espsha 1"), `oversized ELF must skip payload hash:\n${neg3.log}`);
       assert.ok(neg3.log.includes("boot 1 0 1 0 114689 0 0 0 0"), `oversized ELF must refuse before read/alloc/copy:\n${neg3.log}`);
     } finally {
       rmSync(work, { recursive: true, force: true });
