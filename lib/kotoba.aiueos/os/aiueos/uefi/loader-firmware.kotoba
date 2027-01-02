@@ -14,45 +14,14 @@
             [aiueos.uefi.block-io :as bio])
   (:export [efi-main main]))
 
-;; Multi-module BOOTX64.EFI loader built by native
-;; --target x86_64-aiueos-uefi-v1 --source-path ... --source-lock ...
-;; (ADR 0434, os-uefi-pe32-boot, KOTOBA-1045 / KOTOBA-1048).
-;;
-;; Composes thirteen unmodified kotoba-lang/kotoba pure-Kotoba modules:
-;;   os/aiueos/kotoba/aiueos/uefi/{console,elf,memory,fs,exit,integrity,
-;;                                 acpi,gop,boot_info,update_gate,model_slots,
-;;                                 block_io}.kotoba
-;;   os/aiueos/kotoba/aiueos/lib/sha256_stream.kotoba
-;;
-;; Security & contract invariants:
-;;   - ADR 0400 output ports 0xe9 / 0xf4 remain untouched (loader-probe.kotoba
-;;     stays refused with E7107); verdicts print on firmware ConOut before
-;;     ExitBootServices, and exit invokes ResetSystem(EfiResetShutdown).
-;;   - Fail-closed pre-read guard: full ESP kernel read (fs/read-into) and
-;;     segment AllocateAddress / copy-mem execute ONLY when fadmit == 0,
-;;     0 < flen == klen <= 4194304 (1024-page / 4 MiB buffer), and tfacts == 1.
-;;   - Live ESP header SHA-256 verification via integrity/verify on fbuf, plus
-;;     full-payload streaming SHA-256 verification (4 KiB chunks -> 64-byte blocks
-;;     -> remainder tail) via unmodified aiueos.lib.sha256-stream over the exact
-;;     4 MiB kbuf (KERNEL.ELF) and ibuf (INITRD.IMG) bytes before AllocateAddress,
-;;     CopyMem, or aiueos_boot_info handoff.
-;;   - Verified INITRD.IMG (up to 4 MiB) is retained in LoaderData across
-;;     ExitBootServices and populated into aiueos_boot_info.initramfs_{base,size}
-;;     with validate-base require-initrd=1.
-;;   - KOTOBA-1129 fail-closed update gate: zero embedded public keys (no
-;;     production key, no test/qualification key); default returns reason 1
-;;     and test-key attempts return reason 2.
-;;   - Live firmware discovery (ACPI 2.0 RSDP/XSDT from ConfigurationTable,
-;;     GOP from ConsoleOutHandle or LocateHandle, RuntimeServices from ST+88),
-;;     real 232-byte aiueos_boot_info handoff, bounded ExitBootServices retry
-;;     loop (max 8 tries, zero firmware calls between GetMemoryMap and
-;;     ExitBootServices), and real kernel-jump-to into KERNEL.ELF with live
-;;     aiueos_boot_info pointer in RDI on positive boot. Negative controls
-;;     never jump to kentry and exit cleanly via ResetSystem(EfiResetShutdown).
-;;
-;; Fixture: boot-fixture-firmware.kotoba compiled with
-;; --target x86_64-aiueos-kernel-v1 --artifact image --fuel 32768
-;; (110,872 bytes, returns "AIUEOSOK" 0x414955454f534f4b in RAX at cli; hlt).
+;; Multi-module BOOTX64.EFI loader (ADR 0434, os-uefi-pe32-boot, KOTOBA-1045 / KOTOBA-1048).
+;; Composes 13 pure-Kotoba modules under os/aiueos/kotoba/aiueos/ (uefi/{console,elf,
+;; memory,fs,exit,integrity,acpi,gop,boot_info,update_gate,model_slots,block_io} +
+;; lib/sha256_stream). ADR 0400 ports 0xe9/0xf4 held (E7107); KOTOBA-1129 fail-closed
+;; (zero embedded keys). Verifies full 4 KiB header SHA-256, 2,203,648 B 6-PHDR
+;; .bss-bearing KERNEL.ELF & 4 MiB INITRD.IMG streaming SHA-256, live ACPI/GOP/BlockIO,
+;; generalized PT_LOAD allocation + CopyMem + SetMem(0), bounded ExitBootServices
+;; retry (u32 DescriptorVersion mask), and real kernel-jump-to with boot_info in RDI.
 
 (defn- present [word] (if (= word 0) 0 1))
 (defn- both [a b] (if (= a 1) (if (= b 1) 1 0) 0))
@@ -77,6 +46,108 @@
         sp (console/put out (ucs2 " "))
         n (console/put-number out r)]
     (+ r (* 0 (+ sp n)))))
+
+(defn- digest-verdict-4k [out src src-win expected]
+  (let [r (integrity/verify (kernel-scratch-region) 16384
+                            (kernel-subregion src src-win 0 4096) 4096 expected)
+        sp (console/put out (ucs2 " "))
+        n (console/put-number out r)]
+    (+ r (* 0 (+ sp n)))))
+
+(defn- reset-hdr400 [bs tbuf tpl]
+  (let [z (memory/set-mem bs tbuf 4096 0) c (memory/copy-mem bs (+ tbuf (* 0 z)) tpl 400)] (+ 1 (* 0 c))))
+(defn- kneg-test-u64 [bs tbuf tpl off val image-len]
+  (let [r (reset-hdr400 bs tbuf tpl) w (kernel-store-u64-4k tbuf 4096 off (+ val (* 0 r)))]
+    (elf/admit-kernel tbuf 4096 (+ image-len (* 0 w)))))
+(defn- kneg-test-u32 [bs tbuf tpl off val image-len]
+  (let [r (reset-hdr400 bs tbuf tpl) w (kernel-store-u32-4k tbuf 4096 off (+ val (* 0 r)))]
+    (elf/admit-kernel tbuf 4096 (+ image-len (* 0 w)))))
+(defn- kneg-test-u16 [bs tbuf tpl off val image-len]
+  (let [r (reset-hdr400 bs tbuf tpl) w (kernel-store-u16-4k tbuf 4096 off (+ val (* 0 r)))]
+    (elf/admit-kernel tbuf 4096 (+ image-len (* 0 w)))))
+(defn- kneg-test-va-pa [bs tbuf tpl seg-off va pa image-len]
+  (let [r (reset-hdr400 bs tbuf tpl)
+        w0 (kernel-store-u64-4k tbuf 4096 (+ seg-off 16) (+ va (* 0 r)))
+        w1 (kernel-store-u64-4k tbuf 4096 (+ seg-off 24) (+ pa (* 0 w0)))]
+    (elf/admit-kernel tbuf 4096 (+ image-len (* 0 w1)))))
+
+(defn- kneg-zero-all-types [bs tbuf tpl image-len]
+  (let [r (reset-hdr400 bs tbuf tpl)
+        t0 (kernel-store-u32-4k tbuf 4096 64 (+ 1685382481 (* 0 r)))
+        t1 (kernel-store-u32-4k tbuf 4096 120 (+ 1685382481 (* 0 t0)))
+        t2 (kernel-store-u32-4k tbuf 4096 176 (+ 1685382481 (* 0 t1)))
+        t3 (kernel-store-u32-4k tbuf 4096 232 (+ 1685382481 (* 0 t2)))
+        t4 (kernel-store-u32-4k tbuf 4096 288 (+ 1685382481 (* 0 t3)))]
+    (elf/admit-kernel tbuf 4096 (+ image-len (* 0 t4)))))
+
+;; Generalized pure-Kotoba ELF64 PT_LOAD loader (mirrors uefi/main.c:1724-1744).
+;; Allocates each PT_LOAD at exact p_paddr via AllocatePages(AllocateAddress,
+;; EfiLoaderData), copies p_filesz bytes from kbuf+p_offset via CopyMem, and
+;; zeroes the [p_paddr+p_filesz, p_paddr+p_memsz) .bss/NOLOAD tail via SetMem.
+;; lslots layout: +0 alloc out-ptr, +8 loaded-cnt, +16 zeroed-cnt, +24 entry-ok, +32 alloc-fail.
+(defn- load-one-segment [bs kbuf fbuf lslots kentry seg-off]
+  (let [flags (elf/segment-field fbuf 4096 seg-off 1)
+        offset (elf/segment-field fbuf 4096 seg-off 2)
+        paddr (elf/segment-field fbuf 4096 seg-off 3)
+        filesz (elf/segment-field fbuf 4096 seg-off 4)
+        memsz (elf/segment-field fbuf 4096 seg-off 5)
+        pages (quot (+ memsz 4095) 4096)
+        p0 (kernel-store-u64-4k lslots 4096 0 paddr)
+        ast (memory/allocate-pages bs 2 2 (+ pages (* 0 p0)) (kernel-subregion lslots 4096 0 8))
+        got (kernel-load-u64-4k lslots 4096 0)]
+    (if (= (both (equals ast 0) (equals got paddr)) 1)
+      (let [cp (if (> filesz 0) (memory/copy-mem bs paddr (+ kbuf offset) filesz) 0)
+            bz (if (> memsz filesz) (memory/set-mem bs (+ paddr filesz (* 0 cp)) (- memsz filesz) 0) 0)
+            lc (+ (kernel-load-u64-4k lslots 4096 8) 1)
+            zc (+ (kernel-load-u64-4k lslots 4096 16) (if (> memsz filesz) 1 0))
+            in-x (if (= (bit-and flags 1) 1)
+                   (if (< kentry paddr) 0
+                     (if (< kentry (+ paddr memsz)) 1 0))
+                   0)
+            eo (if (= (kernel-load-u64-4k lslots 4096 24) 1) 1 in-x)
+            s1 (kernel-store-u64-4k lslots 4096 8 (+ lc (* 0 (+ cp bz))))
+            s2 (kernel-store-u64-4k lslots 4096 16 zc)
+            s3 (kernel-store-u64-4k lslots 4096 24 eo)]
+        (+ 1 (* 0 (+ s1 (+ s2 s3)))))
+      (let [sf (kernel-store-u64-4k lslots 4096 32 1)
+            sa (kernel-store-u64-4k lslots 4096 40 ast)
+            sp (kernel-store-u64-4k lslots 4096 48 paddr)]
+        (* 0 (+ sf (+ sa sp)))))))
+
+(defn- load-segments-loop [bs kbuf fbuf lslots kentry phoff phnum i]
+  (if (= i phnum) 1
+    (let [seg-off (+ phoff (* i 56))
+          t (elf/segment-field fbuf 4096 seg-off 0)]
+      (if (= t 1)
+        (let [ok (load-one-segment bs kbuf fbuf lslots kentry seg-off)]
+          (if (= ok 1)
+            (load-segments-loop bs kbuf fbuf lslots kentry phoff phnum (+ i 1))
+            0))
+        (load-segments-loop bs kbuf fbuf lslots kentry phoff phnum (+ i 1))))))
+
+;; Built-in elf/admit-kernel edge-case refusal self-test (15 verdicts):
+;; 43 overlap, 1 page-overlap, 27 unaligned paddr, 24 <1MiB, 25 huge memsz,
+;; 26 >1GiB, 28 file-oob, 23 filesz>memsz, 29 W+X, 30 bad p_align,
+;; 31 vaddr!=paddr, 42 non-exec entry, 7 phnum>32, 8 unaligned phoff, 40 zero PT_LOAD.
+(defn- run-kneg-selftest [out bs tbuf]
+  (let [tpl (bytes-literal "7f454c4602010100000000000000000002003e0001000000001010000000000040000000000000000000000000000000000000004000380006000000000000000100000005000000001000000000000000101000000000000010100000000000fd01000000000000fd0100000000000000100000000000000100000006000000008000000000000000801000000000000080100000000000003001000000000000600200000000000010000000000000010000000400000000b001000000000000601a000000000000601a000000000000f000000000000000f00000000000000010000000000000010000000600000000a002000000000000002000000000000000200000000000000000000000000000002000000000000010000000000000010000000500000000a00200000000000000600000000000000060000000000000001f000000000000001f0000000000001000000000000051e5746406000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000")
+        nl (console/put out (ucs2 "\r\nkneg"))
+        k0 (print-num out (kneg-test-va-pa bs tbuf tpl 176 1114112 1114112 2203648))
+        k1 (print-num out (elf/segs-overlap 1052672 256 1054720 256))
+        k2 (print-num out (kneg-test-va-pa bs tbuf tpl 176 1728513 1728513 2203648))
+        k3 (print-num out (kneg-test-va-pa bs tbuf tpl 176 983040 983040 2203648))
+        k4 (print-num out (kneg-test-u64 bs tbuf tpl 272 67108865 2203648))
+        k5 (print-num out (kneg-test-va-pa bs tbuf tpl 232 1072693248 1072693248 2203648))
+        k6 (print-num out (kneg-test-u64 bs tbuf tpl 296 176128 2203648))
+        k7 (print-num out (kneg-test-u64 bs tbuf tpl 152 159744 2203648))
+        k8 (print-num out (kneg-test-u32 bs tbuf tpl 68 7 2203648))
+        k9 (print-num out (kneg-test-u64 bs tbuf tpl 224 4097 2203648))
+        k10 (print-num out (kneg-test-va-pa bs tbuf tpl 176 1732608 1728512 2203648))
+        k11 (print-num out (kneg-test-u64 bs tbuf tpl 24 1081344 2203648))
+        k12 (print-num out (kneg-test-u16 bs tbuf tpl 56 33 2203648))
+        k13 (print-num out (kneg-test-u64 bs tbuf tpl 32 65 2203648))
+        k14 (print-num out (kneg-zero-all-types bs tbuf tpl 2203648))]
+    (+ 1 (* 0 (+ nl (+ k0 (+ k1 (+ k2 (+ k3 (+ k4 (+ k5 (+ k6 (+ k7 (+ k8 (+ k9 (+ k10 (+ k11 (+ k12 (+ k13 k14)))))))))))))))))))
 
 (defn- print-num [out r]
   (let [sp (console/put out (ucs2 " "))
@@ -107,35 +178,21 @@
 ;;   4  digest differs (any byte tampered anywhere in payload)
 (defn- hash-chunk-step [st buf off]
   (sha/sha-blocks st (kernel-subregion buf 4194304 off 4096) 4096 0 64))
-
 (defn- hash-full-chunks [st buf off full-chunk-end]
   (if (= off full-chunk-end) 1
-    (hash-full-chunks st buf
-                      (+ off 4096 (* 0 (hash-chunk-step st buf off)))
-                      full-chunk-end)))
-
+    (hash-full-chunks st buf (+ off 4096 (* 0 (hash-chunk-step st buf off))) full-chunk-end)))
 (defn- hash-tail-step [st buf off]
   (sha/sha-absorb st (kernel-subregion buf 4194304 off 64)))
-
 (defn- hash-tail-blocks [st buf off full-end]
   (if (= off full-end) 1
-    (hash-tail-blocks st buf
-                      (+ off 64 (* 0 (hash-tail-step st buf off)))
-                      full-end)))
-
+    (hash-tail-blocks st buf (+ off 64 (* 0 (hash-tail-step st buf off))) full-end)))
 (defn- copy-tail-1b-step [st buf full-end i]
   (sha/ss st (+ 360 i) (kernel-load-u8 (kernel-subregion buf 4194304 (+ full-end i) 1) 1 0)))
-
 (defn- copy-tail-1b [st buf full-end i rem]
   (if (= i rem) 1
-    (copy-tail-1b st buf full-end
-                  (+ i 1 (* 0 (copy-tail-1b-step st buf full-end i)))
-                  rem)))
-
+    (copy-tail-1b st buf full-end (+ i 1 (* 0 (copy-tail-1b-step st buf full-end i))) rem)))
 (defn- zero-tail-from [st i]
-  (if (= i 64) 1
-    (zero-tail-from st (+ i 1 (* 0 (sha/ss st (+ 360 i) 0))))))
-
+  (if (= i 64) 1 (zero-tail-from st (+ i 1 (* 0 (sha/ss st (+ 360 i) 0))))))
 (defn- put-len-byte [bits p]
   (if (= p 0) (bit-and (quot bits 72057594037927936) 255)
   (if (= p 1) (bit-and (quot bits 281474976710656) 255)
@@ -143,27 +200,18 @@
   (if (= p 3) (bit-and (quot bits 4294967296) 255)
   (if (= p 4) (bit-and (quot bits 16777216) 255)
   (if (= p 5) (bit-and (quot bits 65536) 255)
-  (if (= p 6) (bit-and (quot bits 256) 255)
-    (bit-and bits 255)))))))))
-
+  (if (= p 6) (bit-and (quot bits 256) 255) (bit-and bits 255)))))))))
 (defn- put-tail-len [st bits i]
-  (if (= i 8) 1
-    (put-tail-len st bits (+ i 1 (* 0 (sha/ss st (+ 416 i) (put-len-byte bits i)))))))
-
+  (if (= i 8) 1 (put-tail-len st bits (+ i 1 (* 0 (sha/ss st (+ 416 i) (put-len-byte bits i)))))))
 (defn- emit-digest-loop [st i]
-  (if (= i 8) 1
-    (emit-digest-loop st (+ i 1 (* 0 (sha/store32 st (+ 106 i) (sha/load32 st (+ 64 i))))))))
-
+  (if (= i 8) 1 (emit-digest-loop st (+ i 1 (* 0 (sha/store32 st (+ 106 i) (sha/load32 st (+ 64 i))))))))
 (defn- stream-final-short [st bits]
-  (+ 1 (* 0 (+ (put-tail-len st bits 0)
-               (sha/sha-block st (kernel-subregion st 512 360 64))))))
-
+  (+ 1 (* 0 (+ (put-tail-len st bits 0) (sha/sha-block st (kernel-subregion st 512 360 64))))))
 (defn- stream-final-long [st bits]
   (let [b1 (sha/sha-block st (kernel-subregion st 512 360 64))
         z (zero-tail-from st 0)
         l (put-tail-len st bits 0)]
     (+ 1 (* 0 (+ b1 (+ z (+ l (sha/sha-block st (kernel-subregion st 512 360 64)))))))))
-
 (defn- stream-finish [st kbuf total-len full-end rem]
   (let [bits (* total-len 8)
         t0 (copy-tail-1b st kbuf full-end 0 rem)
@@ -461,40 +509,40 @@
                            (bytes-literal "2750ab8e079a2f13978992639971437de20d728e381c6b953b73264c4041acdd"))
         fslots (kernel-uefi-alloc-region bs 40 0 2 1 0)
         fbuf (kernel-uefi-alloc-region bs 40 0 2 1 0)
+        fz (memory/set-mem bs fbuf 4096 0)
         fdev (fs/device-handle bs image-handle fslots)
         froot (fs/open-volume bs fdev fslots)
         fmiss (fs/open-read froot (ucs2 "\\EFI\\AIUEOS\\MISSING.ELF") fslots)
         ffile (fs/open-read froot (fs/kernel-path) fslots)
         flen (fs/file-size ffile fslots)
-        fstat (fs/read-into ffile fbuf 176 fslots)
+        fask (if (> flen 4096) 4096 (if (> flen 0) flen 176))
+        fstat (fs/read-into ffile fbuf (+ fask (* 0 fz)) fslots)
         fgot (fs/read-count fslots)
         fclose (fs/close-file ffile)
-        fadmit (elf/admit fbuf 4096 flen)
+        fadmit (elf/admit-kernel fbuf 4096 flen)
         nl4 (console/put out (ucs2 "\r\nesp"))
         q0 (print-num out (fs/device-reason fdev))
         q1 (print-num out (fs/volume-reason froot))
         q2 (print-num out (fs/open-reason fmiss))
         q3 (print-num out (fs/open-reason ffile))
-        q4 (print-num out (fs/read-reason fstat 176 fgot))
+        q4 (print-num out (fs/read-reason fstat fask fgot))
         q5 (print-num out fadmit)
-        ;; Verify the live header bytes read from the ESP (not just the literal fixture).
+        ;; Verify the live full 4 KiB header page read from the ESP.
         nl4b (console/put out (ucs2 "\r\nesphdr"))
-        esphdr (digest-verdict out fbuf 4096
-                               (bytes-literal "2750ab8e079a2f13978992639971437de20d728e381c6b953b73264c4041acdc"))
-        s0off (elf/segment-field fbuf 4096 64 2)
-        s0addr (elf/segment-field fbuf 4096 64 3)
-        s0size (elf/segment-field fbuf 4096 64 4)
-        s0mem (elf/segment-field fbuf 4096 64 5)
-        s1off (elf/segment-field fbuf 4096 120 2)
-        s1addr (elf/segment-field fbuf 4096 120 3)
-        s1size (elf/segment-field fbuf 4096 120 4)
-        s1mem (elf/segment-field fbuf 4096 120 5)
-        kentry (elf/entry-point fbuf 4096)
-        tfacts (both (both (equals fadmit 0) (equals esphdr 0))
-                     (both (both (equals s0off 4096) (equals s1off 32768))
-                           (both (equals kentry s0addr)
-                                 (both (both (equals s0size s0mem) (equals s1size s1mem))
-                                       (both (at-most s0mem 4096) (at-most s1mem 77824))))))
+        esphdr (digest-verdict-4k out fbuf 4096
+                                  (bytes-literal "8f4a061a9fb069bc3c28f5885d6fa662e5aa974b9a6857f831b910a6166c0023"))
+        kentry (if (= fadmit 0) (elf/entry-point fbuf 4096) 0)
+        kphoff (if (= fadmit 0) (elf/ph-offset fbuf 4096) 0)
+        kphnum (if (= fadmit 0) (elf/ph-count fbuf 4096) 0)
+        knload (if (= fadmit 0) (elf/count-load-segments fbuf 4096) 0)
+        knbss (if (= fadmit 0) (elf/count-bss-segments fbuf 4096) 0)
+        ktpages (if (= fadmit 0) (elf/total-load-pages fbuf 4096) 0)
+        nl-kelf (console/put out (ucs2 "\r\nkelf"))
+        ke0 (print-num out fadmit)
+        ke1 (print-num out knload)
+        ke2 (print-num out knbss)
+        ke3 (print-num out ktpages)
+        tfacts (both (equals fadmit 0) (equals esphdr 0))
         kbuf (kernel-uefi-alloc-region bs 40 0 2 1024 0)
         ;; Fail-closed pre-read guard: open/measure/chunk-read ONLY when tfacts == 1 and
         ;; 0 < klen == flen <= 4194304 (1024 pages / 4 MiB), preventing oversized ESP reads.
@@ -506,32 +554,39 @@
         kclose (if (= tfacts 1) (fs/close-file kfile) 0)
         read-ok (both safe-read (both (equals kstat 0) (both (equals kgot klen) (at-most klen (fs/max-kernel-bytes)))))
         ;; Verify full-payload streaming SHA-256 over the exact bytes in kbuf (zero TOCTOU)
-        ;; BEFORE AllocateAddress or CopyMem.
+        ;; BEFORE AllocatePages, CopyMem, or SetMem.
         espsha (if (= read-ok 1)
                  (verify-stream-payload (kernel-scratch-region) 16384 kbuf klen
-                                        (bytes-literal "f26c3536deabfd5abfed76a831d42e2d054abedcf685c1d2e5ff508f5a647b9e"))
+                                        (bytes-literal "eeafce4caecd83eae66bd01e3aab85fd1268e65fa00551569c59ac4e4a125b9c"))
                  1)
         nl4c (console/put out (ucs2 "\r\nespsha"))
         espsha-p (print-num out espsha)
         payload-ok (both read-ok (equals espsha 0))
-        ;; Gate AllocateAddress and CopyMem strictly on payload-ok == 1.
-        s0 (if (= payload-ok 1) (kernel-uefi-alloc-region bs 40 2 2 1 s0addr) 0)
-        s1 (if (= payload-ok 1) (kernel-uefi-alloc-region bs 40 2 2 19 s1addr) 0)
-        c0 (if (= payload-ok 1) (memory/copy-mem bs s0 (+ kbuf s0off) s0size) 0)
-        c1 (if (= payload-ok 1) (memory/copy-mem bs s1 (+ kbuf s1off) s1size) 0)
+        ;; Generalized multi-segment ELF64 loader strictly gated on payload-ok == 1.
+        lslots (kernel-uefi-alloc-region bs 40 0 2 1 0)
+        lz (memory/set-mem bs lslots 4096 0)
+        lret (if (= payload-ok 1)
+               (load-segments-loop bs kbuf fbuf lslots (+ kentry (* 0 lz)) kphoff kphnum 0)
+               0)
+        lloaded (kernel-load-u64-4k lslots 4096 8)
+        lzeroed (kernel-load-u64-4k lslots 4096 16)
+        lentry (kernel-load-u64-4k lslots 4096 24)
+        lafail (kernel-load-u64-4k lslots 4096 32)
         uflags (both payload-ok
-                     (both (both (equals s0 s0addr) (equals s1 s1addr))
-                           (both (equals c0 s0) (equals c1 s1))))
+                     (both (equals lret 1)
+                           (both (equals lafail 0)
+                                 (both (equals lloaded knload)
+                                       (both (equals lzeroed knbss)
+                                             (equals lentry 1))))))
+        nl-kload (console/put out (ucs2 "\r\nkload"))
+        kl0 (print-num out uflags) kl1 (print-num out lloaded)
+        kl2 (print-num out lzeroed) kl3 (print-num out lentry)
+        kl-dbg (if (= lafail 1) (+ (print-num out (bit-and (kernel-load-u64-4k lslots 4096 40) 255)) (print-num out (kernel-load-u64-4k lslots 4096 48))) 0)
         nl5 (console/put out (ucs2 "\r\nboot"))
-        b0 (print-num out tfacts)
-        b1 (print-num out uflags)
-        b2 (print-num out kstat)
-        b3 (print-num out kgot)
-        b4 (print-num out klen)
-        b5 (print-num out s0)
-        b6 (print-num out s1)
-        b7 (print-num out c0)
-        b8 (print-num out c1)
+        b0 (print-num out tfacts) b1 (print-num out uflags)
+        b2 (print-num out kstat) b3 (print-num out kgot) b4 (print-num out klen)
+        tbuf (kernel-uefi-alloc-region bs 40 0 2 1 0)
+        kneg-done (run-kneg-selftest out bs tbuf)
         ;; Verified 4 MiB INITRD.IMG read + streaming SHA-256 (strictly gated on payload-ok == 1).
         ibuf (kernel-uefi-alloc-region bs 40 0 2 1024 0)
         ifile (if (= payload-ok 1) (fs/open-read froot (fs/initramfs-path) fslots) 0)
@@ -696,20 +751,7 @@
         q8 (print-num out mdesc)
         nl7 (console/put out (ucs2 "\r\nparked"))
         q9 (print-num out (equals (kernel-system-table) system-table))
-        handoff-pre (both (both (equals v0 0) (equals d0 0))
-                          (both (equals d1 4)
-                                (both (equals fadmit 0)
-                                      (both (equals esphdr 0)
-                                            (both tfacts
-                                                  (both (equals espsha 0)
-                                                        (both uflags
-                                                              (both initrd-ok
-                                                                    (both (equals mreason 0)
-                                                                          (both live-acpi-ok
-                                                                                (both live-gop-ok
-                                                                                      (both live-bio-ok
-                                                                                            (both (equals bi-live-r 0)
-                                                                                                  (equals bi-rt-r 0))))))))))))))
+        handoff-pre (both (both (equals v0 0) (equals d0 0)) (both (equals d1 4) (both (equals fadmit 0) (both (equals esphdr 0) (both tfacts (both (equals espsha 0) (both uflags (both initrd-ok (both (equals mreason 0) (both live-acpi-ok (both live-gop-ok (both live-bio-ok (both (equals bi-live-r 0) (equals bi-rt-r 0))))))))))))))
         nl-ho (console/put out (ucs2 "\r\nhandoff"))
         ho0 (print-num out handoff-pre)
         nl8 (console/put out (ucs2 "\r\n"))

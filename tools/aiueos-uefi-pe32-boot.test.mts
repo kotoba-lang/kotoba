@@ -143,13 +143,77 @@ function stageModules(work: string, rels: readonly string[]): readonly string[] 
 
 const MAX_STREAM_BYTES = 4 * 1024 * 1024; // 4 MiB (1,024 pages), matches uefi/main.c KERNEL_BUFFER_SIZE
 const EXPECTED_INITRD_SHA256 = "d6b734cd2581e7fccc799deeca2267ab031370be8355002f02527277935eaf28";
+const REAL_KERNEL_BYTES = 0x21a000; // 2,203,648 B (~2.10 MiB), 6-PHDR (5 PT_LOAD + PT_GNU_STACK)
+const EXPECTED_REAL_KERNEL_HDR4K_SHA256 = "8f4a061a9fb069bc3c28f5885d6fa662e5aa974b9a6857f831b910a6166c0023";
+const EXPECTED_REAL_KERNEL_SHA256 = "eeafce4caecd83eae66bd01e3aab85fd1268e65fa00551569c59ac4e4a125b9c";
+const EXPECTED_REAL_RODATA_SHA256 = "7dabe24bdbc76963bb76ace6a98167037d31834e0b06bcb6a964894f6af3d0bb";
+const EXPECTED_REAL_KTEXT_SHA256 = "901fb2363d36868efad3332be994dee98b189e3df1b4913e8d239fcd1cde9afe";
+const EXPECTED_REAL_DATA_SHA256 = "7137c02332a37ca9b5b24d467ced312b9c243182228b55b1b793a23ec50107a4";
 
-function makeDeterministicInitrd4M(): Buffer {
-  const buf = Buffer.allocUnsafe(MAX_STREAM_BYTES);
-  for (let i = 0; i < buf.length; i++) {
-    buf[i] = (i * 37 + (i >>> 8) * 13 + (i >>> 16) * 7) & 0xff;
+function makeDeterministicPattern(length: number, a: number, b: number, c: number): Buffer {
+  const buf = Buffer.allocUnsafe(length);
+  for (let i = 0; i < length; i++) {
+    buf[i] = (i * a + (i >>> 8) * b + (i >>> 16) * c) & 0xff;
   }
   return buf;
+}
+
+function makeDeterministicInitrd4M(): Buffer {
+  return makeDeterministicPattern(MAX_STREAM_BYTES, 37, 13, 7);
+}
+
+// Synthesize a deterministic 2,203,648 B (~2.10 MiB), 6-PHDR (5 PT_LOAD + PT_GNU_STACK),
+// .bss-bearing ELF64 matching AIUEOS kernel/linker.ld, wrapping the exact Amu-compiled
+// boot-fixture-firmware.kotoba .text (0x1fd B) and .data (0x13000 B) bytes (zero C/asm).
+function makeRealSizedKernelElf(fixtureBytes: Buffer): {
+  elf: Buffer;
+  rodata: Buffer;
+  ktext: Buffer;
+  data: Buffer;
+} {
+  assert.equal(fixtureBytes.length, 110872);
+  const text = fixtureBytes.subarray(0x1000, 0x1000 + 0x1fd);
+  const data = fixtureBytes.subarray(0x8000, 0x8000 + 0x13000);
+  const rodata = makeDeterministicPattern(0x0f000, 19, 41, 11);
+  const ktext = makeDeterministicPattern(0x1f0000, 29, 17, 53);
+  const buf = Buffer.alloc(REAL_KERNEL_BYTES, 0);
+
+  // ELF64 header
+  Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]).copy(buf, 0);
+  buf.writeUInt16LE(2, 16); // ET_EXEC
+  buf.writeUInt16LE(62, 18); // EM_X86_64
+  buf.writeUInt32LE(1, 20); // EV_CURRENT
+  buf.writeBigUInt64LE(0x101000n, 24); // e_entry
+  buf.writeBigUInt64LE(64n, 32); // e_phoff
+  buf.writeUInt16LE(64, 52); // e_ehsize
+  buf.writeUInt16LE(56, 54); // e_phentsize
+  buf.writeUInt16LE(6, 56); // e_phnum
+
+  const phdrs: ReadonlyArray<[number, number, bigint, bigint, bigint, bigint, bigint, bigint]> = [
+    [1, 5, 0x001000n, 0x101000n, 0x101000n, BigInt(text.length), BigInt(text.length), 0x1000n], // .text R-X
+    [1, 6, 0x008000n, 0x108000n, 0x108000n, BigInt(data.length), 0x026000n, 0x1000n], // .data + .bss RW-
+    [1, 4, 0x01b000n, 0x1a6000n, 0x1a6000n, BigInt(rodata.length), BigInt(rodata.length), 0x1000n], // .rodata R--
+    [1, 6, 0x02a000n, 0x200000n, 0x200000n, 0n, 0x200000n, 0x1000n], // .high_bss NOLOAD RW- (avoids BOOTX64.EFI at 0x400000)
+    [1, 5, 0x02a000n, 0x600000n, 0x600000n, BigInt(ktext.length), BigInt(ktext.length), 0x1000n], // .kotoba_text R-X
+    [0x6474e551, 6, 0n, 0n, 0n, 0n, 0n, 16n], // PT_GNU_STACK
+  ];
+  phdrs.forEach(([type, flags, off, vaddr, paddr, filesz, memsz, align], idx) => {
+    const p = 64 + idx * 56;
+    buf.writeUInt32LE(type, p + 0);
+    buf.writeUInt32LE(flags, p + 4);
+    buf.writeBigUInt64LE(off, p + 8);
+    buf.writeBigUInt64LE(vaddr, p + 16);
+    buf.writeBigUInt64LE(paddr, p + 24);
+    buf.writeBigUInt64LE(filesz, p + 32);
+    buf.writeBigUInt64LE(memsz, p + 40);
+    buf.writeBigUInt64LE(align, p + 48);
+  });
+
+  text.copy(buf, 0x001000);
+  data.copy(buf, 0x008000);
+  rodata.copy(buf, 0x01b000);
+  ktext.copy(buf, 0x02a000);
+  return { elf: buf, rodata, ktext, data };
 }
 
 function bootOnOvmf(efiPath: string, kernelPath: string, initrdPath?: string): { status: number | string; log: string } {
@@ -268,6 +332,15 @@ function bootOnOvmfQmp(efiPath: string, kernelPath: string, initrdPath: string):
     rt: number;
   } | null;
   initrdSamples: { head16: string; mid16: string; tail16: string } | null;
+  segments: {
+    dataSha256: string;
+    bssZero: boolean;
+    bssLen: number;
+    rodataSha256: string;
+    highBssZero: boolean;
+    highBssLen: number;
+    ktextSha256: string;
+  } | null;
   rsdp: { sig: string; rev: number; len: number; csum20: number; csumExt: number } | null;
 } {
   const isLocalGad = process.platform === "linux" && existsSync("/usr/share/OVMF/OVMF_CODE_4M.fd");
@@ -312,7 +385,7 @@ function bootOnOvmfQmp(efiPath: string, kernelPath: string, initrdPath: string):
       "  '-display', 'none', '-serial', 'file:' + str(serial),",
       "  '-qmp', 'unix:' + str(qmp_sock) + ',server,nowait', '-net', 'none', '-no-reboot']",
       "p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)",
-      "res = {'haltedInKernel': False, 'exitedRc': 'running', 'log': '', 'rip': '', 'rax': '', 'rdi': '', 'rsp': '', 'savedBinfoPtr': '', 'binfo': None, 'initrdSamples': None, 'rsdp': None}",
+      "res = {'haltedInKernel': False, 'exitedRc': 'running', 'log': '', 'rip': '', 'rax': '', 'rdi': '', 'rsp': '', 'savedBinfoPtr': '', 'binfo': None, 'initrdSamples': None, 'segments': None, 'rsdp': None}",
       "try:",
       "  t0 = time.time()",
       "  while not qmp_sock.exists() and time.time() - t0 < 15 and p.poll() is None: time.sleep(0.05)",
@@ -354,6 +427,23 @@ function bootOnOvmfQmp(efiPath: string, kernelPath: string, initrdPath: string):
       "            rb = (d / 'rsdp.bin').read_bytes()",
       "            rlen = struct.unpack_from('<I', rb, 20)[0]",
       "            res['rsdp'] = {'sig': rb[:8].decode('latin-1'), 'rev': rb[15], 'len': rlen, 'csum20': sum(rb[:20]) & 255, 'csumExt': sum(rb[:min(rlen, 36)]) & 255}",
+      "          import hashlib",
+      "          qmp_cmd(s, 'pmemsave', {'val': 0x108000, 'size': 0x13000, 'filename': str(d / 'seg_data.bin')})",
+      "          qmp_cmd(s, 'pmemsave', {'val': 0x11b000, 'size': 0x13000, 'filename': str(d / 'seg_bss.bin')})",
+      "          qmp_cmd(s, 'pmemsave', {'val': 0x1a6000, 'size': 0x0f000, 'filename': str(d / 'seg_rodata.bin')})",
+      "          qmp_cmd(s, 'pmemsave', {'val': 0x200000, 'size': 0x200000, 'filename': str(d / 'seg_hbss.bin')})",
+      "          qmp_cmd(s, 'pmemsave', {'val': 0x600000, 'size': 0x1f0000, 'filename': str(d / 'seg_ktext.bin')})",
+      "          sb = (d / 'seg_bss.bin').read_bytes()",
+      "          sh = (d / 'seg_hbss.bin').read_bytes()",
+      "          res['segments'] = {",
+      "            'dataSha256': hashlib.sha256((d / 'seg_data.bin').read_bytes()).hexdigest(),",
+      "            'bssZero': all(x == 0 for x in sb),",
+      "            'bssLen': len(sb),",
+      "            'rodataSha256': hashlib.sha256((d / 'seg_rodata.bin').read_bytes()).hexdigest(),",
+      "            'highBssZero': all(x == 0 for x in sh),",
+      "            'highBssLen': len(sh),",
+      "            'ktextSha256': hashlib.sha256((d / 'seg_ktext.bin').read_bytes()).hexdigest(),",
+      "          }",
       "        break",
       "      time.sleep(0.1)",
       "    try: qmp_cmd(s, 'quit')",
@@ -435,12 +525,20 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
         kernelOut,
       ]);
       assert.equal(rk.status, 0, rk.stderr);
-      const kernelBytes = readFileSync(path.join(work, "KERNEL.ELF"));
-      assert.equal(kernelBytes.length, 110872);
-      const hdrSha = sha256(kernelBytes.subarray(0, 176));
-      assert.equal(hdrSha, "2750ab8e079a2f13978992639971437de20d728e381c6b953b73264c4041acdc");
-      const fullSha = sha256(kernelBytes);
-      assert.equal(fullSha, "f26c3536deabfd5abfed76a831d42e2d054abedcf685c1d2e5ff508f5a647b9e");
+      const fixtureBytes = readFileSync(path.join(work, "KERNEL.ELF"));
+      assert.equal(fixtureBytes.length, 110872);
+      assert.equal(sha256(fixtureBytes.subarray(0, 176)), "2750ab8e079a2f13978992639971437de20d728e381c6b953b73264c4041acdc");
+      assert.equal(sha256(fixtureBytes), "f26c3536deabfd5abfed76a831d42e2d054abedcf685c1d2e5ff508f5a647b9e");
+
+      const { elf: realKernelBytes, rodata, ktext, data: fixtureData } = makeRealSizedKernelElf(fixtureBytes);
+      assert.equal(realKernelBytes.length, REAL_KERNEL_BYTES);
+      assert.equal(sha256(realKernelBytes.subarray(0, 4096)), EXPECTED_REAL_KERNEL_HDR4K_SHA256);
+      assert.equal(sha256(realKernelBytes), EXPECTED_REAL_KERNEL_SHA256);
+      assert.equal(sha256(rodata), EXPECTED_REAL_RODATA_SHA256);
+      assert.equal(sha256(ktext), EXPECTED_REAL_KTEXT_SHA256);
+      assert.equal(sha256(fixtureData), EXPECTED_REAL_DATA_SHA256);
+      const realKernelPath = path.join(work, "REAL-KERNEL.ELF");
+      writeFileSync(realKernelPath, realKernelBytes);
 
       const loaderLock = buildLock(work, isLinuxX64, "/loader-firmware.kotoba", libRels);
       const efiOut = isLinuxX64 ? path.join(work, "BOOTX64.EFI") : "BOOTX64.EFI";
@@ -456,7 +554,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
         "--source-lock-sha256",
         loaderLock.lockSha,
         "--fuel",
-        "1610612736",
+        "4294967296",
         "--output",
         efiOut,
       ]);
@@ -563,7 +661,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       }
 
       console.log(
-        `UEFI_BUILD amu=${revision.slice(0, 8)} modules=${ALL_13_MODULES.length} efiBytes=${efiBytes.length} efiSha256=${sha256(efiBytes)} kernelBytes=${kernelBytes.length} kernelSha256=${sha256(kernelBytes)}`,
+        `UEFI_BUILD amu=${revision.slice(0, 8)} modules=${ALL_13_MODULES.length} efiBytes=${efiBytes.length} efiSha256=${sha256(efiBytes)} realKernelBytes=${realKernelBytes.length} realKernelSha256=${sha256(realKernelBytes)}`,
       );
 
       const initrdBytes = makeDeterministicInitrd4M();
@@ -572,39 +670,22 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       const initrdPath = path.join(work, "INITRD.IMG");
       writeFileSync(initrdPath, initrdBytes);
 
-      // Live gad OVMF 2024.02 KVM positive boot with 4 MiB INITRD.IMG + real kernel-jump-to handoff verified over QMP
-      const pos = bootOnOvmfQmp(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"), initrdPath);
+      // Live gad OVMF 2024.02 KVM positive boot with real-size 2,203,648 B 6-PHDR .bss-bearing
+      // KERNEL.ELF + 4 MiB INITRD.IMG + real kernel-jump-to handoff verified over QMP.
+      const pos = bootOnOvmfQmp(path.join(work, "BOOTX64.EFI"), realKernelPath, initrdPath);
       assert.equal(pos.haltedInKernel, true, `expected kernel halt:\n${pos.log}`);
       assert.doesNotMatch(pos.log, /xstat/, `unexpected xstat in positive boot:\n${pos.log}`);
       for (const expected of [
-        "AIUEOS LOADER",
-        "entry  0000000000101000",
-        "verdict 0 2 5 24 23 41",
-        "page 1",
-        "window 0 4 3 6 7",
-        "digest 0 4",
-        "esp 0 0 3 0 0 0",
-        "esphdr 0",
-        "espsha 0",
-        "boot 1 1 0 110872 110872 1052672 1081344 1052672 1081344",
-        "initrd 1 0 4194304 4194304 0",
-        "acpi 0 2 3 5 1",
-        "gop 0 1 2 3 4 5 6",
-        "update 1 2 3 4 0 0 2 3 4",
-        "slots 1 0 7 4 0 7 10 11 2 0",
-        "slots2 1 1 1 0 0 0",
-        "liveacpi 1 0 0 ",
-        "livegop 1 0 0 ",
-        "bio 0 1 0 0 0 5 1 3 2 0 4 4 5 6",
-        "bio2 0 1 2 3 0 6 1 4 5 0",
-        "dp 0 0 5 2 3 4 6 6 7 4 4",
-        "binfo 0 3 2",
-        "map 0 ",
-        "parked 1",
-        "handoff 1",
-      ]) {
-        assert.ok(pos.log.includes(expected), `missing '${expected}' in positive boot:\n${pos.log}`);
-      }
+        "AIUEOS LOADER", "entry  0000000000101000", "verdict 0 2 5 24 23 41",
+        "page 1", "window 0 4 3 6 7", "digest 0 4", "esp 0 0 3 0 0 0", "esphdr 0",
+        "kelf 0 5 2 1062", "espsha 0", "kload 1 5 2 1", "boot 1 1 0 2203648 2203648",
+        "kneg 43 1 27 24 25 26 28 23 29 30 31 42 7 8 40", "initrd 1 0 4194304 4194304 0",
+        "acpi 0 2 3 5 1", "gop 0 1 2 3 4 5 6", "update 1 2 3 4 0 0 2 3 4",
+        "slots 1 0 7 4 0 7 10 11 2 0", "slots2 1 1 1 0 0 0", "liveacpi 1 0 0 ",
+        "livegop 1 0 0 ", "bio 0 1 0 0 0 5 1 3 2 0 4 4 5 6",
+        "bio2 0 1 2 3 0 6 1 4 5 0", "dp 0 0 5 2 3 4 6 6 7 4 4",
+        "binfo 0 3 2", "map 0 ", "parked 1", "handoff 1",
+      ]) assert.ok(pos.log.includes(expected), `missing '${expected}' in positive boot:\n${pos.log}`);
       assert.ok(
         pos.rip === "000000000010104a" || pos.rip === "000000000010104b",
         `expected RIP at kernel cli;hlt (0x10104a/b), got ${pos.rip}`,
@@ -613,6 +694,13 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       assert.equal(pos.rax, "414955454f534f4b", "kernel main() must return AIUEOSOK in RAX");
       assert.notEqual(pos.rdi, "0000000000000000", "kernel must receive non-null boot_info in RDI");
       assert.equal(pos.savedBinfoPtr, pos.rdi, "kernel _start must save RDI to 0x108050");
+      assert.ok(pos.segments, "all PT_LOAD segments must be dumped over QMP");
+      assert.equal(pos.segments.bssZero, true, "ph[1] .bss tail [0x11b000, 0x12e000) must be all zero");
+      assert.equal(pos.segments.bssLen, 0x13000);
+      assert.equal(pos.segments.rodataSha256, EXPECTED_REAL_RODATA_SHA256, "ph[2] .rodata exact RAM SHA-256");
+      assert.equal(pos.segments.highBssZero, true, "ph[3] NOLOAD .high_bss [0x200000, 0x400000) must be all zero");
+      assert.equal(pos.segments.highBssLen, 0x200000);
+      assert.equal(pos.segments.ktextSha256, EXPECTED_REAL_KTEXT_SHA256, "ph[4] .kotoba_text exact RAM SHA-256");
       assert.ok(pos.binfo, "boot_info must be dumped");
       assert.equal(pos.binfo.magic, "414955454f53424f", "boot_info magic == AIUEOSBO");
       assert.equal(pos.binfo.version, 3, "boot_info version == 3");
@@ -637,127 +725,69 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       assert.ok(pos.binfo.rt > 0, "live EFI_RUNTIME_SERVICES pointer must be populated");
       const posStart = pos.log.indexOf("AIUEOS LOADER");
       console.log(
-        `OVMF_KERNEL_HANDOFF_OK rip=0x${pos.rip} rax=0x${pos.rax} rdi=0x${pos.rdi} dver=${pos.binfo.dver} initrd=0x${pos.binfo.initrdBase.toString(16)}/${pos.binfo.initrdSize} rsdp=0x${pos.binfo.rsdp.toString(16)} fb=${pos.binfo.fbW}x${pos.binfo.fbH}@${pos.binfo.fbStride} fmt=${pos.binfo.fbFmt} rt=0x${pos.binfo.rt.toString(16)}`,
+        `OVMF_KERNEL_HANDOFF_OK rip=0x${pos.rip} rax=0x${pos.rax} rdi=0x${pos.rdi} dver=${pos.binfo.dver} initrd=0x${pos.binfo.initrdBase.toString(16)}/${pos.binfo.initrdSize} rsdp=0x${pos.binfo.rsdp.toString(16)} fb=${pos.binfo.fbW}x${pos.binfo.fbH}@${pos.binfo.fbStride} fmt=${pos.binfo.fbFmt} rt=0x${pos.binfo.rt.toString(16)} dataSha256=${pos.segments.dataSha256} bssZero=${pos.segments.bssZero} highBssZero=${pos.segments.highBssZero}`,
       );
       console.log("OVMF_POSITIVE_VERDICTS:\n" + pos.log.slice(posStart).trim());
 
-      // Negative control 1: corrupt first byte (e_ident[0] 0x7f -> 0x7e)
-      const badFirstPath = path.join(work, "KERNEL-BAD-FIRST.ELF");
-      const badFirst = Buffer.from(kernelBytes);
-      badFirst[0] ^= 1;
-      writeFileSync(badFirstPath, badFirst);
-      const neg0 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), badFirstPath);
-      assert.equal(neg0.status, 0, neg0.log);
-      assert.doesNotMatch(neg0.log, /xstat/, `unexpected xstat in corrupt-first-byte boot:\n${neg0.log}`);
-      assert.ok(neg0.log.includes("esp 0 0 3 0 0 2"), `corrupt first byte clause 2 missing:\n${neg0.log}`);
-      assert.ok(neg0.log.includes("esphdr 4"), `corrupt first byte esphdr clause 4 missing:\n${neg0.log}`);
-      assert.ok(neg0.log.includes("espsha 1"), `corrupt first byte must skip payload hash:\n${neg0.log}`);
-      assert.ok(neg0.log.includes("boot 0 0 1 0 110872 0 0 0 0"), `corrupt first byte must skip read/alloc/copy:\n${neg0.log}`);
-      assert.ok(neg0.log.includes("handoff 0"), `corrupt first byte must refuse handoff:\n${neg0.log}`);
-
-      // Negative control 2: corrupt ELF magic (e_ident[1] 'E' -> 'F')
-      const badKernelPath = path.join(work, "KERNEL-CORRUPT.ELF");
-      const badKernel = Buffer.from(kernelBytes);
-      badKernel[1] = 0x46;
-      writeFileSync(badKernelPath, badKernel);
-      const neg1 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), badKernelPath);
-      assert.equal(neg1.status, 0, neg1.log);
-      assert.doesNotMatch(neg1.log, /xstat/, `unexpected xstat in corrupt-ELF boot:\n${neg1.log}`);
-      assert.ok(neg1.log.includes("esp 0 0 3 0 0 2"), `corrupt ELF magic clause 2 missing:\n${neg1.log}`);
-      assert.ok(neg1.log.includes("esphdr 4"), `corrupt ELF esphdr clause 4 missing:\n${neg1.log}`);
-      assert.ok(neg1.log.includes("espsha 1"), `corrupt ELF must skip payload hash:\n${neg1.log}`);
-      assert.ok(neg1.log.includes("boot 0 0 1 0 110872 0 0 0 0"), `corrupt ELF must skip read/alloc/copy:\n${neg1.log}`);
-      assert.ok(neg1.log.includes("handoff 0"), `corrupt ELF must refuse handoff:\n${neg1.log}`);
-
-      // Negative control 3: valid ELF structure with tampered header byte (esphdr must refuse)
-      const badHdrPath = path.join(work, "KERNEL-BAD-HDR-SHA.ELF");
-      const badHdr = Buffer.from(kernelBytes);
-      badHdr[15] ^= 1;
-      writeFileSync(badHdrPath, badHdr);
-      const neg2 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), badHdrPath);
-      assert.equal(neg2.status, 0, neg2.log);
-      assert.doesNotMatch(neg2.log, /xstat/, `unexpected xstat in tampered-hdr boot:\n${neg2.log}`);
-      assert.ok(neg2.log.includes("esp 0 0 3 0 0 0"), neg2.log);
-      assert.ok(neg2.log.includes("esphdr 4"), `tampered header esphdr clause 4 missing:\n${neg2.log}`);
-      assert.ok(neg2.log.includes("espsha 1"), `tampered header must skip payload hash:\n${neg2.log}`);
-      assert.ok(neg2.log.includes("boot 0 0 1 0 110872 0 0 0 0"), `tampered header must skip read/alloc/copy:\n${neg2.log}`);
-      assert.ok(neg2.log.includes("handoff 0"), `tampered header must refuse handoff:\n${neg2.log}`);
-
-      // Negative controls 4-7: valid header, single-byte tamper in payload (post-header, middle, tail chunk start, final byte)
-      for (const [label, offset] of [
-        ["post-header-176", 176],
-        ["mid-payload-55436", 55436],
-        ["tail-chunk-start-110592", 110592],
-        ["final-byte-110871", kernelBytes.length - 1],
-      ] as const) {
-        const tamperedPath = path.join(work, `KERNEL-TAMPER-${label}.ELF`);
-        const tampered = Buffer.from(kernelBytes);
-        tampered[offset] ^= 1;
-        writeFileSync(tamperedPath, tampered);
-        const neg = bootOnOvmf(path.join(work, "BOOTX64.EFI"), tamperedPath);
+      const efiPath = path.join(work, "BOOTX64.EFI");
+      const assertNeg = (label: string, kPath: string, expected: readonly string[], iPath?: string) => {
+        const neg = bootOnOvmf(efiPath, kPath, iPath);
         assert.equal(neg.status, 0, `${label}: ${neg.log}`);
-        assert.doesNotMatch(neg.log, /xstat/, `unexpected xstat in ${label} boot:\n${neg.log}`);
-        assert.ok(neg.log.includes("esp 0 0 3 0 0 0"), `${label}:\n${neg.log}`);
-        assert.ok(neg.log.includes("esphdr 0"), `${label} header unchanged:\n${neg.log}`);
-        assert.ok(neg.log.includes("espsha 4"), `${label} full-payload SHA-256 must refuse with 4:\n${neg.log}`);
-        assert.ok(
-          neg.log.includes("boot 1 0 0 110872 110872 0 0 0 0"),
-          `${label} must refuse before AllocateAddress/CopyMem:\n${neg.log}`,
-        );
-        assert.ok(neg.log.includes("handoff 0"), `${label} must refuse handoff:\n${neg.log}`);
-        console.log(`NEG_CTRL_${label} PASS espsha=4 alloc=0 copy=0 handoff=0`);
+        assert.doesNotMatch(neg.log, /xstat/, `unexpected xstat in ${label}:\n${neg.log}`);
+        for (const s of [...expected, "handoff 0"]) assert.ok(neg.log.includes(s), `${label} missing '${s}':\n${neg.log}`);
+      };
+      const writeMut = (name: string, src: Buffer, fn: (b: Buffer) => void): string => {
+        const p = path.join(work, name);
+        const b = Buffer.from(src);
+        fn(b);
+        writeFileSync(p, b);
+        return p;
+      };
+
+      // Negative controls 1-3: corrupt first byte, corrupt magic, valid ELF with tampered header byte
+      assertNeg("bad-first", writeMut("KERNEL-BAD-FIRST.ELF", realKernelBytes, (b) => { b[0] ^= 1; }), ["esp 0 0 3 0 0 2", "esphdr 4", "espsha 1", "kload 0 0 0 0", "boot 0 0 1 0 2203648"]);
+      assertNeg("bad-magic", writeMut("KERNEL-CORRUPT.ELF", realKernelBytes, (b) => { b[1] = 0x46; }), ["esp 0 0 3 0 0 2", "esphdr 4", "espsha 1", "kload 0 0 0 0", "boot 0 0 1 0 2203648"]);
+      assertNeg("bad-hdr-sha", writeMut("KERNEL-BAD-HDR-SHA.ELF", realKernelBytes, (b) => { b[15] ^= 1; }), ["esp 0 0 3 0 0 0", "esphdr 4", "espsha 1", "kload 0 0 0 0", "boot 0 0 1 0 2203648"]);
+
+      // Negative controls 4-7: valid 4 KiB header, single-byte tamper in payload
+      for (const [label, offset] of [
+        ["post-header-4096", 4096],
+        ["mid-payload-1101824", 1101824],
+        ["tail-chunk-start-2203392", 2203392],
+        ["final-byte-2203647", realKernelBytes.length - 1],
+      ] as const) {
+        assertNeg(label, writeMut(`KERNEL-TAMPER-${label}.ELF`, realKernelBytes, (b) => { b[offset] ^= 1; }), ["esp 0 0 3 0 0 0", "esphdr 0", "espsha 4", "kload 0 0 0 0", "boot 1 0 0 2203648 2203648"]);
+        console.log(`NEG_CTRL_${label} PASS espsha=4 kload=0 handoff=0`);
       }
 
       // Negative control 8: oversized KERNEL.ELF (4,194,305 B = 4 MiB + 1 byte)
       const bigKernelPath = path.join(work, "KERNEL-BIG.ELF");
-      writeFileSync(bigKernelPath, Buffer.concat([kernelBytes, Buffer.alloc(MAX_STREAM_BYTES + 1 - kernelBytes.length)]));
-      const neg3 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), bigKernelPath, initrdPath);
-      assert.equal(neg3.status, 0, neg3.log);
-      assert.doesNotMatch(neg3.log, /xstat/, `unexpected xstat in oversized-ELF boot:\n${neg3.log}`);
-      assert.ok(neg3.log.includes("esphdr 0"), neg3.log);
-      assert.ok(neg3.log.includes("espsha 1"), `oversized ELF must skip payload hash:\n${neg3.log}`);
-      assert.ok(neg3.log.includes("boot 1 0 1 0 4194305 0 0 0 0"), `oversized ELF must refuse before read/alloc/copy:\n${neg3.log}`);
-      assert.ok(neg3.log.includes("initrd 0 1 0 0 1"), `oversized ELF must skip INITRD.IMG:\n${neg3.log}`);
-      assert.ok(neg3.log.includes("handoff 0"), `oversized ELF must refuse handoff:\n${neg3.log}`);
+      writeFileSync(bigKernelPath, Buffer.concat([realKernelBytes, Buffer.alloc(MAX_STREAM_BYTES + 1 - realKernelBytes.length)]));
+      assertNeg("oversized-kernel", bigKernelPath, ["esphdr 0", "espsha 1", "kload 0 0 0 0", "boot 1 0 1 0 4194305", "initrd 0 1 0 0 1"], initrdPath);
 
-      // Negative control 9: missing INITRD.IMG
-      const negI0 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"));
-      assert.equal(negI0.status, 0, negI0.log);
-      assert.doesNotMatch(negI0.log, /xstat/, negI0.log);
-      assert.ok(negI0.log.includes("espsha 0"), negI0.log);
-      assert.ok(negI0.log.includes("initrd 0 1 0 0 1"), `missing INITRD.IMG verdict:\n${negI0.log}`);
-      assert.ok(negI0.log.includes("binfo 9 3 2"), `missing INITRD.IMG must trip require-initrd clause 9:\n${negI0.log}`);
-      assert.ok(negI0.log.includes("handoff 0"), negI0.log);
+      // Negative controls 9-13: INITRD.IMG (missing, 4 MiB + 1 oversize, head/mid/tail tampers)
+      assertNeg("initrd-missing", realKernelPath, ["espsha 0", "initrd 0 1 0 0 1", "binfo 9 3 2"]);
       console.log("NEG_CTRL_initrd-missing PASS initrd=0 binfo_clause=9 handoff=0");
-
-      // Negative control 10: oversized INITRD.IMG (4,194,305 B = 4 MiB + 1 byte)
       const bigInitrdPath = path.join(work, "INITRD-BIG.IMG");
       writeFileSync(bigInitrdPath, Buffer.concat([initrdBytes, Buffer.from([0xaa])]));
-      const negI1 = bootOnOvmf(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"), bigInitrdPath);
-      assert.equal(negI1.status, 0, negI1.log);
-      assert.doesNotMatch(negI1.log, /xstat/, negI1.log);
-      assert.ok(negI1.log.includes("initrd 1 1 0 4194305 1"), `oversized INITRD.IMG must refuse pre-read:\n${negI1.log}`);
-      assert.ok(negI1.log.includes("binfo 9 3 2"), negI1.log);
-      assert.ok(negI1.log.includes("handoff 0"), negI1.log);
+      assertNeg("initrd-oversized", realKernelPath, ["initrd 1 1 0 4194305 1", "binfo 9 3 2"], bigInitrdPath);
       console.log("NEG_CTRL_initrd-oversized-4m-plus-1 PASS pre_read_refused=1 handoff=0");
-
-      // Negative controls 11-13: 4 MiB INITRD.IMG single-byte tampers (head, mid 2 MiB, final byte)
-      for (const [label, offset] of [
-        ["initrd-head-0", 0],
-        ["initrd-mid-2m", 2097152],
-        ["initrd-tail-4m", MAX_STREAM_BYTES - 1],
-      ] as const) {
-        const badIPath = path.join(work, `INITRD-BAD-${label}.IMG`);
-        const badI = Buffer.from(initrdBytes);
-        badI[offset] ^= 1;
-        writeFileSync(badIPath, badI);
-        const neg = bootOnOvmf(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"), badIPath);
-        assert.equal(neg.status, 0, `${label}: ${neg.log}`);
-        assert.doesNotMatch(neg.log, /xstat/, neg.log);
-        assert.ok(neg.log.includes("initrd 1 0 4194304 4194304 4"), `${label} must fail SHA-256 with clause 4:\n${neg.log}`);
-        assert.ok(neg.log.includes("binfo 9 3 2"), `${label} must trip require-initrd clause 9:\n${neg.log}`);
-        assert.ok(neg.log.includes("handoff 0"), `${label} must refuse handoff:\n${neg.log}`);
+      for (const [label, offset] of [["initrd-head-0", 0], ["initrd-mid-2m", 2097152], ["initrd-tail-4m", MAX_STREAM_BYTES - 1]] as const) {
+        assertNeg(label, realKernelPath, ["initrd 1 0 4194304 4194304 4", "binfo 9 3 2"], writeMut(`INITRD-BAD-${label}.IMG`, initrdBytes, (b) => { b[offset] ^= 1; }));
         console.log(`NEG_CTRL_${label} PASS ishar=4 binfo_clause=9 handoff=0`);
+      }
+
+      // Live OVMF KVM negative controls 14-18: malformed ELF64 PT_LOAD headers on ESP
+      const elfHeaderNegs: ReadonlyArray<[string, (b: Buffer) => void, number]> = [
+        ["elf-overlap-ptload", (b) => { b.writeBigUInt64LE(0x110000n, 192); b.writeBigUInt64LE(0x110000n, 200); }, 43],
+        ["elf-unaligned-paddr", (b) => { b.writeBigUInt64LE(0x1a6001n, 192); b.writeBigUInt64LE(0x1a6001n, 200); }, 27],
+        ["elf-huge-memsz", (b) => { b.writeBigUInt64LE(67108865n, 272); }, 25],
+        ["elf-filesz-gt-memsz", (b) => { b.writeBigUInt64LE(0x27000n, 152); }, 23],
+        ["elf-wx-rwx", (b) => { b.writeUInt32LE(7, 68); }, 29],
+      ];
+      for (const [label, mutate, clause] of elfHeaderNegs) {
+        assertNeg(label, writeMut(`KERNEL-${label}.ELF`, realKernelBytes, mutate), [`kelf ${clause} `, "espsha 1", "kload 0 0 0 0"], initrdPath);
+        console.log(`NEG_CTRL_${label} PASS kelf=${clause} kload=0 handoff=0`);
       }
     } finally {
       rmSync(work, { recursive: true, force: true });

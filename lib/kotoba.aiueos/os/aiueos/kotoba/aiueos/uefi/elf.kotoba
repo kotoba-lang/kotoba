@@ -1,5 +1,8 @@
 (ns aiueos.uefi.elf
-  (:export [u8 u16 u32 u64 segment-reason admit entry-point segment-field]))
+  (:export [u8 u16 u32 u64 segment-reason admit entry-point segment-field
+            ph-offset ph-count ph-vaddr ph-align page-span-bytes is-pow2
+            segs-overlap load-segment-reason admit-kernel
+            count-load-segments count-bss-segments total-load-pages]))
 
 ;; The PT_LOAD admission contract, for a BOOTX64.EFI written in Kotoba.
 ;;
@@ -157,3 +160,227 @@
             4)
           3)
         2))))
+
+;; ---------------------------------------------------------------------------
+;; Multi-segment real-kernel ELF64 admission (KOTOBA-1045 / KOTOBA-1048 Slice 4)
+;; ---------------------------------------------------------------------------
+;; Admits real AIUEOS KERNEL.ELF images (1..32 program headers, 1..16 PT_LOAD
+;; segments, non-PT_LOAD headers like PT_GNU_STACK/PT_NOTE skipped after table
+;; bounds check, .bss and NOLOAD segments where p_memsz >= p_filesz, strict W^X,
+;; identity-mapped p_vaddr == p_paddr, power-of-two p_align congruence, 4 KiB
+;; page-granularity pairwise non-overlap across all PT_LOAD pairs, e_entry
+;; inside an executable R-X PT_LOAD segment, total page-rounded RAM <= 64 MiB).
+;; Legacy `admit` / `segment-reason` above remain untouched for ADR-0180
+;; backwards compatibility with loader-probe.kotoba and uefi-elf-admit-v1.edn.
+;;
+;; Return codes (0 = admitted):
+;;    1  image-len < 64 or win < 64
+;;    2  e_ident magic is not 7f 45 4c 46
+;;    3  e_ident[4] != 2 (ELFCLASS64) or e_ident[5] != 1 (ELFDATA2LSB)
+;;    4  e_type != 2 (ET_EXEC)
+;;    5  e_machine != 62 (EM_X86_64)
+;;    6  e_phentsize != 56
+;;    7  e_phnum < 1 or e_phnum > 32
+;;    8  e_phoff < 64 or e_phoff is not 8-byte aligned
+;;    9  program header table falls outside win or image-len
+;;   2c  a PT_LOAD segment refused by load-segment-reason clause c (2..11):
+;;         2  p_memsz <= 0
+;;         3  p_filesz < 0 or p_filesz > p_memsz
+;;         4  p_paddr < 1 MiB (0x100000)
+;;         5  p_memsz > 64 MiB (67108864)
+;;         6  p_paddr + p_memsz > 1 GiB (overflow-safe)
+;;         7  p_paddr not 4 KiB page-aligned
+;;         8  p_offset < 0 or p_offset + p_filesz > image-len (overflow-safe)
+;;         9  W^X violation (PF_W|PF_X), zero flags, or unknown flag bits
+;;        10  p_align invalid (neg, > 2 MiB, non-pow2, or offset/paddr mismatch)
+;;        11  p_vaddr != p_paddr (non-identity load address)
+;;   40  zero PT_LOAD segments
+;;   41  more than 16 PT_LOAD segments
+;;   42  e_entry not inside any executable (PF_X, non-PF_W) PT_LOAD segment
+;;   43  two PT_LOAD segments overlap at 4 KiB page granularity
+;;   44  total page-rounded PT_LOAD memory exceeds 64 MiB
+
+(defn ph-offset [base win] (u64 base win 32))
+(defn ph-count [base win] (u16 base win 56))
+(defn ph-vaddr [base win seg-off] (u64 base win (+ seg-off 16)))
+(defn ph-align [base win seg-off] (u64 base win (+ seg-off 48)))
+
+(defn page-span-bytes [memsz]
+  (* 4096 (quot (+ memsz 4095) 4096)))
+
+(defn is-pow2 [x]
+  (if (<= x 0) 0
+    (if (= (bit-and x (- x 1)) 0) 1 0)))
+
+(defn- rem-pos [x m]
+  (- x (* m (quot x m))))
+
+(defn- align-ok [offset paddr palign]
+  (if (< palign 0) 0
+    (if (> palign 2097152) 0
+      (if (<= palign 1) 1
+        (if (= (is-pow2 palign) 1)
+          (if (= (rem-pos offset palign) (rem-pos paddr palign)) 1 0)
+          0)))))
+
+(defn- wx-flags-ok [flags]
+  (if (= flags 0) 0
+    (if (= (bit-and flags 7) flags)
+      (if (= (bit-and flags 3) 3) 0 1)
+      0)))
+
+;; Page-granularity overlap check (precondition: p0/p1 >= 1 MiB and p+m <= 1 GiB).
+(defn segs-overlap [p0 m0 p1 m1]
+  (let [e0 (+ p0 (page-span-bytes m0))
+        e1 (+ p1 (page-span-bytes m1))]
+    (if (> e0 p1)
+      (if (> e1 p0) 1 0)
+      0)))
+
+(defn load-segment-reason [base win image-len seg-off]
+  (let [type (segment-field base win seg-off 0)
+        flags (segment-field base win seg-off 1)
+        offset (segment-field base win seg-off 2)
+        vaddr (ph-vaddr base win seg-off)
+        paddr (segment-field base win seg-off 3)
+        filesz (segment-field base win seg-off 4)
+        memsz (segment-field base win seg-off 5)
+        palign (ph-align base win seg-off)]
+    (if (= type 1)
+      (if (<= memsz 0) 2
+        (if (< filesz 0) 3
+          (if (> filesz memsz) 3
+            (if (< paddr 1048576) 4
+              (if (> memsz 67108864) 5
+                (if (> paddr (- 1073741824 memsz)) 6
+                  (if (= (bit-and paddr 4095) 0)
+                    (if (< offset 0) 8
+                      (if (> offset image-len) 8
+                        (if (> filesz (- image-len offset)) 8
+                          (if (= (wx-flags-ok flags) 1)
+                            (if (= (align-ok offset paddr palign) 1)
+                              (if (= vaddr paddr) 0 11)
+                              10)
+                            9))))
+                    7)))))))
+      1)))
+
+(defn- check-segs-loop [base win image-len phoff phnum i nload total-mem entry entry-ok]
+  (if (= i phnum)
+    (if (= nload 0) 40
+      (if (> nload 16) 41
+        (if (> total-mem 67108864) 44
+          (if (= entry-ok 1) 0 42))))
+    (let [seg-off (+ phoff (* i 56))
+          t (segment-field base win seg-off 0)]
+      (if (= t 1)
+        (let [r (load-segment-reason base win image-len seg-off)]
+          (if (> r 0)
+            (+ 20 r)
+            (let [flags (segment-field base win seg-off 1)
+                  paddr (segment-field base win seg-off 3)
+                  memsz (segment-field base win seg-off 5)
+                  span (page-span-bytes memsz)
+                  next-mem (+ total-mem span)
+                  in-exec (if (= (bit-and flags 1) 1)
+                            (if (< entry paddr) 0
+                              (if (< entry (+ paddr memsz)) 1 0))
+                            0)
+                  next-ok (if (= entry-ok 1) 1 in-exec)]
+              (if (> next-mem 67108864)
+                44
+                (check-segs-loop base win image-len phoff phnum
+                                 (+ i 1) (+ nload 1) next-mem entry next-ok)))))
+        (check-segs-loop base win image-len phoff phnum
+                         (+ i 1) nload total-mem entry entry-ok)))))
+
+(defn- check-pair-inner [base win phoff phnum p0 m0 j]
+  (if (= j phnum) 0
+    (let [seg-j (+ phoff (* j 56))
+          tj (segment-field base win seg-j 0)]
+      (if (= tj 1)
+        (let [p1 (segment-field base win seg-j 3)
+              m1 (segment-field base win seg-j 5)]
+          (if (= (segs-overlap p0 m0 p1 m1) 1) 43
+            (check-pair-inner base win phoff phnum p0 m0 (+ j 1))))
+        (check-pair-inner base win phoff phnum p0 m0 (+ j 1))))))
+
+(defn- check-pairs-outer [base win phoff phnum i]
+  (if (= i phnum) 0
+    (let [seg-i (+ phoff (* i 56))
+          ti (segment-field base win seg-i 0)]
+      (if (= ti 1)
+        (let [p0 (segment-field base win seg-i 3)
+              m0 (segment-field base win seg-i 5)
+              r (check-pair-inner base win phoff phnum p0 m0 (+ i 1))]
+          (if (> r 0) r
+            (check-pairs-outer base win phoff phnum (+ i 1))))
+        (check-pairs-outer base win phoff phnum (+ i 1))))))
+
+(defn admit-kernel [base win image-len]
+  (if (< image-len 64) 1
+    (if (< win 64) 1
+      (let [magic (u32 base win 0)
+            class (u8 base win 4)
+            data-enc (u8 base win 5)
+            type (u16 base win 16)
+            machine (u16 base win 18)
+            phentsize (u16 base win 54)
+            phnum (u16 base win 56)
+            phoff (u64 base win 32)
+            entry (entry-point base win)]
+        (if (= magic 1179403647)
+          (if (= class 2)
+            (if (= data-enc 1)
+              (if (= type 2)
+                (if (= machine 62)
+                  (if (= phentsize 56)
+                    (if (< phnum 1) 7
+                      (if (> phnum 32) 7
+                        (if (< phoff 64) 8
+                          (if (= (bit-and phoff 7) 0)
+                            (let [phbytes (* phnum 56)]
+                              (if (> phoff (- win phbytes)) 9
+                                (if (> phoff (- image-len phbytes)) 9
+                                  (let [sr (check-segs-loop base win image-len phoff phnum
+                                                            0 0 0 entry 0)]
+                                    (if (> sr 0) sr
+                                      (check-pairs-outer base win phoff phnum 0))))))
+                            8))))
+                    6)
+                  5)
+                4)
+              3)
+            3)
+          2)))))
+
+(defn- count-load-loop [base win phoff phnum i acc]
+  (if (= i phnum) acc
+    (let [t (segment-field base win (+ phoff (* i 56)) 0)]
+      (count-load-loop base win phoff phnum (+ i 1) (if (= t 1) (+ acc 1) acc)))))
+
+(defn count-load-segments [base win]
+  (count-load-loop base win (ph-offset base win) (ph-count base win) 0 0))
+
+(defn- count-bss-loop [base win phoff phnum i acc]
+  (if (= i phnum) acc
+    (let [so (+ phoff (* i 56))
+          t (segment-field base win so 0)
+          fs (segment-field base win so 4)
+          ms (segment-field base win so 5)]
+      (count-bss-loop base win phoff phnum (+ i 1)
+                      (if (= t 1) (if (> ms fs) (+ acc 1) acc) acc)))))
+
+(defn count-bss-segments [base win]
+  (count-bss-loop base win (ph-offset base win) (ph-count base win) 0 0))
+
+(defn- total-pages-loop [base win phoff phnum i acc]
+  (if (= i phnum) acc
+    (let [so (+ phoff (* i 56))
+          t (segment-field base win so 0)
+          ms (segment-field base win so 5)]
+      (total-pages-loop base win phoff phnum (+ i 1)
+                        (if (= t 1) (+ acc (quot (+ ms 4095) 4096)) acc)))))
+
+(defn total-load-pages [base win]
+  (total-pages-loop base win (ph-offset base win) (ph-count base win) 0 0))
