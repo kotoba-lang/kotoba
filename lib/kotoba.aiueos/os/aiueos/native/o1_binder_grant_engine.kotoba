@@ -1,0 +1,1112 @@
+(ns aiueos.native.o1-binder-grant-engine
+  ;; KOTOBA-1049 (parent KOTOBA-1045, Track 3 ipc/hal/security - M2 Wave 2):
+  ;; Pure-Kotoba Dual-ISA (x86_64-aiueos-kernel-v1 & aarch64-aiueos-kernel-v1)
+  ;; Binder wire-protocol parcel serializer/deserializer & transaction router,
+  ;; monotonic-seal ashmem/dma-buf shared-buffer slot isolation, and SELinux <->
+  ;; kotoba.grant 5-way intersection default-deny bridge.
+  ;;
+  ;; Strict purity / Dual-ISA invariants:
+  ;;   - exactly 8 exported symbols, <= 5 scalar :i64 params on EVERY function
+  ;;   - zero C, zero assembly, zero hardware ports, zero MMIO, zero .bss,
+  ;;     zero globals, zero atomics, zero heap allocation
+  ;;   - zero internal calls to exported shims (E7106), zero bit-shift-left (E2101)
+  ;;   - zero self-recursive OP-CALL cycles (loop/recur for all bounded scans)
+  ;;   - caller passes bounded 4096 B arena and bounded parcel buffers, every
+  ;;     access narrowed with paired extent + kernel-subregion
+  ;;
+  ;; Arena layout (4096 B, 8-byte aligned):
+  ;;   [0..128)     Header & telemetry (16 x u64):
+  ;;                  +0 magic ("BNDGRANT")  +8 init(1)       +16 current_epoch
+  ;;                  +24 next_tx_id         +32 next_handle  +40 tx_depth(0..4)
+  ;;                  +48 tx_sent_count      +56 tx_reply_cnt +64 grant_allow_cnt
+  ;;                  +72 grant_deny_cnt     +80 last_audit   +88 next_gen
+  ;;                  +96 death_notif_cnt    +104 parcel_ok   +112 parcel_err
+  ;;   [128..384)   Process table (8 x 32 B):
+  ;;                  +0 pid|dom   +8 uid|flags(b0=alive,b1=revoked)   +16 cap_mask   +24 epoch|death_pending
+  ;;   [384..640)   Service nodes (8 x 32 B, nid 1..7):
+  ;;                  +0 owner_pid|alive   +8 tag|data_class   +16 required_cap   +24 strong_refs|gen
+  ;;   [640..1152)  Handles (16 x 32 B):
+  ;;                  +0 holder_pid|lhdl   +8 nid|refcount   +16 gen|flags(b0=lnk,b1=dead,b2=done)   +24 ops
+  ;;   [1152..1664) Transactions (8 x 64 B):
+  ;;                  +0 tx_id|state(1=inf,2=rep,3=ow)   +8 spid|tpid   +16 nid|flags
+  ;;                  +24 code|attached_rid   +32 epoch|reply_code   +40 dsz   +48 osz   +56 payload0
+  ;;   [1664..2176) Ashmem/dma-buf (8 x 64 B, rid 1..7):
+  ;;                  +0 owner_pid|state(1=pin,2=unpin,3=purged)   +8 prot|seals(b0=S,b1=SH,b2=GR,b3=WR)
+  ;;                  +16 refcount|pin_count   +24 size   +32 acl_mask   +40 dma|gen   +48 w0   +56 w1
+  ;;   [2176..2688) SELinux policy (16 x 32 B):
+  ;;                  +0 cdom|tdom   +8 dclass|active   +16 allow_ops   +24 neverallow_ops
+  ;;
+  ;; Binder wire UAPI (64-bit):
+  ;;   binder_transaction_data (64 B):
+  ;;     +0 tgt_handle(u64) +8 cookie(u64) +16 code(u32) +20 flags(u32)
+  ;;     +24 sender_pid(u32) +28 sender_euid(u32) +32 dsize(u64)
+  ;;     +40 osize(u64) +48 doff(u64) +56 ooff(u64)
+  ;;   flat_binder_object (24 B):
+  ;;     +0 hdr_type(u32) +4 flags(u32) +8 obj_id(u64) +16 cookie(u64)
+  (:export [o1_bg_init
+            o1_bg_grant_ctl
+            o1_bg_service
+            o1_bg_parcel_check
+            o1_bg_tx
+            o1_bg_ashmem
+            o1_bg_shm_rw
+            o1_bg_query]))
+
+;; ---------------------------------------------------------------------------
+;; Constants & bit helpers
+;; ---------------------------------------------------------------------------
+
+(defn- arena-magic [] :i64 4777832325433871956)
+(defn- u32-mask [] :i64 4294967295)
+(defn- u16-mask [] :i64 65535)
+(defn- max-refcount [] :i64 65535)
+(defn- max-tx-depth [] :i64 4)
+(defn- max-ashmem-sz [] :i64 67108864)
+(defn- max-user-id [] :i64 281474976710655)
+
+(defn- binder-type-binder [] :i64 1935813253)
+(defn- binder-type-handle [] :i64 1936206469)
+(defn- binder-type-fd [] :i64 1717840517)
+
+(defn- bc-transaction [] :i64 1077961472)
+(defn- bc-reply [] :i64 1077961473)
+(defn- bc-acquire [] :i64 1074029317)
+(defn- bc-release [] :i64 1074029318)
+(defn- bc-dead-done [] :i64 1074291472)
+
+(defn- br-transaction [] :i64 2151707138)
+(defn- br-reply [] :i64 2151707139)
+(defn- br-failed-reply [] :i64 29201)
+
+(defn- slot-bit [slot :i64] :i64
+  (cond
+    (= slot 0) 1 (= slot 1) 2 (= slot 2) 4 (= slot 3) 8
+    (= slot 4) 16 (= slot 5) 32 (= slot 6) 64 (= slot 7) 128
+    :else 0))
+
+(defn- lo32 [x :i64] :i64 (bit-and x (u32-mask)))
+(defn- hi32 [x :i64] :i64 (bit-and (u64-shift-right x 32) (u32-mask)))
+(defn- b8 [x :i64 s :i64] :i64 (bit-and (u64-shift-right x s) 255))
+(defn- ptr-smuggled? [v :i64] :bool (or (< v 0) (> v (max-user-id))))
+(defn- bad-arena? [ar :i64 n :i64] :bool (or (= ar 0) (< n 4096) (> n 67108864)))
+
+(defn- proc-off [slot :i64] :i64 (+ 128 (* slot 32)))
+(defn- node-off [nid :i64] :i64 (+ 384 (* nid 32)))
+(defn- hdl-off [idx :i64] :i64 (+ 640 (* idx 32)))
+(defn- tx-off [q :i64] :i64 (+ 1152 (* q 64)))
+(defn- ash-off [rid :i64] :i64 (+ 1664 (* rid 64)))
+(defn- pol-off [i :i64] :i64 (+ 2176 (* i 32)))
+
+(defn- init-ok? [sr :i64 sn :i64] :bool
+  (and (= (kernel-load-u64-4k sr sn 0) (arena-magic))
+       (= (kernel-load-u64-4k sr sn 8) 1)))
+
+(defn- bump64 [sr :i64 sn :i64 off :i64] :i64
+  (let [v (kernel-load-u64-4k sr sn off)
+        w (kernel-store-u64-4k sr sn off (+ v 1))]
+    v))
+
+(defn- set-audit [sr :i64 sn :i64 code :i64] :i64
+  (let [w0 (kernel-store-u64-4k sr sn 80 code)
+        w1 (if (> code 0) (bump64 sr sn 64) (bump64 sr sn 72))]
+    code))
+
+(defn- zero-words [sr :i64 sn :i64 n :i64] :i64
+  (loop [i 0]
+    (if (>= i n)
+      0
+      (let [w (kernel-store-u64-4k sr sn (* i 8) 0)]
+        (recur (+ i 1))))))
+
+(defn- pr-u64 [pr :i64 plen :i64 off :i64] :i64
+  (bit-or (kernel-load-u32-4k pr plen off)
+          (* (kernel-load-u32-4k pr plen (+ off 4)) 4294967296)))
+
+(defn- pr-w64 [pr :i64 plen :i64 off :i64 v :i64] :i64
+  (let [w0 (kernel-store-u32-4k pr plen off (lo32 v))
+        w1 (kernel-store-u32-4k pr plen (+ off 4) (hi32 v))]
+    v))
+
+;; ---------------------------------------------------------------------------
+;; Bounded non-recursive table scans (loop/recur)
+;; ---------------------------------------------------------------------------
+
+(defn- find-proc [sr :i64 sn :i64 pid :i64] :i64
+  (loop [slot 0]
+    (if (>= slot 8)
+      -204
+      (if (= (kernel-load-u32-4k sr sn (proc-off slot)) pid)
+        slot
+        (recur (+ slot 1))))))
+
+(defn- find-free-proc [sr :i64 sn :i64] :i64
+  (loop [slot 0]
+    (cond
+      (>= slot 8) -952
+      (= (kernel-load-u32-4k sr sn (proc-off slot)) 0) slot
+      :else (recur (+ slot 1)))))
+
+(defn- find-free-node [sr :i64 sn :i64] :i64
+  (loop [nid 1]
+    (cond
+      (>= nid 8) -952
+      (= (kernel-load-u32-4k sr sn (node-off nid)) 0) nid
+      :else (recur (+ nid 1)))))
+
+(defn- find-node-by-tag [sr :i64 sn :i64 tag :i64] :i64
+  (loop [nid 1]
+    (if (>= nid 8)
+      -203
+      (let [b (node-off nid)]
+        (if (and (> (kernel-load-u32-4k sr sn b) 0)
+                 (= (kernel-load-u32-4k sr sn (+ b 4)) 1)
+                 (= (kernel-load-u32-4k sr sn (+ b 8)) tag))
+          nid
+          (recur (+ nid 1)))))))
+
+(defn- find-free-hdl [sr :i64 sn :i64] :i64
+  (loop [idx 0]
+    (cond
+      (>= idx 16) -952
+      (= (kernel-load-u32-4k sr sn (+ (hdl-off idx) 4)) 0) idx
+      :else (recur (+ idx 1)))))
+
+(defn- find-hdl [sr :i64 sn :i64 hpid :i64 lhdl :i64] :i64
+  (loop [idx 0]
+    (if (>= idx 16)
+      -203
+      (let [b (hdl-off idx)]
+        (if (and (= (kernel-load-u32-4k sr sn b) hpid)
+                 (= (kernel-load-u32-4k sr sn (+ b 4)) lhdl))
+          idx
+          (recur (+ idx 1)))))))
+
+(defn- find-free-tx [sr :i64 sn :i64] :i64
+  (loop [q 0]
+    (cond
+      (>= q 8) -952
+      (= (kernel-load-u32-4k sr sn (+ (tx-off q) 4)) 0) q
+      :else (recur (+ q 1)))))
+
+(defn- find-tx [sr :i64 sn :i64 tid :i64] :i64
+  (loop [q 0]
+    (if (>= q 8)
+      -203
+      (let [b (tx-off q)]
+        (if (and (> (kernel-load-u32-4k sr sn (+ b 4)) 0)
+                 (= (kernel-load-u32-4k sr sn b) tid))
+          q
+          (recur (+ q 1)))))))
+
+(defn- find-free-ash [sr :i64 sn :i64] :i64
+  (loop [rid 1]
+    (cond
+      (>= rid 8) -952
+      (= (kernel-load-u32-4k sr sn (+ (ash-off rid) 4)) 0) rid
+      :else (recur (+ rid 1)))))
+
+(defn- find-free-pol [sr :i64 sn :i64] :i64
+  (loop [i 0]
+    (cond
+      (>= i 16) -952
+      (= (kernel-load-u32-4k sr sn (+ (pol-off i) 12)) 0) i
+      :else (recur (+ i 1)))))
+
+;; ---------------------------------------------------------------------------
+;; SELinux <-> kotoba.grant 5-way intersection default-deny bridge
+;; Factors: (caller_domain, service_cap, op_mask, data_class, grant_epoch)
+;; ---------------------------------------------------------------------------
+
+(defn- collect-pol-allow [sr :i64 sn :i64 dc :i64 cd-td :i64] :i64
+  (let [cd (b8 cd-td 0)
+        td (b8 cd-td 8)]
+    (loop [i 0 acc 0]
+      (if (>= i 16)
+        acc
+        (let [b (pol-off i)]
+          (if (and (= (kernel-load-u32-4k sr sn (+ b 12)) 1)
+                   (= (kernel-load-u32-4k sr sn b) cd)
+                   (= (kernel-load-u32-4k sr sn (+ b 4)) td)
+                   (= (kernel-load-u32-4k sr sn (+ b 8)) dc))
+            (recur (+ i 1) (bit-or acc (kernel-load-u64-4k sr sn (+ b 16))))
+            (recur (+ i 1) acc)))))))
+
+(defn- collect-pol-never [sr :i64 sn :i64 dc :i64 cd-td :i64] :i64
+  (let [cd (b8 cd-td 0)
+        td (b8 cd-td 8)]
+    (loop [i 0 acc 0]
+      (if (>= i 16)
+        acc
+        (let [b (pol-off i)]
+          (if (and (= (kernel-load-u32-4k sr sn (+ b 12)) 1)
+                   (or (= (kernel-load-u32-4k sr sn b) 0)
+                       (= (kernel-load-u32-4k sr sn b) cd))
+                   (= (kernel-load-u32-4k sr sn (+ b 4)) td)
+                   (= (kernel-load-u32-4k sr sn (+ b 8)) dc))
+            (recur (+ i 1) (bit-or acc (kernel-load-u64-4k sr sn (+ b 24))))
+            (recur (+ i 1) acc)))))))
+
+;; target-info = cpid | (target_dom<<8) | (data_class<<16) | (grant_epoch<<24)
+;; req-info    = op_mask | (service_cap<<32)
+(defn- grant-5way-core [sr :i64 sn :i64 target-info :i64 req-info :i64] :i64
+  (let [cpid (b8 target-info 0)
+        tdom (b8 target-info 8)
+        dc (b8 target-info 16)
+        req-ep (bit-and (u64-shift-right target-info 24) (u32-mask))
+        op-mask (lo32 req-info)
+        svc-cap (hi32 req-info)
+        pslot (find-proc sr sn cpid)
+        cur-ep (kernel-load-u64-4k sr sn 16)]
+    (cond
+      (< pslot 0) (set-audit sr sn -221)
+      (or (= tdom 0) (= tdom 255) (= dc 0) (= dc 255) (= op-mask 0) (= svc-cap 0))
+        (set-audit sr sn -220)
+      (or (< tdom 1) (> tdom 6) (< dc 1) (> dc 5))
+        (set-audit sr sn -223)
+      :else
+        (let [pb (proc-off pslot)
+              cdom (kernel-load-u32-4k sr sn (+ pb 4))
+              pflags (kernel-load-u32-4k sr sn (+ pb 12))
+              pcap (kernel-load-u64-4k sr sn (+ pb 16))
+              pepoch (kernel-load-u32-4k sr sn (+ pb 24))
+              cd-td (bit-or cdom (* tdom 256))
+              allowed (collect-pol-allow sr sn dc cd-td)
+              never (collect-pol-never sr sn dc cd-td)]
+          (cond
+            (or (= (bit-and pflags 1) 0) (< cdom 1) (> cdom 6))
+              (set-audit sr sn -221)
+            (or (= (bit-and pflags 2) 2)
+                (= req-ep 0)
+                (not (= req-ep cur-ep))
+                (not (= pepoch cur-ep)))
+              (set-audit sr sn -224)
+            (not (= (bit-and pcap svc-cap) svc-cap))
+              (set-audit sr sn -222)
+            (or (not (= (bit-and op-mask never) 0))
+                (not (= (bit-and op-mask 64) 0)))
+              (set-audit sr sn -225)
+            (= (bit-and allowed op-mask) op-mask)
+              (set-audit sr sn 1)
+            :else
+              (set-audit sr sn -221))))))
+
+;; ---------------------------------------------------------------------------
+;; Process death notification (loop/recur)
+;; ---------------------------------------------------------------------------
+
+(defn- bump-death-holder [sr :i64 sn :i64 hpid :i64] :i64
+  (let [s (find-proc sr sn hpid)]
+    (if (< s 0)
+      0
+      (let [b (proc-off s)
+            w (kernel-store-u32-4k sr sn (+ b 28) (lo32 (+ (kernel-load-u32-4k sr sn (+ b 28)) 1)))
+            g (bump64 sr sn 96)]
+        1))))
+
+(defn- notify-dead-refs [sr :i64 sn :i64 nid :i64] :i64
+  (loop [idx 0 cnt 0]
+    (if (>= idx 16)
+      cnt
+      (let [b (hdl-off idx)
+            lhdl (kernel-load-u32-4k sr sn (+ b 4))
+            rnid (kernel-load-u32-4k sr sn (+ b 8))
+            flg (kernel-load-u32-4k sr sn (+ b 20))]
+        (if (and (> lhdl 0) (= rnid nid) (= (bit-and flg 1) 1) (= (bit-and flg 2) 0))
+          (let [w (kernel-store-u32-4k sr sn (+ b 20) (bit-or flg 2))
+                bd (bump-death-holder sr sn (kernel-load-u32-4k sr sn b))]
+            (recur (+ idx 1) (+ cnt bd)))
+          (recur (+ idx 1) cnt))))))
+
+(defn- kill-owned-nodes [sr :i64 sn :i64 pid :i64] :i64
+  (loop [nid 1 cnt 0]
+    (if (>= nid 8)
+      cnt
+      (let [b (node-off nid)]
+        (if (and (= (kernel-load-u32-4k sr sn b) pid)
+                 (= (kernel-load-u32-4k sr sn (+ b 4)) 1))
+          (let [w (kernel-store-u32-4k sr sn (+ b 4) 0)
+                nc (notify-dead-refs sr sn nid)]
+            (recur (+ nid 1) (+ cnt nc)))
+          (recur (+ nid 1) cnt))))))
+
+;; ---------------------------------------------------------------------------
+;; Grant / policy / process control core
+;; ---------------------------------------------------------------------------
+
+(defn- grant-ctl-core [sr :i64 sn :i64 op :i64 a0 :i64 a1 :i64] :i64
+  (cond
+    (= op 1)
+      (let [cd (b8 a0 0) td (b8 a0 8) dc (b8 a0 16) act (b8 a0 24)]
+        (cond
+          (or (< cd 0) (> cd 6) (< td 1) (> td 6) (< dc 1) (> dc 5) (not (= act 1))) -223
+          :else
+            (let [idx (find-free-pol sr sn)]
+              (if (< idx 0)
+                idx
+                (let [b (pol-off idx)
+                      w0 (kernel-store-u32-4k sr sn b (lo32 cd))
+                      w1 (kernel-store-u32-4k sr sn (+ b 4) (lo32 td))
+                      w2 (kernel-store-u32-4k sr sn (+ b 8) (lo32 dc))
+                      w3 (kernel-store-u32-4k sr sn (+ b 12) 1)
+                      w4 (kernel-store-u64-4k sr sn (+ b 16) (lo32 a1))
+                      w5 (kernel-store-u64-4k sr sn (+ b 24) (hi32 a1))]
+                  idx)))))
+    (= op 2)
+      (let [pid (b8 a0 0) dom (b8 a0 8) uid (bit-and (u64-shift-right a0 16) (u32-mask))]
+        (cond
+          (or (< pid 1) (> pid 255) (< dom 1) (> dom 6) (< a1 0)) -951
+          (>= (find-proc sr sn pid) 0) -952
+          :else
+            (let [slot (find-free-proc sr sn)]
+              (if (< slot 0)
+                slot
+                (let [b (proc-off slot)
+                      w0 (kernel-store-u32-4k sr sn b (lo32 pid))
+                      w1 (kernel-store-u32-4k sr sn (+ b 4) (lo32 dom))
+                      w2 (kernel-store-u32-4k sr sn (+ b 8) (lo32 uid))
+                      w3 (kernel-store-u32-4k sr sn (+ b 12) 1)
+                      w4 (kernel-store-u64-4k sr sn (+ b 16) a1)
+                      w5 (kernel-store-u32-4k sr sn (+ b 24) (lo32 (kernel-load-u64-4k sr sn 16)))
+                      w6 (kernel-store-u32-4k sr sn (+ b 28) 0)]
+                  slot)))))
+    (= op 3)
+      (let [slot (find-proc sr sn a0)]
+        (if (< slot 0)
+          -204
+          (let [b (proc-off slot)
+                w (kernel-store-u32-4k sr sn (+ b 12) (bit-or (kernel-load-u32-4k sr sn (+ b 12)) 2))]
+            1)))
+    (= op 4)
+      (let [nxt (+ (kernel-load-u64-4k sr sn 16) 1)
+            w (kernel-store-u64-4k sr sn 16 nxt)]
+        nxt)
+    (= op 5)
+      (let [slot (find-proc sr sn a0)]
+        (cond
+          (< slot 0) -204
+          (not (= (bit-and (kernel-load-u32-4k sr sn (+ (proc-off slot) 12)) 2) 0)) -224
+          :else
+            (let [b (proc-off slot)
+                  ep (lo32 (kernel-load-u64-4k sr sn 16))
+                  w0 (kernel-store-u64-4k sr sn (+ b 16) a1)
+                  w1 (kernel-store-u32-4k sr sn (+ b 24) ep)]
+              ep)))
+    (= op 6)
+      (grant-5way-core sr sn a0 a1)
+    (= op 7)
+      (let [slot (find-proc sr sn a0)]
+        (if (< slot 0)
+          -204
+          (let [b (proc-off slot)
+                w (kernel-store-u32-4k sr sn (+ b 12) 2)]
+            (kill-owned-nodes sr sn a0))))
+    :else -951))
+
+;; ---------------------------------------------------------------------------
+;; Service node & handle table core (acquire/release/death)
+;; ---------------------------------------------------------------------------
+
+(defn- handle-acquire-core [sr :i64 sn :i64 pid :i64 lhdl :i64] :i64
+  (let [idx (find-hdl sr sn pid lhdl)]
+    (if (< idx 0)
+      -203
+      (let [b (hdl-off idx)
+            rc (kernel-load-u32-4k sr sn (+ b 12))]
+        (if (>= rc (max-refcount))
+          -206
+          (let [nrc (+ rc 1)
+                w (kernel-store-u32-4k sr sn (+ b 12) (lo32 nrc))]
+            nrc))))))
+
+(defn- handle-release-core [sr :i64 sn :i64 pid :i64 lhdl :i64] :i64
+  (let [idx (find-hdl sr sn pid lhdl)]
+    (if (< idx 0)
+      -203
+      (let [b (hdl-off idx)
+            rc (kernel-load-u32-4k sr sn (+ b 12))]
+        (if (<= rc 0)
+          -206
+          (let [nrc (- rc 1)
+                nid (kernel-load-u32-4k sr sn (+ b 8))
+                w (kernel-store-u32-4k sr sn (+ b 12) (lo32 nrc))]
+            (if (= nrc 0)
+              (let [nb (node-off nid)
+                    sc (kernel-load-u32-4k sr sn (+ nb 24))
+                    u0 (if (> sc 0) (kernel-store-u32-4k sr sn (+ nb 24) (lo32 (- sc 1))) 0)
+                    z0 (kernel-store-u64-4k sr sn b 0)
+                    z1 (kernel-store-u64-4k sr sn (+ b 8) 0)
+                    z2 (kernel-store-u64-4k sr sn (+ b 16) 0)
+                    z3 (kernel-store-u64-4k sr sn (+ b 24) 0)]
+                0)
+              nrc)))))))
+
+(defn- handle-dead-done-core [sr :i64 sn :i64 pid :i64 lhdl :i64] :i64
+  (let [idx (find-hdl sr sn pid lhdl)
+        pslot (find-proc sr sn pid)]
+    (cond
+      (< idx 0) -203
+      (< pslot 0) -204
+      :else
+        (let [b (hdl-off idx)
+              flg (kernel-load-u32-4k sr sn (+ b 20))]
+          (if (or (= (bit-and flg 2) 0) (not (= (bit-and flg 4) 0)))
+            -208
+            (let [w (kernel-store-u32-4k sr sn (+ b 20) (lo32 (bit-or flg 4)))
+                  pb (proc-off pslot)
+                  pend (kernel-load-u32-4k sr sn (+ pb 28))
+                  np (if (> pend 0) (- pend 1) 0)
+                  pw (kernel-store-u32-4k sr sn (+ pb 28) (lo32 np))]
+              np))))))
+
+(defn- service-core [sr :i64 sn :i64 op :i64 a0 :i64 a1 :i64] :i64
+  (cond
+    (= op 1)
+      (let [opid (b8 a0 0)
+            tag (bit-and (u64-shift-right a0 8) (u16-mask))
+            dc (b8 a0 24)
+            pslot (find-proc sr sn opid)]
+        (cond
+          (or (< pslot 0) (= (bit-and (kernel-load-u32-4k sr sn (+ (proc-off pslot) 12)) 1) 0)) -204
+          (or (< tag 1) (< dc 1) (> dc 5) (<= a1 0)) -951
+          (>= (find-node-by-tag sr sn tag) 0) -952
+          :else
+            (let [nid (find-free-node sr sn)]
+              (if (< nid 0)
+                nid
+                (let [b (node-off nid)
+                      gen (bump64 sr sn 88)
+                      w0 (kernel-store-u32-4k sr sn b (lo32 opid))
+                      w1 (kernel-store-u32-4k sr sn (+ b 4) 1)
+                      w2 (kernel-store-u32-4k sr sn (+ b 8) (lo32 tag))
+                      w3 (kernel-store-u32-4k sr sn (+ b 12) (lo32 dc))
+                      w4 (kernel-store-u64-4k sr sn (+ b 16) a1)
+                      w5 (kernel-store-u32-4k sr sn (+ b 24) 0)
+                      w6 (kernel-store-u32-4k sr sn (+ b 28) (lo32 gen))]
+                  nid)))))
+    (= op 2)
+      (let [cpid (b8 a0 0)
+            tag (bit-and (u64-shift-right a0 8) (u16-mask))
+            pslot (find-proc sr sn cpid)
+            nid (find-node-by-tag sr sn tag)]
+        (cond
+          (< pslot 0) -204
+          (< nid 0) -203
+          :else
+            (let [idx (find-free-hdl sr sn)]
+              (if (< idx 0)
+                idx
+                (let [b (hdl-off idx)
+                      nb (node-off nid)
+                      lhdl (bump64 sr sn 32)
+                      gen (bump64 sr sn 88)
+                      w0 (kernel-store-u32-4k sr sn b (lo32 cpid))
+                      w1 (kernel-store-u32-4k sr sn (+ b 4) (lo32 lhdl))
+                      w2 (kernel-store-u32-4k sr sn (+ b 8) (lo32 nid))
+                      w3 (kernel-store-u32-4k sr sn (+ b 12) 1)
+                      w4 (kernel-store-u32-4k sr sn (+ b 16) (lo32 gen))
+                      w5 (kernel-store-u32-4k sr sn (+ b 20) 0)
+                      w6 (kernel-store-u64-4k sr sn (+ b 24) a1)
+                      nw (kernel-store-u32-4k sr sn (+ nb 24) (lo32 (+ (kernel-load-u32-4k sr sn (+ nb 24)) 1)))]
+                  (lo32 lhdl))))))
+    (= op 3) (handle-acquire-core sr sn a0 a1)
+    (= op 4) (handle-release-core sr sn a0 a1)
+    (= op 5)
+      (let [idx (find-hdl sr sn a0 a1)]
+        (if (< idx 0)
+          -203
+          (let [b (hdl-off idx)
+                w (kernel-store-u32-4k sr sn (+ b 20) (bit-or (kernel-load-u32-4k sr sn (+ b 20)) 1))]
+            1)))
+    (= op 6) (handle-dead-done-core sr sn a0 a1)
+    :else -951))
+
+;; ---------------------------------------------------------------------------
+;; Ashmem / dma-buf shared-buffer slot isolation (monotonic seal)
+;; ---------------------------------------------------------------------------
+
+(defn- ash-write-core [sr :i64 sn :i64 rid-pid :i64 word-idx :i64 val :i64] :i64
+  (let [rid (b8 rid-pid 0)
+        pid (b8 rid-pid 8)
+        pslot (find-proc sr sn pid)]
+    (cond
+      (or (< pslot 0) (= (bit-and (kernel-load-u32-4k sr sn (+ (proc-off pslot) 12)) 1) 0)) -204
+      (not (= (kernel-load-u32-4k sr sn (+ (proc-off pslot) 24)) (lo32 (kernel-load-u64-4k sr sn 16)))) -224
+      (or (< rid 1) (> rid 7)) -214
+      :else
+        (let [ab (ash-off rid)
+              st (kernel-load-u32-4k sr sn (+ ab 4))
+              prot (kernel-load-u32-4k sr sn (+ ab 8))
+              seals (kernel-load-u32-4k sr sn (+ ab 12))
+              acl (kernel-load-u64-4k sr sn (+ ab 32))]
+          (cond
+            (= st 0) -214
+            (= st 3) -215
+            (= (bit-and acl (slot-bit pslot)) 0) -213
+            (or (= (bit-and prot 2) 0) (not (= (bit-and seals 8) 0))) -217
+            (= word-idx 0) (let [w (kernel-store-u64-4k sr sn (+ ab 48) val)] val)
+            (= word-idx 1) (let [w (kernel-store-u64-4k sr sn (+ ab 56) val)] val)
+            :else -214)))))
+
+(defn- ash-read-core [sr :i64 sn :i64 rid-pid :i64 word-idx :i64] :i64
+  (let [rid (b8 rid-pid 0)
+        pid (b8 rid-pid 8)
+        pslot (find-proc sr sn pid)]
+    (cond
+      (or (< pslot 0) (= (bit-and (kernel-load-u32-4k sr sn (+ (proc-off pslot) 12)) 1) 0)) -204
+      (or (< rid 1) (> rid 7)) -214
+      :else
+        (let [ab (ash-off rid)
+              st (kernel-load-u32-4k sr sn (+ ab 4))
+              prot (kernel-load-u32-4k sr sn (+ ab 8))
+              acl (kernel-load-u64-4k sr sn (+ ab 32))]
+          (cond
+            (= st 0) -214
+            (= st 3) -215
+            (= (bit-and acl (slot-bit pslot)) 0) -213
+            (= (bit-and prot 1) 0) -212
+            (= word-idx 0) (kernel-load-u64-4k sr sn (+ ab 48))
+            (= word-idx 1) (kernel-load-u64-4k sr sn (+ ab 56))
+            :else -214)))))
+
+(defn- ash-alloc-core [sr :i64 sn :i64 a0 :i64 size :i64] :i64
+  (let [opid (b8 a0 0)
+        prot (b8 a0 8)
+        is-dma (b8 a0 16)
+        pslot (find-proc sr sn opid)]
+    (cond
+      (or (< pslot 0) (= (bit-and (kernel-load-u32-4k sr sn (+ (proc-off pslot) 12)) 1) 0)) -204
+      (not (= (bit-and (kernel-load-u32-4k sr sn (+ (proc-off pslot) 12)) 2) 0)) -224
+      (= (bit-and (kernel-load-u64-4k sr sn (+ (proc-off pslot) 16)) 8) 0) -213
+      (and (= is-dma 1) (= (bit-and (kernel-load-u64-4k sr sn (+ (proc-off pslot) 16)) 32) 0)) -213
+      (or (<= size 0) (> size (max-ashmem-sz)) (not (= (bit-and size 4095) 0))) -210
+      (or (< prot 0) (> prot 7) (= (bit-and prot 6) 6)) -212
+      (and (not (= is-dma 0)) (not (= is-dma 1))) -951
+      :else
+        (let [rid (find-free-ash sr sn)]
+          (if (< rid 0)
+            rid
+            (let [ab (ash-off rid)
+                  gen (bump64 sr sn 88)
+                  w0 (kernel-store-u32-4k sr sn ab (lo32 opid))
+                  w1 (kernel-store-u32-4k sr sn (+ ab 4) 1)
+                  w2 (kernel-store-u32-4k sr sn (+ ab 8) (lo32 prot))
+                  w3 (kernel-store-u32-4k sr sn (+ ab 12) 0)
+                  w4 (kernel-store-u32-4k sr sn (+ ab 16) 1)
+                  w5 (kernel-store-u32-4k sr sn (+ ab 20) 1)
+                  w6 (kernel-store-u64-4k sr sn (+ ab 24) size)
+                  w7 (kernel-store-u64-4k sr sn (+ ab 32) (slot-bit pslot))
+                  w8 (kernel-store-u32-4k sr sn (+ ab 40) (lo32 is-dma))
+                  w9 (kernel-store-u32-4k sr sn (+ ab 44) (lo32 gen))
+                  w10 (kernel-store-u64-4k sr sn (+ ab 48) 0)
+                  w11 (kernel-store-u64-4k sr sn (+ ab 56) 0)]
+              rid))))))
+
+(defn- ash-op-core [sr :i64 sn :i64 op :i64 a0 :i64 a1 :i64] :i64
+  (let [pid (b8 a0 0)
+        rid (b8 a0 8)
+        pslot (find-proc sr sn pid)]
+    (cond
+      (or (< pslot 0) (= (bit-and (kernel-load-u32-4k sr sn (+ (proc-off pslot) 12)) 1) 0)) -204
+      (or (< rid 1) (> rid 7) (= (kernel-load-u32-4k sr sn (+ (ash-off rid) 4)) 0)) -214
+      (= (bit-and (kernel-load-u64-4k sr sn (+ (ash-off rid) 32)) (slot-bit pslot)) 0) -213
+      :else
+        (let [ab (ash-off rid)
+              opid (kernel-load-u32-4k sr sn ab)
+              st (kernel-load-u32-4k sr sn (+ ab 4))
+              prot (kernel-load-u32-4k sr sn (+ ab 8))
+              seals (kernel-load-u32-4k sr sn (+ ab 12))
+              rc (kernel-load-u32-4k sr sn (+ ab 16))
+              pins (kernel-load-u32-4k sr sn (+ ab 20))
+              sz (kernel-load-u64-4k sr sn (+ ab 24))]
+          (cond
+            (= op 2)
+              (cond
+                (= st 3) -215
+                (not (= opid pid)) -213
+                (not (= (bit-and seals 1) 0)) -217
+                (or (< a1 1) (> a1 15)) -951
+                :else
+                  (let [ns (bit-or seals a1)
+                        np (if (not (= (bit-and ns 8) 0)) (bit-and prot 5) prot)
+                        w0 (kernel-store-u32-4k sr sn (+ ab 12) (lo32 ns))
+                        w1 (kernel-store-u32-4k sr sn (+ ab 8) (lo32 np))]
+                    ns))
+            (= op 3)
+              (cond
+                (= st 3) -215
+                (not (= opid pid)) -213
+                (or (< a1 0) (> a1 7) (= (bit-and a1 6) 6)) -212
+                (and (not (= (bit-and seals 8) 0)) (not (= (bit-and a1 2) 0))) -217
+                :else
+                  (let [w (kernel-store-u32-4k sr sn (+ ab 8) (lo32 a1))] a1))
+            (= op 4)
+              (cond
+                (= st 3) -215
+                (>= pins (max-refcount)) -206
+                :else
+                  (let [np (+ pins 1)
+                        w0 (kernel-store-u32-4k sr sn (+ ab 20) (lo32 np))
+                        w1 (kernel-store-u32-4k sr sn (+ ab 4) 1)]
+                    np))
+            (= op 5)
+              (cond
+                (= st 3) -215
+                (<= pins 0) -214
+                :else
+                  (let [np (- pins 1)
+                        w0 (kernel-store-u32-4k sr sn (+ ab 20) (lo32 np))
+                        w1 (kernel-store-u32-4k sr sn (+ ab 4) (if (= np 0) 2 1))]
+                    np))
+            (= op 6)
+              (cond
+                (= st 3) -215
+                (or (= st 1) (> pins 0)) -216
+                :else
+                  (let [w0 (kernel-store-u64-4k sr sn (+ ab 48) 0)
+                        w1 (kernel-store-u64-4k sr sn (+ ab 56) 0)
+                        w2 (kernel-store-u32-4k sr sn (+ ab 4) 3)]
+                    3))
+            (= op 7)
+              (let [rprot (b8 a0 16)]
+                (cond
+                  (= st 3) -215
+                  (not (= (kernel-load-u32-4k sr sn (+ (proc-off pslot) 24)) (lo32 (kernel-load-u64-4k sr sn 16)))) -224
+                  (or (<= a1 0) (> a1 sz) (not (= (bit-and a1 4095) 0))) -210
+                  (or (< rprot 0) (> rprot 7) (= (bit-and rprot 6) 6)) -212
+                  (and (not (= (bit-and rprot 2) 0)) (not (= (bit-and seals 8) 0))) -217
+                  (not (= (bit-and rprot prot) rprot)) -212
+                  :else 1))
+            (= op 8)
+              (if (<= rc 0)
+                -206
+                (let [nr (- rc 1)
+                      w (kernel-store-u32-4k sr sn (+ ab 16) (lo32 nr))]
+                  nr))
+            :else -951)))))
+
+;; ---------------------------------------------------------------------------
+;; Binder wire-protocol parcel validator & canonicalizer (loop/recur)
+;; ---------------------------------------------------------------------------
+
+(defn- valid-flat-obj [parcel :i64 plen :i64 off :i64] :i64
+  (let [ob (kernel-subregion parcel plen off 24)
+        tp (kernel-load-u32-4k ob 24 0)
+        oid (pr-u64 ob 24 8)
+        ck (pr-u64 ob 24 16)]
+    (cond
+      (or (ptr-smuggled? oid) (ptr-smuggled? ck)) -205
+      (= tp (binder-type-binder)) 1
+      (= tp (binder-type-handle)) (if (not (= ck 0)) -205 1)
+      (= tp (binder-type-fd)) (if (not (= ck 0)) -205 1)
+      :else -203)))
+
+(defn- walk-offsets [parcel :i64 plen :i64 doff-dsz :i64 ooff-cnt :i64] :i64
+  (let [data-off (bit-and doff-dsz (u16-mask))
+        data-sz (bit-and (u64-shift-right doff-dsz 16) (u16-mask))
+        oo (bit-and ooff-cnt (u16-mask))
+        cnt (bit-and (u64-shift-right ooff-cnt 16) (u16-mask))]
+    (loop [i 0 prev-end 0]
+      (if (>= i cnt)
+        cnt
+        (let [esub (kernel-subregion parcel plen (+ oo (* i 8)) 8)
+              obj-off (pr-u64 esub 8 0)]
+          (cond
+            (or (< obj-off 0) (not (= (bit-and obj-off 3) 0))) -202
+            (> obj-off data-sz) -202
+            (< (- data-sz obj-off) 24) -202
+            (< obj-off prev-end) -202
+            :else
+              (let [v (valid-flat-obj parcel plen (+ data-off obj-off))]
+                (if (< v 0)
+                  v
+                  (recur (+ i 1) (+ obj-off 24))))))))))
+
+(defn- parcel-validate-core [parcel :i64 plen :i64] :i64
+  (cond
+    (or (= parcel 0) (< plen 64) (> plen 4096)) -201
+    :else
+      (let [hdr (kernel-subregion parcel plen 0 64)
+            tgt (pr-u64 hdr 64 0)
+            ck (pr-u64 hdr 64 8)
+            flags (kernel-load-u32-4k hdr 64 20)
+            dsize (pr-u64 hdr 64 32)
+            osize (pr-u64 hdr 64 40)
+            doff (pr-u64 hdr 64 48)
+            ooff (pr-u64 hdr 64 56)]
+        (cond
+          (or (ptr-smuggled? tgt) (ptr-smuggled? ck)) -205
+          (not (= (bit-and flags 238) 0)) -201
+          (or (< dsize 0) (< osize 0) (< doff 64) (< ooff 64)) -202
+          (or (not (= (bit-and dsize 3) 0))
+              (not (= (bit-and osize 7) 0))
+              (not (= (bit-and doff 3) 0))
+              (not (= (bit-and ooff 7) 0))) -202
+          (or (> doff plen) (> dsize (- plen doff))
+              (> ooff plen) (> osize (- plen ooff))) -202
+          (and (> dsize 0) (> osize 0)
+               (< doff (+ ooff osize)) (< ooff (+ doff dsize))) -202
+          (> osize 512) -202
+          :else
+            (let [cnt (quot osize 8)
+                  doff-dsz (bit-or doff (* dsize 65536))
+                  ooff-cnt (bit-or ooff (* cnt 65536))]
+              (walk-offsets parcel plen doff-dsz ooff-cnt))))))
+
+(defn- parcel-canonicalize-objs [parcel :i64 plen :i64 doff-ooff :i64 cnt :i64] :i64
+  (let [data-off (bit-and doff-ooff (u16-mask))
+        ooff (bit-and (u64-shift-right doff-ooff 16) (u16-mask))]
+    (loop [i 0]
+      (if (>= i cnt)
+        cnt
+        (let [esub (kernel-subregion parcel plen (+ ooff (* i 8)) 8)
+              obj-off (pr-u64 esub 8 0)
+              ob (kernel-subregion parcel plen (+ data-off obj-off) 24)
+              tp (kernel-load-u32-4k ob 24 0)
+              fl (kernel-load-u32-4k ob 24 4)
+              oid (pr-u64 ob 24 8)
+              ck (pr-u64 ob 24 16)
+              w0 (kernel-store-u32-4k ob 24 0 (lo32 tp))
+              w1 (kernel-store-u32-4k ob 24 4 (bit-and fl 511))
+              w2 (pr-w64 ob 24 8 oid)
+              w3 (pr-w64 ob 24 16 (if (= tp (binder-type-binder)) ck 0))]
+          (recur (+ i 1)))))))
+
+(defn- parcel-encode-roundtrip [parcel :i64 plen :i64] :i64
+  (let [cnt (parcel-validate-core parcel plen)]
+    (if (< cnt 0)
+      cnt
+      (let [hdr (kernel-subregion parcel plen 0 64)
+            tgt (pr-u64 hdr 64 0)
+            ck (pr-u64 hdr 64 8)
+            code (kernel-load-u32-4k hdr 64 16)
+            flags (kernel-load-u32-4k hdr 64 20)
+            spid (kernel-load-u32-4k hdr 64 24)
+            seuid (kernel-load-u32-4k hdr 64 28)
+            dsz (pr-u64 hdr 64 32)
+            osz (pr-u64 hdr 64 40)
+            doff (pr-u64 hdr 64 48)
+            ooff (pr-u64 hdr 64 56)
+            w0 (pr-w64 hdr 64 0 tgt)
+            w1 (pr-w64 hdr 64 8 ck)
+            w2 (kernel-store-u32-4k hdr 64 16 (lo32 code))
+            w3 (kernel-store-u32-4k hdr 64 20 (bit-and flags 17))
+            w4 (kernel-store-u32-4k hdr 64 24 (lo32 spid))
+            w5 (kernel-store-u32-4k hdr 64 28 (lo32 seuid))
+            w6 (pr-w64 hdr 64 32 dsz)
+            w7 (pr-w64 hdr 64 40 osz)
+            w8 (pr-w64 hdr 64 48 doff)
+            w9 (pr-w64 hdr 64 56 ooff)]
+        (parcel-canonicalize-objs parcel plen (bit-or doff (* ooff 65536)) cnt)))))
+
+;; ---------------------------------------------------------------------------
+;; Process FD objects inside a validated parcel on BC_TRANSACTION (loop/recur)
+;; ---------------------------------------------------------------------------
+
+(defn- transfer-one-fd [sr :i64 sn :i64 st :i64 rid :i64] :i64
+  (let [sslot (bit-and st 7)
+        tslot (bit-and (u64-shift-right st 3) 7)]
+    (cond
+      (or (< rid 1) (> rid 7)) -214
+      :else
+        (let [ab (ash-off rid)
+              ast (kernel-load-u32-4k sr sn (+ ab 4))
+              acl (kernel-load-u64-4k sr sn (+ ab 32))
+              rc (kernel-load-u32-4k sr sn (+ ab 16))]
+          (cond
+            (= ast 0) -214
+            (= ast 3) -215
+            (= (bit-and acl (slot-bit sslot)) 0) -213
+            (>= rc (max-refcount)) -206
+            :else
+              (let [w0 (kernel-store-u64-4k sr sn (+ ab 32) (bit-or acl (slot-bit tslot)))
+                    w1 (kernel-store-u32-4k sr sn (+ ab 16) (lo32 (+ rc 1)))]
+                rid))))))
+
+(defn- op-code-bit [code :i64] :i64
+  (cond
+    (= code 1) 1 (= code 2) 2 (= code 3) 4 (= code 4) 8
+    (= code 5) 16 (= code 6) 32 (= code 7) 64
+    :else 0))
+
+;; st = sslot | (tslot<<3) | (tflags<<6) | (cnt<<14) | (doff<<21) | (ooff<<34)
+(defn- process-tx-fds [sr :i64 sn :i64 parcel :i64 plen :i64 st :i64] :i64
+  (let [sslot (bit-and st 7)
+        tflags (bit-and (u64-shift-right st 6) 255)
+        cnt (bit-and (u64-shift-right st 14) 127)
+        doff (bit-and (u64-shift-right st 21) 8191)
+        ooff (bit-and (u64-shift-right st 34) 8191)]
+    (loop [i 0 last-fd 0]
+      (if (>= i cnt)
+        last-fd
+        (let [esub (kernel-subregion parcel plen (+ ooff (* i 8)) 8)
+              obj-off (pr-u64 esub 8 0)
+              osub (kernel-subregion parcel plen (+ doff obj-off) 24)
+              tp (kernel-load-u32-4k osub 24 0)
+              oid (pr-u64 osub 24 8)]
+          (if (= tp (binder-type-fd))
+            (cond
+              (= (bit-and tflags 16) 0) -213
+              (= (bit-and (kernel-load-u64-4k sr sn (+ (proc-off sslot) 16)) 16) 0) -213
+              :else
+                (let [tr (transfer-one-fd sr sn (bit-and st 63) oid)]
+                  (if (< tr 0)
+                    tr
+                    (recur (+ i 1) tr))))
+            (recur (+ i 1) last-fd)))))))
+
+;; ---------------------------------------------------------------------------
+;; BC_TRANSACTION & BC_REPLY execution cores
+;; ---------------------------------------------------------------------------
+
+(defn- tx-send-core [sr :i64 sn :i64 parcel :i64 plen :i64] :i64
+  (let [pv (parcel-validate-core parcel plen)]
+    (if (< pv 0)
+      (let [e (bump64 sr sn 112)] pv)
+      (let [ok (bump64 sr sn 104)
+            hdr (kernel-subregion parcel plen 0 64)
+            lhdl (pr-u64 hdr 64 0)
+            code (kernel-load-u32-4k hdr 64 16)
+            flags (kernel-load-u32-4k hdr 64 20)
+            spid (kernel-load-u32-4k hdr 64 24)
+            dsize (pr-u64 hdr 64 32)
+            osize (pr-u64 hdr 64 40)
+            doff (pr-u64 hdr 64 48)
+            ooff (pr-u64 hdr 64 56)
+            sslot (find-proc sr sn spid)
+            hidx (find-hdl sr sn spid lhdl)]
+        (cond
+          (< sslot 0) -204
+          (< hidx 0) -203
+          (and (= (bit-and flags 1) 0) (>= (kernel-load-u64-4k sr sn 40) (max-tx-depth))) -207
+          :else
+            (let [hb (hdl-off hidx)
+                  nid (kernel-load-u32-4k sr sn (+ hb 8))
+                  nb (node-off nid)
+                  alive (kernel-load-u32-4k sr sn (+ nb 4))
+                  tpid (kernel-load-u32-4k sr sn nb)
+                  tslot (find-proc sr sn tpid)]
+              (cond
+                (not (= alive 1)) -203
+                (< tslot 0) -204
+                :else
+                  (let [tdom (kernel-load-u32-4k sr sn (+ (proc-off tslot) 4))
+                        dc (kernel-load-u32-4k sr sn (+ nb 12))
+                        rcap (kernel-load-u64-4k sr sn (+ nb 16))
+                        sep (kernel-load-u32-4k sr sn (+ (proc-off sslot) 24))
+                        op-bit (op-code-bit code)
+                        tinfo (bit-or spid (bit-or (* tdom 256) (bit-or (* dc 65536) (* sep 16777216))))
+                        rinfo (bit-or op-bit (* rcap 4294967296))
+                        gchk (grant-5way-core sr sn tinfo rinfo)]
+                    (if (< gchk 0)
+                      gchk
+                      (let [fdst (bit-or sslot
+                                   (bit-or (* tslot 8)
+                                     (bit-or (* (bit-and flags 255) 64)
+                                       (bit-or (* (quot osize 8) 16384)
+                                         (bit-or (* doff 2097152)
+                                                 (* ooff 17179869184))))))
+                            fd-res (process-tx-fds sr sn parcel plen fdst)]
+                        (if (< fd-res 0)
+                          fd-res
+                          (let [q (find-free-tx sr sn)]
+                            (if (< q 0)
+                              q
+                              (let [tid (bump64 sr sn 24)
+                                    tb (tx-off q)
+                                    st (if (not (= (bit-and flags 1) 0)) 3 1)
+                                    p0 (if (>= dsize 8)
+                                         (pr-u64 (kernel-subregion parcel plen doff 8) 8 0)
+                                         0)
+                                    w0 (kernel-store-u32-4k sr sn tb (lo32 tid))
+                                    w1 (kernel-store-u32-4k sr sn (+ tb 4) st)
+                                    w2 (kernel-store-u32-4k sr sn (+ tb 8) (lo32 spid))
+                                    w3 (kernel-store-u32-4k sr sn (+ tb 12) (lo32 tpid))
+                                    w4 (kernel-store-u32-4k sr sn (+ tb 16) (lo32 nid))
+                                    w5 (kernel-store-u32-4k sr sn (+ tb 20) (lo32 flags))
+                                    w6 (kernel-store-u32-4k sr sn (+ tb 24) (lo32 code))
+                                    w7 (kernel-store-u32-4k sr sn (+ tb 28) (lo32 fd-res))
+                                    w8 (kernel-store-u32-4k sr sn (+ tb 32) (lo32 sep))
+                                    w9 (kernel-store-u32-4k sr sn (+ tb 36) 0)
+                                    w10 (kernel-store-u64-4k sr sn (+ tb 40) dsize)
+                                    w11 (kernel-store-u64-4k sr sn (+ tb 48) osize)
+                                    w12 (kernel-store-u64-4k sr sn (+ tb 56) p0)
+                                    sc (bump64 sr sn 48)
+                                    dp (if (= st 1) (bump64 sr sn 40) 0)]
+                                (lo32 tid)))))))))))))))
+
+(defn- tx-reply-core [sr :i64 sn :i64 parcel :i64 plen :i64] :i64
+  (let [pv (parcel-validate-core parcel plen)]
+    (if (< pv 0)
+      (let [e (bump64 sr sn 112)] pv)
+      (let [ok (bump64 sr sn 104)
+            hdr (kernel-subregion parcel plen 0 64)
+            tid (pr-u64 hdr 64 0)
+            rcode (kernel-load-u32-4k hdr 64 16)
+            cpid (kernel-load-u32-4k hdr 64 24)
+            q (find-tx sr sn tid)]
+        (if (< q 0)
+          -208
+          (let [tb (tx-off q)]
+            (cond
+              (not (= (kernel-load-u32-4k sr sn (+ tb 4)) 1)) -208
+              (not (= (kernel-load-u32-4k sr sn (+ tb 12)) cpid)) -204
+              :else
+                (let [w0 (kernel-store-u32-4k sr sn (+ tb 4) 2)
+                      w1 (kernel-store-u32-4k sr sn (+ tb 36) (lo32 rcode))
+                      dep (kernel-load-u64-4k sr sn 40)
+                      w2 (if (> dep 0) (kernel-store-u64-4k sr sn 40 (- dep 1)) 0)
+                      rc (bump64 sr sn 56)]
+                  (lo32 tid)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Read-only query helper
+;; ---------------------------------------------------------------------------
+
+(defn- query-core [sr :i64 sn :i64 kind :i64 arg :i64] :i64
+  (cond
+    (= kind 0) (kernel-load-u64-4k sr sn 16)
+    (= kind 1) (kernel-load-u64-4k sr sn 48)
+    (= kind 2) (kernel-load-u64-4k sr sn 56)
+    (= kind 3) (kernel-load-u64-4k sr sn 64)
+    (= kind 4) (kernel-load-u64-4k sr sn 72)
+    (= kind 5) (kernel-load-u64-4k sr sn 80)
+    (= kind 6) (kernel-load-u64-4k sr sn 40)
+    (= kind 7) (kernel-load-u64-4k sr sn 96)
+    (= kind 8) (kernel-load-u64-4k sr sn 104)
+    (= kind 9) (kernel-load-u64-4k sr sn 112)
+    (and (>= kind 10) (<= kind 15))
+      (if (or (< arg 1) (> arg 7))
+        -214
+        (let [ab (ash-off arg)]
+          (cond
+            (= kind 10) (kernel-load-u32-4k sr sn (+ ab 4))
+            (= kind 11) (kernel-load-u32-4k sr sn (+ ab 12))
+            (= kind 12) (kernel-load-u32-4k sr sn (+ ab 8))
+            (= kind 13) (kernel-load-u32-4k sr sn (+ ab 16))
+            (= kind 14) (kernel-load-u32-4k sr sn (+ ab 20))
+            :else (kernel-load-u64-4k sr sn (+ ab 32)))))
+    (and (>= kind 16) (<= kind 18))
+      (let [q (find-tx sr sn arg)]
+        (if (< q 0)
+          (if (= kind 18) (br-failed-reply) -203)
+          (let [tb (tx-off q)
+                st (kernel-load-u32-4k sr sn (+ tb 4))]
+            (cond
+              (= kind 16) st
+              (= kind 17) (kernel-load-u32-4k sr sn (+ tb 28))
+              (= st 1) (br-transaction)
+              (= st 2) (br-reply)
+              :else (br-failed-reply)))))
+    (or (= kind 19) (= kind 20))
+      (let [pid (b8 arg 0)
+            lhdl (bit-and (u64-shift-right arg 8) (u32-mask))
+            idx (find-hdl sr sn pid lhdl)]
+        (if (< idx 0)
+          -203
+          (if (= kind 19)
+            (kernel-load-u32-4k sr sn (+ (hdl-off idx) 12))
+            (kernel-load-u32-4k sr sn (+ (hdl-off idx) 20)))))
+    (= kind 21)
+      (let [s (find-proc sr sn arg)]
+        (if (< s 0) -204 (kernel-load-u32-4k sr sn (+ (proc-off s) 28))))
+    :else -951))
+
+;; ---------------------------------------------------------------------------
+;; Exported Dual-ISA ABI shims (8 exports, <= 5 :i64 params each)
+;; ---------------------------------------------------------------------------
+
+(defn o1_bg_init [arena :i64 arena-len :i64 initial-epoch :i64] :i64
+  (cond
+    (or (bad-arena? arena arena-len) (< initial-epoch 1)) -951
+    :else
+      (let [sr (kernel-subregion arena arena-len 0 4096)
+            z (zero-words sr 4096 512)
+            m (kernel-store-u64-4k sr 4096 0 (arena-magic))
+            i (kernel-store-u64-4k sr 4096 8 1)
+            e (kernel-store-u64-4k sr 4096 16 initial-epoch)
+            nt (kernel-store-u64-4k sr 4096 24 1)
+            nh (kernel-store-u64-4k sr 4096 32 1)
+            ng (kernel-store-u64-4k sr 4096 88 1)]
+        initial-epoch)))
+
+(defn o1_bg_grant_ctl [arena :i64 arena-len :i64 op :i64 a0 :i64 a1 :i64] :i64
+  (if (bad-arena? arena arena-len)
+    -951
+    (let [sr (kernel-subregion arena arena-len 0 4096)]
+      (if (not (init-ok? sr 4096))
+        -951
+        (grant-ctl-core sr 4096 op a0 a1)))))
+
+(defn o1_bg_service [arena :i64 arena-len :i64 op :i64 a0 :i64 a1 :i64] :i64
+  (if (bad-arena? arena arena-len)
+    -951
+    (let [sr (kernel-subregion arena arena-len 0 4096)]
+      (if (not (init-ok? sr 4096))
+        -951
+        (service-core sr 4096 op a0 a1)))))
+
+(defn o1_bg_parcel_check [arena :i64 arena-len :i64 parcel :i64 parcel-len :i64 mode :i64] :i64
+  (if (bad-arena? arena arena-len)
+    -951
+    (let [sr (kernel-subregion arena arena-len 0 4096)]
+      (if (not (init-ok? sr 4096))
+        -951
+        (let [res (cond
+                    (= mode 0) (parcel-validate-core parcel parcel-len)
+                    (= mode 1) (parcel-encode-roundtrip parcel parcel-len)
+                    :else -951)]
+          (if (< res 0)
+            (let [e (bump64 sr 4096 112)] res)
+            (let [o (bump64 sr 4096 104)] res)))))))
+
+(defn o1_bg_tx [arena :i64 arena-len :i64 cmd :i64 parcel :i64 parcel-len :i64] :i64
+  (if (bad-arena? arena arena-len)
+    -951
+    (let [sr (kernel-subregion arena arena-len 0 4096)]
+      (if (not (init-ok? sr 4096))
+        -951
+        (cond
+          (= cmd (bc-transaction)) (tx-send-core sr 4096 parcel parcel-len)
+          (= cmd (bc-reply)) (tx-reply-core sr 4096 parcel parcel-len)
+          (or (= cmd (bc-acquire)) (= cmd (bc-release)) (= cmd (bc-dead-done)))
+            (if (or (= parcel 0) (< parcel-len 8) (> parcel-len 4096))
+              -201
+              (let [sub (kernel-subregion parcel parcel-len 0 8)
+                    pid (kernel-load-u32-4k sub 8 0)
+                    lhdl (kernel-load-u32-4k sub 8 4)]
+                (cond
+                  (= cmd (bc-acquire)) (handle-acquire-core sr 4096 pid lhdl)
+                  (= cmd (bc-release)) (handle-release-core sr 4096 pid lhdl)
+                  :else (handle-dead-done-core sr 4096 pid lhdl))))
+          :else -209)))))
+
+(defn o1_bg_ashmem [arena :i64 arena-len :i64 op :i64 a0 :i64 a1 :i64] :i64
+  (if (bad-arena? arena arena-len)
+    -951
+    (let [sr (kernel-subregion arena arena-len 0 4096)]
+      (if (not (init-ok? sr 4096))
+        -951
+        (if (= op 1)
+          (ash-alloc-core sr 4096 a0 a1)
+          (ash-op-core sr 4096 op a0 a1))))))
+
+(defn o1_bg_shm_rw [arena :i64 arena-len :i64 rid-pid :i64 op-word :i64 val :i64] :i64
+  (if (bad-arena? arena arena-len)
+    -951
+    (let [sr (kernel-subregion arena arena-len 0 4096)]
+      (if (not (init-ok? sr 4096))
+        -951
+        (cond
+          (= op-word 0) (ash-read-core sr 4096 rid-pid 0)
+          (= op-word 1) (ash-read-core sr 4096 rid-pid 1)
+          (= op-word 2) (ash-write-core sr 4096 rid-pid 0 val)
+          (= op-word 3) (ash-write-core sr 4096 rid-pid 1 val)
+          :else -214)))))
+
+(defn o1_bg_query [arena :i64 arena-len :i64 kind :i64 arg :i64] :i64
+  (if (bad-arena? arena arena-len)
+    -951
+    (let [sr (kernel-subregion arena arena-len 0 4096)]
+      (if (not (init-ok? sr 4096))
+        -951
+        (query-core sr 4096 kind arg)))))
