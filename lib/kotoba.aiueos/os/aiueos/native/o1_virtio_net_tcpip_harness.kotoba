@@ -1,0 +1,369 @@
+(ns aiueos.native.o1-virtio-net-tcpip-harness
+  ;; KOTOBA-1048: standalone pure-Kotoba boot harness driving the live
+  ;; IPv4 / DHCP / ARP / ICMP / UDP stack (o1_netstack_tcpip.kotoba) over
+  ;; QEMU modern virtio-net-pci via o1_virtio_net_driver.o (#1546) +
+  ;; o1_virtio_net_raw.o + unchanged m3_entry.S / m3_kernel.ld.
+  ;;
+  ;; Expected QEMU launch (Green-Cross egress-off, restrict=on):
+  ;;   -netdev user,id=n0,net=10.0.2.0/24,dhcpstart=10.0.2.15,restrict=on
+  ;;   -device virtio-net-pci,netdev=n0,disable-legacy=on,disable-modern=off,mac=52:54:00:12:34:56
+  ;;
+  ;; Exit codes (isa-debug-exit iobase=0xf4):
+  ;;   42 (QEMU 85): AIUEOS_O1_NETSTACK_OK
+  ;;   43 (QEMU 87): AIUEOS_O1_NETSTACK_FAIL
+  ;;   44 (QEMU 89): CPU exception
+  (:export [aiueos_m3_harness_main aiueos_m3_report_exception]))
+
+;; Exactly 16 externs (Amu object-route harness ceiling).
+(defn- extern-m3_com1_out [offset value] 0)
+(defn- extern-m3_com1_put [ch] 0)
+(defn- extern-m3_idt_init [] 0)
+(defn- extern-m3_mmio_pd [] 0)
+(defn- extern-m3_qexit [code] 0)
+(defn- extern-o1_virtio_net_probe [] 0)
+(defn- extern-o1_virtio_net_map_bar [pd pd-len bar size] 0)
+(defn- extern-o1_virtio_net_init [bar bar-len] 0)
+(defn- extern-o1_vnet_raw_init [bar bar-len] 0)
+(defn- extern-o1_vnet_raw_op [bar bar-len op arg] 0)
+(defn- extern-o1_ns_build_arp [buf cap off guest-mac ips] 0)
+(defn- extern-o1_ns_build_dhcp [buf cap off guest-mac type-xid ips] 0)
+(defn- extern-o1_ns_parse_dhcp [buf cap off eth-len type-xid guest-mac] 0)
+(defn- extern-o1_ns_dhcp_opt [buf cap off eth-len code] 0)
+(defn- extern-o1_ns_build_icmp_udp [buf cap off kind-arg src-mac dst-mac src-ip dst-ip] 0)
+(defn- extern-o1_ns_parse_l234 [buf cap off eth-len kind expect-a expect-b] 0)
+
+(defn- put [ch]
+  (if (= ch 10)
+    (+ (extern-m3_com1_put 13) (extern-m3_com1_put 10))
+    (extern-m3_com1_put ch)))
+
+(defn- emit-word [w]
+  (if (= w 0)
+    0
+    (let [a (put (bit-and w 255))]
+      (emit-word (quot w 256)))))
+
+(defn- emit-hex-nib [n]
+  (put (if (< n 10) (+ 48 n) (+ 87 n))))
+
+(defn- emit-hex-byte [b]
+  (+ (emit-hex-nib (bit-and (quot b 16) 15))
+     (emit-hex-nib (bit-and b 15))))
+
+(defn- emit-mac [mac i]
+  (if (>= i 6)
+    0
+    (let [sep (if (> i 0) (put 58) 0)
+          bt (emit-hex-byte (bit-and mac 255))]
+      (emit-mac (quot mac 256) (+ i 1)))))
+
+(defn- emit-pos [m]
+  (if (< m 10)
+    (put (+ 48 m))
+    (let [a (emit-pos (quot m 10))]
+      (put (+ 48 (rem m 10))))))
+
+(defn- emit-neg [n]
+  (if (> n -10)
+    (put (- 48 n))
+    (let [a (emit-neg (quot n 10))]
+      (put (- 48 (rem n 10))))))
+
+(defn- emit-dec [v]
+  (if (< v 0)
+    (let [a (put 45)]
+      (emit-neg v))
+    (emit-pos v)))
+
+(defn- emit-ip [ip]
+  (let [a (emit-pos (bit-and (u64-shift-right ip 24) 255))
+        s0 (put 46)
+        b (emit-pos (bit-and (u64-shift-right ip 16) 255))
+        s1 (put 46)
+        c (emit-pos (bit-and (u64-shift-right ip 8) 255))
+        s2 (put 46)]
+    (emit-pos (bit-and ip 255))))
+
+(defn- chk [tag got want]
+  (if (= got want)
+    1
+    (let [a (emit-word 138718822726) ;; "FAIL "
+          b (emit-dec tag)
+          c (emit-word 263946463008) ;; " got="
+          d (emit-dec got)
+          e (emit-word 67570277381920) ;; " want="
+          f (emit-dec want)
+          g (put 10)]
+      0)))
+
+(defn- copy-rx-to-tx [bar :i64 doff :i64 n :i64] :i64
+  (extern-o1_vnet_raw_op bar 16384 8 (+ (* doff 65536) n)))
+
+(defn- xor-tx [bar :i64 off :i64 mask :i64] :i64
+  (extern-o1_vnet_raw_op bar 16384 9 (+ (* off 256) mask)))
+
+(defn- set-tx [bar :i64 off :i64 val :i64] :i64
+  (extern-o1_vnet_raw_op bar 16384 10 (+ (* off 256) val)))
+
+(defn- one-or [ok v] (if (= ok 1) 1 v))
+
+;; Wait for a matching DHCP reply (skipping unrelated RX frames).
+;; Returns received eth-len (> 0) or negative error.
+(defn- wait-dhcp [bar :i64 rx :i64 type-xid :i64 mac :i64 tries :i64] :i64
+  (if (<= tries 0)
+    -1601
+    (let [rlen (extern-o1_vnet_raw_op bar 16384 4 3000000)]
+      (if (< rlen 0)
+        rlen
+        (let [rc (extern-o1_ns_parse_dhcp rx 4096 12 rlen type-xid mac)]
+          (if (= rc 0)
+            rlen
+            (let [rp (extern-o1_vnet_raw_op bar 16384 2 0)]
+              (if (< rp 0) rp (wait-dhcp bar rx type-xid mac (- tries 1))))))))))
+
+;; Wait for a matching L2/L3/L4 reply (ARP, ICMP Echo, UDP, ICMP Unreach).
+(defn- wait-l234 [bar :i64 rx :i64 kind :i64 ea :i64 eb :i64 tries :i64] :i64
+  (if (<= tries 0)
+    -1602
+    (let [rlen (extern-o1_vnet_raw_op bar 16384 4 2000000)]
+      (if (< rlen 0)
+        rlen
+        (let [val (extern-o1_ns_parse_l234 rx 4096 12 rlen kind ea eb)]
+          (if (>= val 0)
+            val
+            (let [rp (extern-o1_vnet_raw_op bar 16384 2 0)]
+              (if (< rp 0) rp (wait-l234 bar rx kind ea eb (- tries 1))))))))))
+
+(defn- tx-and-wait-dhcp [bar :i64 tx :i64 rx :i64 tx-len :i64 type-xid :i64 mac :i64] :i64
+  (let [p0 (extern-o1_vnet_raw_op bar 16384 2 0)
+        sl (if (= p0 0) (extern-o1_vnet_raw_op bar 16384 3 tx-len) p0)]
+    (if (< sl 0)
+      sl
+      (wait-dhcp bar rx type-xid mac 4))))
+
+(defn- tx-and-wait-l234 [bar :i64 tx-len :i64 rx :i64 kind :i64 ea :i64 eb :i64] :i64
+  (let [p0 (extern-o1_vnet_raw_op bar 16384 2 0)
+        sl (if (= p0 0) (extern-o1_vnet_raw_op bar 16384 3 tx-len) p0)]
+    (if (< sl 0)
+      sl
+      (wait-l234 bar rx kind ea eb 4))))
+
+(defn- emit-udp-diag [bar :i64 tx :i64 rx :i64 mac :i64 gw-mac :i64 ip :i64 dns :i64] :i64
+  ;; Send real DNS A-query ("localhost.") to 10.0.2.3:53 under restrict=on.
+  ;; Logs whether slirp returned UDP reply, ICMP unreach, or silent drop.
+  ;; Does NOT remove restrict=on (Green-Cross egress-off invariant).
+  (let [kind-arg (+ (* 2 281474976710656) (* 49153 65536) 4660) ;; kind=2, sport=49153, txid=0x1234
+        blen (extern-o1_ns_build_icmp_udp tx 4096 12 kind-arg mac gw-mac ip dns)
+        p0 (if (> blen 0) (extern-o1_vnet_raw_op bar 16384 2 0) -1)
+        sl (if (= p0 0) (extern-o1_vnet_raw_op bar 16384 3 blen) -1)
+        rlen (if (> sl 0) (extern-o1_vnet_raw_op bar 16384 4 1000000) -1)
+        u-rc (if (> rlen 0)
+               (extern-o1_ns_parse_l234 rx 4096 12 rlen 3 (+ (* dns 4294967296) ip) (+ (* 53 65536) 49153))
+               -1)
+        i-rc (if (> rlen 0)
+               (extern-o1_ns_parse_l234 rx 4096 12 rlen 4 (+ (* 167772674 4294967296) ip) (+ (* 53 65536) 17))
+               -1)
+        a0 (emit-word 1599095893) ;; "UDP_"
+        a1 (emit-word 67367674532432) ;; "PROBE="
+        a2 (cond
+             (>= u-rc 0) (let [x (emit-word 1280329042)] (emit-dec u-rc)) ;; "REPL" + payload len
+             (>= i-rc 0) (let [x (emit-word 1347240777)] (emit-dec i-rc)) ;; "ICMP" + code
+             (= rlen -1431) (emit-word 1347375684) ;; "DROP" (restrict=on)
+             :else (let [x (emit-word 1381123410)] (emit-dec rlen))) ;; "RERR" + err
+        a3 (put 10)]
+    (if (= blen 69) 1 0)))
+
+(defn- run-neg-controls [bar :i64 tx :i64 tcap :i64 mac :i64 xid :i64 ack-len :i64 icmp-len :i64] :i64
+  ;; Negative controls run on genuine captured live wire frames copied into
+  ;; tx[2048..2688) (DHCPACK, slirp sends 590 B) and tx[2816..3072) (ICMP Echo Reply).
+  (let [d-ok (and (>= ack-len 283) (<= ack-len 640))
+        i-ok (and (>= icmp-len 42) (<= icmp-len 256))
+        t-ack (+ (* 5 4294967296) xid)
+        t-off (+ (* 2 4294967296) xid)
+        t-badx (+ (* 5 4294967296) (+ xid 1))
+        ;; Truncated / oversized / xid / chaddr / msgtype
+        n0 (chk 100 (if d-ok (extern-o1_ns_parse_dhcp tx tcap 2048 200 t-ack mac) -1) -1520)
+        n1 (chk 101 (if d-ok (extern-o1_ns_parse_dhcp tx tcap 2048 1515 t-ack mac) -1) -1520)
+        n2 (chk 102 (if d-ok (extern-o1_ns_parse_dhcp tx tcap 2048 ack-len t-badx mac) -1) -1524)
+        n3 (chk 103 (if d-ok (extern-o1_ns_parse_dhcp tx tcap 2048 ack-len t-ack (+ mac 2)) -1) -1525)
+        n4 (chk 104 (if d-ok (extern-o1_ns_parse_dhcp tx tcap 2048 ack-len t-off mac) -1) -1528)
+        ;; Bad IPv4 header checksum on live DHCPACK
+        x5a (if d-ok (xor-tx bar (+ 2048 24) 255) 0)
+        n5 (chk 105 (if d-ok (extern-o1_ns_parse_dhcp tx tcap 2048 ack-len t-ack mac) -1) -1521)
+        x5b (if d-ok (xor-tx bar (+ 2048 24) 255) 0)
+        ;; Bad UDP checksum on live DHCPACK
+        x6a (if d-ok (xor-tx bar (+ 2048 40) 255) 0)
+        n6 (chk 106 (if d-ok (extern-o1_ns_parse_dhcp tx tcap 2048 ack-len t-ack mac) -1) -1522)
+        x6b (if d-ok (xor-tx bar (+ 2048 40) 255) 0)
+        ;; Bad DHCP magic cookie on live DHCPACK (zero UDP csum so RFC 768 lets check reach cookie)
+        cu0 (if d-ok (set-tx bar (+ 2048 40) 0) 0)
+        cu1 (if d-ok (set-tx bar (+ 2048 41) 0) 0)
+        x7a (if d-ok (xor-tx bar (+ 2048 278) 255) 0)
+        n7 (chk 107 (if d-ok (extern-o1_ns_parse_dhcp tx tcap 2048 ack-len t-ack mac) -1) -1526)
+        x7b (if d-ok (xor-tx bar (+ 2048 278) 255) 0)
+        x7c (if d-ok (set-tx bar (+ 2048 40) cu0) 0)
+        x7d (if d-ok (set-tx bar (+ 2048 41) cu1) 0)
+        ;; Spoofed yiaddr (10.0.2.0 network address; zero UDP csum so RFC 768 lets check reach yiaddr)
+        old-u0 (if d-ok (set-tx bar (+ 2048 40) 0) 0)
+        old-u1 (if d-ok (set-tx bar (+ 2048 41) 0) 0)
+        old-yi (if d-ok (set-tx bar (+ 2048 61) 0) 0)
+        n8 (chk 108 (if d-ok (extern-o1_ns_parse_dhcp tx tcap 2048 ack-len t-ack mac) -1) -1530)
+        x8a (if d-ok (set-tx bar (+ 2048 40) old-u0) 0)
+        x8b (if d-ok (set-tx bar (+ 2048 41) old-u1) 0)
+        x8c (if d-ok (set-tx bar (+ 2048 61) old-yi) 0)
+        ;; ICMP negative controls on live ICMP Echo Reply
+        gw-ip 167772674
+        my-ip 167772687
+        ips (+ (* gw-ip 4294967296) my-ip)
+        good-idseq (+ (* 19279 65536) 7)
+        bad-idseq (+ (* 19279 65536) 8)
+        x9a (if i-ok (xor-tx bar (+ 2816 36) 255) 0)
+        n9 (chk 109 (if i-ok (extern-o1_ns_parse_l234 tx tcap 2816 icmp-len 2 ips good-idseq) -1) -1553)
+        x9b (if i-ok (xor-tx bar (+ 2816 36) 255) 0)
+        n10 (chk 110 (if i-ok (extern-o1_ns_parse_l234 tx tcap 2816 icmp-len 2 ips bad-idseq) -1) -1557)
+        x11a (if i-ok (xor-tx bar (+ 2816 24) 255) 0)
+        n11 (chk 111 (if i-ok (extern-o1_ns_parse_l234 tx tcap 2816 icmp-len 2 ips good-idseq) -1) -1551)
+        x11b (if i-ok (xor-tx bar (+ 2816 24) 255) 0)
+        n12 (chk 112 (if i-ok (extern-o1_ns_parse_l234 tx tcap 2816 41 2 ips good-idseq) -1) -1550)
+        n13 (chk 113 (if i-ok (extern-o1_ns_parse_l234 tx tcap 2816 1515 2 ips good-idseq) -1) -1550)
+        ;; Spoofed ICMP dst IP (recompute skipped: expect wrong dst IP -> -1552)
+        bad-ips (+ (* gw-ip 4294967296) 167772688)
+        n14 (chk 114 (if i-ok (extern-o1_ns_parse_l234 tx tcap 2816 icmp-len 2 bad-ips good-idseq) -1) -1552)
+        ;; Raw helper fail-closed controls
+        n15 (chk 115 (extern-o1_vnet_raw_op bar 16384 99 0) -1439)
+        n16 (chk 116 (extern-o1_vnet_raw_op bar 16384 3 1515) -1435)
+        n17 (chk 117 (extern-o1_vnet_raw_op bar 16384 3 13) -1435)]
+    (+ (+ (+ n0 n1 n2 n3 n4 n5) (+ n6 n7 n8 n9 n10 n11))
+       (+ n12 n13 n14 n15 n16 n17))))
+
+(defn aiueos_m3_harness_main []
+  ;; Constants:
+  ;;   guest MAC = 52:54:00:12:34:56 = 94781640299602
+  ;;   gw MAC    = 52:55:0a:00:02:02 = 2207613867346
+  ;;   ip        = 10.0.2.15         = 167772687
+  ;;   gw        = 10.0.2.2          = 167772674
+  ;;   dns       = 10.0.2.3          = 167772675
+  ;;   mask      = 255.255.255.0     = 4294967040
+  ;;   xid       = 0x51a07c43        = 1369472067
+  ;;   icmp_id   = 0x4b4f            = 19279
+  ;;   icmp_seq  = 7
+  (let [u0 (extern-m3_com1_out 1 0)
+        u1 (extern-m3_com1_out 3 128)
+        u2 (extern-m3_com1_out 0 1)
+        u3 (extern-m3_com1_out 1 0)
+        u4 (extern-m3_com1_out 3 3)
+        u5 (extern-m3_com1_out 2 199)
+        u6 (extern-m3_com1_out 4 11)
+        idt (extern-m3_idt_init)
+        pd (extern-m3_mmio_pd)
+        bar (extern-o1_virtio_net_probe)
+        k0 (chk 0 (one-or (if (> bar 0) 1 0) bar) 1)
+        slot (if (> bar 0) (extern-o1_virtio_net_map_bar pd 4096 bar 16384) -1)
+        k1 (chk 1 (one-or (if (>= slot 0) 1 0) slot) 1)
+        mac (if (>= slot 0) (extern-o1_virtio_net_init bar 16384) -1)
+        k2 (chk 2 mac 94781640299602)
+        rmac (if (= mac 94781640299602) (extern-o1_vnet_raw_init bar 16384) -1)
+        k3 (chk 3 rmac 94781640299602)
+        lnk (if (= rmac 94781640299602) (extern-o1_vnet_raw_op bar 16384 5 0) -1)
+        k4 (chk 4 lnk 1)
+        tx (if (= lnk 1) (extern-o1_vnet_raw_op bar 16384 0 0) 0)
+        rx (if (= lnk 1) (extern-o1_vnet_raw_op bar 16384 1 0) 0)
+        xid 1369472067
+        ;; 1. DHCPDISCOVER -> DHCPOFFER
+        d-tx (if (> tx 0) (extern-o1_ns_build_dhcp tx 4096 12 mac (+ (* 1 4294967296) xid) 0) -1)
+        k5 (chk 5 d-tx 346)
+        o-len (if (= d-tx 346) (tx-and-wait-dhcp bar tx rx 346 (+ (* 2 4294967296) xid) mac) -1)
+        k6 (chk 6 (one-or (if (> o-len 0) 1 0) o-len) 1)
+        o-yi (if (> o-len 0) (extern-o1_ns_dhcp_opt rx 4096 12 o-len 0) 0)
+        o-t (if (> o-len 0) (extern-o1_ns_dhcp_opt rx 4096 12 o-len 53) 0)
+        o-sid (if (> o-len 0) (extern-o1_ns_dhcp_opt rx 4096 12 o-len 54) 0)
+        o-msk (if (> o-len 0) (extern-o1_ns_dhcp_opt rx 4096 12 o-len 1) 0)
+        o-gw (if (> o-len 0) (extern-o1_ns_dhcp_opt rx 4096 12 o-len 3) 0)
+        o-dns (if (> o-len 0) (extern-o1_ns_dhcp_opt rx 4096 12 o-len 6) 0)
+        o-ls (if (> o-len 0) (extern-o1_ns_dhcp_opt rx 4096 12 o-len 51) 0)
+        ;; Note: QEMU libslirp with restrict=on omits options 3 (router) and 6 (DNS)
+        ;; from DHCPOFFER/DHCPACK; when omitted, derive gw=opt54 (10.0.2.2) and
+        ;; dns=opt54+1 (10.0.2.3) so ARP/ICMP/UDP still run on the real slirp LAN.
+        gw (if (= o-gw 0) o-sid o-gw)
+        dns (if (= o-dns 0) (if (> o-sid 0) (+ o-sid 1) 0) o-dns)
+        k7 (chk 7 o-yi 167772687)
+        k8 (chk 8 o-t 2)
+        k9 (chk 9 o-sid 167772674)
+        k10 (chk 10 o-msk 4294967040)
+        k11 (chk 11 gw 167772674)
+        k12 (chk 12 dns 167772675)
+        k13 (chk 13 (one-or (if (>= o-ls 60) 1 0) o-ls) 1)
+        ;; 2. DHCPREQUEST -> DHCPACK
+        r-tx (if (and (= o-yi 167772687) (= o-sid 167772674))
+               (extern-o1_ns_build_dhcp tx 4096 12 mac (+ (* 3 4294967296) xid) (+ (* o-yi 4294967296) o-sid))
+               -1)
+        k14 (chk 14 r-tx 346)
+        a-len (if (= r-tx 346) (tx-and-wait-dhcp bar tx rx 346 (+ (* 5 4294967296) xid) mac) -1)
+        k15 (chk 15 (one-or (if (> a-len 0) 1 0) a-len) 1)
+        a-yi (if (> a-len 0) (extern-o1_ns_dhcp_opt rx 4096 12 a-len 0) 0)
+        a-t (if (> a-len 0) (extern-o1_ns_dhcp_opt rx 4096 12 a-len 53) 0)
+        a-ls (if (> a-len 0) (extern-o1_ns_dhcp_opt rx 4096 12 a-len 51) 0)
+        k16 (chk 16 a-yi 167772687)
+        k17 (chk 17 a-t 5)
+        k18 (chk 18 (one-or (if (>= a-ls 60) 1 0) a-ls) 1)
+        ;; Save genuine DHCPACK to tx[2048..2048+a-len) before overwriting tx/rx
+        ca (if (and (>= a-len 283) (<= a-len 640)) (copy-rx-to-tx bar 2048 a-len) -1)
+        ;; 3. ARP resolution for leased gateway 10.0.2.2
+        arp-tx (if (= a-yi 167772687) (extern-o1_ns_build_arp tx 4096 12 mac (+ (* o-yi 4294967296) gw)) -1)
+        k19 (chk 19 arp-tx 60)
+        gw-mac (if (= arp-tx 60) (tx-and-wait-l234 bar 60 rx 1 (+ (* gw 4294967296) o-yi) mac) -1)
+        k20 (chk 20 gw-mac 2207613867346)
+        ;; 4. Live ICMP Echo Request / Reply (ping 10.0.2.2)
+        idseq (+ (* 19279 65536) 7)
+        icmp-tx (if (= gw-mac 2207613867346)
+                  (extern-o1_ns_build_icmp_udp tx 4096 12 (+ (* 1 281474976710656) idseq) mac gw-mac o-yi gw)
+                  -1)
+        k21 (chk 21 icmp-tx 60)
+        icmp-seq (if (= icmp-tx 60) (tx-and-wait-l234 bar 60 rx 2 (+ (* gw 4294967296) o-yi) idseq) -1)
+        k22 (chk 22 icmp-seq 7)
+        icmp-rlen (if (= icmp-seq 7) (extern-o1_vnet_raw_op bar 16384 7 0) 0)
+        ;; Save genuine ICMP Echo Reply to tx[2816..2816+icmp-rlen)
+        ci (if (and (>= icmp-rlen 42) (<= icmp-rlen 256)) (copy-rx-to-tx bar 2816 icmp-rlen) -1)
+        ;; 5. Live UDP DNS probe under restrict=on (diagnostic; never weakens restrict=on)
+        k23 (if (= icmp-seq 7) (emit-udp-diag bar tx rx mac gw-mac o-yi dns) 0)
+        ;; 6. 18 fail-closed negative controls on captured live frames
+        neg-ok (if (= icmp-seq 7) (run-neg-controls bar tx 4096 mac xid a-len icmp-rlen) 0)
+        live-ok (+ (+ (+ (+ k0 k1 k2 k3 k4) (+ k5 k6 k7 k8 k9))
+                      (+ (+ k10 k11 k12 k13 k14) (+ k15 k16 k17 k18 k19)))
+                   (+ (+ k20 k21 k22) k23))
+        total (+ live-ok neg-ok)
+        msg (if (= total 42)
+              (+ (emit-word 5719381651714558273) ;; "AIUEOS_O"
+                 (emit-word 4707479131914133297) ;; "1_NETSTA"
+                 (emit-word 8100040912628828995) ;; "CK_OK ip"
+                 (put 61)
+                 (emit-ip o-yi)
+                 (emit-word 1031235360) ;; " gw="
+                 (emit-ip gw)
+                 (emit-word 263929619488) ;; " dns="
+                 (emit-ip dns)
+                 (emit-word 263660334368) ;; " mac="
+                 (emit-mac gw-mac 0)
+                 (emit-word 7310291556628654368) ;; " icmp_se"
+                 (emit-word 15729) ;; "q="
+                 (emit-dec icmp-seq)
+                 (emit-word 4428000933282603808) ;; " checks="
+                 (emit-dec total)
+                 (put 10))
+              (+ (emit-word 5719381651714558273) ;; "AIUEOS_O"
+                 (emit-word 4707479131914133297) ;; "1_NETSTA"
+                 (emit-word 2327315652146056003) ;; "CK_FAIL "
+                 (emit-dec total)
+                 (put 10)))]
+    (extern-m3_qexit (if (= total 42) 42 43))))
+
+(defn aiueos_m3_report_exception [vec err rip cr2]
+  (let [e0 (emit-word 5719381651714558273) ;; "AIUEOS_O"
+        e1 (emit-word 4707479131914133297) ;; "1_NETSTA"
+        e2 (emit-word 8511877342130293571) ;; "CK_EXC v"
+        e3 (put 101)
+        e4 (put 99)
+        e5 (put 61) ;; "ec="
+        v (emit-dec vec)
+        nl (put 10)]
+    (extern-m3_qexit 44)))
