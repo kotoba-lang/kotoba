@@ -1,0 +1,499 @@
+(ns aiueos.uefi.avb2-ab
+  (:require [aiueos.lib.sha256-stream :as sha]
+            [aiueos.uefi.model-slots :as mslots]
+            [aiueos.uefi.update-gate :as ugate]
+            [aiueos.uefi.fs :as fs]
+            [aiueos.uefi.memory :as memory]
+            [aiueos.uefi.console :as console])
+  (:export [avb-path max-avb-bytes
+            bcab-reason bcab-write-slot-crc
+            slot-unpack slot-pack slot-bootable slot-primary
+            container-reason part-offset part-size
+            vbmeta-header-reason vbmeta-rollback hash-desc-reason
+            verify-slot-meta sig-trust-gate
+            boot-select-step mark-slot-op
+            run-live-checks]))
+
+;; Pure-Kotoba AVB 2.0 verified-boot & AOSP A/B slot state machine for BOOTX64.EFI.
+;; (KOTOBA-1045 / KOTOBA-1048, os-avb2-ab-kvm).
+;;
+;; Composes existing pure-Kotoba modules (sha256_stream, model_slots CRC-32,
+;; update_gate KOTOBA-1129 policy, fs, memory, console). ZERO C, ZERO assembly,
+;; and ZERO embedded public or test RSA keys (`sig-trust-gate` fails closed
+;; unconditionally unless a provisioned production key is supplied by the caller;
+;; test/qualification keys are refused with clause 2 per KOTOBA-1129).
+;;
+;; Every loop uses the `-step` + baseline tail-call shape so Amu lowers it to
+;; a jump with O(1) native stack usage.
+
+(defn avb-path [] (ucs2 "\\EFI\\AIUEOS\\AVB2.IMG"))
+(defn max-avb-bytes [] 65536)
+
+;; ---- bounded byte & integer readers (abuf is 16 pages = 65536 B) ----------
+(defn- d-r8 [d dlen off]
+  (if (or (< off 0) (>= off dlen)) 0
+    (kernel-load-u8 (kernel-subregion d 65536 off 1) 1 0)))
+
+(defn- d-le32 [d dlen off]
+  (bit-or (d-r8 d dlen off)
+    (bit-or (* (d-r8 d dlen (+ off 1)) 256)
+      (bit-or (* (d-r8 d dlen (+ off 2)) 65536)
+              (* (d-r8 d dlen (+ off 3)) 16777216)))))
+
+(defn- d-be32 [d dlen off]
+  (bit-or (* (d-r8 d dlen off) 16777216)
+    (bit-or (* (d-r8 d dlen (+ off 1)) 65536)
+      (bit-or (* (d-r8 d dlen (+ off 2)) 256)
+              (d-r8 d dlen (+ off 3))))))
+
+(defn- d-be64 [d dlen off]
+  (+ (* (d-be32 d dlen off) 4294967296) (d-be32 d dlen (+ off 4))))
+
+(defn- m-be32 [m mwin off]
+  (bit-or (* (kernel-load-u8-4k m mwin off) 16777216)
+    (bit-or (* (kernel-load-u8-4k m mwin (+ off 1)) 65536)
+      (bit-or (* (kernel-load-u8-4k m mwin (+ off 2)) 256)
+              (kernel-load-u8-4k m mwin (+ off 3))))))
+
+(defn- m-be64 [m mwin off]
+  (+ (* (m-be32 m mwin off) 4294967296) (m-be32 m mwin (+ off 4))))
+
+(defn- m-le32 [m mwin off]
+  (bit-or (kernel-load-u8-4k m mwin off)
+    (bit-or (* (kernel-load-u8-4k m mwin (+ off 1)) 256)
+      (bit-or (* (kernel-load-u8-4k m mwin (+ off 2)) 65536)
+              (* (kernel-load-u8-4k m mwin (+ off 3)) 16777216)))))
+
+;; ---- streaming SHA-256 adapter over unmodified aiueos.lib.sha256-stream ---
+(defn- sha-put-byte [st pos b]
+  (let [idx (bit-and pos 63)
+        w (sha/ss st (+ 360 idx) b)
+        c (if (= idx 63) (sha/sha-block st (kernel-subregion st 512 360 64)) 0)]
+    (+ pos 1 (* 0 (+ w c)))))
+
+(defn- sha-feed-loop [st d dlen off end pos]
+  (if (= off end) pos
+    (sha-feed-loop st d dlen (+ off 1) end (sha-put-byte st pos (d-r8 d dlen off)))))
+
+(defn- sha-zero-tail [st i]
+  (if (= i 64) 1 (sha-zero-tail st (+ i 1 (* 0 (sha/ss st (+ 360 i) 0))))))
+
+(defn- len-byte [bits p]
+  (if (= p 0) (bit-and (quot bits 72057594037927936) 255)
+  (if (= p 1) (bit-and (quot bits 281474976710656) 255)
+  (if (= p 2) (bit-and (quot bits 1099511627776) 255)
+  (if (= p 3) (bit-and (quot bits 4294967296) 255)
+  (if (= p 4) (bit-and (quot bits 16777216) 255)
+  (if (= p 5) (bit-and (quot bits 65536) 255)
+  (if (= p 6) (bit-and (quot bits 256) 255) (bit-and bits 255)))))))))
+
+(defn- sha-put-len [st bits i]
+  (if (= i 8) 1 (sha-put-len st bits (+ i 1 (* 0 (sha/ss st (+ 416 i) (len-byte bits i)))))))
+
+(defn- sha-emit-loop [st i]
+  (if (= i 8) 1
+    (sha-emit-loop st (+ i 1 (* 0 (sha/store32 st (+ 106 i) (sha/load32 st (+ 64 i))))))))
+
+(defn- sha-pad-short [st bits]
+  (let [l (sha-put-len st bits 0)
+        b (sha/sha-block st (kernel-subregion st 512 360 64))]
+    (+ 1 (* 0 (+ l b)))))
+
+(defn- sha-pad-long [st bits]
+  (let [b0 (sha/sha-block st (kernel-subregion st 512 360 64))
+        z (sha-zero-tail st 0)
+        l (sha-put-len st bits 0)
+        b1 (sha/sha-block st (kernel-subregion st 512 360 64))]
+    (+ 1 (* 0 (+ b0 (+ z (+ l b1)))))))
+
+(defn- sha-finish [st total]
+  (let [rem (bit-and total 63)
+        bits (* total 8)
+        m (sha/ss st (+ 360 rem) 128)
+        z (sha-zero-tail st (+ rem 1))
+        p (if (< rem 56) (sha-pad-short st bits) (sha-pad-long st bits))
+        e (sha-emit-loop st 0)]
+    (+ 1 (* 0 (+ m (+ z (+ p e)))))))
+
+;; Constant-time 32-byte digest comparison: st[424..455] vs d[off..off+31].
+(defn- ct-eq32-loop [st d dlen off i diff]
+  (if (= i 32)
+    (if (= diff 0) 1 0)
+    (ct-eq32-loop st d dlen off (+ i 1)
+                  (bit-or diff (bit-xor (sha/sl st (+ 424 i)) (d-r8 d dlen (+ off i)))))))
+
+;; ---- AOSP bootloader_control ("BCAB", 32 B) + IEEE CRC-32 -----------------
+;; Return codes:
+;;   0  valid bootloader_control with matching IEEE CRC-32
+;;   1  offset out of bounds
+;;   2  bad magic (not "BCAB" = 1111573314 LE)
+;;   3  bad version (!= 1)
+;;   4  bad nb_slot (!= 2)
+;;   5  IEEE CRC-32 mismatch
+(defn bcab-reason [m mwin off]
+  (if (< off 0) 1
+    (if (> off mwin) 1
+      (if (> 32 (- mwin off)) 1
+        (if (= (m-le32 m mwin (+ off 4)) 1111573314)
+          (if (= (kernel-load-u8-4k m mwin (+ off 8)) 1)
+            (if (= (bit-and (kernel-load-u8-4k m mwin (+ off 9)) 7) 2)
+              (if (= (mslots/crc32-range m mwin off 28) (m-le32 m mwin (+ off 28))) 0 5)
+              4)
+            3)
+          2)))))
+
+(defn- write-le32-4k [m mwin off v]
+  (let [s0 (kernel-store-u8-4k m mwin off (bit-and v 255))
+        s1 (kernel-store-u8-4k m mwin (+ off 1) (bit-and (quot v 256) 255))
+        s2 (kernel-store-u8-4k m mwin (+ off 2) (bit-and (quot v 65536) 255))
+        s3 (kernel-store-u8-4k m mwin (+ off 3) (bit-and (quot v 16777216) 255))]
+    (* 0 (+ s0 (+ s1 (+ s2 s3))))))
+
+(defn bcab-write-slot-crc [m mwin off slot-id slot-byte]
+  (if (or (< slot-id 0) (> slot-id 1) (< off 0) (> 32 (- mwin off))) -1
+    (let [soff (if (= slot-id 0) (+ off 12) (+ off 14))
+          w0 (kernel-store-u8-4k m mwin soff (bit-and slot-byte 255))
+          crc (mslots/crc32-range m mwin off (+ 28 (* 0 w0)))
+          w1 (write-le32-4k m mwin (+ off 28) crc)]
+      (+ crc (* 0 w1)))))
+
+;; ---- slot word helpers (256 | prio[0..3] | tries[4..6] | succ[7]) ---------
+(defn slot-unpack [b] (bit-or 256 (bit-and b 255)))
+(defn- slot-prio [s] (bit-and s 15))
+(defn- slot-tries [s] (bit-and (quot s 16) 7))
+(defn- slot-succ [s] (bit-and (quot s 128) 1))
+
+(defn slot-pack [prio tries succ]
+  (if (or (< prio 0) (> prio 15) (< tries 0) (> tries 7) (and (not (= succ 0)) (not (= succ 1)))) -1
+    (bit-or 256 (bit-or prio (bit-or (* tries 16) (* succ 128))))))
+
+(defn slot-bootable [s]
+  (if (= (bit-and s 256) 256)
+    (if (> (slot-prio s) 0)
+      (if (= (slot-succ s) 1) 1 (if (> (slot-tries s) 0) 1 0))
+      0)
+    0))
+
+(defn slot-primary [sa sb]
+  (let [ba (slot-bootable sa)
+        bb (slot-bootable sb)]
+    (if (= ba 0)
+      (if (= bb 0) -1 1)
+      (if (= bb 0) 0
+        (if (>= (slot-prio sa) (slot-prio sb)) 0 1)))))
+
+(defn- consume-attempt [s]
+  (if (= (slot-succ s) 1) s
+    (let [t (slot-tries s)]
+      (slot-pack (slot-prio s) (if (> t 0) (- t 1) 0) 0))))
+
+;; ---- AIUEAB01 container parser (6 x 4 KiB-aligned partitions) -------------
+(defn part-offset [d dlen idx]
+  (d-le32 d dlen (+ 16 (* idx 16) 8)))
+
+(defn part-size [d dlen idx]
+  (d-le32 d dlen (+ 16 (* idx 16) 12)))
+
+(defn- check-parts-loop [d dlen i]
+  (if (= i 6) 0
+    (let [poff (part-offset d dlen i)
+          psz (part-size d dlen i)]
+      (if (or (< poff 4096) (not (= (bit-and poff 4095) 0)) (<= psz 0) (> (+ poff psz) dlen)) 3
+        (check-parts-loop d dlen (+ i 1))))))
+
+;; Return codes: 0 valid, 1 null/short, 2 bad magic/ver/count, 3 bad entry, 4 misc < 2080 B
+(defn container-reason [d dlen]
+  (if (or (= d 0) (< dlen 4096)) 1
+    (if (or (not (= (d-le32 d dlen 0) 1163217217))
+            (not (= (d-le32 d dlen 4) 825246273))
+            (not (= (d-le32 d dlen 8) 1))
+            (not (= (d-le32 d dlen 12) 6))) 2
+      (let [rc (check-parts-loop d dlen 0)]
+        (if (> rc 0) rc
+          (if (< (part-size d dlen 0) 2080) 4 0))))))
+
+;; ---- AVB 2.0 vbmeta header + rollback monotonicity + AvbHashDescriptor ----
+(defn vbmeta-rollback [d dlen voff]
+  (d-be64 d dlen (+ voff 112)))
+
+;; Shared policy validator (called by both 64 KiB and 4 KiB header readers).
+;; Return codes:
+;;   0  valid vbmeta header + policy + rollback >= floor
+;;   2  bad magic (not "AVB0")
+;;   3  bad version (major != 1 or minor > 3)
+;;   4  bad auth/aux block size or 64-byte alignment
+;;   5  unsupported or unsigned algorithm (0 = AVB_ALGORITHM_TYPE_NONE refused!)
+;;   6  tampered flags (must be 0; refuses VERIFICATION_DISABLED / HASHTREE_DISABLED)
+;;   7  rollback index regression (< floor) or invalid rollback spec
+;;   8  bad hash/sig offset or size
+;;   9  bad descriptor offset or size
+(defn- vbmeta-policy-reason [alg flags rbloc rb floor]
+  (cond
+    (or (<= alg 0) (> alg 7)) 5
+    (not (= flags 0)) 6
+    (or (not (= rbloc 0)) (< floor 0) (< rb 0) (< rb floor)) 7
+    :else 0))
+
+(defn- vbmeta-layout-reason [magic vmaj vmin auth-sz aux-sz vsz]
+  (cond
+    (not (= magic 1096172080)) 2
+    (or (not (= vmaj 1)) (> vmin 3)) 3
+    (or (<= auth-sz 0) (<= aux-sz 0)
+        (not (= (bit-and auth-sz 63) 0))
+        (not (= (bit-and aux-sz 63) 0))
+        (> (+ 256 (+ auth-sz aux-sz)) vsz)) 4
+    :else 0))
+
+(defn vbmeta-header-reason [d dlen voff vsz floor]
+  (if (or (= d 0) (< voff 0) (< vsz 256) (> (+ voff vsz) dlen)) 1
+    (let [lr (vbmeta-layout-reason (d-be32 d dlen voff) (d-be32 d dlen (+ voff 4))
+                                   (d-be32 d dlen (+ voff 8)) (d-be64 d dlen (+ voff 12))
+                                   (d-be64 d dlen (+ voff 20)) vsz)]
+      (if (> lr 0) lr
+        (let [pr (vbmeta-policy-reason (d-be32 d dlen (+ voff 28)) (d-be32 d dlen (+ voff 120))
+                                       (d-be32 d dlen (+ voff 124)) (d-be64 d dlen (+ voff 112)) floor)]
+          (if (> pr 0) pr
+            (let [auth-sz (d-be64 d dlen (+ voff 12))
+                  aux-sz (d-be64 d dlen (+ voff 20))
+                  h-off (d-be64 d dlen (+ voff 32))
+                  h-sz (d-be64 d dlen (+ voff 40))
+                  s-off (d-be64 d dlen (+ voff 48))
+                  s-sz (d-be64 d dlen (+ voff 56))
+                  d-off (d-be64 d dlen (+ voff 96))
+                  d-sz (d-be64 d dlen (+ voff 104))]
+              (cond
+                (or (not (= h-sz 32)) (not (= s-sz 256))
+                    (> (+ h-off 32) auth-sz) (> (+ s-off 256) auth-sz)) 8
+                (or (< d-sz 132) (> (+ d-off d-sz) aux-sz)) 9
+                :else 0))))))))
+
+(defn- vbmeta-header-reason-4k [m mwin voff vsz floor]
+  (if (or (< voff 0) (< vsz 256) (> (+ voff 256) mwin)) 1
+    (let [lr (vbmeta-layout-reason (m-be32 m mwin voff) (m-be32 m mwin (+ voff 4))
+                                   (m-be32 m mwin (+ voff 8)) (m-be64 m mwin (+ voff 12))
+                                   (m-be64 m mwin (+ voff 20)) vsz)]
+      (if (> lr 0) lr
+        (vbmeta-policy-reason (m-be32 m mwin (+ voff 28)) (m-be32 m mwin (+ voff 120))
+                              (m-be32 m mwin (+ voff 124)) (m-be64 m mwin (+ voff 112)) floor)))))
+
+(defn- is-sha256-name [d dlen da]
+  (if (and (= (d-r8 d dlen (+ da 24)) 115)
+           (= (d-r8 d dlen (+ da 25)) 104)
+           (= (d-r8 d dlen (+ da 26)) 97)
+           (= (d-r8 d dlen (+ da 27)) 50)
+           (= (d-r8 d dlen (+ da 28)) 53)
+           (= (d-r8 d dlen (+ da 29)) 54)
+           (= (d-r8 d dlen (+ da 30)) 0))
+    1 0))
+
+;; Return codes: 0 valid, 1 tag != 2, 2 img_sz != bsz, 3 alg != sha256, 4 bad len/bounds
+(defn hash-desc-reason [d dlen da dsz bsz]
+  (let [tag (d-be64 d dlen da)
+        img-sz (d-be64 d dlen (+ da 16))
+        pn-len (d-be32 d dlen (+ da 56))
+        salt-len (d-be32 d dlen (+ da 60))
+        dig-len (d-be32 d dlen (+ da 64))]
+    (cond
+      (not (= tag 2)) 1
+      (not (= img-sz bsz)) 2
+      (not (= (is-sha256-name d dlen da) 1)) 3
+      (or (> salt-len 64) (not (= dig-len 32)) (> (+ 132 (+ pn-len (+ salt-len 32))) dsz)) 4
+      :else 0)))
+
+;; Verify vbmeta header, rollback floor, SHA-256(hdr || aux) vs auth_hash,
+;; AvbHashDescriptor, and SHA-256(salt || boot_img) vs descriptor.digest.
+;; Returns 0 on verified metadata + hashes; 10..19 header, 20 auth hash,
+;; 21..24 hash descriptor, 25 boot digest, 29 invalid slot.
+;; Does NOT claim RSA signature trust — see `sig-trust-gate` (KOTOBA-1129).
+(defn- verify-boot-hash [d dlen boff bsz da dsz st]
+  (let [hdr-r (hash-desc-reason d dlen da dsz bsz)]
+    (if (> hdr-r 0) (+ 20 hdr-r)
+      (let [pn-len (d-be32 d dlen (+ da 56))
+            salt-len (d-be32 d dlen (+ da 60))
+            salt-abs (+ da (+ 132 pn-len))
+            dig-abs (+ salt-abs salt-len)
+            i0 (sha/sha-init st)
+            p0 (sha-feed-loop st d dlen salt-abs (+ salt-abs salt-len) (* 0 i0))
+            p1 (sha-feed-loop st d dlen boff (+ boff bsz) p0)
+            f0 (sha-finish st p1)]
+        (if (= (+ (ct-eq32-loop st d dlen dig-abs 0 0) (* 0 f0)) 1) 0 25)))))
+
+(defn verify-slot-meta [d dlen slot-id floor st]
+  (if (or (< slot-id 0) (> slot-id 2)) 29
+    (let [vbp (if (= slot-id 0) 1 (if (= slot-id 1) 3 5))
+          btp (if (= slot-id 0) 2 4)
+          voff (part-offset d dlen vbp)
+          vsz (part-size d dlen vbp)
+          boff (part-offset d dlen btp)
+          bsz (part-size d dlen btp)
+          hr (vbmeta-header-reason d dlen voff vsz floor)]
+      (if (> hr 0) (+ 10 hr)
+        (if (or (< bsz 1) (> (+ boff bsz) dlen)) 11
+          (let [auth-sz (d-be64 d dlen (+ voff 12))
+                aux-sz (d-be64 d dlen (+ voff 20))
+                h-off (d-be64 d dlen (+ voff 32))
+                d-off (d-be64 d dlen (+ voff 96))
+                d-sz (d-be64 d dlen (+ voff 104))
+                auth-abs (+ voff 256)
+                aux-abs (+ auth-abs auth-sz)
+                i0 (sha/sha-init st)
+                p0 (sha-feed-loop st d dlen voff (+ voff 256) (* 0 i0))
+                p1 (sha-feed-loop st d dlen aux-abs (+ aux-abs aux-sz) p0)
+                f0 (sha-finish st p1)]
+            (if (= (+ (ct-eq32-loop st d dlen (+ auth-abs h-off) 0 0) (* 0 f0)) 1)
+              (verify-boot-hash d dlen boff bsz (+ aux-abs d-off) d-sz st)
+              20)))))))
+
+;; KOTOBA-1129 fail-closed cryptographic trust gate (zero embedded keys).
+;;   0  production key configured, non-test, AND caller-verified signature
+;;   1  no production key configured (default fail closed)
+;;   2  test/qualification key rejected (KOTOBA-1129)
+;;   5  signature verification failed
+(defn sig-trust-gate [key-configured is-test-key sig-verified]
+  (let [ur (ugate/update-reason key-configured is-test-key 100 256)]
+    (if (> ur 0) ur
+      (if (= sig-verified 1) 0 5))))
+
+;; ---- A/B boot select with verified rollback fallback + BCAB CRC update ----
+;; Returns:
+;;   -1423  invalid BCAB metadata / CRC-32
+;;   -1450  no bootable verified slot (both failed or unbootable)
+;;   >= 0   slot | (rollback_index << 8) | (fallback << 16)
+(defn- commit-slot-choice [mbuf slot-id d dlen fallback st]
+  (let [soff (if (= slot-id 0) 12 14)
+        cur (slot-unpack (kernel-load-u8-4k mbuf 4096 soff))
+        nxt (consume-attempt cur)
+        vbp (if (= slot-id 0) 1 3)
+        rb (vbmeta-rollback d dlen (part-offset d dlen vbp))
+        w (bcab-write-slot-crc mbuf 4096 0 slot-id (bit-and nxt 255))]
+    (+ slot-id (+ (* rb 256) (+ (* fallback 65536) (* 0 w))))))
+
+(defn- try-peer-fallback [d dlen mbuf peer floor st]
+  (let [ps (slot-unpack (kernel-load-u8-4k mbuf 4096 (if (= peer 0) 12 14)))]
+    (if (= (slot-bootable ps) 0) -1450
+      (let [vr1 (verify-slot-meta d dlen peer floor st)]
+        (if (= vr1 0)
+          (commit-slot-choice mbuf peer d dlen 1 st)
+          (let [w (bcab-write-slot-crc mbuf 4096 0 peer 0)]
+            (+ -1450 (* 0 w))))))))
+
+(defn boot-select-step [d dlen mbuf floor st]
+  (if (not (= (bcab-reason mbuf 4096 0) 0)) -1423
+    (let [sa (slot-unpack (kernel-load-u8-4k mbuf 4096 12))
+          sb (slot-unpack (kernel-load-u8-4k mbuf 4096 14))
+          prim (slot-primary sa sb)]
+      (if (< prim 0) -1450
+        (let [vr0 (verify-slot-meta d dlen prim floor st)]
+          (if (= vr0 0)
+            (commit-slot-choice mbuf prim d dlen 0 st)
+            (let [w (bcab-write-slot-crc mbuf 4096 0 prim 0)
+                  peer (if (= prim 0) 1 0)]
+              (+ (try-peer-fallback d dlen mbuf peer floor st) (* 0 w)))))))))
+
+;; op=1 mark_successful, op=2 mark_unbootable, op=3 set_active (peer demoted <= 14).
+(defn mark-slot-op [mbuf slot-id op]
+  (if (or (< slot-id 0) (> slot-id 1) (not (= (bcab-reason mbuf 4096 0) 0))) -1451
+    (let [soff (if (= slot-id 0) 12 14)
+          s (slot-unpack (kernel-load-u8-4k mbuf 4096 soff))]
+      (cond
+        (= op 1) (if (<= (slot-prio s) 0) -1451
+                   (let [ns (slot-pack (slot-prio s) 0 1)
+                         w (bcab-write-slot-crc mbuf 4096 0 slot-id (bit-and ns 255))]
+                     (+ ns (* 0 w))))
+        (= op 2) (let [w (bcab-write-slot-crc mbuf 4096 0 slot-id 0)]
+                   (+ 256 (* 0 w)))
+        (= op 3) (let [peer (if (= slot-id 0) 1 0)
+                       ps (slot-unpack (kernel-load-u8-4k mbuf 4096 (if (= peer 0) 12 14)))
+                       pp (slot-prio ps)
+                       dp (if (> pp 14) 14 pp)
+                       ns (slot-pack 15 7 0)
+                       w0 (bcab-write-slot-crc mbuf 4096 0 peer (bit-and (slot-pack dp (slot-tries ps) (slot-succ ps)) 255))
+                       w1 (bcab-write-slot-crc mbuf 4096 0 slot-id (bit-and ns 255))]
+                   (+ ns (* 0 (+ w0 w1))))
+        :else -1451))))
+
+;; ---- live ESP read + ConOut verdict driver (called by loader-firmware) ----
+(defn- print-n [out r]
+  (let [sp (console/put out (ucs2 " "))
+        neg (if (< r 0) (console/put out (ucs2 "-")) 0)
+        mag (if (< r 0) (- 0 r) r)
+        n (console/put-number out mag)]
+    (+ r (* 0 (+ sp (+ neg n))))))
+
+(defn- read-avb-step [f buf flen fslots off]
+  (let [rem (- flen off)
+        ask (if (> rem 4096) 4096 rem)
+        st (fs/read-into f (kernel-subregion buf 65536 off ask) ask fslots)
+        got (fs/read-count fslots)]
+    (if (= (fs/read-reason st ask got) 0) ask 0)))
+
+(defn- read-avb-loop [f buf flen fslots off]
+  (if (>= off flen) off
+    (let [n (read-avb-step f buf flen fslots off)]
+      (if (= n 0) off (read-avb-loop f buf flen fslots (+ off n))))))
+
+(defn- copy-bcab [bs mbuf abuf moff]
+  (memory/copy-mem bs mbuf (+ abuf moff 2048) 32))
+
+(defn- run-pol-checks [out bs abuf alen mbuf st]
+  ;; Test vbmeta alg=0 (NONE) and flags=2 (VERIFICATION_DISABLED) on scratch copy at mbuf+512.
+  (let [voff (part-offset abuf alen 1)
+        cp0 (memory/copy-mem bs (+ mbuf 512) (+ abuf voff) 256)
+        s-alg (kernel-store-u8-4k mbuf 4096 (+ 512 31) (+ 0 (* 0 cp0)))
+        r-alg (vbmeta-header-reason-4k mbuf 4096 512 1344 0)
+        cp1 (memory/copy-mem bs (+ mbuf 512) (+ abuf voff) 256)
+        s-flg (kernel-store-u8-4k mbuf 4096 (+ 512 123) (+ 2 (* 0 cp1)))
+        r-flg (vbmeta-header-reason-4k mbuf 4096 512 1344 0)
+        da (+ voff 256 (d-be64 abuf alen (+ voff 12)) (d-be64 abuf alen (+ voff 96)))
+        dsz (d-be64 abuf alen (+ voff 104))
+        r-dsz (hash-desc-reason abuf alen da dsz 1)
+        r-nk (sig-trust-gate 0 0 1)
+        r-tk (sig-trust-gate 1 1 1)
+        r-sf (sig-trust-gate 1 0 0)
+        r-ok (sig-trust-gate 1 0 1)
+        nl (console/put out (ucs2 "\r\navb2pol"))
+        p0 (print-n out r-nk) p1 (print-n out r-tk) p2 (print-n out r-sf)
+        p3 (print-n out r-ok) p4 (print-n out r-alg) p5 (print-n out r-flg)
+        p6 (print-n out r-dsz)]
+    (if (and (= r-nk 1) (= r-tk 2) (= r-sf 5) (= r-ok 0)
+             (= r-alg 5) (= r-flg 6) (= r-dsz 2))
+      (+ 1 (* 0 (+ s-alg (+ s-flg (+ nl (+ p0 (+ p1 (+ p2 (+ p3 (+ p4 (+ p5 p6)))))))))))
+      0)))
+
+;; Read \EFI\AIUEOS\AVB2.IMG from live ESP, verify container, BCAB CRC-32,
+;; vbmeta_a (rb=2), vbmeta_b (rb=3), rollback refusal/fallback (floor=3 -> B,
+;; floor=4 -> -1450), mark_successful + CRC-32 recompute, and KOTOBA-1129 policy.
+;; Returns 1 iff every check passes; 0 on any missing/oversized/tampered input.
+(defn run-live-checks [out bs froot fslots abuf mbuf st]
+  (let [afile (fs/open-read froot (avb-path) fslots)
+        found (if (= afile 0) 0 1)
+        alen (if (= found 1) (fs/file-size afile fslots) 0)
+        safe (if (and (= found 1) (> alen 0) (<= alen (max-avb-bytes))) 1 0)
+        got (if (= safe 1) (read-avb-loop afile abuf alen fslots 0) 0)
+        astat (if (and (= safe 1) (= got alen)) 0 1)
+        aclose (if (= found 1) (fs/close-file afile) 0)
+        cont (if (= astat 0) (container-reason abuf alen) 1)
+        moff (if (= cont 0) (part-offset abuf alen 0) 0)
+        c0 (if (= cont 0) (copy-bcab bs mbuf abuf moff) 0)
+        bcab (if (= cont 0) (+ (bcab-reason mbuf 4096 0) (* 0 c0)) 1)
+        va (if (= bcab 0) (verify-slot-meta abuf alen 0 0 st) 1)
+        vb (if (= bcab 0) (verify-slot-meta abuf alen 1 0 st) 1)
+        vbad (if (= bcab 0) (verify-slot-meta abuf alen 0 3 st) 1)
+        sel-a (if (= bcab 0) (boot-select-step abuf alen mbuf 2 st) -1)
+        c1 (if (= cont 0) (copy-bcab bs mbuf abuf moff) 0)
+        fb-b (if (= bcab 0) (+ (boot-select-step abuf alen mbuf 3 st) (* 0 c1)) -1)
+        mk (if (= bcab 0) (mark-slot-op mbuf 1 1) -1)
+        bf (if (= bcab 0) (boot-select-step abuf alen mbuf 4 st) -1)
+        crc-ok (if (= bcab 0) (if (= (bcab-reason mbuf 4096 0) 0) 1 0) 0)
+        nl (console/put out (ucs2 "\r\navb2"))
+        q0 (print-n out found) q1 (print-n out astat) q2 (print-n out got)
+        q3 (print-n out alen) q4 (print-n out cont) q5 (print-n out bcab)
+        q6 (print-n out va) q7 (print-n out vb) q8 (print-n out vbad)
+        q9 (print-n out sel-a) q10 (print-n out fb-b) q11 (print-n out bf)
+        q12 (print-n out mk) q13 (print-n out crc-ok)
+        pol (if (= cont 0) (run-pol-checks out bs abuf alen mbuf st) 0)]
+    (if (and (= astat 0) (= cont 0) (= bcab 0) (= va 0) (= vb 0) (= vbad 17)
+             (= sel-a 512) (= fb-b 66305) (= bf -1450) (= mk 398)
+             (= crc-ok 1) (= pol 1))
+      (+ 1 (* 0 (+ aclose (+ nl (+ q0 (+ q1 (+ q2 (+ q3 (+ q4 (+ q5 (+ q6 (+ q7 (+ q8 (+ q9 (+ q10 (+ q11 (+ q12 q13)))))))))))))))))
+      0)))
