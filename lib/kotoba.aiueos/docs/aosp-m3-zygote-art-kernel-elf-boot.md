@@ -1174,3 +1174,35 @@ Follows PR 1 (`kotoba-lang/kotoba#1530`, merged at `fc2153c0f68348979d83d1581d20
 | M3 Live KVM (`gad@gad`, `2m43s`) | `exit=85`, `checks=907`, `AIUEOS_M3_EXT_NATIVE_LIBS_LIVE_OK exports=8`, `AIUEOS_M3_7735HS_PASS objects=17 exports=133 checks=907`, `1,422,344 B` (`sha256=30e1beb26edb87707bdbc9d6cd8d25c1411d8c13e338b7c679b8772d7243f7f8`, byte-identical), `aiueos_m3_bss_end=0x287000` (`1,508.00 KiB` headroom below `0x400000`), `99.93%` Kotoba `.text` (`333,740 + 1,048,659 B` vs `980 B` entry), no-NIC `exit=87`, `40/40` mutants trapped (`elf-wx-rwx` `wxOk=false`) |
 
 Boundary note (`item:1843 (c)` PR 2): `KOTOBA-296` remains untouched (`physicalScorePct=0`, `strictHardwareVerified=false`, `requiresOwnerPhysicalGate=true`).
+
+### 0.22 `item:1923`: `aiueos/ed25519_verify.kotoba` ADR 0373 paired extents via legacy `aiueos.ed25519` (`2027-01-02`)
+
+Resolves `aiueos/ed25519_verify.kotoba` `E7106 detail 9` (`gf25519:ld` via imported legacy un-lengthed `aiueos.ed25519`) under pinned Amu `2d0978c2e6fb4fa7a0b649defef31cf0d5dcbcac` without weakening any compiler, security, or ADR guard (`scripts/native-ci-inputs.json`, `uefi/main.c`, `CUSTODY.md`, `ADR-0017`, `aiueos/ed25519_verify.kotoba`, `aiueos/gf25519.kotoba`, `aiueos/ed25519_region.kotoba`, M3 files, and committed `*.o` binaries untouched):
+
+- **Root cause**: Compiling `aiueos/ed25519_verify.kotoba` with `--artifact object` + `--source-lock` pulls in `aiueos.ed25519`, `aiueos.gf25519`, and `aiueos.sha512`. Amu's whole-program ADR 0373 region checker checks uncalled roots in imported modules, hitting `aiueos.ed25519`'s 3 legacy top-level exports (`aiueos-ed25519-pubkey`, `aiueos-ed25519-sign`, `aiueos-ed25519-verify`) which lacked paired lengths and propagated unknown extent down into `aiueos.gf25519:ld`.
+- **Minimal fix**: Added fail-closed paired region lengths and `kernel-subregion` narrowing ONLY to those 3 functions in `aiueos/ed25519.kotoba` (`8`, `7`, and `5` params, all `<= 8` ADR 0384 cap; `ed25519-sign-work` / `ed25519-verify-work` extracted as `defn-`), and updated all `23` call sites across their `9` native callers (`remote_cmd`, `ed25519_region_gate`, `ed-entry`, `dapps`, `update`, `desktop`, `imgsig-entry`, `usb_update_probe`, `legacy_crypto_kat`). Zero stale arities (`CALL_AUDIT total=23 bad=0`). All `9` `ed-*`/`es-*`/`ee-scalar` mutation anchors in `scripts/check-kekkai-region-os.py` remain unique (`count=1`).
+
+#### Dual-ISA Verification (`x86_64-aiueos-kernel-v1` / `aarch64-aiueos-kernel-v1`, Amu `2d0978c2e6fb`, `--source-lock`, `--fuel 16777216`)
+
+| Module | `x86_64` ET_REL | `aarch64` ET_REL | Notes |
+|---|---|---|---|
+| `aiueos/ed25519_verify.kotoba` | **PASS** (`127,866 B`, `676bd91178ac3428`, `mods=4`) | **PASS** (`96,423 B`, `268172ed4ac0e9a5`, `mods=4`) | Cleared `E7106 detail 9`; `LIVE_ED25519_VERIFY_OK 15/15` (RFC 8032 §7.1 vectors + negative controls at `--fuel 1073741824`) |
+| `aiueos/sha512.kotoba` | PASS (`32,498 B`) | PASS (`24,058 B`) | Regression clean (`--source-lock`) |
+| `aiueos/sha512_stream.kotoba` | PASS (`45,041 B`) | PASS (`33,648 B`) | Byte-identical (`mods=2`) |
+| `aiueos/sha256.kotoba` | PASS (`29,659 B`) | PASS (`23,686 B`) | Regression clean (`--source-lock`) |
+| `aiueos/cid_v1_admit.kotoba` / `cid-v1-admit.kotoba` | PASS (`34,366 B`) | PASS (`26,908 B`) | Byte-identical (`mods=2`) |
+| `aiueos/value_handle_arena.kotoba` | PASS (`17,154 B`) | PASS (`11,466 B`) | Regression clean (`--source-lock`) |
+| `aiueos/value_runtime_cas_verify.kotoba` | PASS (`34,247 B`) | PASS (`26,472 B`) | Byte-identical (`mods=3`) |
+| `aiueos/digest_equal.kotoba` | PASS (`3,627 B`) | PASS (`2,628 B`) | Regression clean (`--source-lock`) |
+| `aiueos/ed25519.kotoba` (standalone) | Honest boundary (`E7106 detail 9`) | Honest boundary (`E7106 detail 9`) | 20 exports incl. 16 un-lengthed legacy internal helpers |
+| `aiueos/gf25519.kotoba` (standalone) | Honest boundary (`E7106 detail 9`) | Honest boundary (`E7106 detail 9`) | Un-lengthed `ld`/`st` hot-loop helpers |
+
+#### Other Gates & Honest Findings (`gad@gad` + local SHA-256 audit)
+- `x86_64-aiueos-kernel-v3 --artifact image` smoke (`ed_all_lib`): `PASS bytes=3223832 mods=7` (exercises `aiueos.ed25519`, `aiueos.ed25519-verify`, `aiueos.ed25519-region`, `aiueos.gf25519`).
+- Pre-existing unrelated issue observed in `os/aiueos/native/ed-entry.kotoba` lines 58 and 81 (`endDepth=-2`, one extra `)` each on `origin/main`); left untouched to keep diff minimal and strictly scoped.
+- `PASS_SOURCE_PIN_AUDIT`: `added=1496, files=438, uniquePaths=1934`.
+- `check-kernel-objects-reproduce.py` (+ `--self-test`): `reproduced=156 notReproduced=7`, `AIUEOS_KERNEL_OBJECTS_REPRODUCE_OK`, `AIUEOS_KERNEL_OBJECTS_NEGATIVE_OK`.
+- `check-aiueos-contract-vectors.test.mts`: `13/13` PASS (`150` live + `6` Ring-0 = `156/156`).
+- `static-ratchets.test.mts`: `10/10` (`7/7` ratchets) PASS; `verify-m3-zygote-art-kernel-elf.mts --dry-run`: `PASS (modules=17, exports=133, harnessCLines=0/0, mutants=40)`.
+
+Boundary note (`item:1923`): `KOTOBA-296` remains untouched (`physicalScorePct=0`, `strictHardwareVerified=false`, `requiresOwnerPhysicalGate=true`).
