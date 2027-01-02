@@ -1,0 +1,502 @@
+(ns aiueos.native.o1-fat32-fs
+  ;; KOTOBA-1048 (AIUEOS O1 C-free FAT32 filesystem): Dual-ISA (x86_64 + aarch64)
+  ;; pure-Kotoba FAT32 BPB/FAT/directory/buffer logic compiled by the Amu object
+  ;; route with zero C, zero assembly, zero hardware ports, and zero MMIO.
+  ;;
+  ;; Exports (5 <= 8 Amu object-route ceiling, <= 5 scalar :i64 params each):
+  ;;   1. o1_fat32_buf_op         - sector buffer & FNV-1a helpers (buf_id 0..3)
+  ;;   2. o1_fat32_parse_bpb      - strict BPB parse & bounds check vs cap_sectors
+  ;;   3. o1_fat32_cluster_to_lba - validated cluster -> LBA translation
+  ;;   4. o1_fat32_fat_op         - FAT32 sector/entry/EOC/cycle-guard/free-scan ops
+  ;;   5. o1_fat32_dir_op         - 8.3 SFN lookup/traversal-reject/create/update ops
+  ;;
+  ;; Error codes (negative; >= 0 is a value):
+  ;;   -2001 boot signature != 0xAA55
+  ;;   -2002 bytes_per_sector != 512
+  ;;   -2003 sectors_per_cluster not a power of two in 1..128
+  ;;   -2004 reserved_sectors == 0
+  ;;   -2005 num_fats == 0
+  ;;   -2006 root_entry_count != 0, fat_size_16 != 0, or total_sectors_16 != 0
+  ;;   -2007 fat_size_32 == 0, total_sectors == 0, overflow, or exceeds cap_sectors
+  ;;   -2008 cluster_count < 65525 (not a valid FAT32 volume)
+  ;;   -2009 root_cluster < 2 or root_cluster > max_cluster
+  ;;   -2010 fat_size_32 too small to cover max_cluster entries
+  ;;   -2011 invalid buf_id, offset, or length
+  ;;   -2012 unknown opcode
+  ;;   -2020 filesystem geometry not parsed/ready
+  ;;   -2021 cluster out of range (< 2 or > max_cluster) or LBA overflow
+  ;;   -2022 invalid fat_idx (< 0 or >= num_fats)
+  ;;   -2031 FAT chain entry free/reserved/bad/out-of-range
+  ;;   -2032 FAT chain cycle detected (visited bitmap hit)
+  ;;   -2033 FAT chain loop guard exceeded (steps >= cluster_count)
+  ;;   -2034 no free cluster found in FAT sector
+  ;;   -2040 end of directory (0x00 entry)
+  ;;   -2041 invalid or traversal SFN name (., .., empty, deleted, leading space)
+  ;;   -2042 SFN not found in this directory sector
+  ;;   -2043 corrupt directory entry (cluster out of range or size/cluster mismatch)
+  ;;   -2044 no free directory slot (0x00 or 0xE5) in sector
+  ;;   -2045 invalid directory entry_idx (< 0 or >= 16)
+  ;;   -2046 target directory slot is not free
+  ;;   -2047 invalid new_size or new_cluster/new_size mismatch
+  (:export [o1_fat32_buf_op
+            o1_fat32_parse_bpb
+            o1_fat32_cluster_to_lba
+            o1_fat32_fat_op
+            o1_fat32_dir_op]))
+
+;; Own .bss state (4 x 4096 B pages, zero hardware access):
+;;   bss-0:
+;;     [0..512)     buf 0 (BPB / FSInfo sector)
+;;     [512..1024)  buf 1 (FAT sector)
+;;     [1024..1536) buf 2 (directory sector)
+;;     [1536..2048) buf 3 (file data sector)
+;;     [2048..2176) geometry slots (16 x i64):
+;;       [0]  ready (1 when BPB validated)
+;;       [1]  cap_sectors
+;;       [2]  bytes_per_sector
+;;       [3]  sectors_per_cluster
+;;       [4]  reserved_sectors
+;;       [5]  num_fats
+;;       [6]  fat_size_32
+;;       [7]  root_cluster
+;;       [8]  data_start_lba
+;;       [9]  max_cluster
+;;       [10] fat1_start_lba
+;;       [11] fat2_start_lba
+;;       [12] total_sectors
+;;       [13] data_sectors
+;;       [14] cluster_count
+;;       [15] fs_info_sector
+;;   bss-1: visited cluster bitmap [0..32767]      (4096 B)
+;;   bss-2: visited cluster bitmap [32768..65535]  (4096 B)
+;;   bss-3: visited cluster bitmap [65536..98303]  (4096 B)
+(defn- bss-addr-0-4096 [] 0)
+(defn- bss-addr-1-4096 [] 0)
+(defn- bss-addr-2-4096 [] 0)
+(defn- bss-addr-3-4096 [] 0)
+
+(defn- st-get [idx :i64] :i64
+  (kernel-load-u64-4k (bss-addr-0-4096) 4096 (+ 2048 (* idx 8))))
+
+(defn- st-set [idx :i64 v :i64] :i64
+  (kernel-store-u64-4k (bss-addr-0-4096) 4096 (+ 2048 (* idx 8)) v))
+
+(defn- buf-base [buf-id :i64] :i64
+  (if (or (< buf-id 0) (> buf-id 3))
+    -1
+    (* buf-id 512)))
+
+(defn- b-u8 [buf-id :i64 off :i64] :i64
+  (kernel-load-u8-4k (bss-addr-0-4096) 4096 (+ (* buf-id 512) off)))
+
+(defn- b-set-u8 [buf-id :i64 off :i64 v :i64] :i64
+  (kernel-store-u8-4k (bss-addr-0-4096) 4096 (+ (* buf-id 512) off) (bit-and v 255)))
+
+(defn- b-u16 [buf-id :i64 off :i64] :i64
+  (+ (b-u8 buf-id off)
+     (* (b-u8 buf-id (+ off 1)) 256)))
+
+(defn- b-set-u16 [buf-id :i64 off :i64 v :i64] :i64
+  (let [w0 (b-set-u8 buf-id off (bit-and v 255))]
+    (b-set-u8 buf-id (+ off 1) (bit-and (u64-shift-right v 8) 255))))
+
+(defn- b-u32 [buf-id :i64 off :i64] :i64
+  (+ (b-u16 buf-id off)
+     (* (b-u16 buf-id (+ off 2)) 65536)))
+
+(defn- b-set-u32 [buf-id :i64 off :i64 v :i64] :i64
+  (let [w0 (b-set-u16 buf-id off (bit-and v 65535))]
+    (b-set-u16 buf-id (+ off 2) (bit-and (u64-shift-right v 16) 65535))))
+
+(defn- zero-u64s-0 [off :i64 count :i64] :i64
+  (if (<= count 0)
+    0
+    (let [w (kernel-store-u64-4k (bss-addr-0-4096) 4096 off 0)]
+      (zero-u64s-0 (+ off 8) (- count 1)))))
+
+(defn- zero-u64s-1 [off :i64 count :i64] :i64
+  (if (<= count 0)
+    0
+    (let [w (kernel-store-u64-4k (bss-addr-1-4096) 4096 off 0)]
+      (zero-u64s-1 (+ off 8) (- count 1)))))
+
+(defn- zero-u64s-2 [off :i64 count :i64] :i64
+  (if (<= count 0)
+    0
+    (let [w (kernel-store-u64-4k (bss-addr-2-4096) 4096 off 0)]
+      (zero-u64s-2 (+ off 8) (- count 1)))))
+
+(defn- zero-u64s-3 [off :i64 count :i64] :i64
+  (if (<= count 0)
+    0
+    (let [w (kernel-store-u64-4k (bss-addr-3-4096) 4096 off 0)]
+      (zero-u64s-3 (+ off 8) (- count 1)))))
+
+(defn- fnv-step [base :i64 off :i64 end :i64 h :i64] :i64
+  (if (>= off end)
+    h
+    (let [b (kernel-load-u8-4k (bss-addr-0-4096) 4096 (+ base off))
+          x (bit-xor h b)
+          nh (* x 1099511628211)]
+      (fnv-step base (+ off 1) end nh))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Sector buffer & FNV-1a helpers
+;; ---------------------------------------------------------------------------
+
+(defn o1_fat32_buf_op [op :i64 buf-id :i64 off :i64 val :i64] :i64
+  ;; op=1: put u64 LE at off (0..504, 8B aligned) -> 0
+  ;; op=2: get u64 LE at off (0..504, 8B aligned) -> word
+  ;; op=3: get u8 at off (0..511)                 -> byte
+  ;; op=4: put u8 at off (0..511)                 -> 0
+  ;; op=5: zero 512-byte sector buf               -> 0
+  ;; op=6: fnv1a over [0..off), seed=val          -> updated i64 hash
+  ;; op=7: get u32 LE at off (0..508, 4B aligned) -> u32
+  ;; op=8: put u32 LE at off (0..508, 4B aligned) -> 0
+  (let [base (buf-base buf-id)]
+    (if (< base 0)
+      -2011
+      (cond
+        (= op 1)
+        (if (or (< off 0) (> off 504) (not (= (rem off 8) 0)))
+          -2011
+          (let [w (kernel-store-u64-4k (bss-addr-0-4096) 4096 (+ base off) val)] 0))
+        (= op 2)
+        (if (or (< off 0) (> off 504) (not (= (rem off 8) 0)))
+          -2011
+          (kernel-load-u64-4k (bss-addr-0-4096) 4096 (+ base off)))
+        (= op 3)
+        (if (or (< off 0) (> off 511))
+          -2011
+          (kernel-load-u8-4k (bss-addr-0-4096) 4096 (+ base off)))
+        (= op 4)
+        (if (or (< off 0) (> off 511))
+          -2011
+          (let [w (kernel-store-u8-4k (bss-addr-0-4096) 4096 (+ base off) (bit-and val 255))] 0))
+        (= op 5)
+        (zero-u64s-0 base 64)
+        (= op 6)
+        (if (or (< off 0) (> off 512))
+          -2011
+          (fnv-step base 0 off val))
+        (= op 7)
+        (if (or (< off 0) (> off 508) (not (= (rem off 4) 0)))
+          -2011
+          (b-u32 buf-id off))
+        (= op 8)
+        (if (or (< off 0) (> off 508) (not (= (rem off 4) 0)))
+          -2011
+          (let [w (b-set-u32 buf-id off val)] 0))
+        :else -2012))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Strict FAT32 BPB parsing & capacity bounds check (over buf 0)
+;; ---------------------------------------------------------------------------
+
+(defn o1_fat32_parse_bpb [cap-sectors :i64] :i64
+  ;; Parse sector 0 stored in buf 0 and validate against reported disk capacity.
+  ;; Clears ready=0 first so any failure leaves the filesystem closed.
+  ;; Returns data_start_lba (> 0) on success, else negative error code.
+  (let [clr (st-set 0 0)
+        bps (b-u16 0 11)
+        spc (b-u8 0 13)
+        rsvd (b-u16 0 14)
+        nfats (b-u8 0 16)
+        root-ent (b-u16 0 17)
+        tot16 (b-u16 0 19)
+        fatsz16 (b-u16 0 22)
+        tot32 (b-u32 0 32)
+        fatsz32 (b-u32 0 36)
+        root-cl (b-u32 0 44)
+        fs-info (b-u16 0 48)
+        boot-sig (b-u16 0 510)]
+    (cond
+      (not (= boot-sig 43605)) -2001
+      (not (= bps 512)) -2002
+      (or (< spc 1) (> spc 128) (not (= (bit-and spc (- spc 1)) 0))) -2003
+      (<= rsvd 0) -2004
+      (<= nfats 0) -2005
+      (or (not (= root-ent 0)) (not (= fatsz16 0)) (not (= tot16 0))) -2006
+      (or (<= cap-sectors 0) (<= tot32 0) (<= fatsz32 0)) -2007
+      (> tot32 cap-sectors) -2007
+      (>= rsvd tot32) -2007
+      (> fatsz32 (quot (- tot32 rsvd) nfats)) -2007
+      :else
+      (let [fat-total (* nfats fatsz32)
+            data-start (+ rsvd fat-total)
+            data-secs (- tot32 data-start)]
+        (if (or (<= data-secs 0) (>= data-start cap-sectors))
+          -2007
+          (let [cl-count (quot data-secs spc)
+                max-cl (+ cl-count 1)
+                min-fat-secs (quot (+ max-cl 128) 128)
+                fat2-start (if (>= nfats 2) (+ rsvd fatsz32) 0)]
+            (cond
+              (< cl-count 65525) -2008
+              (or (< root-cl 2) (> root-cl max-cl)) -2009
+              (< fatsz32 min-fat-secs) -2010
+              :else
+              (let [s1 (st-set 1 cap-sectors)
+                    s2 (st-set 2 bps)
+                    s3 (st-set 3 spc)
+                    s4 (st-set 4 rsvd)
+                    s5 (st-set 5 nfats)
+                    s6 (st-set 6 fatsz32)
+                    s7 (st-set 7 root-cl)
+                    s8 (st-set 8 data-start)
+                    s9 (st-set 9 max-cl)
+                    s10 (st-set 10 rsvd)
+                    s11 (st-set 11 fat2-start)
+                    s12 (st-set 12 tot32)
+                    s13 (st-set 13 data-secs)
+                    s14 (st-set 14 cl-count)
+                    s15 (st-set 15 fs-info)
+                    s0 (st-set 0 1)]
+                data-start))))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Cluster -> LBA conversion (strict bounds & overflow check)
+;; ---------------------------------------------------------------------------
+
+(defn o1_fat32_cluster_to_lba [cluster :i64] :i64
+  (let [ready (st-get 0)
+        cap (st-get 1)
+        spc (st-get 3)
+        data-start (st-get 8)
+        max-cl (st-get 9)]
+    (cond
+      (not (= ready 1)) -2020
+      (or (< cluster 2) (> cluster max-cl)) -2021
+      :else
+      (let [rel (- cluster 2)
+            avail (- cap data-start)]
+        (if (or (<= avail 0) (> rel (quot (- avail 1) spc)))
+          -2021
+          (let [lba (+ data-start (* rel spc))]
+            (if (> (+ lba spc) cap) -2021 lba)))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. FAT32 table helpers & cycle-guarded chain walker
+;; ---------------------------------------------------------------------------
+
+(defn- pow2 [k :i64 acc :i64] :i64
+  (if (<= k 0) acc (pow2 (- k 1) (* acc 2))))
+
+(defn- bm-test-and-set [cluster :i64] :i64
+  ;; Returns 1 if already visited (cycle!), else marks visited and returns 0.
+  ;; Clusters >= 98304 rely on the strict step-count guard in fat-chain-step.
+  (cond
+    (or (< cluster 0) (>= cluster 98304)) 0
+    (< cluster 32768)
+    (let [boff (quot cluster 8)
+          mask (pow2 (rem cluster 8) 1)
+          old (kernel-load-u8-4k (bss-addr-1-4096) 4096 boff)]
+      (if (not (= (bit-and old mask) 0))
+        1
+        (let [w (kernel-store-u8-4k (bss-addr-1-4096) 4096 boff (bit-or old mask))] 0)))
+    (< cluster 65536)
+    (let [loc (- cluster 32768)
+          boff (quot loc 8)
+          mask (pow2 (rem loc 8) 1)
+          old (kernel-load-u8-4k (bss-addr-2-4096) 4096 boff)]
+      (if (not (= (bit-and old mask) 0))
+        1
+        (let [w (kernel-store-u8-4k (bss-addr-2-4096) 4096 boff (bit-or old mask))] 0)))
+    :else
+    (let [loc (- cluster 65536)
+          boff (quot loc 8)
+          mask (pow2 (rem loc 8) 1)
+          old (kernel-load-u8-4k (bss-addr-3-4096) 4096 boff)]
+      (if (not (= (bit-and old mask) 0))
+        1
+        (let [w (kernel-store-u8-4k (bss-addr-3-4096) 4096 boff (bit-or old mask))] 0)))))
+
+(defn- clear-bm-pages [max-cl :i64] :i64
+  (let [c1 (zero-u64s-1 0 512)
+        c2 (if (>= max-cl 32768) (zero-u64s-2 0 512) 0)
+        c3 (if (>= max-cl 65536) (zero-u64s-3 0 512) 0)]
+    0))
+
+(defn- scan-free-fat [buf-id :i64 base-cl :i64 max-cl :i64 min-cl :i64 idx :i64] :i64
+  (if (>= idx 128)
+    -2034
+    (let [cl (+ base-cl idx)]
+      (if (> cl max-cl)
+        -2034
+        (let [entry (bit-and (b-u32 buf-id (* idx 4)) 268435455)]
+          (if (and (>= cl 2) (>= cl min-cl) (= entry 0))
+            cl
+            (scan-free-fat buf-id base-cl max-cl min-cl (+ idx 1))))))))
+
+(defn o1_fat32_fat_op [op :i64 arg0 :i64 arg1 :i64] :i64
+  ;; op=1: fat_sector_lba(fat_idx, cluster)       -> LBA of FAT sector
+  ;; op=2: fat_entry_read(buf_id, cluster)        -> 28-bit FAT entry
+  ;; op=3: fat_entry_write(arg0=cl, arg1=val)     -> writes buf 1, keeps top 4 bits
+  ;; op=4: fat_is_eoc(entry, _)                   -> 1 if >= 0x0FFFFFF8 else 0
+  ;; op=5: fat_chain_step(next_entry, steps)      -> next_cl, 0 if EOC, <0 on err/cycle
+  ;; op=6: fat_chain_reset(start_cluster, _)      -> clears bitmap, marks start
+  ;; op=7: geom_get(field_idx, _)                 -> st-get field_idx (0..15)
+  ;; op=8: fat_find_free(fat_sec_idx, min_cl)     -> free cluster in buf 1 or -2034
+  (let [ready (st-get 0)
+        rsvd (st-get 4)
+        nfats (st-get 5)
+        fatsz (st-get 6)
+        max-cl (st-get 9)
+        cl-count (st-get 14)]
+    (cond
+      (= op 4) (if (>= (bit-and arg0 268435455) 268435448) 1 0)
+      (= op 7) (if (or (< arg0 0) (> arg0 15)) -2011 (st-get arg0))
+      (not (= ready 1)) -2020
+      (= op 1)
+      (cond
+        (or (< arg0 0) (>= arg0 nfats)) -2022
+        (or (< arg1 2) (> arg1 max-cl)) -2021
+        :else (+ rsvd (* arg0 fatsz) (quot arg1 128)))
+      (= op 2)
+      (cond
+        (< (buf-base arg0) 0) -2011
+        (or (< arg1 2) (> arg1 max-cl)) -2021
+        :else (bit-and (b-u32 arg0 (* (rem arg1 128) 4)) 268435455))
+      (= op 3)
+      (if (or (< arg0 2) (> arg0 max-cl))
+        -2021
+        (let [off (* (rem arg0 128) 4)
+              old (b-u32 1 off)
+              preserved (bit-and old 4026531840)
+              nv (bit-or preserved (bit-and arg1 268435455))
+              w (b-set-u32 1 off nv)]
+          0))
+      (= op 5)
+      (let [entry (bit-and arg0 268435455)]
+        (cond
+          (>= entry 268435448) 0
+          (or (< entry 2) (> entry max-cl)) -2031
+          (>= arg1 cl-count) -2033
+          (= (bm-test-and-set entry) 1) -2032
+          :else entry))
+      (= op 6)
+      (if (or (< arg0 2) (> arg0 max-cl))
+        -2021
+        (let [c (clear-bm-pages max-cl)
+              m (bm-test-and-set arg0)]
+          0))
+      (= op 8)
+      (if (or (< arg0 0) (>= arg0 fatsz))
+        -2021
+        (scan-free-fat 1 (* arg0 128) max-cl arg1 0))
+      :else -2012)))
+
+;; ---------------------------------------------------------------------------
+;; 5. 8.3 SFN directory operations (over 512-byte sector buf 0..3)
+;; ---------------------------------------------------------------------------
+
+(defn- valid-sfn-name? [name-lo :i64 name-hi :i64] :bool
+  ;; Reject empty, deleted (0xE5), leading space, "." and "..", and out-of-range hi.
+  (let [b0 (bit-and name-lo 255)
+        b1 (bit-and (u64-shift-right name-lo 8) 255)]
+    (and (>= name-hi 0)
+         (<= name-hi 16777215)
+         (not (= b0 0))
+         (not (= b0 32))
+         (not (= b0 229))
+         (not (and (= b0 46) (or (= b1 32) (= b1 46)))))))
+
+(defn- sfn-matches? [buf-id :i64 off :i64 name-lo :i64 name-hi :i64] :bool
+  (let [e-lo (kernel-load-u64-4k (bss-addr-0-4096) 4096 (+ (* buf-id 512) off))
+        e-hi (+ (b-u8 buf-id (+ off 8))
+                (* (b-u8 buf-id (+ off 9)) 256)
+                (* (b-u8 buf-id (+ off 10)) 65536))]
+    (and (= e-lo name-lo) (= e-hi name-hi))))
+
+(defn- entry-cluster [buf-id :i64 off :i64] :i64
+  (+ (b-u16 buf-id (+ off 26))
+     (* (b-u16 buf-id (+ off 20)) 65536)))
+
+(defn- scan-sfn [buf-id :i64 idx :i64 name-lo :i64 name-hi :i64 max-cl :i64] :i64
+  (if (>= idx 16)
+    -2042
+    (let [off (* idx 32)
+          b0 (b-u8 buf-id off)
+          attr (b-u8 buf-id (+ off 11))]
+      (cond
+        (= b0 0) -2040
+        (= b0 229) (scan-sfn buf-id (+ idx 1) name-lo name-hi max-cl)
+        (= attr 15) (scan-sfn buf-id (+ idx 1) name-lo name-hi max-cl)
+        (not (= (bit-and attr 8) 0)) (scan-sfn buf-id (+ idx 1) name-lo name-hi max-cl)
+        (not (= (bit-and attr 16) 0)) (scan-sfn buf-id (+ idx 1) name-lo name-hi max-cl)
+        (sfn-matches? buf-id off name-lo name-hi)
+        (let [cl (entry-cluster buf-id off)
+              sz (b-u32 buf-id (+ off 28))]
+          (cond
+            (and (= sz 0) (= cl 0)) idx
+            (or (< cl 2) (> cl max-cl)) -2043
+            :else idx))
+        :else (scan-sfn buf-id (+ idx 1) name-lo name-hi max-cl)))))
+
+(defn- scan-free-slot [buf-id :i64 idx :i64] :i64
+  (if (>= idx 16)
+    -2044
+    (let [b0 (b-u8 buf-id (* idx 32))]
+      (if (or (= b0 0) (= b0 229))
+        idx
+        (scan-free-slot buf-id (+ idx 1))))))
+
+(defn- write-sfn-entry [buf-id :i64 off :i64 name-lo :i64 name-hi :i64] :i64
+  (let [z (zero-u64s-0 (+ (* buf-id 512) off) 4)
+        w0 (kernel-store-u64-4k (bss-addr-0-4096) 4096 (+ (* buf-id 512) off) name-lo)
+        w1 (b-set-u8 buf-id (+ off 8) (bit-and name-hi 255))
+        w2 (b-set-u8 buf-id (+ off 9) (bit-and (u64-shift-right name-hi 8) 255))
+        w3 (b-set-u8 buf-id (+ off 10) (bit-and (u64-shift-right name-hi 16) 255))
+        wa (b-set-u8 buf-id (+ off 11) 32)]
+    0))
+
+(defn o1_fat32_dir_op [op :i64 buf-id :i64 entry-idx :i64 a0 :i64 a1 :i64] :i64
+  ;; op=1: find_sfn(buf_id, start_idx, name_lo, name_hi)          -> idx or <0
+  ;; op=2: entry_first_cluster(buf_id, entry_idx, _, _)           -> cluster
+  ;; op=3: entry_file_size(buf_id, entry_idx, _, _)               -> u32 size
+  ;; op=4: entry_attr(buf_id, entry_idx, _, _)                    -> u8 attr
+  ;; op=5: entry_update_cluster_size(buf_id, idx, new_cl, new_sz) -> 0
+  ;; op=6: entry_create_sfn(buf_id, entry_idx, name_lo, name_hi)  -> 0
+  ;; op=7: find_free_slot(buf_id, start_idx, _, _)                -> idx or -2044
+  ;; op=8: entry_check_name(buf_id, entry_idx, name_lo, name_hi)  -> 1/0
+  (let [ready (st-get 0)
+        max-cl (st-get 9)]
+    (cond
+      (< (buf-base buf-id) 0) -2011
+      (not (= ready 1)) -2020
+      (= op 1)
+      (cond
+        (not (valid-sfn-name? a0 a1)) -2041
+        (or (< entry-idx 0) (> entry-idx 16)) -2045
+        :else (scan-sfn buf-id entry-idx a0 a1 max-cl))
+      (= op 7)
+      (if (or (< entry-idx 0) (> entry-idx 16))
+        -2045
+        (scan-free-slot buf-id entry-idx))
+      (or (< entry-idx 0) (>= entry-idx 16)) -2045
+      (= op 2) (entry-cluster buf-id (* entry-idx 32))
+      (= op 3) (b-u32 buf-id (+ (* entry-idx 32) 28))
+      (= op 4) (b-u8 buf-id (+ (* entry-idx 32) 11))
+      (= op 5)
+      (let [off (* entry-idx 32)
+            new-cl a0
+            new-sz a1]
+        (cond
+          (or (< new-sz 0) (> new-sz 4294967295)) -2047
+          (and (= new-sz 0) (not (= new-cl 0))) -2047
+          (and (> new-sz 0) (or (< new-cl 2) (> new-cl max-cl))) -2047
+          :else
+          (let [wh (b-set-u16 buf-id (+ off 20) (bit-and (u64-shift-right new-cl 16) 65535))
+                wl (b-set-u16 buf-id (+ off 26) (bit-and new-cl 65535))
+                ws (b-set-u32 buf-id (+ off 28) new-sz)]
+            0)))
+      (= op 6)
+      (let [off (* entry-idx 32)
+            b0 (b-u8 buf-id off)]
+        (cond
+          (not (valid-sfn-name? a0 a1)) -2041
+          (not (or (= b0 0) (= b0 229))) -2046
+          :else (write-sfn-entry buf-id off a0 a1)))
+      (= op 8)
+      (if (sfn-matches? buf-id (* entry-idx 32) a0 a1) 1 0)
+      :else -2012)))

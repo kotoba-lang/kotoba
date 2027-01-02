@@ -1,0 +1,416 @@
+(ns aiueos.native.o1-virtio-blk-fat32-harness
+  ;; KOTOBA-1048: live bare-metal QEMU/KVM harness mounting a real mkfs.vfat -F 32
+  ;; disk over modern virtio-blk-pci (1af4:1042) using unchanged o1_virtio_blk_driver.o
+  ;; + Dual-ISA o1_fat32_fs.o + unchanged m3_entry.S / m3_kernel.ld.
+  ;;
+  ;; Flow:
+  ;;   1. Probe, map BAR, initialize virtio-blk; refuse if no disk or readonly=on.
+  ;;   2. Read sector 0 BPB, validate FAT32 geometry against virtio-blk cap_sectors.
+  ;;   3. Self-check cluster_to_lba rejects 0, 1, and max_cluster + 1 (-2021).
+  ;;   4. Walk root directory (following FAT chain with cycle guard) to find HELLO.TXT.
+  ;;   5. Read all 3 clusters (1300 bytes) of HELLO.TXT, verify exact FNV-1a checksum.
+  ;;   6. Allocate 2 free clusters (c1, c2), write 700-byte OUT.TXT payload to c1 & c2.
+  ;;   7. Update FAT1 (c1 -> c2, c2 -> EOC) and mirror modified FAT sector(s) to FAT2.
+  ;;   8. Create 8.3 SFN entry OUT.TXT in root dir with first_cluster=c1, file_size=700.
+  ;;   9. Update FSInfo sector (free_count -= 2, next_free = c2 + 1) when valid.
+  ;;  10. Execute VIRTIO_BLK_T_FLUSH (op=5).
+  ;;  11. Re-read root dir, FAT1, FAT2, c1, c2 from virtio-blk to verify persistence.
+  ;;  12. Print AIUEOS_O1_FAT32_OK and exit 85; on any failure print AIUEOS_O1_FAT32_FAIL
+  ;;      and exit 87.
+  (:export [aiueos_m3_harness_main aiueos_m3_report_exception]))
+
+;; Exact 16 externs (Amu object-route ceiling):
+;;   5 from m3_entry.S + 6 from o1_virtio_blk_driver.o + 5 from o1_fat32_fs.o.
+(defn- extern-m3_com1_out [offset value] 0)
+(defn- extern-m3_com1_put [ch] 0)
+(defn- extern-m3_idt_init [] 0)
+(defn- extern-m3_mmio_pd [] 0)
+(defn- extern-m3_qexit [code] 0)
+(defn- extern-o1_virtio_blk_probe [] 0)
+(defn- extern-o1_virtio_blk_map_bar [pd pd-len bar size] 0)
+(defn- extern-o1_virtio_blk_init [bar bar-len] 0)
+(defn- extern-o1_virtio_blk_read_sector [bar bar-len sector] 0)
+(defn- extern-o1_virtio_blk_sector_word [offset] 0)
+(defn- extern-o1_virtio_blk_op [op bar bar-len arg0 arg1] 0)
+(defn- extern-o1_fat32_buf_op [op buf-id off val] 0)
+(defn- extern-o1_fat32_parse_bpb [cap-sectors] 0)
+(defn- extern-o1_fat32_cluster_to_lba [cluster] 0)
+(defn- extern-o1_fat32_fat_op [op arg0 arg1] 0)
+(defn- extern-o1_fat32_dir_op [op buf-id entry-idx a0 a1] 0)
+
+(defn- put [ch]
+  (if (= ch 10)
+    (+ (extern-m3_com1_put 13) (extern-m3_com1_put 10))
+    (extern-m3_com1_put ch)))
+
+(defn- emit-word [w]
+  (if (= w 0)
+    0
+    (let [a (put (bit-and w 255))]
+      (emit-word (quot w 256)))))
+
+(defn- emit-pos [m]
+  (if (< m 10)
+    (put (+ 48 m))
+    (let [a (emit-pos (quot m 10))]
+      (put (+ 48 (rem m 10))))))
+
+(defn- emit-neg [n]
+  (if (> n -10)
+    (put (- 48 n))
+    (let [a (emit-neg (quot n 10))]
+      (put (- 48 (rem n 10))))))
+
+(defn- emit-dec [v]
+  (if (< v 0)
+    (let [a (put 45)]
+      (emit-neg v))
+    (emit-pos v)))
+
+(defn- fail-exit [code]
+  (let [e0 (emit-word 5719381651714558273) ;; "AIUEOS_O"
+        e1 (emit-word 6859601619404087089) ;; "1_FAT32_"
+        e2 (emit-word 138718822726)        ;; "FAIL "
+        e3 (emit-word 263694085987)        ;; "code="
+        e4 (emit-dec code)
+        nl (put 10)]
+    (extern-m3_qexit 87)))
+
+;; ---------------------------------------------------------------------------
+;; Sector transfer helpers (bar-len fixed to 16384 B for QEMU virtio-pci BAR4)
+;; ---------------------------------------------------------------------------
+
+(defn- copy-drv-to-fs [buf-id off]
+  (if (> off 504)
+    0
+    (let [w (extern-o1_virtio_blk_sector_word off)
+          p (extern-o1_fat32_buf_op 1 buf-id off w)]
+      (copy-drv-to-fs buf-id (+ off 8)))))
+
+(defn- copy-fs-to-drv [buf-id off]
+  (if (> off 504)
+    0
+    (let [w (extern-o1_fat32_buf_op 2 buf-id off 0)
+          p (extern-o1_virtio_blk_op 2 0 0 off w)]
+      (copy-fs-to-drv buf-id (+ off 8)))))
+
+(defn- read-lba-into [bar lba buf-id]
+  (let [r (extern-o1_virtio_blk_read_sector bar 16384 lba)]
+    (if (not (= r 512))
+      r
+      (let [c (copy-drv-to-fs buf-id 0)] 512))))
+
+(defn- write-lba-from [bar lba buf-id]
+  (let [c (copy-fs-to-drv buf-id 0)]
+    (extern-o1_virtio_blk_op 3 bar 16384 lba 512)))
+
+(defn- flush-disk [bar]
+  (extern-o1_virtio_blk_op 5 bar 16384 0 0))
+
+;; ---------------------------------------------------------------------------
+;; FAT chain reader helper
+;; ---------------------------------------------------------------------------
+
+(defn- fat-next-cluster [bar cur steps]
+  (let [flba (extern-o1_fat32_fat_op 1 0 cur)]
+    (if (< flba 0)
+      flba
+      (let [rf (read-lba-into bar flba 1)]
+        (if (not (= rf 512))
+          rf
+          (let [ent (extern-o1_fat32_fat_op 2 1 cur)]
+            (if (< ent 0)
+              ent
+              (extern-o1_fat32_fat_op 5 ent steps))))))))
+
+;; ---------------------------------------------------------------------------
+;; Root directory scan for HELLO.TXT and free slot for OUT.TXT
+;; ---------------------------------------------------------------------------
+
+(defn- scan-hello-in-cluster [bar cl off spc]
+  (if (>= off spc)
+    -2042
+    (let [lba (extern-o1_fat32_cluster_to_lba cl)]
+      (if (< lba 0)
+        lba
+        (let [rd (read-lba-into bar (+ lba off) 2)]
+          (if (not (= rd 512))
+            rd
+            ;; HELLO.TXT = "HELLO   TXT" -> lo=2314885733423007048, hi=5527636
+            (let [hit (extern-o1_fat32_dir_op 1 2 0 2314885733423007048 5527636)]
+              (if (or (>= hit 0) (= hit -2040) (= hit -2041) (= hit -2043))
+                hit
+                (scan-hello-in-cluster bar cl (+ off 1) spc)))))))))
+
+(defn- find-hello [bar cl spc steps]
+  (let [hit (scan-hello-in-cluster bar cl 0 spc)]
+    (cond
+      (>= hit 0) hit
+      (= hit -2040) -2040
+      (= hit -2042)
+      (let [nxt (fat-next-cluster bar cl steps)]
+        (cond
+          (= nxt 0) -2040
+          (< nxt 0) nxt
+          :else (find-hello bar nxt spc (+ steps 1))))
+      :else hit)))
+
+;; ---------------------------------------------------------------------------
+;; Multi-cluster file read + FNV-1a verification
+;; ---------------------------------------------------------------------------
+
+(defn- read-cluster-hash [bar cl off spc rem-bytes h]
+  (cond
+    (<= rem-bytes 0) h
+    (>= off spc) h
+    :else
+    (let [lba (extern-o1_fat32_cluster_to_lba cl)]
+      (if (< lba 0)
+        lba
+        (let [rd (read-lba-into bar (+ lba off) 3)]
+          (if (not (= rd 512))
+            rd
+            (let [take (if (< rem-bytes 512) rem-bytes 512)
+                  nh (extern-o1_fat32_buf_op 6 3 take h)]
+              (read-cluster-hash bar cl (+ off 1) spc (- rem-bytes take) nh))))))))
+
+(defn- read-file-fnv [bar cl spc rem-bytes steps h]
+  ;; Note: FNV-1a can legitimately be negative (signed i64), so check
+  ;; read errors inside the single-step helper via return of step status first.
+  (let [lba (extern-o1_fat32_cluster_to_lba cl)]
+    (if (< lba 0)
+      lba
+      (let [take-cl (if (< rem-bytes (* spc 512)) rem-bytes (* spc 512))
+            nh (read-cluster-hash bar cl 0 spc rem-bytes h)
+            left (- rem-bytes take-cl)]
+        (if (<= left 0)
+          nh
+          (let [nxt (fat-next-cluster bar cl steps)]
+            (cond
+              (= nxt 0) -2050
+              (< nxt 0) nxt
+              :else (read-file-fnv bar nxt spc left (+ steps 1) nh))))))))
+
+;; ---------------------------------------------------------------------------
+;; OUT.TXT deterministic payload (700 bytes, 2 clusters @ spc=1)
+;; ---------------------------------------------------------------------------
+
+(defn- fill-out-sector [base-idx off total-len]
+  (if (>= off 512)
+    0
+    (let [idx (+ base-idx off)
+          b (if (< idx total-len) (+ 32 (rem (+ (* idx 53) 29) 95)) 0)
+          w (extern-o1_fat32_buf_op 4 3 off b)]
+      (fill-out-sector base-idx (+ off 1) total-len))))
+
+;; ---------------------------------------------------------------------------
+;; Free cluster allocator (scans FAT1 starting at min-cl)
+;; ---------------------------------------------------------------------------
+
+(defn- find-free-cluster [bar fat-sec fatsz min-cl]
+  (if (>= fat-sec fatsz)
+    -2034
+    (let [rsvd (extern-o1_fat32_fat_op 7 4 0)
+          rd (read-lba-into bar (+ rsvd fat-sec) 1)]
+      (if (not (= rd 512))
+        rd
+        (let [cl (extern-o1_fat32_fat_op 8 fat-sec min-cl)]
+          (if (>= cl 2)
+            cl
+            (find-free-cluster bar (+ fat-sec 1) fatsz min-cl)))))))
+
+;; Write FAT1[cl] = val and mirror modified sector to FAT2 (if num_fats >= 2).
+(defn- set-fat-entry-mirrored [bar cl val]
+  (let [lba1 (extern-o1_fat32_fat_op 1 0 cl)]
+    (if (< lba1 0)
+      lba1
+      (let [rd (read-lba-into bar lba1 1)]
+        (if (not (= rd 512))
+          rd
+          (let [we (extern-o1_fat32_fat_op 3 cl val)]
+            (if (< we 0)
+              we
+              (let [w1 (write-lba-from bar lba1 1)]
+                (if (not (= w1 512))
+                  w1
+                  (let [nfats (extern-o1_fat32_fat_op 7 5 0)]
+                    (if (< nfats 2)
+                      0
+                      (let [lba2 (extern-o1_fat32_fat_op 1 1 cl)]
+                        (if (< lba2 0)
+                          lba2
+                          (let [w2 (write-lba-from bar lba2 1)]
+                            (if (not (= w2 512)) w2 0)))))))))))))))
+
+;; Update FSInfo sector (free_count -= delta, next_free = hint) if valid.
+(defn- update-fsinfo [bar delta hint]
+  (let [fsi (extern-o1_fat32_fat_op 7 15 0)]
+    (if (or (<= fsi 0) (>= fsi (extern-o1_fat32_fat_op 7 4 0)))
+      0
+      (let [rd (read-lba-into bar fsi 0)]
+        (if (not (= rd 512))
+          rd
+          (let [lead (extern-o1_fat32_buf_op 7 0 0 0)
+                struc (extern-o1_fat32_buf_op 7 0 484 0)
+                trail (extern-o1_fat32_buf_op 7 0 508 0)]
+            ;; 0x41615252=1096897106, 0x61417272=1631679090, 0xAA550000=2857697280
+            (if (or (not (= lead 1096897106))
+                    (not (= struc 1631679090))
+                    (not (= trail 2857697280)))
+              0
+              (let [fc (extern-o1_fat32_buf_op 7 0 488 0)
+                    nfc (if (and (not (= fc 4294967295)) (>= fc delta))
+                          (- fc delta)
+                          fc)
+                    wf (extern-o1_fat32_buf_op 8 0 488 nfc)
+                    wn (extern-o1_fat32_buf_op 8 0 492 hint)
+                    wb (write-lba-from bar fsi 0)]
+                (if (= wb 512) 0 wb)))))))))
+
+;; Read-back verification of FAT1 and FAT2 entry for a cluster.
+(defn- verify-fat-mirror [bar cl want]
+  (let [lba1 (extern-o1_fat32_fat_op 1 0 cl)
+        r1 (read-lba-into bar lba1 1)
+        v1 (if (= r1 512) (extern-o1_fat32_fat_op 2 1 cl) -1)
+        lba2 (extern-o1_fat32_fat_op 1 1 cl)
+        r2 (if (>= lba2 0) (read-lba-into bar lba2 1) -1)
+        v2 (if (= r2 512) (extern-o1_fat32_fat_op 2 1 cl) -1)]
+    (if (and (= v1 want) (= v2 want)) 1 0)))
+
+(defn aiueos_m3_harness_main []
+  (let [u0 (extern-m3_com1_out 1 0)
+        u1 (extern-m3_com1_out 3 128)
+        u2 (extern-m3_com1_out 0 1)
+        u3 (extern-m3_com1_out 1 0)
+        u4 (extern-m3_com1_out 3 3)
+        u5 (extern-m3_com1_out 2 199)
+        u6 (extern-m3_com1_out 4 11)
+        idt (extern-m3_idt_init)
+        pd (extern-m3_mmio_pd)
+        bar (extern-o1_virtio_blk_probe)]
+    (if (< bar 0)
+      (fail-exit bar)
+      (let [slot (extern-o1_virtio_blk_map_bar pd 4096 bar 16384)]
+        (if (< slot 0)
+          (fail-exit slot)
+          (let [cap (extern-o1_virtio_blk_init bar 16384)]
+            (if (<= cap 0)
+              (fail-exit cap)
+              (let [ro (extern-o1_virtio_blk_op 1 bar 16384 0 0)]
+                (if (not (= ro 0))
+                  ;; Verify write path also refuses read-only disk with -1240.
+                  (let [wr (extern-o1_virtio_blk_op 3 bar 16384 0 512)]
+                    (fail-exit (if (= wr -1240) -1240 wr)))
+                  (let [r0 (read-lba-into bar 0 0)]
+                    (if (not (= r0 512))
+                      (fail-exit r0)
+                      (let [dstart (extern-o1_fat32_parse_bpb cap)]
+                        (if (< dstart 0)
+                          (fail-exit dstart)
+                          (let [spc (extern-o1_fat32_fat_op 7 3 0)
+                                fatsz (extern-o1_fat32_fat_op 7 6 0)
+                                root-cl (extern-o1_fat32_fat_op 7 7 0)
+                                max-cl (extern-o1_fat32_fat_op 7 9 0)
+                                ;; Self-check cluster_to_lba rejects 0, 1, and max_cl+1.
+                                c0 (extern-o1_fat32_cluster_to_lba 0)
+                                c1 (extern-o1_fat32_cluster_to_lba 1)
+                                cm (extern-o1_fat32_cluster_to_lba (+ max-cl 1))]
+                            (if (or (not (= c0 -2021))
+                                    (not (= c1 -2021))
+                                    (not (= cm -2021)))
+                              (fail-exit -2021)
+                              ;; Walk root dir with cycle guard to locate HELLO.TXT.
+                              (let [rst0 (extern-o1_fat32_fat_op 6 root-cl 0)
+                                    hidx (find-hello bar root-cl spc 0)]
+                                (if (< hidx 0)
+                                  (fail-exit hidx)
+                                  (let [hcl (extern-o1_fat32_dir_op 2 2 hidx 0 0)
+                                        hsz (extern-o1_fat32_dir_op 3 2 hidx 0 0)
+                                        rst1 (extern-o1_fat32_fat_op 6 hcl 0)]
+                                    (if (or (not (= hsz 1300)) (< rst1 0))
+                                      (fail-exit (if (< rst1 0) rst1 -2051))
+                                      ;; Read all 3 clusters of HELLO.TXT and verify FNV-1a.
+                                      ;; Seed basis = -3750763034362895579; want = -4783805317865486098.
+                                      (let [hfnv (read-file-fnv bar hcl spc hsz 0 -3750763034362895579)]
+                                        (if (not (= hfnv -4783805317865486098))
+                                          (fail-exit (if (and (< hfnv -2000) (> hfnv -2060)) hfnv -2052))
+                                          ;; Allocate 2 free clusters for OUT.TXT (700 bytes, 2 clusters @ spc=1).
+                                          (let [nc1 (find-free-cluster bar (quot (+ root-cl 1) 128) fatsz (+ root-cl 1))
+                                                nc2 (if (>= nc1 2)
+                                                      (find-free-cluster bar (quot (+ nc1 1) 128) fatsz (+ nc1 1))
+                                                      nc1)]
+                                            (if (or (< nc1 2) (< nc2 2) (= nc1 nc2) (not (= spc 1)))
+                                              (fail-exit (if (< nc1 0) nc1 (if (< nc2 0) nc2 -2053)))
+                                              (let [lba-c1 (extern-o1_fat32_cluster_to_lba nc1)
+                                                    lba-c2 (extern-o1_fat32_cluster_to_lba nc2)
+                                                    f1 (fill-out-sector 0 0 700)
+                                                    wc1 (write-lba-from bar lba-c1 3)
+                                                    f2 (fill-out-sector 512 0 700)
+                                                    wc2 (if (= wc1 512) (write-lba-from bar lba-c2 3) wc1)]
+                                                (if (not (= wc2 512))
+                                                  (fail-exit wc2)
+                                                  (let [fe1 (set-fat-entry-mirrored bar nc1 nc2)
+                                                        fe2 (if (= fe1 0)
+                                                              (set-fat-entry-mirrored bar nc2 268435455)
+                                                              fe1)]
+                                                    (if (not (= fe2 0))
+                                                      (fail-exit fe2)
+                                                      ;; Re-read root dir sector 0 and create OUT.TXT entry.
+                                                      (let [rlba (extern-o1_fat32_cluster_to_lba root-cl)
+                                                            rrd (read-lba-into bar rlba 2)
+                                                            fslot (if (= rrd 512)
+                                                                    (extern-o1_fat32_dir_op 7 2 0 0 0)
+                                                                    rrd)]
+                                                        (if (< fslot 0)
+                                                          (fail-exit fslot)
+                                                          ;; OUT.TXT = "OUT     TXT" -> lo=2314885530821875023, hi=5527636
+                                                          (let [ce (extern-o1_fat32_dir_op 6 2 fslot 2314885530821875023 5527636)
+                                                                ue (if (= ce 0)
+                                                                     (extern-o1_fat32_dir_op 5 2 fslot nc1 700)
+                                                                     ce)
+                                                                wd (if (= ue 0) (write-lba-from bar rlba 2) ue)
+                                                                fi (if (= wd 512) (update-fsinfo bar 2 (+ nc2 1)) wd)]
+                                                            (if (not (= fi 0))
+                                                              (fail-exit fi)
+                                                              (let [fl (flush-disk bar)
+                                                                    fl-ok (if (= fl 0) 1 0)]
+                                                                (if (not (= fl-ok 1))
+                                                                  (fail-exit fl)
+                                                                  ;; Re-read root dir, FAT1, FAT2, OUT.TXT to confirm persistence.
+                                                                  (let [rr2 (read-lba-into bar rlba 2)
+                                                                        oidx (if (= rr2 512)
+                                                                               (extern-o1_fat32_dir_op 1 2 0 2314885530821875023 5527636)
+                                                                               rr2)
+                                                                        ocl (if (>= oidx 0) (extern-o1_fat32_dir_op 2 2 oidx 0 0) -1)
+                                                                        osz (if (>= oidx 0) (extern-o1_fat32_dir_op 3 2 oidx 0 0) -1)
+                                                                        fm1 (verify-fat-mirror bar nc1 nc2)
+                                                                        fm2 (verify-fat-mirror bar nc2 268435455)
+                                                                        rst2 (if (= ocl nc1) (extern-o1_fat32_fat_op 6 ocl 0) -1)
+                                                                        ofnv (if (and (= ocl nc1) (= osz 700) (= rst2 0))
+                                                                               (read-file-fnv bar ocl spc osz 0 -3750763034362895579)
+                                                                               -1)]
+                                                                    (if (and (= ocl nc1)
+                                                                             (= osz 700)
+                                                                             (= fm1 1)
+                                                                             (= fm2 1)
+                                                                             (= ofnv 1003868545406041346))
+                                                                      (let [m0 (emit-word 5719381651714558273) ;; "AIUEOS_O"
+                                                                            m1 (emit-word 6859601619404087089) ;; "1_FAT32_"
+                                                                            m2 (emit-word 2116431)             ;; "OK "
+                                                                            m3 (emit-word 4024352)             ;; " h="
+                                                                            m4 (emit-dec hfnv)
+                                                                            m5 (emit-word 263946858272)        ;; " out="
+                                                                            m6 (emit-dec ofnv)
+                                                                            m7 (emit-word 1030514208)          ;; " fl="
+                                                                            m8 (emit-dec fl-ok)
+                                                                            nl (put 10)]
+                                                                        (extern-m3_qexit 85))
+                                                                      (fail-exit -2054))))))))))))))))))))))))))))))))))))
+
+(defn aiueos_m3_report_exception [vec err rip cr2]
+  (let [e0 (emit-word 5719381651714558273)
+        e1 (emit-word 6859601619404087089)
+        e2 (emit-word 17279261004027973) ;; "EX vec="
+        v (emit-dec vec)
+        nl (put 10)]
+    (extern-m3_qexit 87)))
