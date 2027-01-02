@@ -225,6 +225,131 @@ function bootOnOvmf(efiPath: string, kernelPath: string): { status: number | str
   }
 }
 
+function bootOnOvmfQmp(efiPath: string, kernelPath: string): {
+  haltedInKernel: boolean;
+  exitedRc: number | string;
+  log: string;
+  rip: string;
+  rax: string;
+  rdi: string;
+  rsp: string;
+  savedBinfoPtr: string;
+  binfo: {
+    magic: string;
+    version: number;
+    mmap: number;
+    msize: number;
+    dsize: number;
+    dver: number;
+    rsdp: number;
+    fbBase: number;
+    fbSize: number;
+    fbW: number;
+    fbH: number;
+    fbStride: number;
+    fbFmt: number;
+    rt: number;
+  } | null;
+  rsdp: { sig: string; rev: number; len: number; csum20: number; csumExt: number } | null;
+} {
+  const isLocalGad = process.platform === "linux" && existsSync("/usr/share/OVMF/OVMF_CODE_4M.fd");
+  assert.ok(isLocalGad, "QMP kernel-handoff boot must run on gad (linux with /usr/share/OVMF/OVMF_CODE_4M.fd)");
+  const d = mkdtempSync(path.join(os.tmpdir(), "aiueos-uefi-handoff-"));
+  try {
+    mkdirSync(path.join(d, "boot/EFI/BOOT"), { recursive: true });
+    mkdirSync(path.join(d, "boot/EFI/AIUEOS"), { recursive: true });
+    copyFileSync(efiPath, path.join(d, "boot/EFI/BOOT/BOOTX64.EFI"));
+    copyFileSync(kernelPath, path.join(d, "boot/EFI/AIUEOS/KERNEL.ELF"));
+    copyFileSync("/usr/share/OVMF/OVMF_VARS_4M.fd", path.join(d, "vars.fd"));
+    const py = [
+      "import json, re, socket, struct, subprocess, time",
+      "from pathlib import Path",
+      `d = Path(${JSON.stringify(d)})`,
+      "def qmp_cmd(s, cmd, args=None):",
+      "  msg = {'execute': cmd}",
+      "  if args is not None: msg['arguments'] = args",
+      "  s.sendall((json.dumps(msg) + '\\n').encode())",
+      "  buf = b''",
+      "  while True:",
+      "    c = s.recv(65536)",
+      "    if not c: break",
+      "    buf += c",
+      "    lines = buf.split(b'\\n'); buf = lines[-1]",
+      "    for line in lines[:-1]:",
+      "      if not line.strip(): continue",
+      "      o = json.loads(line.decode())",
+      "      if 'return' in o or 'error' in o: return o",
+      "  raise RuntimeError('QMP closed')",
+      "def hmp(s, line):",
+      "  r = qmp_cmd(s, 'human-monitor-command', {'command-line': line})",
+      "  assert 'return' in r, r",
+      "  return r['return']",
+      "qmp_sock = d / 'qmp.sock'",
+      "serial = d / 'serial.log'",
+      "cmd = ['qemu-system-x86_64', '-enable-kvm', '-m', '256', '-machine', 'q35',",
+      "  '-drive', 'if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd',",
+      "  '-drive', 'if=pflash,format=raw,file=' + str(d / 'vars.fd'),",
+      "  '-drive', 'format=raw,file=fat:rw:' + str(d / 'boot'),",
+      "  '-display', 'none', '-serial', 'file:' + str(serial),",
+      "  '-qmp', 'unix:' + str(qmp_sock) + ',server,nowait', '-net', 'none', '-no-reboot']",
+      "p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)",
+      "res = {'haltedInKernel': False, 'exitedRc': 'running', 'log': '', 'rip': '', 'rax': '', 'rdi': '', 'rsp': '', 'savedBinfoPtr': '', 'binfo': None, 'rsdp': None}",
+      "try:",
+      "  t0 = time.time()",
+      "  while not qmp_sock.exists() and time.time() - t0 < 15 and p.poll() is None: time.sleep(0.05)",
+      "  if p.poll() is not None:",
+      "    res['exitedRc'] = p.returncode",
+      "  else:",
+      "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(5); s.connect(str(qmp_sock))",
+      "    s.recv(65536); qmp_cmd(s, 'qmp_capabilities')",
+      "    t1 = time.time()",
+      "    while time.time() - t1 < 15:",
+      "      if p.poll() is not None:",
+      "        res['exitedRc'] = p.returncode; break",
+      "      txt = serial.read_bytes().decode('latin-1') if serial.exists() else ''",
+      "      if 'handoff ' in txt:",
+      "        time.sleep(0.5)",
+      "        if p.poll() is not None:",
+      "          res['exitedRc'] = p.returncode; break",
+      "        qmp_cmd(s, 'stop')",
+      "        regs = hmp(s, 'info registers')",
+      "        mr = lambda k: (re.search(k + r'=([0-9a-fA-F]{16})', regs).group(1).lower() if re.search(k + r'=([0-9a-fA-F]{16})', regs) else '')",
+      "        res['rip'], res['rax'], res['rdi'], res['rsp'] = mr('RIP'), mr('RAX'), mr('RDI'), mr('RSP')",
+      "        res['haltedInKernel'] = ('HLT=1' in regs) and ('CPL=0' in regs)",
+      "        saved = hmp(s, 'xp /1gx 0x108050')",
+      "        ms = re.search(r'0x([0-9a-fA-F]+)', saved.split(':')[-1])",
+      "        res['savedBinfoPtr'] = ms.group(1).lower().zfill(16) if ms else ''",
+      "        if res['rdi']:",
+      "          baddr = int(res['rdi'], 16)",
+      "          qmp_cmd(s, 'pmemsave', {'val': baddr, 'size': 232, 'filename': str(d / 'binfo.bin')})",
+      "          bi = (d / 'binfo.bin').read_bytes()",
+      "          magic, ver, mmap, msize, dsize, dver, rsdp, fb_base, fb_size, fw, fh, fs, ff, ib, isz, rt = struct.unpack_from('<QQQQQQQQQIIIIQQQ', bi, 0)",
+      "          res['binfo'] = {'magic': f'{magic:016x}', 'version': ver, 'mmap': mmap, 'msize': msize, 'dsize': dsize, 'dver': dver, 'rsdp': rsdp, 'fbBase': fb_base, 'fbSize': fb_size, 'fbW': fw, 'fbH': fh, 'fbStride': fs, 'fbFmt': ff, 'rt': rt}",
+      "          if rsdp:",
+      "            qmp_cmd(s, 'pmemsave', {'val': rsdp, 'size': 36, 'filename': str(d / 'rsdp.bin')})",
+      "            rb = (d / 'rsdp.bin').read_bytes()",
+      "            rlen = struct.unpack_from('<I', rb, 20)[0]",
+      "            res['rsdp'] = {'sig': rb[:8].decode('latin-1'), 'rev': rb[15], 'len': rlen, 'csum20': sum(rb[:20]) & 255, 'csumExt': sum(rb[:min(rlen, 36)]) & 255}",
+      "        break",
+      "      time.sleep(0.1)",
+      "    try: qmp_cmd(s, 'quit')",
+      "    except Exception: pass",
+      "    s.close()",
+      "finally:",
+      "  if p.poll() is None:",
+      "    p.terminate()",
+      "    try: p.wait(timeout=3)",
+      "    except subprocess.TimeoutExpired: p.kill()",
+      "res['log'] = serial.read_bytes().decode('latin-1') if serial.exists() else ''",
+      "print(json.dumps(res))",
+    ].join("\n");
+    const raw = execFileSync("python3", ["-"], { input: py, encoding: "utf8", timeout: 45_000 });
+    return JSON.parse(raw);
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+}
+
 describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 / KOTOBA-1088)", () => {
   it("compiles aosp_avb2_ab.kotoba on both x86_64 and aarch64 kernel targets", () => {
     const { compilerPath, isLinuxX64 } = resolvePinnedCompiler();
@@ -291,7 +416,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       const hdrSha = sha256(kernelBytes.subarray(0, 176));
       assert.equal(hdrSha, "2750ab8e079a2f13978992639971437de20d728e381c6b953b73264c4041acdc");
       const fullSha = sha256(kernelBytes);
-      assert.equal(fullSha, "e8cbf5f80a582e8b28a63f361c413fcb1164c39e55a18bec50b4025907169491");
+      assert.equal(fullSha, "f26c3536deabfd5abfed76a831d42e2d054abedcf685c1d2e5ff508f5a647b9e");
 
       const loaderLock = buildLock(work, isLinuxX64, "/loader-firmware.kotoba", libRels);
       const efiOut = isLinuxX64 ? path.join(work, "BOOTX64.EFI") : "BOOTX64.EFI";
@@ -417,9 +542,9 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
         `UEFI_BUILD amu=${revision.slice(0, 8)} modules=${ALL_12_MODULES.length} efiBytes=${efiBytes.length} efiSha256=${sha256(efiBytes)} kernelBytes=${kernelBytes.length} kernelSha256=${sha256(kernelBytes)}`,
       );
 
-      // Live gad OVMF 2024.02 KVM positive boot
-      const pos = bootOnOvmf(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"));
-      assert.equal(pos.status, 0, pos.log);
+      // Live gad OVMF 2024.02 KVM positive boot with real kernel-jump-to handoff verified over QMP
+      const pos = bootOnOvmfQmp(path.join(work, "BOOTX64.EFI"), path.join(work, "KERNEL.ELF"));
+      assert.equal(pos.haltedInKernel, true, `expected kernel halt:\n${pos.log}`);
       assert.doesNotMatch(pos.log, /xstat/, `unexpected xstat in positive boot:\n${pos.log}`);
       for (const expected of [
         "AIUEOS LOADER",
@@ -437,13 +562,43 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
         "update 1 2 3 4 0 0 2 3 4",
         "slots 1 0 7 4 0 7 10 11 2 0",
         "slots2 1 1 1 0 0 0",
+        "liveacpi 1 0 0 ",
+        "livegop 1 0 0 ",
         "binfo 0 3 2",
         "map 0 ",
         "parked 1",
+        "handoff 1",
       ]) {
         assert.ok(pos.log.includes(expected), `missing '${expected}' in positive boot:\n${pos.log}`);
       }
+      assert.ok(
+        pos.rip === "000000000010104a" || pos.rip === "000000000010104b",
+        `expected RIP at kernel cli;hlt (0x10104a/b), got ${pos.rip}`,
+      );
+      assert.equal(pos.rsp, "000000000011b000", "kernel must switch to its own stack 0x11b000");
+      assert.equal(pos.rax, "414955454f534f4b", "kernel main() must return AIUEOSOK in RAX");
+      assert.notEqual(pos.rdi, "0000000000000000", "kernel must receive non-null boot_info in RDI");
+      assert.equal(pos.savedBinfoPtr, pos.rdi, "kernel _start must save RDI to 0x108050");
+      assert.ok(pos.binfo, "boot_info must be dumped");
+      assert.equal(pos.binfo.magic, "414955454f53424f", "boot_info magic == AIUEOSBO");
+      assert.equal(pos.binfo.version, 3, "boot_info version == 3");
+      assert.ok(pos.binfo.mmap > 0 && pos.binfo.msize > 0 && pos.binfo.dsize >= 48);
+      assert.equal(pos.binfo.msize % pos.binfo.dsize, 0);
+      assert.equal(pos.binfo.dver, 1, "descriptor_version must be masked u32 == 1 (no firmware pool poison)");
+      assert.ok(pos.binfo.rsdp > 0 && pos.binfo.rsdp < 0x40000000, "live ACPI RSDP below 1 GiB");
+      assert.ok(pos.rsdp, "live ACPI RSDP must be dumped");
+      assert.equal(pos.rsdp.sig, "RSD PTR ");
+      assert.ok(pos.rsdp.rev >= 2 && pos.rsdp.len >= 36);
+      assert.equal(pos.rsdp.csum20, 0);
+      assert.equal(pos.rsdp.csumExt, 0);
+      assert.ok(pos.binfo.fbBase > 0 && pos.binfo.fbSize >= pos.binfo.fbW * pos.binfo.fbH * 4);
+      assert.ok(pos.binfo.fbW > 0 && pos.binfo.fbH > 0 && pos.binfo.fbStride >= pos.binfo.fbW);
+      assert.ok(pos.binfo.fbFmt === 0 || pos.binfo.fbFmt === 1);
+      assert.ok(pos.binfo.rt > 0, "live EFI_RUNTIME_SERVICES pointer must be populated");
       const posStart = pos.log.indexOf("AIUEOS LOADER");
+      console.log(
+        `OVMF_KERNEL_HANDOFF_OK rip=0x${pos.rip} rax=0x${pos.rax} rdi=0x${pos.rdi} dver=${pos.binfo.dver} rsdp=0x${pos.binfo.rsdp.toString(16)} fb=${pos.binfo.fbW}x${pos.binfo.fbH}@${pos.binfo.fbStride} fmt=${pos.binfo.fbFmt} rt=0x${pos.binfo.rt.toString(16)}`,
+      );
       console.log("OVMF_POSITIVE_VERDICTS:\n" + pos.log.slice(posStart).trim());
 
       // Negative control 1: corrupt first byte (e_ident[0] 0x7f -> 0x7e)
@@ -458,6 +613,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       assert.ok(neg0.log.includes("esphdr 4"), `corrupt first byte esphdr clause 4 missing:\n${neg0.log}`);
       assert.ok(neg0.log.includes("espsha 1"), `corrupt first byte must skip payload hash:\n${neg0.log}`);
       assert.ok(neg0.log.includes("boot 0 0 1 0 110872 0 0 0 0"), `corrupt first byte must skip read/alloc/copy:\n${neg0.log}`);
+      assert.ok(neg0.log.includes("handoff 0"), `corrupt first byte must refuse handoff:\n${neg0.log}`);
 
       // Negative control 2: corrupt ELF magic (e_ident[1] 'E' -> 'F')
       const badKernelPath = path.join(work, "KERNEL-CORRUPT.ELF");
@@ -471,6 +627,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       assert.ok(neg1.log.includes("esphdr 4"), `corrupt ELF esphdr clause 4 missing:\n${neg1.log}`);
       assert.ok(neg1.log.includes("espsha 1"), `corrupt ELF must skip payload hash:\n${neg1.log}`);
       assert.ok(neg1.log.includes("boot 0 0 1 0 110872 0 0 0 0"), `corrupt ELF must skip read/alloc/copy:\n${neg1.log}`);
+      assert.ok(neg1.log.includes("handoff 0"), `corrupt ELF must refuse handoff:\n${neg1.log}`);
 
       // Negative control 3: valid ELF structure with tampered header byte (esphdr must refuse)
       const badHdrPath = path.join(work, "KERNEL-BAD-HDR-SHA.ELF");
@@ -484,6 +641,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       assert.ok(neg2.log.includes("esphdr 4"), `tampered header esphdr clause 4 missing:\n${neg2.log}`);
       assert.ok(neg2.log.includes("espsha 1"), `tampered header must skip payload hash:\n${neg2.log}`);
       assert.ok(neg2.log.includes("boot 0 0 1 0 110872 0 0 0 0"), `tampered header must skip read/alloc/copy:\n${neg2.log}`);
+      assert.ok(neg2.log.includes("handoff 0"), `tampered header must refuse handoff:\n${neg2.log}`);
 
       // Negative controls 4-7: valid header, single-byte tamper in payload (post-header, middle, tail chunk start, final byte)
       for (const [label, offset] of [
@@ -506,7 +664,8 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
           neg.log.includes("boot 1 0 0 110872 110872 0 0 0 0"),
           `${label} must refuse before AllocateAddress/CopyMem:\n${neg.log}`,
         );
-        console.log(`NEG_CTRL_${label} PASS espsha=4 alloc=0 copy=0`);
+        assert.ok(neg.log.includes("handoff 0"), `${label} must refuse handoff:\n${neg.log}`);
+        console.log(`NEG_CTRL_${label} PASS espsha=4 alloc=0 copy=0 handoff=0`);
       }
 
       // Negative control 8: oversized KERNEL.ELF (114,689 B = 28-page buffer + 1 byte)
@@ -518,6 +677,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       assert.ok(neg3.log.includes("esphdr 0"), neg3.log);
       assert.ok(neg3.log.includes("espsha 1"), `oversized ELF must skip payload hash:\n${neg3.log}`);
       assert.ok(neg3.log.includes("boot 1 0 1 0 114689 0 0 0 0"), `oversized ELF must refuse before read/alloc/copy:\n${neg3.log}`);
+      assert.ok(neg3.log.includes("handoff 0"), `oversized ELF must refuse handoff:\n${neg3.log}`);
     } finally {
       rmSync(work, { recursive: true, force: true });
     }
