@@ -29,15 +29,16 @@ const ORIGINAL_7_MODULES = [
   "aiueos/lib/sha256_stream.kotoba",
 ] as const;
 
-const NEW_5_MODULES = [
+const NEW_6_MODULES = [
   "aiueos/uefi/acpi.kotoba",
   "aiueos/uefi/gop.kotoba",
   "aiueos/uefi/boot_info.kotoba",
   "aiueos/uefi/update_gate.kotoba",
   "aiueos/uefi/model_slots.kotoba",
+  "aiueos/uefi/block_io.kotoba",
 ] as const;
 
-const ALL_12_MODULES = [...ORIGINAL_7_MODULES, ...NEW_5_MODULES] as const;
+const ALL_13_MODULES = [...ORIGINAL_7_MODULES, ...NEW_6_MODULES] as const;
 
 // Leading 16 bytes of the qualification/test RSA-2048 modulus in legacy uefi/main.c.
 // Must never appear in pure-Kotoba loader sources or the emitted BOOTX64.EFI (KOTOBA-1129).
@@ -495,12 +496,12 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
     }
   });
 
-  it("builds 12-module port-stripped loader, enforces KOTOBA-1129 & negative controls, and boots on OVMF KVM", () => {
+  it("builds 13-module port-stripped loader (4 MiB INITRD.IMG handoff + BlockIO/DevicePath), enforces KOTOBA-1129 & negative controls, and boots on OVMF KVM", () => {
     const { compilerPath, revision, isLinuxX64 } = resolvePinnedCompiler();
     const objdump = findObjdump();
     const work = mkdtempSync(path.join(os.tmpdir(), "kotoba-uefi-pe32-"));
     try {
-      const libRels = stageModules(work, ALL_12_MODULES);
+      const libRels = stageModules(work, ALL_13_MODULES);
       const orig7Rels = ORIGINAL_7_MODULES.map((r) => `/lib/${r}`);
       copyFileSync(path.join(AIUEOS_DIR, "uefi/loader-firmware.kotoba"), path.join(work, "loader-firmware.kotoba"));
       copyFileSync(
@@ -660,7 +661,7 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
       }
 
       console.log(
-        `UEFI_BUILD amu=${revision.slice(0, 8)} modules=${ALL_12_MODULES.length} efiBytes=${efiBytes.length} efiSha256=${sha256(efiBytes)} realKernelBytes=${realKernelBytes.length} realKernelSha256=${sha256(realKernelBytes)}`,
+        `UEFI_BUILD amu=${revision.slice(0, 8)} modules=${ALL_13_MODULES.length} efiBytes=${efiBytes.length} efiSha256=${sha256(efiBytes)} realKernelBytes=${realKernelBytes.length} realKernelSha256=${sha256(realKernelBytes)}`,
       );
 
       const initrdBytes = makeDeterministicInitrd4M();
@@ -681,7 +682,9 @@ describe("os-uefi-pe32-boot pure-Kotoba PE32+ loader (KOTOBA-1045 / KOTOBA-1048 
         "kneg 43 1 27 24 25 26 28 23 29 30 31 42 7 8 40", "initrd 1 0 4194304 4194304 0",
         "acpi 0 2 3 5 1", "gop 0 1 2 3 4 5 6", "update 1 2 3 4 0 0 2 3 4",
         "slots 1 0 7 4 0 7 10 11 2 0", "slots2 1 1 1 0 0 0", "liveacpi 1 0 0 ",
-        "livegop 1 0 0 ", "binfo 0 3 2", "map 0 ", "parked 1", "handoff 1",
+        "livegop 1 0 0 ", "bio 0 1 0 0 0 5 1 3 2 0 4 4 5 6",
+        "bio2 0 1 2 3 0 6 1 4 5 0", "dp 0 0 5 2 3 4 6 6 7 4 4",
+        "binfo 0 3 2", "map 0 ", "parked 1", "handoff 1",
       ]) assert.ok(pos.log.includes(expected), `missing '${expected}' in positive boot:\n${pos.log}`);
       assert.ok(
         pos.rip === "000000000010104a" || pos.rip === "000000000010104b",
