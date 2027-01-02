@@ -1,0 +1,278 @@
+(ns aiueos.native.o1-device-poll-scheduler
+  ;; KOTOBA-1048 (parent KOTOBA-1045): pure-Kotoba Dual-ISA port of
+  ;; kernel/device_poll_scheduler.{c,h} and the pure-logic scheduling decisions
+  ;; extracted from kernel/smp.c (zero hardware ports, zero asm, zero MMIO
+  ;; writes, zero globals, zero allocation).
+  ;;
+  ;; Constants matching device_poll_scheduler.h:
+  ;;   AIUEOS_POLL_HEARTBEAT_MS     = 60000
+  ;;   AIUEOS_POLL_BACKOFF_BASE_MS  = 5000
+  ;;   AIUEOS_POLL_BACKOFF_MAX_MS   = 120000
+  ;;   AIUEOS_POLL_BACKOFF_FACTOR   = 2
+  ;;
+  ;; Outcomes matching enum aiueos_poll_outcome:
+  ;;   0 = OK, 1 = REPLAY, 2 = ENROLL, 3 = SEQ_CONFLICT,
+  ;;   4 = HTTP_ERROR, 5 = TRANSPORT
+  ;;
+  ;; Failure classes matching enum aiueos_poll_fail_class:
+  ;;   0 = REMOTE, 1 = LOCAL_EXHAUSTION
+  ;;
+  ;; Struct layout matching C struct aiueos_poll_sched (48 bytes):
+  ;;   +0  tsc_hz               (u64)
+  ;;   +8  next_due_tsc         (u64)
+  ;;   +16 sequence             (u32)
+  ;;   +20 consecutive_failures (u32)
+  ;;   +24 identity_refreshes   (u32)
+  ;;   +28 enroll_pending       (u32)
+  ;;   +32 replays              (u32)
+  ;;   +36 _pad                 (u32, zeroed on init)
+  ;;   +40 last_delay_ms        (u64)
+  ;;
+  ;; Dual-ISA ABI invariants (x86_64-aiueos-kernel-v1 & aarch64-aiueos-kernel-v1):
+  ;;   - exactly 8 exported symbols
+  ;;   - internal helpers <= 5 parameters, zero internal calls to exported shims (E7106)
+  ;;   - paired extent + kernel-subregion on every caller-supplied buffer
+  (:export [o1_poll_failure_delay_ms
+            o1_poll_ms_to_ticks
+            o1_poll_due
+            o1_poll_status_disposition
+            o1_poll_sched_init
+            o1_poll_sched_record
+            o1_poll_sched_seq_or_clear
+            o1_smp_sched_decision]))
+
+;; ---------------------------------------------------------------------------
+;; Constants (device_poll_scheduler.h & smp.c)
+;; ---------------------------------------------------------------------------
+
+(defn- heartbeat-ms [] :i64 60000)
+(defn- backoff-base-ms [] :i64 5000)
+(defn- backoff-max-ms [] :i64 120000)
+(defn- backoff-factor [] :i64 2)
+(defn- u32-mask [] :i64 4294967295)
+(defn- smp-selftest-magic [] :i64 4706355366840848434)
+
+;; ---------------------------------------------------------------------------
+;; Pure arithmetic helpers
+;; ---------------------------------------------------------------------------
+
+(defn- double-to-cap [raw :i64 f :i64] :i64
+  (cond
+    (or (= f 0) (>= raw (backoff-max-ms)))
+    (if (> raw (backoff-max-ms)) (backoff-max-ms) raw)
+    :else
+    (double-to-cap (* raw (backoff-factor)) (- f 1))))
+
+(defn- failure-delay-ms-core [failures :i64 jitter-u16 :i64] :i64
+  (let [f (bit-and failures (u32-mask))
+        j (bit-and jitter-u16 65535)
+        raw (double-to-cap (backoff-base-ms) f)
+        spread (quot (* (quot raw 4) j) 65536)]
+    (+ raw spread)))
+
+;; Exact unsigned 64-bit division by 1000 matching C uint64_t / 1000U for all
+;; 2^64 bit patterns of `x` (handles sign bit set: 2^63 = 9223372036854775*1000 + 808).
+(defn- u64-div-1000 [x :i64] :i64
+  (if (>= x 0)
+    (quot x 1000)
+    (let [lo (bit-and x 9223372036854775807)
+          q (+ 9223372036854775 (quot lo 1000))
+          r (+ 808 (rem lo 1000))]
+      (if (>= r 1000) (+ q 1) q))))
+
+(defn- ms-to-ticks-core [tsc-hz :i64 ms :i64] :i64
+  (u64-div-1000 (* tsc-hz ms)))
+
+(defn- poll-due-core [now-tsc :i64 next-due-tsc :i64] :i64
+  (if (>= (- now-tsc next-due-tsc) 0) 1 0))
+
+;; ---------------------------------------------------------------------------
+;; Bounded HTTP/1.1 status-line parser (paired extent + kernel-subregion)
+;; ---------------------------------------------------------------------------
+
+(defn- digit? [b :i64] :bool
+  (and (>= b 48) (<= b 57)))
+
+(defn- parse-status-line [hdr :i64 n :i64] :i64
+  ;; Strict "HTTP/1.1 NNN" (12 bytes):
+  ;;   'H'=72 'T'=84 'T'=84 'P'=80 '/'=47 '1'=49 '.'=46 '1'=49 ' '=32
+  (let [b0 (kernel-load-u8 hdr n 0)
+        b1 (kernel-load-u8 hdr n 1)
+        b2 (kernel-load-u8 hdr n 2)
+        b3 (kernel-load-u8 hdr n 3)
+        b4 (kernel-load-u8 hdr n 4)
+        b5 (kernel-load-u8 hdr n 5)
+        b6 (kernel-load-u8 hdr n 6)
+        b7 (kernel-load-u8 hdr n 7)
+        b8 (kernel-load-u8 hdr n 8)
+        b9 (kernel-load-u8 hdr n 9)
+        b10 (kernel-load-u8 hdr n 10)
+        b11 (kernel-load-u8 hdr n 11)]
+    (cond
+      (or (not (= b0 72)) (not (= b1 84)) (not (= b2 84)) (not (= b3 80))
+          (not (= b4 47)) (not (= b5 49)) (not (= b6 46)) (not (= b7 49))
+          (not (= b8 32)))
+      5
+      (or (not (digit? b9)) (not (digit? b10)) (not (digit? b11)))
+      5
+      :else
+      (let [status (+ (* (- b9 48) 100)
+                      (+ (* (- b10 48) 10)
+                         (- b11 48)))]
+        (cond
+          (and (>= status 200) (< status 300)) 0
+          (= status 404) 2
+          (= status 409) 3
+          :else 4)))))
+
+(defn- status-disposition-core [http :i64 http-len :i64] :i64
+  (if (or (= http 0) (< http-len 12) (> http-len (u32-mask)))
+    5
+    (let [hdr (kernel-subregion http http-len 0 12)]
+      (parse-status-line hdr 12))))
+
+;; ---------------------------------------------------------------------------
+;; State accessors on narrowed 48-byte struct aiueos_poll_sched region
+;; ---------------------------------------------------------------------------
+
+(defn- s-get64 [sr :i64 n :i64 off :i64] :i64
+  (kernel-load-u64-4k sr n off))
+
+(defn- s-set64 [sr :i64 n :i64 off :i64 v :i64] :i64
+  (kernel-store-u64-4k sr n off v))
+
+(defn- s-get32 [sr :i64 n :i64 off :i64] :i64
+  (kernel-load-u32-4k sr n off))
+
+(defn- s-set32 [sr :i64 n :i64 off :i64 v :i64] :i64
+  (kernel-store-u32-4k sr n off (bit-and v (u32-mask))))
+
+(defn- schedule-in [sr :i64 n :i64 now-tsc :i64 delay-ms :i64] :i64
+  (let [hz (s-get64 sr n 0)
+        ticks (ms-to-ticks-core hz delay-ms)
+        w0 (s-set64 sr n 40 delay-ms)
+        w1 (s-set64 sr n 8 (+ now-tsc ticks))]
+    delay-ms))
+
+(defn- init-core [sr :i64 n :i64 tsc-hz :i64 now-tsc :i64] :i64
+  (let [w0 (s-set64 sr n 0 tsc-hz)
+        w1 (s-set64 sr n 8 now-tsc)
+        w2 (s-set32 sr n 16 0)
+        w3 (s-set32 sr n 20 0)
+        w4 (s-set32 sr n 24 0)
+        w5 (s-set32 sr n 28 0)
+        w6 (s-set32 sr n 32 0)
+        w7 (s-set32 sr n 36 0)
+        w8 (s-set64 sr n 40 0)]
+    0))
+
+(defn- bump-u32 [sr :i64 n :i64 off :i64] :i64
+  (let [nxt (bit-and (+ (s-get32 sr n off) 1) (u32-mask))
+        w (s-set32 sr n off nxt)]
+    nxt))
+
+(defn- record-failure [sr :i64 n :i64 now-tsc :i64 delay-ms :i64] :i64
+  (schedule-in sr n now-tsc delay-ms))
+
+(defn- record-core [sr :i64 n :i64 now-tsc :i64 outcome :i64 fc-jit :i64] :i64
+  ;; fc-jit encodes fail_class (bit 16) | jitter_u16 (bits 0..15).
+  (let [out (bit-and outcome (u32-mask))
+        jit (bit-and fc-jit 65535)
+        fc (bit-and (u64-shift-right fc-jit 16) (u32-mask))]
+    (cond
+      (= out 0)
+      (let [w (s-set32 sr n 20 0)]
+        (schedule-in sr n now-tsc (heartbeat-ms)))
+      (= out 1)
+      (let [r (bump-u32 sr n 32)
+            w (s-set32 sr n 20 0)]
+        (schedule-in sr n now-tsc (heartbeat-ms)))
+      (= out 2)
+      (let [e (s-set32 sr n 28 1)
+            f (bump-u32 sr n 20)]
+        (record-failure sr n now-tsc (failure-delay-ms-core f jit)))
+      (= out 3)
+      (let [ir (bump-u32 sr n 24)
+            sq (s-set32 sr n 16 0)
+            f (bump-u32 sr n 20)]
+        (record-failure sr n now-tsc (failure-delay-ms-core f jit)))
+      (= out 4)
+      (let [f (bump-u32 sr n 20)]
+        (record-failure sr n now-tsc (failure-delay-ms-core f jit)))
+      :else
+      (let [f (bump-u32 sr n 20)
+            delay (if (= fc 1) (backoff-max-ms) (failure-delay-ms-core f jit))]
+        (record-failure sr n now-tsc delay)))))
+
+(defn- seq-or-clear-core [sr :i64 n :i64 op :i64] :i64
+  (cond
+    (= op 0) (bump-u32 sr n 16)
+    (= op 1) (let [w (s-set32 sr n 28 0)] 0)
+    :else -1))
+
+;; ---------------------------------------------------------------------------
+;; Pure-logic scheduling decisions extracted from kernel/smp.c
+;;   op=0: worker_threads(ap_online, dispatch_qualified) -> 2 or 1
+;;   op=1: dispatch_admit(has_work, ap_online, gen, completed_gen) -> 1 or 0
+;;   op=2: ap_target_admit(cpu_count, bsp_id, candidate_id, tramp_size) -> id or -1
+;;   op=3: ap_selftest_verdict(dispatched, joined, observed_magic) -> 1 or 0
+;;   op=4: ap_online_verdict(ap_online, observed_id, target_id) -> 1 or 0
+;; ---------------------------------------------------------------------------
+
+(defn- smp-sched-decision-core [op :i64 a :i64 b :i64 c :i64 d :i64] :i64
+  (cond
+    (= op 0)
+    (if (and (not (= a 0)) (not (= b 0))) 2 1)
+    (= op 1)
+    (if (and (not (= a 0)) (not (= b 0)) (= c d)) 1 0)
+    (= op 2)
+    (let [cnt (bit-and a (u32-mask))
+          bsp (bit-and b (u32-mask))
+          cand (bit-and c (u32-mask))]
+      (if (and (>= cnt 2) (not (= cand bsp)) (<= cand 255) (>= d 0) (<= d 4096))
+        cand
+        -1))
+    (= op 3)
+    (if (and (not (= a 0)) (not (= b 0)) (= c (smp-selftest-magic))) 1 0)
+    (= op 4)
+    (if (and (not (= a 0)) (= (bit-and b (u32-mask)) (bit-and c (u32-mask)))) 1 0)
+    :else -1))
+
+;; ---------------------------------------------------------------------------
+;; Exported ABI shims (8 exports; zero internal calls to exports)
+;; ---------------------------------------------------------------------------
+
+(defn o1_poll_failure_delay_ms [failures :i64 jitter-u16 :i64] :i64
+  (failure-delay-ms-core failures jitter-u16))
+
+(defn o1_poll_ms_to_ticks [tsc-hz :i64 ms :i64] :i64
+  (ms-to-ticks-core tsc-hz ms))
+
+(defn o1_poll_due [now-tsc :i64 next-due-tsc :i64] :i64
+  (poll-due-core now-tsc next-due-tsc))
+
+(defn o1_poll_status_disposition [http :i64 http-len :i64] :i64
+  (status-disposition-core http http-len))
+
+(defn o1_poll_sched_init [sched :i64 sched-len :i64 tsc-hz :i64 now-tsc :i64] :i64
+  (if (or (= sched 0) (< sched-len 48))
+    -1
+    (let [sr (kernel-subregion sched sched-len 0 48)]
+      (init-core sr 48 tsc-hz now-tsc))))
+
+(defn o1_poll_sched_record [sched :i64 sched-len :i64 now-tsc :i64 outcome :i64 fail-class :i64 jitter-u16 :i64] :i64
+  (if (or (= sched 0) (< sched-len 48))
+    -1
+    (let [sr (kernel-subregion sched sched-len 0 48)
+          fc-jit (bit-or (* (bit-and fail-class (u32-mask)) 65536)
+                         (bit-and jitter-u16 65535))]
+      (record-core sr 48 now-tsc outcome fc-jit))))
+
+(defn o1_poll_sched_seq_or_clear [sched :i64 sched-len :i64 op :i64] :i64
+  (if (or (= sched 0) (< sched-len 48))
+    (if (= op 0) 0 -1)
+    (let [sr (kernel-subregion sched sched-len 0 48)]
+      (seq-or-clear-core sr 48 op))))
+
+(defn o1_smp_sched_decision [op :i64 a :i64 b :i64 c :i64 d :i64] :i64
+  (smp-sched-decision-core op a b c d))
