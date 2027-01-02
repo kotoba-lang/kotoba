@@ -1,0 +1,285 @@
+(ns aiueos.native.o1-nvme-admit
+  ;; KOTOBA-1048 (AIUEOS O1 C-free native-drivers admission): pure-Kotoba
+  ;; Dual-ISA port of lib/kotoba.aiueos/os/aiueos/native-drivers/nvme.{h,c}.
+  ;;
+  ;; Scope & claim ceiling (KOTOBA-296):
+  ;;   Host/VM-verified pure-Kotoba NVMe admission & queue/command-plan logic.
+  ;;   NOT physical 7735HS hardware driver bring-up.
+  ;;   physicalScorePct=0, strictHardwareVerified=false, hardwareGateScore=0,
+  ;;   hardwareDrivers<=15.
+  ;;
+  ;; Dual-ISA ABI invariants:
+  ;;   - 8 exported symbols (<= 8), <= 7 scalar :i64 params per function
+  ;;   - zero externs, zero C, zero new assembly, zero bit-shift-left (E2101)
+  ;;   - zero internal calls to exported shims (E7106)
+  ;;   - full unsigned 64-bit semantics across [0, 2^64 - 1]
+  ;;
+  ;; Packed return layouts:
+  ;;   o1_nvme_capability_parse(raw) -> -1 on reject, else >= 0:
+  ;;     bits  0..16: max_queue_entries (2..65536)
+  ;;     bit      17: contiguous_queues_required (0..1)
+  ;;     bits 18..34: timeout_ms (0..127500)
+  ;;     bits 35..37: stride_shift (0..6; doorbell_stride = 4 << stride_shift)
+  ;;     bits 38..41: min_shift (0..12; min_page_size = 4096 << min_shift)
+  ;;     bits 42..45: max_shift (0..12; max_page_size = 4096 << max_shift)
+  ;;   o1_nvme_queue_plan(cap_and_tr, req_and_page, sq_dma, cq_dma, win_first, win_last):
+  ;;     cap_and_tr:   bits 0..45 packed cap from o1_nvme_capability_parse; bit 46 translated
+  ;;     req_and_page: bits 0..31 page_size (u32); bits 32..63 requested_entries (u32)
+  ;;     returns -1 on reject, else >= 0:
+  ;;       bits  0..15: entries (2..65535)
+  ;;       bits 16..39: submission_bytes (entries * 64)
+  ;;       bits 40..61: completion_bytes (entries * 16)
+  ;;   o1_nvme_identify_plan(ns_ctl_tr, data_dma, win_first, win_last):
+  ;;     ns_ctl_tr: bits 0..31 namespace_id (u32); bits 32..39 controller (u8); bit 40 translated
+  ;;     returns -1 on reject, else >= 0:
+  ;;       bits  0..7:  opcode (0x06)
+  ;;       bits  8..15: cdw10 (controller != 0 ? 1 : 0)
+  ;;       bits 16..31: transfer_bytes (4096)
+  ;;   o1_nvme_read_plan(ns_and_tr, first_lba, bc_and_bs, page_size, data_dma, win_first, win_last):
+  ;;     ns_and_tr: bits 0..31 namespace_id (u32); bit 32 translated
+  ;;     bc_and_bs: bits 0..31 block_count (u32); bits 32..63 block_size (u32)
+  ;;     returns 1 on admit, 0 on reject
+  ;;   o1_nvme_read_prp2(ns_and_tr, first_lba, bc_and_bs, page_size, data_dma, win_first, win_last):
+  ;;     returns -1 on reject, else computed prp2 (0 when transfer fits in first page)
+  (:export [o1_nvme_pci_admit
+            o1_nvme_bar0_admit
+            o1_nvme_bar0_base
+            o1_nvme_capability_parse
+            o1_nvme_queue_plan
+            o1_nvme_identify_plan
+            o1_nvme_read_plan
+            o1_nvme_read_prp2]))
+
+(defn- u64-sign-bit [] :i64
+  (bit-not 9223372036854775807))
+
+(defn- u64-lt? [a :i64 b :i64] :bool
+  (let [s (u64-sign-bit)]
+    (< (bit-xor a s) (bit-xor b s))))
+
+(defn- u64-gt? [a :i64 b :i64] :bool
+  (u64-lt? b a))
+
+(defn- u64-le? [a :i64 b :i64] :bool
+  (not (u64-lt? b a)))
+
+(defn- u64-ge? [a :i64 b :i64] :bool
+  (not (u64-lt? a b)))
+
+(defn- pow2-mul [shift :i64 acc :i64] :i64
+  (if (<= shift 0)
+    acc
+    (pow2-mul (- shift 1) (* acc 2))))
+
+(defn- dma-range-admit? [win-first :i64
+                         win-last :i64
+                         translated :i64
+                         address :i64
+                         length :i64
+                         alignment :i64] :bool
+  (cond
+    (= (bit-and translated 255) 0) false
+    (= length 0) false
+    (= alignment 0) false
+    (not (= (bit-and alignment (- alignment 1)) 0)) false
+    (not (= (bit-and address (- alignment 1)) 0)) false
+    (u64-gt? (- length 1) (bit-not address)) false
+    :else
+    (let [end (+ address (- length 1))]
+      (and (u64-ge? address win-first)
+           (u64-le? end win-last)))))
+
+(defn- dma-ranges-disjoint? [first-addr :i64
+                             first-len :i64
+                             second-addr :i64
+                             second-len :i64] :bool
+  (cond
+    (or (= first-len 0) (= second-len 0)) false
+    (u64-gt? (- first-len 1) (bit-not first-addr)) false
+    (u64-gt? (- second-len 1) (bit-not second-addr)) false
+    :else
+    (let [first-end (+ first-addr (- first-len 1))
+          second-end (+ second-addr (- second-len 1))]
+      (or (u64-lt? first-end second-addr)
+          (u64-lt? second-end first-addr)))))
+
+(defn- nvme-pci-admit-core [class-code :i64 subclass :i64 prog-if :i64] :i64
+  ;; Class 0x01 (mass storage), subclass 0x08 (NVM), prog-if 0x02 (NVMe).
+  (if (and (= (bit-and class-code 255) 1)
+           (= (bit-and subclass 255) 8)
+           (= (bit-and prog-if 255) 2))
+    1
+    0))
+
+(defn- nvme-bar0-base-core [bar0 :i64 bar1 :i64 mapped-length :i64] :i64
+  ;; Returns non-zero 64-bit MMIO base on admit, 0 on reject.
+  (let [b0 (bit-and bar0 4294967295)
+        b1 (bit-and bar1 4294967295)
+        btype (bit-and (u64-shift-right b0 1) 3)]
+    (cond
+      (not (= (bit-and b0 1) 0)) 0
+      (u64-lt? mapped-length 4096) 0
+      (and (not (= btype 0)) (not (= btype 2))) 0
+      :else
+      (let [lo (bit-and b0 4294967280)
+            base (if (= btype 0)
+                   lo
+                   (bit-or (* b1 4294967296) lo))]
+        (cond
+          (= base 0) 0
+          (not (= (bit-and base 4095) 0)) 0
+          (u64-gt? (- mapped-length 1) (bit-not base)) 0
+          :else base)))))
+
+(defn- nvme-capability-parse-core [raw :i64] :i64
+  ;; Bit 37 (NVM command set): 1ULL << 37 = 137438953472.
+  (if (= (bit-and raw 137438953472) 0)
+    -1
+    (let [min-shift (bit-and (u64-shift-right raw 48) 15)
+          max-shift (bit-and (u64-shift-right raw 52) 15)
+          stride-shift (bit-and (u64-shift-right raw 32) 15)
+          max-q (+ (bit-and raw 65535) 1)
+          contiguous (bit-and (u64-shift-right raw 16) 1)
+          timeout-ms (* (bit-and (u64-shift-right raw 24) 255) 500)]
+      (cond
+        (or (> min-shift max-shift) (> max-shift 12) (> stride-shift 6)) -1
+        (< max-q 2) -1
+        :else
+        (bit-or max-q
+          (bit-or (* contiguous 131072)
+            (bit-or (* timeout-ms 262144)
+              (bit-or (* stride-shift 34359738368)
+                (bit-or (* min-shift 274877906944)
+                        (* max-shift 4398046511104))))))))))
+
+(defn- nvme-queue-plan-core [cap-and-tr :i64
+                             req-and-page :i64
+                             sq-dma :i64
+                             cq-dma :i64
+                             win-first :i64
+                             win-last :i64] :i64
+  (let [max-q (bit-and cap-and-tr 131071)
+        min-shift (bit-and (u64-shift-right cap-and-tr 38) 15)
+        max-shift (bit-and (u64-shift-right cap-and-tr 42) 15)
+        translated (bit-and (u64-shift-right cap-and-tr 46) 1)
+        page-size (bit-and req-and-page 4294967295)
+        req-entries (bit-and (u64-shift-right req-and-page 32) 4294967295)
+        min-page (pow2-mul min-shift 4096)
+        max-page (pow2-mul max-shift 4096)]
+    (cond
+      (< cap-and-tr 0) -1
+      (or (> min-shift max-shift) (> max-shift 12) (< max-q 2)) -1
+      (or (< req-entries 2) (> req-entries max-q) (> req-entries 65535)) -1
+      (or (< page-size min-page) (> page-size max-page)) -1
+      (not (= (bit-and page-size (- page-size 1)) 0)) -1
+      ;; Overflow-safe checked_size_multiply guards for SQ (64 B) and CQ (16 B).
+      (u64-gt? req-entries (u64-shift-right -1 6)) -1
+      (u64-gt? req-entries (u64-shift-right -1 4)) -1
+      :else
+      (let [sq-bytes (* req-entries 64)
+            cq-bytes (* req-entries 16)]
+        (if (and (dma-range-admit? win-first win-last translated sq-dma sq-bytes page-size)
+                 (dma-range-admit? win-first win-last translated cq-dma cq-bytes page-size)
+                 (dma-ranges-disjoint? sq-dma sq-bytes cq-dma cq-bytes))
+          (bit-or req-entries
+            (bit-or (* sq-bytes 65536)
+                    (* cq-bytes 1099511627776)))
+          -1)))))
+
+(defn- nvme-identify-plan-core [ns-ctl-tr :i64
+                                data-dma :i64
+                                win-first :i64
+                                win-last :i64] :i64
+  (let [nsid (bit-and ns-ctl-tr 4294967295)
+        controller (bit-and (u64-shift-right ns-ctl-tr 32) 255)
+        translated (bit-and (u64-shift-right ns-ctl-tr 40) 1)]
+    (cond
+      (> controller 1) -1
+      (and (not (= controller 0)) (not (= nsid 0))) -1
+      (and (= controller 0) (= nsid 0)) -1
+      (not (dma-range-admit? win-first win-last translated data-dma 4096 4096)) -1
+      :else
+      (let [cdw10 (if (not (= controller 0)) 1 0)]
+        ;; opcode=0x06 (bits 0..7) | cdw10 (bits 8..15) | transfer_bytes=4096 (bits 16..31)
+        (bit-or 6 (bit-or (* cdw10 256) (* 4096 65536)))))))
+
+(defn- nvme-read-prp2-core [ns-and-tr :i64
+                            first-lba :i64
+                            bc-and-bs :i64
+                            page-size-raw :i64
+                            data-dma :i64
+                            win-first :i64
+                            win-last :i64] :i64
+  ;; Returns -1 on reject, else prp2 (0 when transfer fits within first page).
+  (let [nsid (bit-and ns-and-tr 4294967295)
+        translated (bit-and (u64-shift-right ns-and-tr 32) 1)
+        block-count (bit-and bc-and-bs 4294967295)
+        block-size (bit-and (u64-shift-right bc-and-bs 32) 4294967295)
+        page-size (bit-and page-size-raw 4294967295)]
+    (cond
+      (= nsid 0) -1
+      (or (= block-count 0) (> block-count 65536)) -1
+      (or (< block-size 512) (not (= (bit-and block-size (- block-size 1)) 0))) -1
+      (or (< page-size 4096) (not (= (bit-and page-size (- page-size 1)) 0))) -1
+      ;; Overflow-safe LBA range check: (block_count - 1) <= UINT64_MAX - first_lba.
+      (u64-gt? (- block-count 1) (bit-not first-lba)) -1
+      ;; Overflow-safe multiply guard (uint32 * uint32 always fits u64; kept explicit).
+      (u64-gt? block-size (u64-shift-right -1 17)) -1
+      :else
+      (let [bytes (* block-count block-size)]
+        (if (not (dma-range-admit? win-first win-last translated data-dma bytes block-size))
+          -1
+          (let [first-page-rem (- page-size (bit-and data-dma (- page-size 1)))]
+            (if (u64-gt? bytes (+ first-page-rem page-size))
+              -1
+              (if (u64-gt? bytes first-page-rem)
+                (+ data-dma first-page-rem)
+                0))))))))
+
+(defn o1_nvme_pci_admit [class-code :i64 subclass :i64 prog-if :i64] :i64
+  (nvme-pci-admit-core class-code subclass prog-if))
+
+(defn o1_nvme_bar0_admit [bar0 :i64 bar1 :i64 mapped-length :i64] :i64
+  (if (not (= (nvme-bar0-base-core bar0 bar1 mapped-length) 0)) 1 0))
+
+(defn o1_nvme_bar0_base [bar0 :i64 bar1 :i64 mapped-length :i64] :i64
+  (nvme-bar0-base-core bar0 bar1 mapped-length))
+
+(defn o1_nvme_capability_parse [raw :i64] :i64
+  (nvme-capability-parse-core raw))
+
+(defn o1_nvme_queue_plan [cap-and-tr :i64
+                          req-and-page :i64
+                          sq-dma :i64
+                          cq-dma :i64
+                          win-first :i64
+                          win-last :i64] :i64
+  (nvme-queue-plan-core cap-and-tr req-and-page sq-dma cq-dma win-first win-last))
+
+(defn o1_nvme_identify_plan [ns-ctl-tr :i64
+                             data-dma :i64
+                             win-first :i64
+                             win-last :i64] :i64
+  (nvme-identify-plan-core ns-ctl-tr data-dma win-first win-last))
+
+(defn o1_nvme_read_plan [ns-and-tr :i64
+                         first-lba :i64
+                         bc-and-bs :i64
+                         page-size-raw :i64
+                         data-dma :i64
+                         win-first :i64
+                         win-last :i64] :i64
+  (if (not (= (nvme-read-prp2-core ns-and-tr first-lba bc-and-bs page-size-raw
+                                   data-dma win-first win-last) -1))
+    1
+    0))
+
+(defn o1_nvme_read_prp2 [ns-and-tr :i64
+                         first-lba :i64
+                         bc-and-bs :i64
+                         page-size-raw :i64
+                         data-dma :i64
+                         win-first :i64
+                         win-last :i64] :i64
+  (nvme-read-prp2-core ns-and-tr first-lba bc-and-bs page-size-raw
+                       data-dma win-first win-last))
