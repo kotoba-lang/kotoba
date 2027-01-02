@@ -1,0 +1,1035 @@
+(ns aiueos.native.o1-dex-vm-apk
+  ;; KOTOBA-1050 (parent KOTOBA-1045, M2 Wave 2: os-zygote-art-apk).
+  ;; Pure-Kotoba Dual-ISA (x86_64-aiueos-kernel-v1 + aarch64-aiueos-kernel-v1)
+  ;; real DEX 035/039 binary parser/validator, Dalvik bytecode register-VM
+  ;; interpreter (with strict fuel step limit), and APK/ZIP reader + APK
+  ;; Signing Block verifier.
+  ;;
+  ;; Zero hardware ports, zero MMIO, zero .bss, zero globals, zero allocation,
+  ;; zero C, zero assembly. Every memory access uses paired (buf, buf-len) with
+  ;; explicit overflow-safe bounds checks before kernel-load/store.
+  ;;
+  ;; Dual-ISA ABI invariants:
+  ;;   - exactly 8 exported symbols (all <= 5 params)
+  ;;   - internal helpers <= 5 params, zero internal calls to exports (E7106)
+  ;;   - zero bit-shift-left (E2101); uses pow2/multiply helpers
+  ;;   - KOTOBA-296 claim ceiling: host/VM-verified pure-Kotoba logic only
+  ;;
+  ;; Export summary:
+  ;;   1. o1_dex_validate         [buf buf-len out out-len] -> 35|39 or neg err
+  ;;   2. o1_dex_adler32          [buf buf-len start]       -> u32 or neg err
+  ;;   3. o1_dex_read_code_item   [dex dex-len code-off out out-len] -> insns-size or neg err
+  ;;   4. o1_dex_vm_exec          [dex dex-len ws ws-len]   -> 0(void)|1(val) or neg err
+  ;;   5. o1_zip_crc32            [buf buf-len start size]  -> u32 or neg err
+  ;;   6. o1_apk_validate_zip     [apk apk-len out out-len] -> entry-count or neg err
+  ;;   7. o1_apk_find_entry       [apk apk-len req req-len] -> data-off or neg err
+  ;;   8. o1_apk_check_sig_block  [apk apk-len cd-off out out-len] -> 0|1 or neg err
+  ;;
+  ;; Workspace layout for o1_dex_vm_exec (ws-len >= 1088):
+  ;;   [0..8)    in  code_off (byte offset of Dalvik code_item in dex)
+  ;;   [8..16)   in  max_fuel (1..1000000)
+  ;;   [16..24)  in  num_init_args (0..min(ins_size, 16))
+  ;;   [24..32)  in  arr_len (0..128 int32 elements at ws+576)
+  ;;   [32..40)  out status (0=return-void, 1=return, neg=error)
+  ;;   [40..48)  out return_value (sign-extended i32)
+  ;;   [48..56)  out steps_used
+  ;;   [56..64)  out last_pc (code-unit index)
+  ;;   [64..192) in  args[0..15] (i64, copied as i32 into top ins_size regs)
+  ;;   [192..448)    regs[0..63] (u32 LE slots)
+  ;;   [448..576)    internal VM scratch (err, next_pc, status, code_item meta)
+  ;;   [576..1088)   int32 array backing store (handle = 0x0000A100 = 41216)
+  ;;
+  ;; Request buffer layout for o1_apk_find_entry (req-len >= 64 + name_len):
+  ;;   [0..8)    in  name_len (1..256)
+  ;;   [8..16)   out data_off
+  ;;   [16..24)  out data_size
+  ;;   [24..32)  out crc32
+  ;;   [32..40)  out method (must be 0 = STORE)
+  ;;   [40..48)  out flags
+  ;;   [48..56)  out lfh_off
+  ;;   [56..64)  out entry_idx
+  ;;   [64..64+name_len) in exact ASCII filename bytes
+  (:export [o1_dex_validate
+            o1_dex_adler32
+            o1_dex_read_code_item
+            o1_dex_vm_exec
+            o1_zip_crc32
+            o1_apk_validate_zip
+            o1_apk_find_entry
+            o1_apk_check_sig_block]))
+
+;; ---------------------------------------------------------------------------
+;; Constants & Fail-Closed Error Codes
+;; ---------------------------------------------------------------------------
+(defn- u32-mask [] :i64 4294967295)
+(defn- dex-magic-035 [] :i64 14974455192773988) ;; "dex\n035\0" LE
+(defn- dex-magic-039 [] :i64 16100355099616612) ;; "dex\n039\0" LE
+(defn- dex-endian-tag [] :i64 305419896)        ;; 0x12345678
+(defn- dex-header-size [] :i64 112)
+(defn- dex-max-file [] :i64 67108864)           ;; 64 MiB
+(defn- dex-max-entries [] :i64 65536)
+(defn- vm-max-regs [] :i64 64)
+(defn- vm-max-insns [] :i64 65536)
+(defn- vm-max-fuel [] :i64 1000000)
+(defn- vm-arr-handle [] :i64 41216)             ;; 0x0000A100
+(defn- vm-max-arr-len [] :i64 128)
+(defn- vm-ws-min [] :i64 1088)
+
+(defn- zip-sig-lfh [] :i64 67324752)            ;; 0x04034b50
+(defn- zip-sig-cd [] :i64 33639248)             ;; 0x02014b50
+(defn- zip-sig-eocd [] :i64 101010256)          ;; 0x06054b50
+(defn- zip-max-entries [] :i64 4096)
+(defn- zip-max-file [] :i64 67108864)           ;; 64 MiB
+(defn- zip-max-name [] :i64 256)
+(defn- zip-max-ratio [] :i64 100)
+(defn- apk-sig-lo [] :i64 2334950737559900225)  ;; "APK Sig " LE
+(defn- apk-sig-hi [] :i64 3617552046287187010)  ;; "Block 42" LE
+(defn- apk-sig-v2-id [] :i64 1896449818)        ;; 0x7109871a
+(defn- apk-sig-v3-id [] :i64 4031998144)        ;; 0xf05368c0
+
+;; DEX errors (-3001..-3009)
+(defn- err-dex-magic [] :i64 -3001)
+(defn- err-dex-size [] :i64 -3002)
+(defn- err-dex-checksum [] :i64 -3003)
+(defn- err-dex-hdr-size [] :i64 -3004)
+(defn- err-dex-endian [] :i64 -3005)
+(defn- err-dex-link [] :i64 -3006)
+(defn- err-dex-map [] :i64 -3007)
+(defn- err-dex-table [] :i64 -3008)
+(defn- err-dex-data [] :i64 -3009)
+
+;; Code item & VM errors (-3010..-3035)
+(defn- err-code-bounds [] :i64 -3010)
+(defn- err-code-align [] :i64 -3011)
+(defn- err-code-regs [] :i64 -3012)
+(defn- err-code-insns [] :i64 -3013)
+(defn- err-ws-bounds [] :i64 -3014)
+(defn- err-vm-fuel [] :i64 -3020)
+(defn- err-vm-pc-oob [] :i64 -3021)
+(defn- err-vm-bad-jump [] :i64 -3022)
+(defn- err-vm-trunc [] :i64 -3023)
+(defn- err-vm-reg-oob [] :i64 -3024)
+(defn- err-vm-div-zero [] :i64 -3025)
+(defn- err-vm-bad-opcode [] :i64 -3026)
+(defn- err-vm-arr-ref [] :i64 -3027)
+(defn- err-vm-arr-oob [] :i64 -3028)
+(defn- err-vm-bad-fuel-arg [] :i64 -3029)
+(defn- err-vm-bad-args [] :i64 -3030)
+
+;; ZIP/APK errors (-3101..-3120)
+(defn- err-zip-bounds [] :i64 -3101)
+(defn- err-zip-eocd [] :i64 -3102)
+(defn- err-zip-zip64 [] :i64 -3103)
+(defn- err-zip-entries [] :i64 -3104)
+(defn- err-zip-cd-bounds [] :i64 -3105)
+(defn- err-zip-cd-sig [] :i64 -3106)
+(defn- err-zip-lfh-bounds [] :i64 -3107)
+(defn- err-zip-lfh-sig [] :i64 -3108)
+(defn- err-zip-traversal [] :i64 -3109)
+(defn- err-zip-name-mismatch [] :i64 -3110)
+(defn- err-zip-payload-oob [] :i64 -3111)
+(defn- err-zip-overlap [] :i64 -3112)
+(defn- err-zip-bomb [] :i64 -3113)
+(defn- err-zip-method [] :i64 -3114)
+(defn- err-zip-crc [] :i64 -3115)
+(defn- err-zip-not-found [] :i64 -3116)
+(defn- err-zip-sig-block [] :i64 -3117)
+(defn- err-zip-req [] :i64 -3118)
+
+;; ---------------------------------------------------------------------------
+;; Safe Unaligned Little-Endian Memory Helpers (paired buf + buf-len)
+;; ---------------------------------------------------------------------------
+(defn- ld-u8 [buf :i64 len :i64 off :i64] :i64
+  (let [s (kernel-subregion buf len off 1)]
+    (kernel-load-u8 s 1 0)))
+
+(defn- ld-u16 [buf :i64 len :i64 off :i64] :i64
+  (+ (ld-u8 buf len off)
+     (* (ld-u8 buf len (+ off 1)) 256)))
+
+(defn- ld-u32 [buf :i64 len :i64 off :i64] :i64
+  (+ (ld-u16 buf len off)
+     (* (ld-u16 buf len (+ off 2)) 65536)))
+
+(defn- ld-u64 [buf :i64 len :i64 off :i64] :i64
+  (+ (ld-u32 buf len off)
+     (* (ld-u32 buf len (+ off 4)) 4294967296)))
+
+(defn- st-u8 [buf :i64 len :i64 off :i64 val :i64] :i64
+  (let [s (kernel-subregion buf len off 1)]
+    (kernel-store-u8 s 1 0 (bit-and val 255))))
+
+(defn- st-u32 [buf :i64 len :i64 off :i64 val :i64] :i64
+  (let [s0 (st-u8 buf len off val)
+        s1 (st-u8 buf len (+ off 1) (u64-shift-right val 8))
+        s2 (st-u8 buf len (+ off 2) (u64-shift-right val 16))
+        s3 (st-u8 buf len (+ off 3) (u64-shift-right val 24))]
+    (+ s0 (+ s1 (+ s2 s3)))))
+
+(defn- st-u64 [buf :i64 len :i64 off :i64 val :i64] :i64
+  (let [s0 (st-u32 buf len off val)
+        s1 (st-u32 buf len (+ off 4) (u64-shift-right val 32))]
+    (+ s0 s1)))
+
+;; Overflow-safe range check: off >= 0, size >= 0, off <= len, size <= len - off
+(defn- range-ok? [len :i64 off :i64 size :i64] :bool
+  (and (>= len 0) (>= off 0) (>= size 0) (<= off len) (<= size (- len off))))
+
+(defn- u32-wrap [x :i64] :i64 (bit-and x 4294967295))
+
+(defn- sext-4 [x :i64] :i64
+  (let [v (bit-and x 15)]
+    (if (>= v 8) (- v 16) v)))
+
+(defn- sext-8 [x :i64] :i64
+  (let [v (bit-and x 255)]
+    (if (>= v 128) (- v 256) v)))
+
+(defn- sext-16 [x :i64] :i64
+  (let [v (bit-and x 65535)]
+    (if (>= v 32768) (- v 65536) v)))
+
+(defn- sext-32 [x :i64] :i64
+  (let [v (bit-and x 4294967295)]
+    (if (>= v 2147483648) (- v 4294967296) v)))
+
+(defn- shl32 [val :i64 sh :i64] :i64
+  (let [k (bit-and sh 31)]
+    (loop [i 0 v (u32-wrap val)]
+      (if (= i k)
+        (u32-wrap v)
+        (recur (+ i 1) (u32-wrap (* v 2)))))))
+
+(defn- ushr32 [val :i64 sh :i64] :i64
+  (let [k (bit-and sh 31)]
+    (u64-shift-right (u32-wrap val) k)))
+
+(defn- shr32 [val :i64 sh :i64] :i64
+  (let [k (bit-and sh 31)
+        s (sext-32 val)]
+    (if (= k 0)
+      (u32-wrap s)
+      (let [m (u64-shift-right (u32-wrap val) k)]
+        (if (< s 0)
+          (let [fill (u32-wrap (bit-not (u64-shift-right 4294967295 k)))]
+            (bit-or m fill))
+          m)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Adler-32 Checksum & Real DEX 035/039 Header/Table Validator
+;; ---------------------------------------------------------------------------
+(defn- adler32-core [buf :i64 buf-len :i64 start :i64] :i64
+  (if (or (= buf 0) (<= buf-len 0) (> buf-len (dex-max-file)) (< start 0) (> start buf-len))
+    (err-dex-size)
+    (loop [i start s1 1 s2 0]
+      (if (= i buf-len)
+        (bit-or (* (rem s2 65521) 65536) (rem s1 65521))
+        (let [b (ld-u8 buf buf-len i)
+              n1 (rem (+ s1 b) 65521)
+              n2 (rem (+ s2 n1) 65521)]
+          (recur (+ i 1) n1 n2))))))
+
+(defn- check-dex-table [buf :i64 buf-len :i64 pair-off :i64 entry-size :i64] :i64
+  (let [cnt (ld-u32 buf buf-len pair-off)
+        off (ld-u32 buf buf-len (+ pair-off 4))]
+    (cond
+      (= cnt 0) (if (= off 0) 0 (err-dex-table))
+      (> cnt (dex-max-entries)) (err-dex-table)
+      (not (= (rem off 4) 0)) (err-dex-table)
+      (< off (dex-header-size)) (err-dex-table)
+      :else
+      (let [span (* cnt entry-size)]
+        (if (range-ok? buf-len off span) 0 (err-dex-table))))))
+
+(defn- check-dex-data [buf :i64 buf-len :i64] :i64
+  (let [dsize (ld-u32 buf buf-len 104)
+        doff (ld-u32 buf buf-len 108)]
+    (if (or (<= dsize 0) (< doff (dex-header-size)) (not (= (rem doff 4) 0))
+            (not (range-ok? buf-len doff dsize)))
+      (err-dex-data)
+      0)))
+
+(defn- write-dex-summary [buf :i64 buf-len :i64 out :i64 out-len :i64] :i64
+  (let [magic (ld-u64 buf buf-len 0)
+        ver (if (= magic (dex-magic-035)) 35 39)
+        s0 (st-u64 out out-len 0 ver)
+        s1 (st-u64 out out-len 8 (ld-u32 buf buf-len 32))
+        s2 (st-u64 out out-len 16 (ld-u32 buf buf-len 8))
+        s3 (st-u64 out out-len 24 (ld-u32 buf buf-len 56))
+        s4 (st-u64 out out-len 32 (ld-u32 buf buf-len 64))
+        s5 (st-u64 out out-len 40 (ld-u32 buf buf-len 72))
+        s6 (st-u64 out out-len 48 (ld-u32 buf buf-len 80))
+        s7 (st-u64 out out-len 56 (ld-u32 buf buf-len 88))
+        s8 (st-u64 out out-len 64 (ld-u32 buf buf-len 96))
+        s9 (st-u64 out out-len 72 (ld-u32 buf buf-len 108))
+        s10 (st-u64 out out-len 80 (ld-u32 buf buf-len 104))
+        s11 (st-u64 out out-len 88 (ld-u32 buf buf-len 52))]
+    (+ ver (* 0 (+ s0 (+ s1 (+ s2 (+ s3 (+ s4 (+ s5 (+ s6 (+ s7 (+ s8 (+ s9 (+ s10 s11)))))))))))))))
+
+(defn- dex-validate-tables [buf :i64 buf-len :i64] :i64
+  (let [t0 (check-dex-table buf buf-len 56 4)]
+    (if (< t0 0) t0
+      (let [t1 (check-dex-table buf buf-len 64 4)]
+        (if (< t1 0) t1
+          (let [t2 (check-dex-table buf buf-len 72 12)]
+            (if (< t2 0) t2
+              (let [t3 (check-dex-table buf buf-len 80 8)]
+                (if (< t3 0) t3
+                  (let [t4 (check-dex-table buf buf-len 88 8)]
+                    (if (< t4 0) t4
+                      (let [t5 (check-dex-table buf buf-len 96 32)]
+                        (if (< t5 0) t5
+                          (check-dex-data buf buf-len))))))))))))))
+
+(defn- dex-validate-core [buf :i64 buf-len :i64 out :i64 out-len :i64] :i64
+  (if (or (= buf 0) (< buf-len (dex-header-size)) (> buf-len (dex-max-file)))
+    (err-dex-size)
+    (if (or (= out 0) (< out-len 96))
+      (err-dex-size)
+      (let [magic (ld-u64 buf buf-len 0)]
+        (if (and (not (= magic (dex-magic-035))) (not (= magic (dex-magic-039))))
+          (err-dex-magic)
+          (let [fsize (ld-u32 buf buf-len 32)
+                hsize (ld-u32 buf buf-len 36)
+                endian (ld-u32 buf buf-len 40)
+                link-sz (ld-u32 buf buf-len 44)
+                link-off (ld-u32 buf buf-len 48)
+                map-off (ld-u32 buf buf-len 52)
+                hdr-ck (ld-u32 buf buf-len 8)
+                calc-ck (adler32-core buf buf-len 12)]
+            (cond
+              (not (= fsize buf-len)) (err-dex-size)
+              (not (= hsize (dex-header-size))) (err-dex-hdr-size)
+              (not (= endian (dex-endian-tag))) (err-dex-endian)
+              (not (= hdr-ck calc-ck)) (err-dex-checksum)
+              (and (= link-sz 0) (not (= link-off 0))) (err-dex-link)
+              (and (> link-sz 0) (or (< link-off (dex-header-size)) (not (range-ok? buf-len link-off link-sz)))) (err-dex-link)
+              (and (not (= map-off 0)) (or (< map-off (dex-header-size)) (not (= (rem map-off 4) 0)) (not (range-ok? buf-len map-off 4)))) (err-dex-map)
+              :else
+              (let [tr (dex-validate-tables buf buf-len)]
+                (if (< tr 0)
+                  tr
+                  (write-dex-summary buf buf-len out out-len))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Dalvik code_item Reader & Fuel-Metered Register-VM Interpreter
+;; ---------------------------------------------------------------------------
+(defn- read-code-item-core [dex :i64 dex-len :i64 code-off :i64 out :i64 out-len :i64] :i64
+  (cond
+    (or (= dex 0) (< dex-len (dex-header-size)) (> dex-len (dex-max-file))) (err-code-bounds)
+    (or (= out 0) (< out-len 48)) (err-code-bounds)
+    (or (< code-off (dex-header-size)) (not (range-ok? dex-len code-off 16))) (err-code-bounds)
+    (not (= (rem code-off 4) 0)) (err-code-align)
+    :else
+    (let [regs (ld-u16 dex dex-len code-off)
+          ins (ld-u16 dex dex-len (+ code-off 2))
+          outs (ld-u16 dex dex-len (+ code-off 4))
+          tries (ld-u16 dex dex-len (+ code-off 6))
+          insns-sz (ld-u32 dex dex-len (+ code-off 12))
+          insns-off (+ code-off 16)
+          insns-bytes (* insns-sz 2)]
+      (cond
+        (or (<= regs 0) (> regs (vm-max-regs)) (> ins regs)) (err-code-regs)
+        (or (<= insns-sz 0) (> insns-sz (vm-max-insns)) (not (range-ok? dex-len insns-off insns-bytes))) (err-code-insns)
+        :else
+        (let [s0 (st-u64 out out-len 0 regs)
+              s1 (st-u64 out out-len 8 ins)
+              s2 (st-u64 out out-len 16 outs)
+              s3 (st-u64 out out-len 24 tries)
+              s4 (st-u64 out out-len 32 insns-sz)
+              s5 (st-u64 out out-len 40 insns-off)]
+          (+ insns-sz (* 0 (+ s0 (+ s1 (+ s2 (+ s3 (+ s4 s5))))))))))))
+
+;; Workspace register & array helpers
+(defn- ws-get-reg [ws :i64 ws-len :i64 idx :i64] :i64
+  (ld-u32 ws ws-len (+ 192 (* idx 4))))
+
+(defn- ws-set-reg [ws :i64 ws-len :i64 idx :i64 val :i64] :i64
+  (st-u32 ws ws-len (+ 192 (* idx 4)) (u32-wrap val)))
+
+(defn- ws-reg-ok? [regs :i64 idx :i64] :bool
+  (and (>= idx 0) (< idx regs)))
+
+(defn- ws-arr-len [ws :i64 ws-len :i64] :i64
+  (ld-u64 ws ws-len 24))
+
+(defn- ws-arr-get [ws :i64 ws-len :i64 idx :i64] :i64
+  (ld-u32 ws ws-len (+ 576 (* idx 4))))
+
+(defn- ws-arr-set [ws :i64 ws-len :i64 idx :i64 val :i64] :i64
+  (st-u32 ws ws-len (+ 576 (* idx 4)) (u32-wrap val)))
+
+(defn- vm-finish [ws :i64 ws-len :i64 st :i64 ret-and-steps :i64 pc :i64] :i64
+  ;; Note: caller writes return_value directly to ws+40 before calling vm-finish
+  (let [s0 (st-u64 ws ws-len 32 st)
+        s1 (st-u64 ws ws-len 48 ret-and-steps)
+        s2 (st-u64 ws ws-len 56 pc)]
+    (+ st (* 0 (+ s0 (+ s1 s2))))))
+
+(defn- vm-clear-regs [ws :i64 ws-len :i64] :i64
+  (loop [i 0 acc 0]
+    (if (= i (vm-max-regs))
+      acc
+      (let [s (ws-set-reg ws ws-len i 0)]
+        (recur (+ i 1) (+ acc s))))))
+
+(defn- vm-load-args [ws :i64 ws-len :i64 regs :i64 ins :i64 n-args :i64] :i64
+  (let [base (- regs ins)]
+    (loop [i 0 acc 0]
+      (if (= i n-args)
+        acc
+        (let [v (ld-u64 ws ws-len (+ 64 (* i 8)))
+              s (ws-set-reg ws ws-len (+ base i) v)]
+          (recur (+ i 1) (+ acc s)))))))
+
+;; Signed 32-bit binary op dispatcher (op-kind 0..10):
+;;   0=add, 1=sub, 2=mul, 3=div, 4=rem, 5=and, 6=or, 7=xor, 8=shl, 9=shr, 10=ushr
+;; Encodes error in high flag via workspace cell ws+448 (0=ok, neg=err) so result can be any u32!
+(defn- vm-binop [ws :i64 ws-len :i64 kind :i64 a-u32 :i64 b-u32 :i64] :i64
+  (let [sa (sext-32 a-u32)
+        sb (sext-32 b-u32)
+        z (st-u64 ws ws-len 448 0)]
+    (+ (* 0 z)
+       (cond
+         (= kind 0) (u32-wrap (+ sa sb))
+         (= kind 1) (u32-wrap (- sa sb))
+         (= kind 2) (u32-wrap (* sa sb))
+         (= kind 3)
+           (cond
+             (= sb 0) (let [e (st-u64 ws ws-len 448 (err-vm-div-zero))] (* 0 e))
+             (and (= sa -2147483648) (= sb -1)) 2147483648
+             :else (u32-wrap (quot sa sb)))
+         (= kind 4)
+           (cond
+             (= sb 0) (let [e (st-u64 ws ws-len 448 (err-vm-div-zero))] (* 0 e))
+             (and (= sa -2147483648) (= sb -1)) 0
+             :else (u32-wrap (rem sa sb)))
+         (= kind 5) (u32-wrap (bit-and a-u32 b-u32))
+         (= kind 6) (u32-wrap (bit-or a-u32 b-u32))
+         (= kind 7) (u32-wrap (bit-xor a-u32 b-u32))
+         (= kind 8) (shl32 a-u32 b-u32)
+         (= kind 9) (shr32 a-u32 b-u32)
+         (= kind 10) (ushr32 a-u32 b-u32)
+         :else (let [e (st-u64 ws ws-len 448 (err-vm-bad-opcode))] (* 0 e))))))
+
+(defn- vm-cmp? [op :i64 sa :i64 sb :i64] :bool
+  (cond
+    (= op 50) (= sa sb)     ;; if-eq
+    (= op 51) (not (= sa sb)) ;; if-ne
+    (= op 52) (< sa sb)     ;; if-lt
+    (= op 53) (>= sa sb)    ;; if-ge
+    (= op 54) (> sa sb)     ;; if-gt
+    (= op 55) (<= sa sb)    ;; if-le
+    (= op 56) (= sa 0)      ;; if-eqz
+    (= op 57) (not (= sa 0)) ;; if-nez
+    (= op 58) (< sa 0)      ;; if-ltz
+    (= op 59) (>= sa 0)     ;; if-gez
+    (= op 60) (> sa 0)      ;; if-gtz
+    (= op 61) (<= sa 0)     ;; if-lez
+    :else false))
+
+;; Pack next-state into workspace meta cells to keep helper arity <= 5:
+;;   ws+456 = next_pc
+;;   ws+464 = status (99 = continue, 0 = return-void, 1 = return, neg = err)
+(defn- vm-cont [ws :i64 ws-len :i64 next-pc :i64] :i64
+  (let [s0 (st-u64 ws ws-len 456 next-pc)
+        s1 (st-u64 ws ws-len 464 99)]
+    (+ 99 (* 0 (+ s0 s1)))))
+
+(defn- vm-halt [ws :i64 ws-len :i64 st :i64 val :i64 pc :i64] :i64
+  (let [s0 (st-u64 ws ws-len 40 val)
+        s1 (st-u64 ws ws-len 456 pc)
+        s2 (st-u64 ws ws-len 464 st)]
+    (+ st (* 0 (+ s0 (+ s1 s2))))))
+
+(defn- vm-jump [ws :i64 ws-len :i64 target :i64 insns-sz :i64] :i64
+  (if (or (< target 0) (>= target insns-sz))
+    (vm-halt ws ws-len (err-vm-bad-jump) 0 target)
+    (vm-cont ws ws-len target)))
+
+(defn- vm-exec-alu [dex :i64 dex-len :i64 ws :i64 ws-len :i64 pc :i64] :i64
+  (let [regs (ld-u64 ws ws-len 472)
+        insns-off (ld-u64 ws ws-len 480)
+        insns-sz (ld-u64 ws ws-len 488)
+        u0 (ld-u16 dex dex-len (+ insns-off (* pc 2)))
+        op (bit-and u0 255)
+        aa (bit-and (u64-shift-right u0 8) 255)
+        ra (bit-and aa 15)
+        rb (bit-and (u64-shift-right aa 4) 15)]
+    (cond
+      ;; neg-int (0x7b=123), not-int (0x7c=124)
+      (or (= op 123) (= op 124))
+        (if (or (not (ws-reg-ok? regs ra)) (not (ws-reg-ok? regs rb)))
+          (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+          (let [vb (ws-get-reg ws ws-len rb)
+                rv (if (= op 123) (u32-wrap (- 0 (sext-32 vb))) (u32-wrap (bit-not vb)))
+                s (ws-set-reg ws ws-len ra rv)]
+            (+ (* 0 s) (vm-cont ws ws-len (+ pc 1)))))
+      ;; binop 23x (0x90..0x9a = 144..154)
+      (and (>= op 144) (<= op 154))
+        (if (>= (+ pc 1) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (let [u1 (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2)))
+                vb-idx (bit-and u1 255)
+                vc-idx (bit-and (u64-shift-right u1 8) 255)]
+            (if (or (not (ws-reg-ok? regs aa)) (not (ws-reg-ok? regs vb-idx)) (not (ws-reg-ok? regs vc-idx)))
+              (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+              (let [res (vm-binop ws ws-len (- op 144) (ws-get-reg ws ws-len vb-idx) (ws-get-reg ws ws-len vc-idx))
+                    err (ld-u64 ws ws-len 448)]
+                (if (< err 0)
+                  (vm-halt ws ws-len err 0 pc)
+                  (let [s (ws-set-reg ws ws-len aa res)]
+                    (+ (* 0 s) (vm-cont ws ws-len (+ pc 2)))))))))
+      ;; binop/2addr 12x (0xb0..0xba = 176..186)
+      (and (>= op 176) (<= op 186))
+        (if (or (not (ws-reg-ok? regs ra)) (not (ws-reg-ok? regs rb)))
+          (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+          (let [res (vm-binop ws ws-len (- op 176) (ws-get-reg ws ws-len ra) (ws-get-reg ws ws-len rb))
+                err (ld-u64 ws ws-len 448)]
+            (if (< err 0)
+              (vm-halt ws ws-len err 0 pc)
+              (let [s (ws-set-reg ws ws-len ra res)]
+                (+ (* 0 s) (vm-cont ws ws-len (+ pc 1)))))))
+      ;; binop/lit16 22s (0xd0..0xd7 = 208..215)
+      (and (>= op 208) (<= op 215))
+        (if (>= (+ pc 1) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (let [lit (sext-16 (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2))))]
+            (if (or (not (ws-reg-ok? regs ra)) (not (ws-reg-ok? regs rb)))
+              (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+              (let [vb (ws-get-reg ws ws-len rb)
+                    res (if (= op 209)
+                          (vm-binop ws ws-len 1 (u32-wrap lit) vb) ;; rsub-int: lit - vB
+                          (vm-binop ws ws-len (- op 208) vb (u32-wrap lit)))
+                    err (ld-u64 ws ws-len 448)]
+                (if (< err 0)
+                  (vm-halt ws ws-len err 0 pc)
+                  (let [s (ws-set-reg ws ws-len ra res)]
+                    (+ (* 0 s) (vm-cont ws ws-len (+ pc 2)))))))))
+      ;; binop/lit8 22b (0xd8..0xe2 = 216..226)
+      (and (>= op 216) (<= op 226))
+        (if (>= (+ pc 1) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (let [u1 (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2)))
+                vb-idx (bit-and u1 255)
+                lit (sext-8 (u64-shift-right u1 8))]
+            (if (or (not (ws-reg-ok? regs aa)) (not (ws-reg-ok? regs vb-idx)))
+              (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+              (let [vb (ws-get-reg ws ws-len vb-idx)
+                    res (if (= op 217)
+                          (vm-binop ws ws-len 1 (u32-wrap lit) vb) ;; rsub-int/lit8
+                          (vm-binop ws ws-len (- op 216) vb (u32-wrap lit)))
+                    err (ld-u64 ws ws-len 448)]
+                (if (< err 0)
+                  (vm-halt ws ws-len err 0 pc)
+                  (let [s (ws-set-reg ws ws-len aa res)]
+                    (+ (* 0 s) (vm-cont ws ws-len (+ pc 2)))))))))
+      :else
+      (vm-halt ws ws-len (err-vm-bad-opcode) op pc))))
+
+(defn- vm-step [dex :i64 dex-len :i64 ws :i64 ws-len :i64 pc :i64] :i64
+  (let [regs (ld-u64 ws ws-len 472)
+        insns-off (ld-u64 ws ws-len 480)
+        insns-sz (ld-u64 ws ws-len 488)
+        u0 (ld-u16 dex dex-len (+ insns-off (* pc 2)))
+        op (bit-and u0 255)
+        aa (bit-and (u64-shift-right u0 8) 255)
+        ra (bit-and aa 15)
+        rb (bit-and (u64-shift-right aa 4) 15)]
+    (cond
+      ;; nop (0x00)
+      (= op 0) (vm-cont ws ws-len (+ pc 1))
+      ;; move / move-object (0x01, 0x07) 12x
+      (or (= op 1) (= op 7))
+        (if (or (not (ws-reg-ok? regs ra)) (not (ws-reg-ok? regs rb)))
+          (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+          (let [s (ws-set-reg ws ws-len ra (ws-get-reg ws ws-len rb))]
+            (+ (* 0 s) (vm-cont ws ws-len (+ pc 1)))))
+      ;; move/from16 / move-object/from16 (0x02, 0x08) 22x
+      (or (= op 2) (= op 8))
+        (if (>= (+ pc 1) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (let [src (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2)))]
+            (if (or (not (ws-reg-ok? regs aa)) (not (ws-reg-ok? regs src)))
+              (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+              (let [s (ws-set-reg ws ws-len aa (ws-get-reg ws ws-len src))]
+                (+ (* 0 s) (vm-cont ws ws-len (+ pc 2)))))))
+      ;; move/16 / move-object/16 (0x03, 0x09) 32x
+      (or (= op 3) (= op 9))
+        (if (>= (+ pc 2) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (let [dst (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2)))
+                src (ld-u16 dex dex-len (+ insns-off (* (+ pc 2) 2)))]
+            (if (or (not (ws-reg-ok? regs dst)) (not (ws-reg-ok? regs src)))
+              (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+              (let [s (ws-set-reg ws ws-len dst (ws-get-reg ws ws-len src))]
+                (+ (* 0 s) (vm-cont ws ws-len (+ pc 3)))))))
+      ;; return-void (0x0e=14)
+      (= op 14) (vm-halt ws ws-len 0 0 pc)
+      ;; return / return-object (0x0f=15, 0x11=17)
+      (or (= op 15) (= op 17))
+        (if (not (ws-reg-ok? regs aa))
+          (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+          (vm-halt ws ws-len 1 (sext-32 (ws-get-reg ws ws-len aa)) pc))
+      ;; const/4 (0x12=18) 11n
+      (= op 18)
+        (if (not (ws-reg-ok? regs ra))
+          (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+          (let [s (ws-set-reg ws ws-len ra (sext-4 rb))]
+            (+ (* 0 s) (vm-cont ws ws-len (+ pc 1)))))
+      ;; const/16 (0x13=19) 21s
+      (= op 19)
+        (if (>= (+ pc 1) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (if (not (ws-reg-ok? regs aa))
+            (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+            (let [s (ws-set-reg ws ws-len aa (sext-16 (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2)))))]
+              (+ (* 0 s) (vm-cont ws ws-len (+ pc 2))))))
+      ;; const (0x14=20) 31i
+      (= op 20)
+        (if (>= (+ pc 2) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (if (not (ws-reg-ok? regs aa))
+            (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+            (let [lo (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2)))
+                  hi (ld-u16 dex dex-len (+ insns-off (* (+ pc 2) 2)))
+                  s (ws-set-reg ws ws-len aa (+ lo (* hi 65536)))]
+              (+ (* 0 s) (vm-cont ws ws-len (+ pc 3))))))
+      ;; const-high16 (0x15=21) 21h
+      (= op 21)
+        (if (>= (+ pc 1) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (if (not (ws-reg-ok? regs aa))
+            (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+            (let [hi (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2)))
+                  s (ws-set-reg ws ws-len aa (* hi 65536))]
+              (+ (* 0 s) (vm-cont ws ws-len (+ pc 2))))))
+      ;; array-length (0x21=33) 12x
+      (= op 33)
+        (if (or (not (ws-reg-ok? regs ra)) (not (ws-reg-ok? regs rb)))
+          (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+          (if (not (= (ws-get-reg ws ws-len rb) (vm-arr-handle)))
+            (vm-halt ws ws-len (err-vm-arr-ref) 0 pc)
+            (let [s (ws-set-reg ws ws-len ra (ws-arr-len ws ws-len))]
+              (+ (* 0 s) (vm-cont ws ws-len (+ pc 1))))))
+      ;; goto (0x28=40) 10t (off=0 is a valid self-loop caught by fuel exhaustion)
+      (= op 40)
+        (let [off (sext-8 aa)]
+          (vm-jump ws ws-len (+ pc off) insns-sz))
+      ;; goto/16 (0x29=41) 20t
+      (= op 41)
+        (if (>= (+ pc 1) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (let [off (sext-16 (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2))))]
+            (vm-jump ws ws-len (+ pc off) insns-sz)))
+      ;; goto/32 (0x2a=42) 30t
+      (= op 42)
+        (if (>= (+ pc 2) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (let [lo (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2)))
+                hi (ld-u16 dex dex-len (+ insns-off (* (+ pc 2) 2)))
+                off (sext-32 (+ lo (* hi 65536)))]
+            (vm-jump ws ws-len (+ pc off) insns-sz)))
+      ;; if-test (0x32..0x37 = 50..55) 22t
+      (and (>= op 50) (<= op 55))
+        (if (>= (+ pc 1) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (if (or (not (ws-reg-ok? regs ra)) (not (ws-reg-ok? regs rb)))
+            (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+            (let [off (sext-16 (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2))))
+                  va (sext-32 (ws-get-reg ws ws-len ra))
+                  vb (sext-32 (ws-get-reg ws ws-len rb))]
+              (if (vm-cmp? op va vb)
+                (vm-jump ws ws-len (+ pc off) insns-sz)
+                (vm-cont ws ws-len (+ pc 2))))))
+      ;; if-testz (0x38..0x3d = 56..61) 21t
+      (and (>= op 56) (<= op 61))
+        (if (>= (+ pc 1) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (if (not (ws-reg-ok? regs aa))
+            (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+            (let [off (sext-16 (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2))))
+                  va (sext-32 (ws-get-reg ws ws-len aa))]
+              (if (vm-cmp? op va 0)
+                (vm-jump ws ws-len (+ pc off) insns-sz)
+                (vm-cont ws ws-len (+ pc 2))))))
+      ;; aget (0x44=68) 23x: vAA = vBB[vCC]
+      (= op 68)
+        (if (>= (+ pc 1) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (let [u1 (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2)))
+                arr-reg (bit-and u1 255)
+                idx-reg (bit-and (u64-shift-right u1 8) 255)]
+            (if (or (not (ws-reg-ok? regs aa)) (not (ws-reg-ok? regs arr-reg)) (not (ws-reg-ok? regs idx-reg)))
+              (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+              (if (not (= (ws-get-reg ws ws-len arr-reg) (vm-arr-handle)))
+                (vm-halt ws ws-len (err-vm-arr-ref) 0 pc)
+                (let [idx (sext-32 (ws-get-reg ws ws-len idx-reg))
+                      alen (ws-arr-len ws ws-len)]
+                  (if (or (< idx 0) (>= idx alen))
+                    (vm-halt ws ws-len (err-vm-arr-oob) idx pc)
+                    (let [s (ws-set-reg ws ws-len aa (ws-arr-get ws ws-len idx))]
+                      (+ (* 0 s) (vm-cont ws ws-len (+ pc 2))))))))))
+      ;; aput (0x4b=75) 23x: vBB[vCC] = vAA
+      (= op 75)
+        (if (>= (+ pc 1) insns-sz)
+          (vm-halt ws ws-len (err-vm-trunc) 0 pc)
+          (let [u1 (ld-u16 dex dex-len (+ insns-off (* (+ pc 1) 2)))
+                arr-reg (bit-and u1 255)
+                idx-reg (bit-and (u64-shift-right u1 8) 255)]
+            (if (or (not (ws-reg-ok? regs aa)) (not (ws-reg-ok? regs arr-reg)) (not (ws-reg-ok? regs idx-reg)))
+              (vm-halt ws ws-len (err-vm-reg-oob) 0 pc)
+              (if (not (= (ws-get-reg ws ws-len arr-reg) (vm-arr-handle)))
+                (vm-halt ws ws-len (err-vm-arr-ref) 0 pc)
+                (let [idx (sext-32 (ws-get-reg ws ws-len idx-reg))
+                      alen (ws-arr-len ws ws-len)]
+                  (if (or (< idx 0) (>= idx alen))
+                    (vm-halt ws ws-len (err-vm-arr-oob) idx pc)
+                    (let [s (ws-arr-set ws ws-len idx (ws-get-reg ws ws-len aa))]
+                      (+ (* 0 s) (vm-cont ws ws-len (+ pc 2))))))))))
+      :else
+      (vm-exec-alu dex dex-len ws ws-len pc))))
+
+(defn- dex-vm-exec-core [dex :i64 dex-len :i64 ws :i64 ws-len :i64] :i64
+  (if (or (= ws 0) (< ws-len (vm-ws-min)))
+    (err-ws-bounds)
+    (let [code-off (ld-u64 ws ws-len 0)
+          max-fuel (ld-u64 ws ws-len 8)
+          n-args (ld-u64 ws ws-len 16)
+          arr-len (ld-u64 ws ws-len 24)
+          meta (kernel-subregion ws ws-len 472 48)
+          rc (read-code-item-core dex dex-len code-off meta 48)]
+      (cond
+        (< rc 0) (vm-finish ws ws-len rc 0 0)
+        (or (<= max-fuel 0) (> max-fuel (vm-max-fuel))) (vm-finish ws ws-len (err-vm-bad-fuel-arg) 0 0)
+        (or (< arr-len 0) (> arr-len (vm-max-arr-len)) (not (range-ok? ws-len 576 (* arr-len 4)))) (vm-finish ws ws-len (err-vm-arr-oob) 0 0)
+        :else
+        (let [regs (ld-u64 ws ws-len 472)
+              ins (ld-u64 ws ws-len 480)
+              insns-sz (ld-u64 ws ws-len 504)
+              insns-off (ld-u64 ws ws-len 512)]
+          (if (or (< n-args 0) (> n-args 16) (> n-args ins))
+            (vm-finish ws ws-len (err-vm-bad-args) 0 0)
+            (let [s-sz (st-u64 ws ws-len 480 insns-off)
+                  s-in (st-u64 ws ws-len 488 insns-sz)
+                  s-rv (st-u64 ws ws-len 40 0)
+                  c0 (vm-clear-regs ws ws-len)
+                  c1 (vm-load-args ws ws-len regs ins n-args)]
+              (+ (* 0 (+ s-sz (+ s-in (+ s-rv (+ c0 c1)))))
+                 (loop [pc 0 fuel max-fuel steps 0]
+                   (cond
+                     (or (< pc 0) (>= pc insns-sz)) (vm-finish ws ws-len (err-vm-pc-oob) steps pc)
+                     (<= fuel 0) (vm-finish ws ws-len (err-vm-fuel) steps pc)
+                     :else
+                     (let [st (vm-step dex dex-len ws ws-len pc)]
+                       (if (= st 99)
+                         (recur (ld-u64 ws ws-len 456) (- fuel 1) (+ steps 1))
+                         (vm-finish ws ws-len st (+ steps 1) (ld-u64 ws ws-len 456))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. IEEE 802.3 CRC-32 & Real APK/ZIP EOCD / CD / LFH / Sig Block Reader
+;; ---------------------------------------------------------------------------
+(defn- crc32-byte [crc :i64 b :i64] :i64
+  (let [c0 (u32-wrap (bit-xor crc (bit-and b 255)))]
+    (loop [k 0 c c0]
+      (if (= k 8)
+        c
+        (let [nc (if (= (bit-and c 1) 1)
+                   (u32-wrap (bit-xor (u64-shift-right c 1) 3988292384)) ;; 0xEDB88320
+                   (u64-shift-right c 1))]
+          (recur (+ k 1) nc))))))
+
+(defn- zip-crc32-core [buf :i64 buf-len :i64 start :i64 size :i64] :i64
+  (if (or (= buf 0) (< buf-len 0) (> buf-len (zip-max-file)) (not (range-ok? buf-len start size)))
+    (err-zip-bounds)
+    (let [end (+ start size)]
+      (loop [i start c 4294967295]
+        (if (= i end)
+          (u32-wrap (bit-xor c 4294967295))
+          (recur (+ i 1) (crc32-byte c (ld-u8 buf buf-len i))))))))
+
+;; Reject path traversal: empty, >256, leading '/', '\\', NUL, ".", "..", "/../", "../", "/.."
+(defn- zip-name-safe? [apk :i64 apk-len :i64 off :i64 nlen :i64] :bool
+  (if (or (<= nlen 0) (> nlen (zip-max-name)) (not (range-ok? apk-len off nlen)))
+    false
+    (let [b0 (ld-u8 apk apk-len off)]
+      (if (or (= b0 47) (= b0 92)) ;; leading '/' or '\'
+        false
+        (loop [i 0 seg-start 0]
+          (if (= i nlen)
+            (let [slen (- i seg-start)]
+              (cond
+                (and (= slen 1) (= (ld-u8 apk apk-len (+ off seg-start)) 46)) false
+                (and (= slen 2) (= (ld-u8 apk apk-len (+ off seg-start)) 46)
+                     (= (ld-u8 apk apk-len (+ off (+ seg-start 1))) 46)) false
+                :else true))
+            (let [ch (ld-u8 apk apk-len (+ off i))]
+              (cond
+                (or (= ch 0) (= ch 92)) false ;; NUL or '\'
+                (= ch 47) ;; '/'
+                  (let [slen (- i seg-start)]
+                    (cond
+                      (= slen 0) false ;; double '//'
+                      (and (= slen 1) (= (ld-u8 apk apk-len (+ off seg-start)) 46)) false
+                      (and (= slen 2) (= (ld-u8 apk apk-len (+ off seg-start)) 46)
+                           (= (ld-u8 apk apk-len (+ off (+ seg-start 1))) 46)) false
+                      :else (recur (+ i 1) (+ i 1))))
+                :else (recur (+ i 1) seg-start)))))))))
+
+(defn- zip-names-equal? [apk :i64 apk-len :i64 off1 :i64 off2 :i64 nlen :i64] :bool
+  (loop [i 0]
+    (if (= i nlen)
+      true
+      (if (= (ld-u8 apk apk-len (+ off1 i)) (ld-u8 apk apk-len (+ off2 i)))
+        (recur (+ i 1))
+        false))))
+
+(defn- zip-name-eq-buf? [apk :i64 apk-len :i64 apk-off :i64 req :i64 req-len :i64] :bool
+  ;; Compares nlen bytes at apk+apk-off against req+64 (caller checked bounds)
+  (let [nlen (ld-u64 req req-len 0)]
+    (loop [i 0]
+      (if (= i nlen)
+        true
+        (if (= (ld-u8 apk apk-len (+ apk-off i)) (ld-u8 req req-len (+ 64 i)))
+          (recur (+ i 1))
+          false)))))
+
+;; Scan backwards up to 65557 bytes for EOCD signature 0x06054b50 with matching comment length
+(defn- zip-find-eocd [apk :i64 apk-len :i64] :i64
+  (if (or (= apk 0) (< apk-len 22) (> apk-len (zip-max-file)))
+    (err-zip-bounds)
+    (let [max-off (- apk-len 22)
+          min-off (if (> apk-len 65557) (- apk-len 65557) 0)]
+      (loop [pos max-off]
+        (if (< pos min-off)
+          (err-zip-eocd)
+          (if (= (ld-u32 apk apk-len pos) (zip-sig-eocd))
+            (let [clen (ld-u16 apk apk-len (+ pos 20))]
+              (if (= (+ pos (+ 22 clen)) apk-len)
+                pos
+                (recur (- pos 1))))
+            (recur (- pos 1))))))))
+
+;; APK Signing Block v2/v3 check immediately before cd_off
+(defn- apk-sig-walk-pairs [apk :i64 apk-len :i64 pos :i64 end :i64] :i64
+  ;; Returns (count * 4 + v2_bit * 1 + v3_bit * 2) or neg error
+  (loop [p pos cnt 0 flags 0]
+    (if (= p end)
+      (+ (* cnt 4) flags)
+      (if (not (range-ok? end p 12))
+        (err-zip-sig-block)
+        (let [plen (ld-u64 apk apk-len p)]
+          (if (or (< plen 4) (> plen (- end (+ p 8))))
+            (err-zip-sig-block)
+            (let [pid (ld-u32 apk apk-len (+ p 8))
+                  nf (bit-or flags
+                             (cond (= pid (apk-sig-v2-id)) 1
+                                   (= pid (apk-sig-v3-id)) 2
+                                   :else 0))]
+              (recur (+ p (+ 8 plen)) (+ cnt 1) nf))))))))
+
+(defn- apk-sig-block-core [apk :i64 apk-len :i64 cd-off :i64 out :i64 out-len :i64] :i64
+  (cond
+    (or (= apk 0) (< apk-len 0) (> apk-len (zip-max-file))) (err-zip-bounds)
+    (or (= out 0) (< out-len 32)) (err-zip-bounds)
+    (or (< cd-off 0) (> cd-off apk-len)) (err-zip-cd-bounds)
+    (< cd-off 24)
+      (let [s0 (st-u64 out out-len 0 0) s1 (st-u64 out out-len 8 0)
+            s2 (st-u64 out out-len 16 0) s3 (st-u64 out out-len 24 0)]
+        (* 0 (+ s0 (+ s1 (+ s2 s3)))))
+    :else
+    (let [mlo (ld-u64 apk apk-len (- cd-off 16))
+          mhi (ld-u64 apk apk-len (- cd-off 8))]
+      (if (and (= mlo (apk-sig-lo)) (= mhi (apk-sig-hi)))
+        (let [sz-tail (ld-u64 apk apk-len (- cd-off 24))]
+          (if (or (< sz-tail 24) (> sz-tail (- cd-off 8)))
+            (err-zip-sig-block)
+            (let [blk-start (- cd-off (+ sz-tail 8))
+                  sz-head (ld-u64 apk apk-len blk-start)]
+              (if (or (< blk-start 0) (not (= sz-head sz-tail)))
+                (err-zip-sig-block)
+                (let [walk (apk-sig-walk-pairs apk apk-len (+ blk-start 8) (- cd-off 24))]
+                  (if (< walk 0)
+                    walk
+                    (let [s0 (st-u64 out out-len 0 1)
+                          s1 (st-u64 out out-len 8 blk-start)
+                          s2 (st-u64 out out-len 16 sz-tail)
+                          s3 (st-u64 out out-len 24 walk)]
+                      (+ 1 (* 0 (+ s0 (+ s1 (+ s2 s3))))))))))))
+        (let [s0 (st-u64 out out-len 0 0) s1 (st-u64 out out-len 8 0)
+              s2 (st-u64 out out-len 16 0) s3 (st-u64 out out-len 24 0)]
+          (* 0 (+ s0 (+ s1 (+ s2 s3)))))))))
+
+;; Validate single CD entry and its corresponding LFH (returns next CD offset or neg error)
+(defn- zip-validate-one-entry [apk :i64 apk-len :i64 cd-pos :i64 cd-end :i64] :i64
+  (if (not (range-ok? cd-end cd-pos 46))
+    (err-zip-cd-bounds)
+    (if (not (= (ld-u32 apk apk-len cd-pos) (zip-sig-cd)))
+      (err-zip-cd-sig)
+      (let [method (ld-u16 apk apk-len (+ cd-pos 10))
+            comp-sz (ld-u32 apk apk-len (+ cd-pos 20))
+            uncomp-sz (ld-u32 apk apk-len (+ cd-pos 24))
+            nlen (ld-u16 apk apk-len (+ cd-pos 28))
+            xlen (ld-u16 apk apk-len (+ cd-pos 30))
+            clen (ld-u16 apk apk-len (+ cd-pos 32))
+            lfh-off (ld-u32 apk apk-len (+ cd-pos 42))
+            cd-name-off (+ cd-pos 46)
+            next-cd (+ cd-name-off (+ nlen (+ xlen clen)))]
+        (cond
+          (> next-cd cd-end) (err-zip-cd-bounds)
+          (or (= comp-sz 4294967295) (= uncomp-sz 4294967295) (= lfh-off 4294967295)) (err-zip-zip64)
+          (not (zip-name-safe? apk apk-len cd-name-off nlen)) (err-zip-traversal)
+          (> uncomp-sz (zip-max-file)) (err-zip-bomb)
+          (and (= comp-sz 0) (> uncomp-sz 0)) (err-zip-bomb)
+          (and (> comp-sz 0) (> uncomp-sz (* comp-sz (zip-max-ratio)))) (err-zip-bomb)
+          (not (range-ok? apk-len lfh-off 30)) (err-zip-lfh-bounds)
+          (not (= (ld-u32 apk apk-len lfh-off) (zip-sig-lfh))) (err-zip-lfh-sig)
+          :else
+          (let [lnlen (ld-u16 apk apk-len (+ lfh-off 26))
+                lxlen (ld-u16 apk apk-len (+ lfh-off 28))
+                lfh-name-off (+ lfh-off 30)
+                data-off (+ lfh-name-off (+ lnlen lxlen))]
+            (cond
+              (not (= lnlen nlen)) (err-zip-name-mismatch)
+              (not (range-ok? apk-len lfh-name-off lnlen)) (err-zip-lfh-bounds)
+              (not (zip-names-equal? apk apk-len cd-name-off lfh-name-off nlen)) (err-zip-name-mismatch)
+              (not (range-ok? apk-len data-off comp-sz)) (err-zip-payload-oob)
+              (and (= method 0) (not (= comp-sz uncomp-sz))) (err-zip-payload-oob)
+              (> (+ data-off comp-sz) cd-pos) (err-zip-overlap)
+              :else next-cd)))))))
+
+(defn- zip-validate-cd [apk :i64 apk-len :i64 cd-off :i64 cd-size :i64] :i64
+  (let [cd-end (+ cd-off cd-size)]
+    (loop [pos cd-off cnt 0]
+      (if (= pos cd-end)
+        cnt
+        (if (>= cnt (zip-max-entries))
+          (err-zip-entries)
+          (let [nxt (zip-validate-one-entry apk apk-len pos cd-end)]
+            (if (< nxt 0)
+              nxt
+              (recur nxt (+ cnt 1)))))))))
+
+(defn- apk-validate-zip-core [apk :i64 apk-len :i64 out :i64 out-len :i64] :i64
+  (if (or (= out 0) (< out-len 64))
+    (err-zip-bounds)
+    (let [eocd (zip-find-eocd apk apk-len)]
+      (if (< eocd 0)
+        eocd
+        (let [disk (ld-u16 apk apk-len (+ eocd 4))
+              cd-disk (ld-u16 apk apk-len (+ eocd 6))
+              cnt-disk (ld-u16 apk apk-len (+ eocd 8))
+              cnt-total (ld-u16 apk apk-len (+ eocd 10))
+              cd-size (ld-u32 apk apk-len (+ eocd 12))
+              cd-off (ld-u32 apk apk-len (+ eocd 16))]
+          (cond
+            (or (not (= disk 0)) (not (= cd-disk 0)) (not (= cnt-disk cnt-total))) (err-zip-zip64)
+            (or (= cnt-total 65535) (= cd-size 4294967295) (= cd-off 4294967295)) (err-zip-zip64)
+            (> cnt-total (zip-max-entries)) (err-zip-entries)
+            (not (range-ok? eocd cd-off cd-size)) (err-zip-cd-bounds)
+            :else
+            (let [walk-cnt (zip-validate-cd apk apk-len cd-off cd-size)]
+              (cond
+                (< walk-cnt 0) walk-cnt
+                (not (= walk-cnt cnt-total)) (err-zip-entries)
+                :else
+                (let [sig-out (kernel-subregion out out-len 32 32)
+                      sig-ok (apk-sig-block-core apk apk-len cd-off sig-out 32)]
+                  (let [s0 (st-u64 out out-len 0 cnt-total)
+                        s1 (st-u64 out out-len 8 cd-off)
+                        s2 (st-u64 out out-len 16 cd-size)
+                        s3 (st-u64 out out-len 24 eocd)]
+                    (if (< sig-ok 0)
+                      sig-ok
+                      (+ cnt-total (* 0 (+ s0 (+ s1 (+ s2 s3))))))))))))))))
+
+(defn- apk-verify-match-entry [apk :i64 apk-len :i64 cd-pos :i64 req :i64 req-len :i64] :i64
+  ;; Verifies STORE method, payload bounds, CD & LFH CRC-32 match, writes req outputs.
+  (let [flags (ld-u16 apk apk-len (+ cd-pos 8))
+        method (ld-u16 apk apk-len (+ cd-pos 10))
+        cd-crc (ld-u32 apk apk-len (+ cd-pos 16))
+        comp-sz (ld-u32 apk apk-len (+ cd-pos 20))
+        uncomp-sz (ld-u32 apk apk-len (+ cd-pos 24))
+        lfh-off (ld-u32 apk apk-len (+ cd-pos 42))
+        lfh-crc (ld-u32 apk apk-len (+ lfh-off 14))
+        lnlen (ld-u16 apk apk-len (+ lfh-off 26))
+        lxlen (ld-u16 apk apk-len (+ lfh-off 28))
+        data-off (+ lfh-off (+ 30 (+ lnlen lxlen)))]
+    (cond
+      (not (= method 0)) (err-zip-method)
+      (not (= comp-sz uncomp-sz)) (err-zip-payload-oob)
+      (not (range-ok? apk-len data-off comp-sz)) (err-zip-payload-oob)
+      (> (+ data-off comp-sz) cd-pos) (err-zip-overlap)
+      :else
+      (let [calc-crc (zip-crc32-core apk apk-len data-off comp-sz)]
+        (if (or (< calc-crc 0) (not (= calc-crc cd-crc)) (and (= (bit-and flags 8) 0) (not (= calc-crc lfh-crc))))
+          (err-zip-crc)
+          (let [s0 (st-u64 req req-len 8 data-off)
+                s1 (st-u64 req req-len 16 comp-sz)
+                s2 (st-u64 req req-len 24 calc-crc)
+                s3 (st-u64 req req-len 32 method)
+                s4 (st-u64 req req-len 40 flags)
+                s5 (st-u64 req req-len 48 lfh-off)]
+            (+ data-off (* 0 (+ s0 (+ s1 (+ s2 (+ s3 (+ s4 s5)))))))))))))
+
+(defn- apk-find-entry-core [apk :i64 apk-len :i64 req :i64 req-len :i64] :i64
+  (if (or (= req 0) (< req-len 64))
+    (err-zip-req)
+    (let [nlen (ld-u64 req req-len 0)]
+      (if (or (<= nlen 0) (> nlen (zip-max-name)) (not (range-ok? req-len 64 nlen)))
+        (err-zip-req)
+        (let [eocd (zip-find-eocd apk apk-len)]
+          (if (< eocd 0)
+            eocd
+            (let [disk (ld-u16 apk apk-len (+ eocd 4))
+                  cd-disk (ld-u16 apk apk-len (+ eocd 6))
+                  cnt-disk (ld-u16 apk apk-len (+ eocd 8))
+                  cnt-total (ld-u16 apk apk-len (+ eocd 10))
+                  cd-size (ld-u32 apk apk-len (+ eocd 12))
+                  cd-off (ld-u32 apk apk-len (+ eocd 16))]
+              (cond
+                (or (not (= disk 0)) (not (= cd-disk 0)) (not (= cnt-disk cnt-total))
+                    (= cnt-total 65535) (= cd-size 4294967295) (= cd-off 4294967295)) (err-zip-zip64)
+                (> cnt-total (zip-max-entries)) (err-zip-entries)
+                (not (range-ok? eocd cd-off cd-size)) (err-zip-cd-bounds)
+                :else
+                (let [cd-end (+ cd-off cd-size)]
+                  (loop [pos cd-off idx 0]
+                    (if (= pos cd-end)
+                      (err-zip-not-found)
+                      (let [nxt (zip-validate-one-entry apk apk-len pos cd-end)]
+                        (if (< nxt 0)
+                          nxt
+                          (let [enlen (ld-u16 apk apk-len (+ pos 28))]
+                            (if (and (= enlen nlen) (zip-name-eq-buf? apk apk-len (+ pos 46) req req-len))
+                              (let [s-idx (st-u64 req req-len 56 idx)
+                                    res (apk-verify-match-entry apk apk-len pos req req-len)]
+                                (+ res (* 0 s-idx)))
+                              (recur nxt (+ idx 1)))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Exported Dual-ISA Entrypoints (exactly 8, all <= 5 params, zero E7106)
+;; ---------------------------------------------------------------------------
+(defn o1_dex_validate [buf :i64 buf-len :i64 out :i64 out-len :i64] :i64
+  (dex-validate-core buf buf-len out out-len))
+
+(defn o1_dex_adler32 [buf :i64 buf-len :i64 start :i64] :i64
+  (adler32-core buf buf-len start))
+
+(defn o1_dex_read_code_item [dex :i64 dex-len :i64 code-off :i64 out :i64 out-len :i64] :i64
+  (read-code-item-core dex dex-len code-off out out-len))
+
+(defn o1_dex_vm_exec [dex :i64 dex-len :i64 ws :i64 ws-len :i64] :i64
+  (dex-vm-exec-core dex dex-len ws ws-len))
+
+(defn o1_zip_crc32 [buf :i64 buf-len :i64 start :i64 size :i64] :i64
+  (zip-crc32-core buf buf-len start size))
+
+(defn o1_apk_validate_zip [apk :i64 apk-len :i64 out :i64 out-len :i64] :i64
+  (apk-validate-zip-core apk apk-len out out-len))
+
+(defn o1_apk_find_entry [apk :i64 apk-len :i64 req :i64 req-len :i64] :i64
+  (apk-find-entry-core apk apk-len req req-len))
+
+(defn o1_apk_check_sig_block [apk :i64 apk-len :i64 cd-off :i64 out :i64 out-len :i64] :i64
+  (apk-sig-block-core apk apk-len cd-off out out-len))
