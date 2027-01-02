@@ -2,7 +2,7 @@
 // inside 14-module BOOTX64.EFI (os-avb2-ab-kvm, KOTOBA-1045 / KOTOBA-1048).
 // Preserves KOTOBA-1129 fail-closed policy: ZERO embedded public or test RSA keys.
 //
-// Run on gad: AIUEOS_AMU_SOURCE=/home/gad/work/kotoba-1047-pin-4ca9a625/amu node --test --test-concurrency=1 tools/aiueos-uefi-avb2-ab.test.mts
+// Run on gad: AIUEOS_AMU_SOURCE=/path/to/amu node --test --test-concurrency=1 tools/aiueos-uefi-avb2-ab.test.mts
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
