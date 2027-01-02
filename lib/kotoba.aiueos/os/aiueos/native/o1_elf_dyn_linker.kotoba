@@ -1,0 +1,678 @@
+(ns aiueos.native.o1-elf-dyn-linker
+  ;; KOTOBA-1048 (parent KOTOBA-1045): Pure-Kotoba Dual-ISA ELF64 dynamic
+  ;; loader and PT_DYNAMIC/DT_RELA relocator (os-bionic-linker).
+  ;;
+  ;; Dual-ISA ABI invariants:
+  ;;   - Compiles cleanly to both x86_64-aiueos-kernel-v1 and
+  ;;     aarch64-aiueos-kernel-v1 (<= 8 exports, <= 6 scalar :i64 params).
+  ;;   - Zero C, zero new assembly, zero hardware ports/MMIO, zero externs.
+  ;;   - Zero bit-shift-left (E2101), zero internal calls to exports (E7106).
+  ;;   - Full unsigned 64-bit bounds arithmetic via sign-bit flip.
+  ;;   - Every memory access passes through kernel-subregion + bounded -4k ops.
+  ;;
+  ;; Scope & claim ceiling (KOTOBA-296):
+  ;;   Host/VM-verified pure-Kotoba ELF64 dynamic loader & relocator only.
+  ;;   NOT physical 7735HS hardware driver bring-up.
+  ;;   physicalScorePct=0, strictHardwareVerified=false, hardwareGateScore=0,
+  ;;   hardwareDrivers<=15, requiresOwnerPhysicalGate=true.
+  ;;
+  ;; Error codes (fail-closed negative i64):
+  ;;   -2001 bad ELF magic or truncated header (< 64 B)
+  ;;   -2002 not ELFCLASS64
+  ;;   -2003 not ELFDATA2LSB
+  ;;   -2004 bad EI_VERSION or e_version (!= 1)
+  ;;   -2005 not ET_DYN (e_type != 3)
+  ;;   -2006 wrong or unsupported e_machine
+  ;;   -2007 bad e_ehsize (!= 64)
+  ;;   -2008 bad e_phentsize (!= 56)
+  ;;   -2009 bad e_phnum (0 or > 64)
+  ;;   -2010 bad or overflowing e_phoff / phdr table bounds
+  ;;   -2020 PT_LOAD W^X violation (PF_W | PF_X)
+  ;;   -2021 PT_LOAD unknown p_flags bits
+  ;;   -2022 PT_LOAD p_filesz > p_memsz
+  ;;   -2023 PT_LOAD p_offset + p_filesz overflow or out of image bounds
+  ;;   -2024 PT_LOAD invalid alignment or p_offset % p_align != p_vaddr % p_align
+  ;;   -2025 PT_LOAD p_vaddr + p_memsz overflow or exceeds max_arena
+  ;;   -2026 overlapping PT_LOAD virtual ranges
+  ;;   -2027 zero PT_LOAD segments
+  ;;   -2028 e_entry not inside an executable non-writable PT_LOAD segment
+  ;;   -2030 multiple PT_DYNAMIC segments
+  ;;   -2031 malformed or out-of-bounds PT_DYNAMIC segment
+  ;;   -2032 DT_TEXTREL or DF_TEXTREL refused
+  ;;   -2033 malformed DT_RELAENT (!= 24) / DT_RELASZ / DT_PLTRELSZ / DT_PLTREL
+  ;;   -2034 malformed DT_SYMENT (!= 24)
+  ;;   -2035 DT_RELA / DT_JMPREL / DT_SYMTAB / DT_STRTAB outside readable PT_LOAD
+  ;;   -2036 PT_DYNAMIC missing DT_NULL terminator
+  ;;   -2040 relocation target outside writable non-exec PT_LOAD or OOB
+  ;;   -2041 relocation r_offset not 8-byte aligned
+  ;;   -2042 unknown or wrong-ISA relocation type
+  ;;   -2043 unresolved external symbol
+  ;;   -2044 missing or out-of-bounds symbol table / string table entry
+  ;;   -2050 invalid base address (0 or not 4 KiB aligned)
+  ;;   -2051 output buffer too small or segment index out of range
+  ;;   -2052 host symbol table slot out of range (0..7)
+  (:export [o1_elf_dyn_validate_ehdr
+            o1_elf_dyn_validate_phdrs
+            o1_elf_dyn_parse_dynamic
+            o1_elf_dyn_bind_sym
+            o1_elf_dyn_clear_syms
+            o1_elf_dyn_load_and_relocate
+            o1_elf_dyn_last_rela_count
+            o1_elf_dyn_segment_info]))
+
+;; Own 4 KiB scratch BSS:
+;;   [0..192)   8 host symbol slots (name_fnv1a, value, valid) = 24 B each
+;;   [256..368) internal PT_DYNAMIC summary (14 * i64 = 112 B)
+;;   [384..392) last_rela_count (i64)
+(defn- bss-addr-0-4096 [] 0)
+
+;; ---------------------------------------------------------------------------
+;; Unsigned 64-bit arithmetic & helpers
+;; ---------------------------------------------------------------------------
+
+(defn- u64-sign-bit [] :i64
+  (bit-not 9223372036854775807))
+
+(defn- u64-lt? [a :i64 b :i64] :bool
+  (let [s (u64-sign-bit)]
+    (< (bit-xor a s) (bit-xor b s))))
+
+(defn- u64-gt? [a :i64 b :i64] :bool
+  (u64-lt? b a))
+
+(defn- u64-le? [a :i64 b :i64] :bool
+  (not (u64-lt? b a)))
+
+(defn- u64-ge? [a :i64 b :i64] :bool
+  (not (u64-lt? a b)))
+
+(defn- u64-add-ok? [a :i64 b :i64] :bool
+  (u64-le? b (bit-not a)))
+
+(defn- u64-rem [a :i64 d :i64] :i64
+  ;; d is a positive power of two (<= 2^62), so bit-and gives exact u64 mod.
+  (bit-and a (- d 1)))
+
+(defn- pow2? [x :i64] :bool
+  (and (not (= x 0)) (= (bit-and x (- x 1)) 0)))
+
+(defn- page-down [off :i64] :i64
+  (- off (bit-and off 4095)))
+
+(defn- chunk-len [blen :i64 pg :i64] :i64
+  (let [avail (- blen pg)]
+    (if (> avail 4096) 4096 avail)))
+
+(defn- mem-u8 [base :i64 blen :i64 off :i64] :i64
+  (let [pg (page-down off)
+        wl (chunk-len blen pg)
+        sub (kernel-subregion base blen pg wl)]
+    (kernel-load-u8-4k sub wl (- off pg))))
+
+(defn- mem-u16 [base :i64 blen :i64 off :i64] :i64
+  (let [pg (page-down off)
+        wl (chunk-len blen pg)
+        sub (kernel-subregion base blen pg wl)]
+    (kernel-load-u16-4k sub wl (- off pg))))
+
+(defn- mem-u32 [base :i64 blen :i64 off :i64] :i64
+  (let [pg (page-down off)
+        wl (chunk-len blen pg)
+        sub (kernel-subregion base blen pg wl)]
+    (kernel-load-u32-4k sub wl (- off pg))))
+
+(defn- mem-u64 [base :i64 blen :i64 off :i64] :i64
+  (let [pg (page-down off)
+        wl (chunk-len blen pg)
+        sub (kernel-subregion base blen pg wl)]
+    (kernel-load-u64-4k sub wl (- off pg))))
+
+(defn- mem-store-u8 [base :i64 blen :i64 off :i64 v :i64] :i64
+  (let [pg (page-down off)
+        wl (chunk-len blen pg)
+        sub (kernel-subregion base blen pg wl)]
+    (kernel-store-u8-4k sub wl (- off pg) v)))
+
+(defn- mem-store-u64 [base :i64 blen :i64 off :i64 v :i64] :i64
+  (let [pg (page-down off)
+        wl (chunk-len blen pg)
+        sub (kernel-subregion base blen pg wl)]
+    (kernel-store-u64-4k sub wl (- off pg) v)))
+
+(defn- st-get [off :i64] :i64
+  (kernel-load-u64-4k (bss-addr-0-4096) 4096 off))
+
+(defn- st-set [off :i64 v :i64] :i64
+  (kernel-store-u64-4k (bss-addr-0-4096) 4096 off v))
+
+(defn- out-set [out :i64 out-len :i64 idx :i64 v :i64] :i64
+  (kernel-store-u64-4k out out-len (* idx 8) v))
+
+(defn- out-get [out :i64 out-len :i64 idx :i64] :i64
+  (kernel-load-u64-4k out out-len (* idx 8)))
+
+;; ---------------------------------------------------------------------------
+;; Elf64_Ehdr validation
+;; ---------------------------------------------------------------------------
+
+(defn- validate-ehdr-core [img :i64 img-len :i64 expected-machine :i64] :i64
+  (if (< img-len 64)
+    -2001
+    (let [magic (mem-u32 img img-len 0)
+          eclass (mem-u8 img img-len 4)
+          edata (mem-u8 img img-len 5)
+          eiver (mem-u8 img img-len 6)
+          etype (mem-u16 img img-len 16)
+          emach (mem-u16 img img-len 18)
+          ever (mem-u32 img img-len 20)
+          eentry (mem-u64 img img-len 24)
+          ephoff (mem-u64 img img-len 32)
+          eehsize (mem-u16 img img-len 52)
+          ephentsize (mem-u16 img img-len 54)
+          ephnum (mem-u16 img img-len 56)]
+      (cond
+        (not (= magic 1179403647)) -2001
+        (not (= eclass 2)) -2002
+        (not (= edata 1)) -2003
+        (not (= eiver 1)) -2004
+        (not (= etype 3)) -2005
+        (or (and (not (= emach 62)) (not (= emach 183)))
+            (not (= emach expected-machine))) -2006
+        (not (= ever 1)) -2004
+        (not (= eehsize 64)) -2007
+        (not (= ephentsize 56)) -2008
+        (or (= ephnum 0) (> ephnum 64)) -2009
+        (or (u64-lt? ephoff 64) (not (= (bit-and ephoff 7) 0))) -2010
+        :else
+        (let [tbl-sz (* ephnum 56)]
+          (cond
+            (not (u64-add-ok? ephoff tbl-sz)) -2010
+            (u64-gt? (+ ephoff tbl-sz) img-len) -2010
+            (u64-gt? eentry 9223372036854775807) -2028
+            :else eentry))))))
+
+;; ---------------------------------------------------------------------------
+;; Elf64_Phdr access & PT_LOAD / PT_DYNAMIC validation
+;; ---------------------------------------------------------------------------
+
+(defn- ph-off [img :i64 img-len :i64 idx :i64] :i64
+  (+ (mem-u64 img img-len 32) (* idx 56)))
+
+(defn- ph-type [img :i64 img-len :i64 ph :i64] :i64
+  (mem-u32 img img-len ph))
+
+(defn- ph-flags [img :i64 img-len :i64 ph :i64] :i64
+  (mem-u32 img img-len (+ ph 4)))
+
+(defn- ph-offset [img :i64 img-len :i64 ph :i64] :i64
+  (mem-u64 img img-len (+ ph 8)))
+
+(defn- ph-vaddr [img :i64 img-len :i64 ph :i64] :i64
+  (mem-u64 img img-len (+ ph 16)))
+
+(defn- ph-filesz [img :i64 img-len :i64 ph :i64] :i64
+  (mem-u64 img img-len (+ ph 32)))
+
+(defn- ph-memsz [img :i64 img-len :i64 ph :i64] :i64
+  (mem-u64 img img-len (+ ph 40)))
+
+(defn- ph-align [img :i64 img-len :i64 ph :i64] :i64
+  (mem-u64 img img-len (+ ph 48)))
+
+(defn- ranges-overlap-u64? [a-start :i64 a-len :i64 b-start :i64 b-len :i64] :bool
+  (if (or (= a-len 0) (= b-len 0))
+    false
+    (and (u64-lt? a-start (+ b-start b-len))
+         (u64-lt? b-start (+ a-start a-len)))))
+
+(defn- check-no-overlap [img :i64 img-len :i64 cur-idx :i64 va :i64 msz :i64] :i64
+  (loop [j 0]
+    (if (>= j cur-idx)
+      0
+      (let [ph (ph-off img img-len j)]
+        (if (and (= (ph-type img img-len ph) 1)
+                 (ranges-overlap-u64? va msz
+                                      (ph-vaddr img img-len ph)
+                                      (ph-memsz img img-len ph)))
+          -2026
+          (recur (+ j 1)))))))
+
+(defn- validate-one-load [img :i64 img-len :i64 idx :i64 max-arena :i64] :i64
+  (let [ph (ph-off img img-len idx)
+        fl (ph-flags img img-len ph)
+        fo (ph-offset img img-len ph)
+        va (ph-vaddr img img-len ph)
+        fs (ph-filesz img img-len ph)
+        ms (ph-memsz img img-len ph)
+        al (ph-align img img-len ph)]
+    (cond
+      ;; Strict W^X: refuse PF_W (2) | PF_X (1) = 3.
+      (= (bit-and fl 3) 3) -2020
+      (not (= (bit-and fl (bit-not 7)) 0)) -2021
+      ;; Refuse p_filesz > p_memsz.
+      (u64-gt? fs ms) -2022
+      (or (not (u64-add-ok? fo fs)) (u64-gt? (+ fo fs) img-len)) -2023
+      (and (u64-gt? al 1)
+           (or (not (pow2? al))
+               (not (= (u64-rem fo al) (u64-rem va al))))) -2024
+      (or (not (u64-add-ok? va ms)) (u64-gt? (+ va ms) max-arena)) -2025
+      :else (check-no-overlap img img-len idx va ms))))
+
+(defn- validate-one-dyn [img :i64 img-len :i64 idx :i64] :i64
+  (let [ph (ph-off img img-len idx)
+        fo (ph-offset img img-len ph)
+        fs (ph-filesz img img-len ph)]
+    (cond
+      (= fs 0) -2031
+      (not (= (bit-and fs 15) 0)) -2031
+      (not (= (bit-and fo 7) 0)) -2031
+      (or (not (u64-add-ok? fo fs)) (u64-gt? (+ fo fs) img-len)) -2031
+      :else 0)))
+
+(defn- validate-phdrs-loop [img :i64 img-len :i64 ephnum :i64 max-arena :i64] :i64
+  (loop [i 0 loads 0 dyns 0]
+    (if (>= i ephnum)
+      (if (= loads 0) -2027 loads)
+      (let [ph (ph-off img img-len i)
+            pt (ph-type img img-len ph)]
+        (cond
+          (= pt 1)
+          (let [rc (validate-one-load img img-len i max-arena)]
+            (if (< rc 0) rc (recur (+ i 1) (+ loads 1) dyns)))
+          (= pt 2)
+          (if (>= dyns 1)
+            -2030
+            (let [rc (validate-one-dyn img img-len i)]
+              (if (< rc 0) rc (recur (+ i 1) loads (+ dyns 1)))))
+          :else (recur (+ i 1) loads dyns))))))
+
+(defn- find-phdr-by-type [img :i64 img-len :i64 ptype :i64] :i64
+  (let [ephnum (mem-u16 img img-len 56)]
+    (loop [i 0]
+      (if (>= i ephnum)
+        -1
+        (let [ph (ph-off img img-len i)]
+          (if (= (ph-type img img-len ph) ptype)
+            i
+            (recur (+ i 1))))))))
+
+;; Return file offset for virtual range [va, va+len) inside a PF_R PT_LOAD, else -1.
+(defn- vaddr-to-foff [img :i64 img-len :i64 va :i64 len :i64] :i64
+  (if (not (u64-add-ok? va len))
+    -1
+    (let [ephnum (mem-u16 img img-len 56)
+          vend (+ va len)]
+      (loop [i 0]
+        (if (>= i ephnum)
+          -1
+          (let [ph (ph-off img img-len i)
+                pt (ph-type img img-len ph)
+                fl (ph-flags img img-len ph)
+                pva (ph-vaddr img img-len ph)
+                pfs (ph-filesz img img-len ph)
+                pfo (ph-offset img img-len ph)]
+            (if (and (= pt 1)
+                     (not (= (bit-and fl 4) 0))
+                     (u64-ge? va pva)
+                     (u64-le? vend (+ pva pfs)))
+              (+ pfo (- va pva))
+              (recur (+ i 1)))))))))
+
+;; Check whether [va, va+len) lies strictly inside a PT_LOAD matching required/forbidden flags.
+(defn- vaddr-in-load? [img :i64 img-len :i64 va :i64 len :i64 req-fl :i64] :bool
+  (if (not (u64-add-ok? va len))
+    false
+    (let [ephnum (mem-u16 img img-len 56)
+          vend (+ va len)]
+      (loop [i 0]
+        (if (>= i ephnum)
+          false
+          (let [ph (ph-off img img-len i)
+                pt (ph-type img img-len ph)
+                fl (ph-flags img img-len ph)
+                pva (ph-vaddr img img-len ph)
+                pms (ph-memsz img img-len ph)]
+            (if (and (= pt 1)
+                     (if (= req-fl 1)
+                       (and (not (= (bit-and fl 1) 0)) (= (bit-and fl 2) 0))
+                       (and (not (= (bit-and fl 2) 0)) (= (bit-and fl 1) 0)))
+                     (u64-ge? va pva)
+                     (u64-le? vend (+ pva pms)))
+              true
+              (recur (+ i 1)))))))))
+
+;; ---------------------------------------------------------------------------
+;; PT_DYNAMIC parsing
+;; ---------------------------------------------------------------------------
+
+(defn- zero-dyn-out [out :i64 out-len :i64] :i64
+  (loop [i 0]
+    (if (>= i 14)
+      0
+      (let [w (out-set out out-len i 0)]
+        (recur (+ i 1))))))
+
+(defn- record-dyn-tag [out :i64 out-len :i64 tag :i64 val :i64] :i64
+  ;; Refuse DT_TEXTREL (22) and DT_FLAGS (30) with DF_TEXTREL (4).
+  (cond
+    (= tag 22) -2032
+    (and (= tag 30) (not (= (bit-and val 4) 0))) -2032
+    (= tag 7)  (let [w (out-set out out-len 1 val)] 0)
+    (= tag 8)  (let [w (out-set out out-len 2 val)] 0)
+    (= tag 9)  (let [w (out-set out out-len 3 val)] 0)
+    (= tag 1879048185) (let [w (out-set out out-len 4 val)] 0) ;; DT_RELACOUNT 0x6ffffff9
+    (= tag 6)  (let [w (out-set out out-len 5 val)] 0)
+    (= tag 5)  (let [w (out-set out out-len 6 val)] 0)
+    (= tag 11) (let [w (out-set out out-len 7 val)] 0)
+    (= tag 10) (let [w (out-set out out-len 8 val)] 0)
+    (= tag 23) (let [w (out-set out out-len 9 val)] 0)
+    (= tag 2)  (let [w (out-set out out-len 10 val)] 0)
+    (= tag 30) (let [w (out-set out out-len 11 val)] 0)
+    (= tag 1879048187) (let [w (out-set out out-len 12 val)] 0) ;; DT_FLAGS_1 0x6ffffffb
+    (= tag 20) (let [w (out-set out out-len 13 val)] 0) ;; DT_PLTREL
+    :else 0))
+
+(defn- validate-dyn-summary [img :i64 img-len :i64 out :i64 out-len :i64] :i64
+  (let [rela-va (out-get out out-len 1)
+        rela-sz (out-get out out-len 2)
+        rela-ent (out-get out out-len 3)
+        sym-va (out-get out out-len 5)
+        str-va (out-get out out-len 6)
+        sym-ent (out-get out out-len 7)
+        str-sz (out-get out out-len 8)
+        jmp-va (out-get out out-len 9)
+        plt-sz (out-get out out-len 10)
+        plt-type (out-get out out-len 13)]
+    (cond
+      (and (not (= rela-sz 0)) (not (= rela-ent 24))) -2033
+      (and (not (= rela-sz 0)) (not (= (rem rela-sz 24) 0))) -2033
+      (and (not (= rela-sz 0))
+           (or (not (= (bit-and rela-va 7) 0))
+               (< (vaddr-to-foff img img-len rela-va rela-sz) 0))) -2035
+      (and (not (= plt-sz 0)) (not (= plt-type 7))) -2033
+      (and (not (= plt-sz 0)) (not (= (rem plt-sz 24) 0))) -2033
+      (and (not (= plt-sz 0))
+           (or (not (= (bit-and jmp-va 7) 0))
+               (< (vaddr-to-foff img img-len jmp-va plt-sz) 0))) -2035
+      (and (not (= sym-va 0)) (not (= sym-ent 24))) -2034
+      (and (not (= sym-va 0))
+           (or (not (= (bit-and sym-va 7) 0))
+               (< (vaddr-to-foff img img-len sym-va 24) 0))) -2035
+      (and (not (= str-sz 0))
+           (< (vaddr-to-foff img img-len str-va str-sz) 0)) -2035
+      :else (+ (quot rela-sz 24) (quot plt-sz 24)))))
+
+(defn- parse-dynamic-core [img :i64 img-len :i64 out :i64 out-len :i64] :i64
+  (if (< out-len 128)
+    -2051
+    (let [z (zero-dyn-out out out-len)
+          di (find-phdr-by-type img img-len 2)]
+      (if (< di 0)
+        0
+        (let [ph (ph-off img img-len di)
+              dfo (ph-offset img img-len ph)
+              dfs (ph-filesz img img-len ph)
+              w0 (out-set out out-len 0 1)]
+          (let [res (loop [off 0]
+                      (if (>= off dfs)
+                        -2036
+                        (let [tag (mem-u64 img img-len (+ dfo off))
+                              val (mem-u64 img img-len (+ dfo (+ off 8)))]
+                          (if (= tag 0)
+                            0
+                            (let [rc (record-dyn-tag out out-len tag val)]
+                              (if (< rc 0) rc (recur (+ off 16))))))))]
+            (if (< res 0)
+              res
+              (validate-dyn-summary img img-len out out-len))))))))
+
+;; ---------------------------------------------------------------------------
+;; Copy PT_LOAD segments & zero-fill .bss
+;; ---------------------------------------------------------------------------
+
+(defn- copy-bytes [img :i64 img-len :i64 arena :i64 arena-len :i64 fo :i64 va-cnt :i64] :i64
+  ;; Note: packed va-cnt = (va << 32) | cnt to stay <= 6 scalar params.
+  (let [va (u64-shift-right va-cnt 32)
+        cnt (bit-and va-cnt 4294967295)]
+    (loop [k 0]
+      (if (>= k cnt)
+        0
+        (let [b (mem-u8 img img-len (+ fo k))
+              w (mem-store-u8 arena arena-len (+ va k) b)]
+          (recur (+ k 1)))))))
+
+(defn- zero-bss [arena :i64 arena-len :i64 start :i64 cnt :i64] :i64
+  (loop [k 0]
+    (if (>= k cnt)
+      0
+      (let [w (mem-store-u8 arena arena-len (+ start k) 0)]
+        (recur (+ k 1))))))
+
+(defn- load-segments [img :i64 img-len :i64 arena :i64 arena-len :i64] :i64
+  (let [ephnum (mem-u16 img img-len 56)]
+    (loop [i 0]
+      (if (>= i ephnum)
+        0
+        (let [ph (ph-off img img-len i)]
+          (if (not (= (ph-type img img-len ph) 1))
+            (recur (+ i 1))
+            (let [fo (ph-offset img img-len ph)
+                  va (ph-vaddr img img-len ph)
+                  fs (ph-filesz img img-len ph)
+                  ms (ph-memsz img img-len ph)
+                  c (copy-bytes img img-len arena arena-len fo (+ (* va 4294967296) fs))
+                  zb (if (> ms fs)
+                       (zero-bss arena arena-len (+ va fs) (- ms fs))
+                       0)]
+              (recur (+ i 1)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Host symbol table (8 slots in bss-0[0..192)) & DT_RELA relocator
+;; ---------------------------------------------------------------------------
+
+(defn- fnv1a-cstr [arena :i64 arena-len :i64 off :i64 max-len :i64] :i64
+  (loop [k 0 h -3750763034362895579]
+    (if (>= k max-len)
+      h
+      (let [b (mem-u8 arena arena-len (+ off k))]
+        (if (= b 0)
+          h
+          (recur (+ k 1) (* (bit-xor h b) 1099511628211)))))))
+
+(defn- lookup-host-sym [name-hash :i64] :i64
+  (loop [slot 0]
+    (if (>= slot 8)
+      -1
+      (let [base (* slot 24)
+            valid (st-get (+ base 16))
+            sh (st-get base)]
+        (if (and (= valid 1) (= sh name-hash))
+          (st-get (+ base 8))
+          (recur (+ slot 1)))))))
+
+(defn- resolve-sym [arena :i64 arena-len :i64 base-addr :i64 r-sym :i64] :i64
+  (let [sym-va (st-get (+ 256 40))
+        str-va (st-get (+ 256 48))
+        str-sz (st-get (+ 256 64))]
+    (cond
+      (= r-sym 0) -2044
+      (= sym-va 0) -2044
+      :else
+      (let [soff (+ sym-va (* r-sym 24))]
+        (if (or (not (u64-add-ok? sym-va (* r-sym 24)))
+                (not (u64-add-ok? soff 24))
+                (u64-gt? (+ soff 24) arena-len))
+          -2044
+          (let [st-name (mem-u32 arena arena-len soff)
+                st-shndx (mem-u16 arena arena-len (+ soff 6))
+                st-val (mem-u64 arena arena-len (+ soff 8))]
+            (if (not (= st-shndx 0))
+              (+ base-addr st-val)
+              (if (or (= str-va 0) (u64-ge? st-name str-sz))
+                -2044
+                (let [nh (fnv1a-cstr arena arena-len (+ str-va st-name) (- str-sz st-name))
+                      found (lookup-host-sym nh)]
+                  (if (= found -1) -2043 found))))))))))
+
+(defn- reloc-kind [machine :i64 r-type :i64] :i64
+  ;; Returns: 1 = RELATIVE, 2 = GLOB_DAT/JUMP_SLOT, 3 = ABS64, <0 = error.
+  (cond
+    (= machine 62)
+    (cond
+      (= r-type 8) 1
+      (or (= r-type 6) (= r-type 7)) 2
+      (= r-type 1) 3
+      :else -2042)
+    (= machine 183)
+    (cond
+      (= r-type 1027) 1
+      (or (= r-type 1025) (= r-type 1026)) 2
+      (= r-type 257) 3
+      :else -2042)
+    :else -2042))
+
+(defn- apply-one-rela [img :i64 img-len :i64 arena :i64 arena-len :i64 roff-base :i64 machine :i64] :i64
+  ;; Uses bss-0[392] for current base-addr and bss-0[400] for current tbl-off
+  ;; to stay within <= 6 scalar params cleanly on both ISAs.
+  (let [base-addr roff-base
+        entry-off (st-get 400)
+        r-off (mem-u64 arena arena-len entry-off)
+        r-info (mem-u64 arena arena-len (+ entry-off 8))
+        r-add (mem-u64 arena arena-len (+ entry-off 16))
+        r-type (bit-and r-info 4294967295)
+        r-sym (u64-shift-right r-info 32)
+        kind (reloc-kind machine r-type)]
+    (cond
+      ;; Require 8-byte aligned relocation target.
+      (not (= (bit-and r-off 7) 0)) -2041
+      ;; Require target strictly inside writable (PF_W), non-exec (!PF_X) PT_LOAD.
+      (or (not (u64-add-ok? r-off 8))
+          (u64-gt? (+ r-off 8) arena-len)
+          (not (vaddr-in-load? img img-len r-off 8 2))) -2040
+      (< kind 0) kind
+      (= kind 1)
+      (let [w (mem-store-u64 arena arena-len r-off (+ base-addr r-add))]
+        0)
+      :else
+      (let [sv (resolve-sym arena arena-len base-addr r-sym)]
+        (cond
+          (or (= sv -2043) (= sv -2044)) sv
+          (= kind 2) (let [w (mem-store-u64 arena arena-len r-off sv)] 0)
+          :else (let [w (mem-store-u64 arena arena-len r-off (+ sv r-add))] 0))))))
+
+(defn- apply-rela-range [img :i64 img-len :i64 arena :i64 arena-len :i64 base-addr :i64 machine :i64] :i64
+  (let [tbl-va (st-get 408)
+        tbl-sz (st-get 416)]
+    (if (= tbl-sz 0)
+      0
+      (let [cnt (quot tbl-sz 24)]
+        (loop [i 0]
+          (if (>= i cnt)
+            cnt
+            (let [s (st-set 400 (+ tbl-va (* i 24)))
+                  rc (apply-one-rela img img-len arena arena-len base-addr machine)]
+              (if (< rc 0) rc (recur (+ i 1))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Public Exports (exact 8 exports, Dual-ISA)
+;; ---------------------------------------------------------------------------
+
+(defn o1_elf_dyn_validate_ehdr [img :i64 img-len :i64 expected-machine :i64] :i64
+  (validate-ehdr-core img img-len expected-machine))
+
+(defn o1_elf_dyn_validate_phdrs [img :i64 img-len :i64 max-arena :i64] :i64
+  (cond
+    (< img-len 64) -2001
+    :else
+    (let [ephoff (mem-u64 img img-len 32)
+          ephnum (mem-u16 img img-len 56)
+          ephent (mem-u16 img img-len 54)]
+      (cond
+        (not (= ephent 56)) -2008
+        (or (= ephnum 0) (> ephnum 64)) -2009
+        (or (u64-lt? ephoff 64)
+            (not (= (bit-and ephoff 7) 0))
+            (not (u64-add-ok? ephoff (* ephnum 56)))
+            (u64-gt? (+ ephoff (* ephnum 56)) img-len)) -2010
+        :else (validate-phdrs-loop img img-len ephnum max-arena)))))
+
+(defn o1_elf_dyn_parse_dynamic [img :i64 img-len :i64 out :i64 out-len :i64] :i64
+  (parse-dynamic-core img img-len out out-len))
+
+(defn o1_elf_dyn_bind_sym [slot :i64 name-hash :i64 value :i64] :i64
+  (if (or (< slot 0) (>= slot 8))
+    -2052
+    (let [base (* slot 24)
+          w0 (st-set base name-hash)
+          w1 (st-set (+ base 8) value)
+          w2 (st-set (+ base 16) (if (= value 0) 0 1))]
+      slot)))
+
+(defn o1_elf_dyn_clear_syms [] :i64
+  (loop [slot 0]
+    (if (>= slot 8)
+      0
+      (let [base (* slot 24)
+            w0 (st-set base 0)
+            w1 (st-set (+ base 8) 0)
+            w2 (st-set (+ base 16) 0)]
+        (recur (+ slot 1))))))
+
+(defn o1_elf_dyn_last_rela_count [] :i64
+  (st-get 384))
+
+(defn o1_elf_dyn_segment_info [img :i64 img-len :i64 seg-idx :i64 out :i64 out-len :i64] :i64
+  (cond
+    (< out-len 48) -2051
+    (< seg-idx 0) -2051
+    (< img-len 64) -2001
+    :else
+    (let [ephnum (mem-u16 img img-len 56)]
+      (loop [i 0 seen 0]
+        (if (>= i ephnum)
+          -2051
+          (let [ph (ph-off img img-len i)]
+            (if (not (= (ph-type img img-len ph) 1))
+              (recur (+ i 1) seen)
+              (if (= seen seg-idx)
+                (let [w0 (out-set out out-len 0 (ph-vaddr img img-len ph))
+                      w1 (out-set out out-len 1 (ph-memsz img img-len ph))
+                      w2 (out-set out out-len 2 (ph-flags img img-len ph))
+                      w3 (out-set out out-len 3 (ph-filesz img img-len ph))
+                      w4 (out-set out out-len 4 (ph-offset img img-len ph))
+                      w5 (out-set out out-len 5 (ph-align img img-len ph))]
+                  seg-idx)
+                (recur (+ i 1) (+ seen 1))))))))))
+
+(defn o1_elf_dyn_load_and_relocate [img :i64 img-len :i64 arena :i64 arena-len :i64 base-addr :i64 expected-machine :i64] :i64
+  (let [clr (st-set 384 0)
+        eentry (validate-ehdr-core img img-len expected-machine)]
+    (cond
+      (< eentry 0) eentry
+      (or (= base-addr 0)
+          (not (= (bit-and base-addr 4095) 0))
+          (not (u64-add-ok? base-addr arena-len))) -2050
+      :else
+      (let [ephnum (mem-u16 img img-len 56)
+            loads (validate-phdrs-loop img img-len ephnum arena-len)]
+        (cond
+          (< loads 0) loads
+          (not (vaddr-in-load? img img-len eentry 1 1)) -2028
+          :else
+          (let [dyn-out (kernel-subregion (bss-addr-0-4096) 4096 256 128)
+                drc (parse-dynamic-core img img-len dyn-out 128)]
+            (if (< drc 0)
+              drc
+              (let [ld (load-segments img img-len arena arena-len)
+                    s1 (st-set 408 (st-get (+ 256 8)))
+                    s2 (st-set 416 (st-get (+ 256 16)))
+                    r1 (apply-rela-range img img-len arena arena-len base-addr expected-machine)]
+                (if (< r1 0)
+                  r1
+                  (let [s3 (st-set 408 (st-get (+ 256 72)))
+                        s4 (st-set 416 (st-get (+ 256 80)))
+                        r2 (apply-rela-range img img-len arena arena-len base-addr expected-machine)]
+                    (if (< r2 0)
+                      r2
+                      (let [sc (st-set 384 (+ r1 r2))]
+                        (+ base-addr eentry)))))))))))))
