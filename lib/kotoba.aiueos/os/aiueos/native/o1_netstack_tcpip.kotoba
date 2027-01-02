@@ -1,0 +1,707 @@
+(ns aiueos.native.o1-netstack-tcpip
+  ;; KOTOBA-1048: pure-logic Dual-ISA (x86_64-aiueos-kernel-v1 and
+  ;; aarch64-aiueos-kernel-v1) IPv4 / ARP / ICMP / UDP / DHCP / TCP-header
+  ;; packet builders, parsers, and RFC 1071 Internet checksum verifier.
+  ;;
+  ;; Zero ports, zero MMIO, zero .bss, zero globals, zero C/asm.
+  ;; Every memory access is bounded by cap <= 4096 and explicit frame offset off
+  ;; (off = 12 for virtio-net DMA buffers after the 12-byte virtio_net_hdr,
+  ;; off = 0 for plain Ethernet II frames).
+  ;;
+  ;; Conventions (matching o1_virtio_net_driver.kotoba):
+  ;;   - MAC addresses: 48-bit little-endian packed (mac[0] in low byte)
+  ;;   - IPv4 addresses: 32-bit big-endian packed (10.0.2.15 = 167772687)
+  ;;
+  ;; Error codes (negative; >= 0 is a value):
+  ;;   -1501 buffer bounds / capacity / length invalid
+  ;;   -1502 invalid MAC address or argument
+  ;;   -1510 Ethernet frame length out of bounds (< 34 or > 1514)
+  ;;   -1511 not EtherType 0x0800 (IPv4)
+  ;;   -1512 invalid IPv4 version or IHL (< 5 or exceeds frame)
+  ;;   -1513 invalid IPv4 total length (< ihl or exceeds eth-len)
+  ;;   -1514 IPv4 TTL == 0
+  ;;   -1515 IPv4 fragmented or reserved flag set
+  ;;   -1516 IPv4 header RFC 1071 checksum mismatch
+  ;;   -1517 IPv4 protocol mismatch
+  ;;   -1520 DHCP frame length out of bounds (< 283 or > 1514)
+  ;;   -1521 DHCP Ethernet/IPv4 envelope or checksum invalid
+  ;;   -1522 DHCP UDP ports/length/checksum invalid
+  ;;   -1523 DHCP not BOOTREPLY (op=2, htype=1, hlen=6)
+  ;;   -1524 DHCP transaction id (xid) mismatch
+  ;;   -1525 DHCP chaddr mismatch with guest MAC
+  ;;   -1526 DHCP magic cookie mismatch (expected 0x63825363)
+  ;;   -1527 DHCP options TLV malformed / truncated / missing END (255)
+  ;;   -1528 DHCP option 53 (message type) missing or unexpected
+  ;;   -1529 DHCP option 54 (server identifier) missing or zero
+  ;;   -1530 DHCP option 1 (subnet mask) or yiaddr invalid
+  ;;   -1531 DHCP option 51 (lease time) missing or out of [60, 2592000]
+  ;;   -1532 invalid DHCP expected type or guest MAC
+  ;;   -1540..-1544 ARP reply validation failure
+  ;;   -1550..-1558 ICMP Echo reply validation failure
+  ;;   -1560..-1567 UDP datagram validation failure
+  ;;   -1570..-1575 ICMP Destination Unreachable validation failure
+  ;;   -1580..-1587 TCP SYN-ACK validation failure
+  ;;   -1599 unknown kind code
+  (:export [o1_ns_checksum
+            o1_ns_ipv4_ok
+            o1_ns_build_arp
+            o1_ns_build_dhcp
+            o1_ns_parse_dhcp
+            o1_ns_dhcp_opt
+            o1_ns_build_icmp_udp
+            o1_ns_parse_l234]))
+
+;; ---------------------------------------------------------------------------
+;; Bounded byte helpers (cap <= 4096)
+;; ---------------------------------------------------------------------------
+
+(defn- u8 [b :i64 cap :i64 i :i64] :i64
+  (kernel-load-u8-4k b cap i))
+
+(defn- put8 [b :i64 cap :i64 i :i64 v :i64] :i64
+  (kernel-store-u8-4k b cap i (bit-and v 255)))
+
+(defn- be16 [b :i64 cap :i64 i :i64] :i64
+  (+ (* (u8 b cap i) 256) (u8 b cap (+ i 1))))
+
+(defn- put16 [b :i64 cap :i64 i :i64 v :i64] :i64
+  (let [a (put8 b cap i (u64-shift-right v 8))]
+    (put8 b cap (+ i 1) v)))
+
+(defn- be32 [b :i64 cap :i64 i :i64] :i64
+  (+ (* (be16 b cap i) 65536) (be16 b cap (+ i 2))))
+
+(defn- put32 [b :i64 cap :i64 i :i64 v :i64] :i64
+  (let [a (put16 b cap i (u64-shift-right v 16))]
+    (put16 b cap (+ i 2) (bit-and v 65535))))
+
+(defn- get-mac-le [b :i64 cap :i64 i :i64 k :i64 acc :i64 scale :i64] :i64
+  (if (>= k 6)
+    acc
+    (get-mac-le b cap i (+ k 1) (+ acc (* (u8 b cap (+ i k)) scale)) (* scale 256))))
+
+(defn- put-mac-le [b :i64 cap :i64 i :i64 mac :i64 k :i64] :i64
+  (if (>= k 6)
+    0
+    (let [w (put8 b cap (+ i k) (bit-and mac 255))]
+      (put-mac-le b cap i (quot mac 256) (+ k 1)))))
+
+(defn- fill-zero [b :i64 cap :i64 i :i64 rem-n :i64] :i64
+  (if (<= rem-n 0)
+    0
+    (let [w (put8 b cap i 0)]
+      (fill-zero b cap (+ i 1) (- rem-n 1)))))
+
+(defn- valid-unicast-mac? [mac :i64] :bool
+  (and (> mac 0)
+       (<= mac 281474976710655)
+       (= (bit-and mac 1) 0)))
+
+(defn- valid-u32? [v :i64] :bool
+  (and (>= v 0) (<= v 4294967295)))
+
+;; ---------------------------------------------------------------------------
+;; 1. RFC 1071 Internet checksum (ones'-complement)
+;; ---------------------------------------------------------------------------
+
+(defn- csum-fold [s :i64] :i64
+  (if (> s 65535)
+    (csum-fold (+ (bit-and s 65535) (u64-shift-right s 16)))
+    s))
+
+(defn- csum-loop [b :i64 cap :i64 i :i64 end :i64 acc :i64] :i64
+  (if (>= i end)
+    (csum-fold acc)
+    (let [hi (u8 b cap i)
+          lo (if (< (+ i 1) end) (u8 b cap (+ i 1)) 0)]
+      (csum-loop b cap (+ i 2) end (+ acc (+ (* hi 256) lo))))))
+
+(defn- csum-raw [b :i64 cap :i64 start :i64 len :i64 seed :i64] :i64
+  (- 65535 (csum-loop b cap start (+ start len) seed)))
+
+(defn- l4-pseudo-seed [b :i64 cap :i64 off :i64 proto :i64 l4-len :i64] :i64
+  (+ (+ (be16 b cap (+ off 26)) (be16 b cap (+ off 28)))
+     (+ (+ (be16 b cap (+ off 30)) (be16 b cap (+ off 32)))
+        (+ proto l4-len))))
+
+(defn o1_ns_checksum [buf :i64 cap :i64 start :i64 len :i64 seed :i64] :i64
+  (if (or (= buf 0) (< cap 0) (> cap 4096) (< start 0) (<= len 0)
+          (> (+ start len) cap) (< seed 0))
+    -1501
+    (csum-raw buf cap start len seed)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Ethernet II + IPv4 header validator
+;; ---------------------------------------------------------------------------
+
+(defn- check-ipv4 [b :i64 cap :i64 off :i64 eth-len :i64 expect-proto :i64] :i64
+  (cond
+    (or (= b 0) (< cap 0) (> cap 4096) (< off 0)
+        (< eth-len 34) (> eth-len 1514) (> (+ off eth-len) cap)) -1510
+    (not (= (be16 b cap (+ off 12)) 2048)) -1511
+    :else
+    (let [ver-ihl (u8 b cap (+ off 14))
+          ver (quot ver-ihl 16)
+          ihl-words (bit-and ver-ihl 15)
+          ihl (* ihl-words 4)]
+      (cond
+        (or (not (= ver 4)) (< ihl-words 5) (> (+ 14 ihl) eth-len)) -1512
+        :else
+        (let [total (be16 b cap (+ off 16))
+              flags-frag (be16 b cap (+ off 20))
+              ttl (u8 b cap (+ off 22))
+              proto (u8 b cap (+ off 23))]
+          (cond
+            (or (< total ihl) (> total 1500) (> (+ 14 total) eth-len)) -1513
+            (= ttl 0) -1514
+            (not (= (bit-and flags-frag 49151) 0)) -1515
+            (not (= (csum-raw b cap (+ off 14) ihl 0) 0)) -1516
+            (and (> expect-proto 0) (not (= proto expect-proto))) -1517
+            :else ihl))))))
+
+(defn o1_ns_ipv4_ok [buf :i64 cap :i64 off :i64 eth-len :i64 expect-proto :i64] :i64
+  (check-ipv4 buf cap off eth-len expect-proto))
+
+;; ---------------------------------------------------------------------------
+;; 3. ARP request builder (60 bytes)
+;; ---------------------------------------------------------------------------
+
+(defn o1_ns_build_arp [buf :i64 cap :i64 off :i64 guest-mac :i64 ips :i64] :i64
+  (let [src-ip (u64-shift-right ips 32)
+        dst-ip (bit-and ips 4294967295)]
+    (cond
+      (or (= buf 0) (< cap 0) (> cap 4096) (< off 0) (> (+ off 60) cap)) -1501
+      (or (not (valid-unicast-mac? guest-mac)) (not (valid-u32? src-ip)) (not (valid-u32? dst-ip))) -1502
+      :else
+      (let [z (fill-zero buf cap off 60)
+            d0 (put32 buf cap off 4294967295)
+            d1 (put16 buf cap (+ off 4) 65535)
+            sm (put-mac-le buf cap (+ off 6) guest-mac 0)
+            et (put16 buf cap (+ off 12) 2054)
+            ht (put16 buf cap (+ off 14) 1)
+            pt (put16 buf cap (+ off 16) 2048)
+            hl (put8 buf cap (+ off 18) 6)
+            pl (put8 buf cap (+ off 19) 4)
+            op (put16 buf cap (+ off 20) 1)
+            sh (put-mac-le buf cap (+ off 22) guest-mac 0)
+            sp (put32 buf cap (+ off 28) src-ip)
+            tp (put32 buf cap (+ off 38) dst-ip)]
+        60))))
+
+;; ---------------------------------------------------------------------------
+;; 4. DHCPv4 DISCOVER / REQUEST builder (346 bytes)
+;; ---------------------------------------------------------------------------
+
+(defn- write-dhcp-tail [b :i64 cap :i64 at :i64] :i64
+  (let [a (put8 b cap at 55)
+        c (put8 b cap (+ at 1) 4)
+        d (put8 b cap (+ at 2) 1)
+        e (put8 b cap (+ at 3) 3)
+        f (put8 b cap (+ at 4) 6)
+        g (put8 b cap (+ at 5) 51)]
+    (put8 b cap (+ at 6) 255)))
+
+(defn o1_ns_build_dhcp [buf :i64 cap :i64 off :i64 guest-mac :i64 type-xid :i64 ips :i64] :i64
+  (let [msg-type (u64-shift-right type-xid 32)
+        xid (bit-and type-xid 4294967295)
+        req-ip (u64-shift-right ips 32)
+        srv-ip (bit-and ips 4294967295)]
+    (cond
+      (or (= buf 0) (< cap 0) (> cap 4096) (< off 0) (> (+ off 346) cap)) -1501
+      (or (not (valid-unicast-mac? guest-mac))
+          (and (not (= msg-type 1)) (not (= msg-type 3)))
+          (= xid 0)
+          (= xid 2715835840)
+          (not (valid-u32? req-ip))
+          (not (valid-u32? srv-ip))) -1502
+      (and (= msg-type 3) (or (= req-ip 0) (= srv-ip 0))) -1502
+      :else
+      (let [z (fill-zero buf cap off 346)
+            ;; Broadcast Ethernet header
+            d0 (put32 buf cap off 4294967295)
+            d1 (put16 buf cap (+ off 4) 65535)
+            sm (put-mac-le buf cap (+ off 6) guest-mac 0)
+            et (put16 buf cap (+ off 12) 2048)
+            ;; IPv4 header (total=332, DF, TTL=64, proto=17, 0.0.0.0 -> 255.255.255.255)
+            v0 (put8 buf cap (+ off 14) 69)
+            tl (put16 buf cap (+ off 16) 332)
+            fl (put16 buf cap (+ off 20) 16384)
+            tt (put8 buf cap (+ off 22) 64)
+            pr (put8 buf cap (+ off 23) 17)
+            si (put32 buf cap (+ off 26) 0)
+            di (put32 buf cap (+ off 30) 4294967295)
+            ;; UDP header (68 -> 67, len=312)
+            up0 (put16 buf cap (+ off 34) 68)
+            up1 (put16 buf cap (+ off 36) 67)
+            ul (put16 buf cap (+ off 38) 312)
+            ;; BOOTP + magic cookie (0x63825363 = 1669485411)
+            bo0 (put8 buf cap (+ off 42) 1)
+            bo1 (put8 buf cap (+ off 43) 1)
+            bo2 (put8 buf cap (+ off 44) 6)
+            bx (put32 buf cap (+ off 46) xid)
+            bf (put16 buf cap (+ off 52) 32768)
+            ch (put-mac-le buf cap (+ off 70) guest-mac 0)
+            mc (put32 buf cap (+ off 278) 1669485411)
+            ;; Option 53 (DHCP message type)
+            o0 (put8 buf cap (+ off 282) 53)
+            o1 (put8 buf cap (+ off 283) 1)
+            o2 (put8 buf cap (+ off 284) msg-type)
+            ;; Options 50 & 54 for DHCPREQUEST (type=3)
+            is-req (if (= msg-type 3) 1 0)
+            r0 (put8 buf cap (+ off 285) (* 50 is-req))
+            r1 (put8 buf cap (+ off 286) (* 4 is-req))
+            r2 (put32 buf cap (+ off 287) (* req-ip is-req))
+            r3 (put8 buf cap (+ off 291) (* 54 is-req))
+            r4 (put8 buf cap (+ off 292) (* 4 is-req))
+            r5 (put32 buf cap (+ off 293) (* srv-ip is-req))
+            ot (write-dhcp-tail buf cap (+ off 285 (* 12 is-req)))
+            ;; Checksums (IPv4 header + UDP pseudo-header; RFC 768 0 -> 0xffff)
+            ip-csum (csum-raw buf cap (+ off 14) 20 0)
+            wip (put16 buf cap (+ off 24) ip-csum)
+            udp-seed (l4-pseudo-seed buf cap off 17 312)
+            uc-raw (csum-raw buf cap (+ off 34) 312 udp-seed)
+            uc (if (= uc-raw 0) 65535 uc-raw)
+            wup (put16 buf cap (+ off 40) uc)]
+        346))))
+
+;; ---------------------------------------------------------------------------
+;; 5 & 6. DHCPv4 OFFER / ACK validator & bounded TLV option extractor
+;; ---------------------------------------------------------------------------
+
+(defn- dhcp-opts-ok [b :i64 cap :i64 limit :i64 pos :i64] :i64
+  (if (>= pos limit)
+    0
+    (let [tag (u8 b cap pos)]
+      (cond
+        (= tag 0) (dhcp-opts-ok b cap limit (+ pos 1))
+        (= tag 255) 1
+        (> (+ pos 2) limit) 0
+        :else
+        (let [olen (u8 b cap (+ pos 1))]
+          (if (> (+ pos 2 olen) limit)
+            0
+            (dhcp-opts-ok b cap limit (+ pos 2 olen))))))))
+
+(defn- dhcp-find-opt [b :i64 cap :i64 limit :i64 pos :i64 code :i64] :i64
+  ;; Returns byte offset of option VALUE inside [b, b+cap), or 0 if not found.
+  (if (>= pos limit)
+    0
+    (let [tag (u8 b cap pos)]
+      (cond
+        (= tag 0) (dhcp-find-opt b cap limit (+ pos 1) code)
+        (= tag 255) 0
+        (> (+ pos 2) limit) 0
+        :else
+        (let [olen (u8 b cap (+ pos 1))]
+          (if (> (+ pos 2 olen) limit)
+            0
+            (let [len-ok (cond
+                           (= code 53) (= olen 1)
+                           (= code 6) (and (>= olen 4) (= (rem olen 4) 0))
+                           :else (= olen 4))]
+              (if (and (= tag code) len-ok)
+                (+ pos 2)
+                (dhcp-find-opt b cap limit (+ pos 2 olen) code)))))))))
+
+(defn- dhcp-mask-ok? [mask :i64] :bool
+  (and (>= mask 4278190080)
+       (< mask 4294967295)
+       (= (bit-and (- 4294967295 mask) (+ (- 4294967295 mask) 1)) 0)))
+
+(defn- dhcp-addr-ok? [addr :i64 mask :i64] :bool
+  (let [first-oct (quot addr 16777216)
+        host-mask (- 4294967295 mask)
+        host-bits (bit-and addr host-mask)]
+    (and (dhcp-mask-ok? mask)
+         (>= first-oct 1)
+         (not (= first-oct 127))
+         (< first-oct 224)
+         (not (= host-bits 0))
+         (not (= host-bits host-mask)))))
+
+(defn o1_ns_parse_dhcp [buf :i64 cap :i64 off :i64 eth-len :i64 type-xid :i64 guest-mac :i64] :i64
+  (let [expect-type (u64-shift-right type-xid 32)
+        expect-xid (bit-and type-xid 4294967295)]
+    (cond
+      (or (and (not (= expect-type 2)) (not (= expect-type 5)))
+          (not (valid-unicast-mac? guest-mac))) -1532
+      (or (= buf 0) (< cap 0) (> cap 4096) (< off 0)
+          (< eth-len 283) (> eth-len 1514) (> (+ off eth-len) cap)) -1520
+      :else
+      (let [ihl (check-ipv4 buf cap off eth-len 17)]
+        (if (< ihl 0)
+          -1521
+          (let [total (be16 buf cap (+ off 16))
+                l4 (+ off 14 ihl)
+                udp-len (- total ihl)
+                src-port (be16 buf cap l4)
+                dst-port (be16 buf cap (+ l4 2))
+                pkt-ulen (be16 buf cap (+ l4 4))
+                pkt-ucsum (be16 buf cap (+ l4 6))
+                udp-seed (l4-pseudo-seed buf cap off 17 udp-len)
+                udp-ok (or (= pkt-ucsum 0)
+                           (= (csum-raw buf cap l4 udp-len udp-seed) 0))]
+            (cond
+              (or (< udp-len 248)
+                  (not (= src-port 67))
+                  (not (= dst-port 68))
+                  (not (= pkt-ulen udp-len))
+                  (not udp-ok)) -1522
+              :else
+              (let [op (u8 buf cap (+ l4 8))
+                    htype (u8 buf cap (+ l4 9))
+                    hlen (u8 buf cap (+ l4 10))
+                    xid (be32 buf cap (+ l4 12))
+                    yiaddr (be32 buf cap (+ l4 24))
+                    chaddr (get-mac-le buf cap (+ l4 36) 0 0 1)
+                    cookie (be32 buf cap (+ l4 244))
+                    opts (+ l4 248)
+                    limit (+ off 14 total)]
+                (cond
+                  (or (not (= op 2)) (not (= htype 1)) (not (= hlen 6))) -1523
+                  (not (= xid expect-xid)) -1524
+                  (not (= chaddr guest-mac)) -1525
+                  (not (= cookie 1669485411)) -1526
+                  (= (dhcp-opts-ok buf cap limit opts) 0) -1527
+                  :else
+                  (let [o53 (dhcp-find-opt buf cap limit opts 53)
+                        o54 (dhcp-find-opt buf cap limit opts 54)
+                        o1 (dhcp-find-opt buf cap limit opts 1)
+                        o51 (dhcp-find-opt buf cap limit opts 51)]
+                    (cond
+                      (or (= o53 0) (not (= (u8 buf cap o53) expect-type))) -1528
+                      (or (= o54 0) (= (be32 buf cap o54) 0)) -1529
+                      (or (= o1 0) (not (dhcp-addr-ok? yiaddr (be32 buf cap o1)))) -1530
+                      (or (= o51 0)
+                          (< (be32 buf cap o51) 60)
+                          (> (be32 buf cap o51) 2592000)) -1531
+                      :else 0)))))))))))
+
+(defn o1_ns_dhcp_opt [buf :i64 cap :i64 off :i64 eth-len :i64 code :i64] :i64
+  (if (or (= buf 0) (< cap 0) (> cap 4096) (< off 0)
+          (< eth-len 283) (> eth-len 1514) (> (+ off eth-len) cap))
+    0
+    (let [ihl (check-ipv4 buf cap off eth-len 17)]
+      (if (< ihl 0)
+        0
+        (let [total (be16 buf cap (+ off 16))
+              l4 (+ off 14 ihl)
+              udp-len (- total ihl)
+              cookie (if (>= udp-len 248) (be32 buf cap (+ l4 244)) 0)
+              opts (+ l4 248)
+              limit (+ off 14 total)]
+          (cond
+            (or (< udp-len 248) (not (= cookie 1669485411))) 0
+            (= code 0) (be32 buf cap (+ l4 24))
+            :else
+            (let [pos (dhcp-find-opt buf cap limit opts code)]
+              (cond
+                (= pos 0) 0
+                (= code 53) (u8 buf cap pos)
+                :else (be32 buf cap pos)))))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. ICMP Echo Request / UDP DNS Query / UDP Probe builder
+;; ---------------------------------------------------------------------------
+
+(defn- write-icmp-payload [b :i64 cap :i64 p :i64 id :i64 seq :i64] :i64
+  ;; 18-byte deterministic payload: "KOTOBANET!" (10 B) + id (2 B) + seq (2 B) + tag (4 B)
+  (let [a0 (put8 b cap p 75)
+        a1 (put8 b cap (+ p 1) 79)
+        a2 (put8 b cap (+ p 2) 84)
+        a3 (put8 b cap (+ p 3) 79)
+        a4 (put8 b cap (+ p 4) 66)
+        a5 (put8 b cap (+ p 5) 65)
+        a6 (put8 b cap (+ p 6) 78)
+        a7 (put8 b cap (+ p 7) 69)
+        a8 (put8 b cap (+ p 8) 84)
+        a9 (put8 b cap (+ p 9) 33)
+        a10 (put16 b cap (+ p 10) id)
+        a11 (put16 b cap (+ p 12) seq)]
+    (put32 b cap (+ p 14) 2715835905)))
+
+(defn- check-icmp-payload [b :i64 cap :i64 p :i64 id :i64 seq :i64] :bool
+  (and (= (u8 b cap p) 75)
+       (= (u8 b cap (+ p 1)) 79)
+       (= (u8 b cap (+ p 2)) 84)
+       (= (u8 b cap (+ p 3)) 79)
+       (= (u8 b cap (+ p 4)) 66)
+       (= (u8 b cap (+ p 5)) 65)
+       (= (u8 b cap (+ p 6)) 78)
+       (= (u8 b cap (+ p 7)) 69)
+       (= (u8 b cap (+ p 8)) 84)
+       (= (u8 b cap (+ p 9)) 33)
+       (= (be16 b cap (+ p 10)) id)
+       (= (be16 b cap (+ p 12)) seq)
+       (= (be32 b cap (+ p 14)) 2715835905)))
+
+(defn- write-dns-query [b :i64 cap :i64 p :i64 txid :i64] :i64
+  ;; 28-byte RFC 1035 DNS A-query for "localhost." (QNAME len 11 B + QTYPE/QCLASS 4 B + hdr 12 B = 27 B, pad 1 B = 28 B)
+  ;; Header (12 B): txid, flags=0x0100 (RD=1), qdcount=1, an=0, ns=0, ar=0
+  (let [h0 (put16 b cap p txid)
+        h1 (put16 b cap (+ p 2) 256)
+        h2 (put16 b cap (+ p 4) 1)
+        ;; QNAME: \x09localhost\x00 (11 bytes)
+        q0 (put8 b cap (+ p 12) 9)
+        q1 (put8 b cap (+ p 13) 108) ;; l
+        q2 (put8 b cap (+ p 14) 111) ;; o
+        q3 (put8 b cap (+ p 15) 99)  ;; c
+        q4 (put8 b cap (+ p 16) 97)  ;; a
+        q5 (put8 b cap (+ p 17) 108) ;; l
+        q6 (put8 b cap (+ p 18) 104) ;; h
+        q7 (put8 b cap (+ p 19) 111) ;; o
+        q8 (put8 b cap (+ p 20) 115) ;; s
+        q9 (put8 b cap (+ p 21) 116) ;; t
+        q10 (put8 b cap (+ p 22) 0)
+        qt (put16 b cap (+ p 23) 1)  ;; QTYPE = A
+        qc (put16 b cap (+ p 25) 1)] ;; QCLASS = IN
+    27))
+
+(defn- write-eth-ip [b :i64 cap :i64 off :i64 src-mac :i64 dst-mac :i64 ips :i64 proto-tot :i64] :i64
+  (let [src-ip (u64-shift-right ips 32)
+        dst-ip (bit-and ips 4294967295)
+        proto (u64-shift-right proto-tot 32)
+        ip-total (bit-and proto-tot 65535)
+        dm (put-mac-le b cap off dst-mac 0)
+        sm (put-mac-le b cap (+ off 6) src-mac 0)
+        et (put16 b cap (+ off 12) 2048)
+        v0 (put8 b cap (+ off 14) 69)
+        tl (put16 b cap (+ off 16) ip-total)
+        fl (put16 b cap (+ off 20) 16384)
+        tt (put8 b cap (+ off 22) 64)
+        pr (put8 b cap (+ off 23) proto)
+        si (put32 b cap (+ off 26) src-ip)
+        di (put32 b cap (+ off 30) dst-ip)
+        ic (csum-raw b cap (+ off 14) 20 0)]
+    (put16 b cap (+ off 24) ic)))
+
+(defn o1_ns_build_icmp_udp [buf :i64 cap :i64 off :i64 kind-arg :i64 src-mac :i64 dst-mac :i64 src-ip :i64 dst-ip :i64] :i64
+  (let [kind (bit-and (u64-shift-right kind-arg 48) 255)
+        ips (+ (* src-ip 4294967296) dst-ip)]
+    (cond
+      (or (= buf 0) (< cap 0) (> cap 4096) (< off 0)
+          (not (valid-unicast-mac? src-mac))
+          (not (valid-unicast-mac? dst-mac))
+          (not (valid-u32? src-ip))
+          (not (valid-u32? dst-ip))) -1502
+      (= kind 1)
+      ;; ICMP Echo Request: 14 eth + 20 ip + 8 icmp + 18 payload = 60 B
+      (if (> (+ off 60) cap)
+        -1501
+        (let [id (bit-and (u64-shift-right kind-arg 16) 65535)
+              seq (bit-and kind-arg 65535)
+              z (fill-zero buf cap off 60)
+              eh (write-eth-ip buf cap off src-mac dst-mac ips (+ (* 1 4294967296) 46))
+              it (put8 buf cap (+ off 34) 8)
+              icd (put8 buf cap (+ off 35) 0)
+              iid (put16 buf cap (+ off 38) id)
+              isq (put16 buf cap (+ off 40) seq)
+              pl (write-icmp-payload buf cap (+ off 42) id seq)
+              ic (csum-raw buf cap (+ off 34) 26 0)
+              wc (put16 buf cap (+ off 36) ic)]
+          60))
+      (= kind 2)
+      ;; UDP DNS A-query: 14 eth + 20 ip + 8 udp + 27 dns = 69 B
+      (if (> (+ off 69) cap)
+        -1501
+        (let [src-port (bit-and (u64-shift-right kind-arg 16) 65535)
+              txid (bit-and kind-arg 65535)
+              z (fill-zero buf cap off 69)
+              eh (write-eth-ip buf cap off src-mac dst-mac ips (+ (* 17 4294967296) 55))
+              up0 (put16 buf cap (+ off 34) src-port)
+              up1 (put16 buf cap (+ off 36) 53)
+              ul (put16 buf cap (+ off 38) 35)
+              dq (write-dns-query buf cap (+ off 42) txid)
+              us (l4-pseudo-seed buf cap off 17 35)
+              uc-raw (csum-raw buf cap (+ off 34) 35 us)
+              uc (if (= uc-raw 0) 65535 uc-raw)
+              wc (put16 buf cap (+ off 40) uc)]
+          69))
+      (= kind 3)
+      ;; UDP probe frame: 14 eth + 20 ip + 8 udp + 12 payload = 54 B (padded to 60 B)
+      (if (> (+ off 60) cap)
+        -1501
+        (let [dst-port (bit-and (u64-shift-right kind-arg 32) 65535)
+              src-port (bit-and (u64-shift-right kind-arg 16) 65535)
+              seq (bit-and kind-arg 65535)
+              z (fill-zero buf cap off 60)
+              eh (write-eth-ip buf cap off src-mac dst-mac ips (+ (* 17 4294967296) 40))
+              up0 (put16 buf cap (+ off 34) src-port)
+              up1 (put16 buf cap (+ off 36) dst-port)
+              ul (put16 buf cap (+ off 38) 20)
+              p0 (put32 buf cap (+ off 42) 1263490127) ;; "KOTO"
+              p1 (put32 buf cap (+ off 46) 1111576133) ;; "BANE"
+              p2 (put32 buf cap (+ off 50) seq)
+              us (l4-pseudo-seed buf cap off 17 20)
+              uc-raw (csum-raw buf cap (+ off 34) 20 us)
+              uc (if (= uc-raw 0) 65535 uc-raw)
+              wc (put16 buf cap (+ off 40) uc)]
+          60))
+      :else -1599)))
+
+;; ---------------------------------------------------------------------------
+;; 8. L2/L3/L4 reply parser (ARP, ICMP Echo, UDP, ICMP Unreach, TCP SYN-ACK)
+;; ---------------------------------------------------------------------------
+
+(defn- parse-arp-reply [b :i64 cap :i64 off :i64 eth-len :i64 ips :i64 guest-mac :i64] :i64
+  (let [expect-spa (u64-shift-right ips 32)
+        expect-tpa (bit-and ips 4294967295)]
+    (cond
+      (or (= b 0) (< cap 0) (> cap 4096) (< off 0)
+          (< eth-len 42) (> eth-len 1514) (> (+ off eth-len) cap)) -1540
+      (not (valid-unicast-mac? guest-mac)) -1541
+      :else
+      (let [eth-dst (get-mac-le b cap off 0 0 1)
+            eth-src (get-mac-le b cap (+ off 6) 0 0 1)
+            et (be16 b cap (+ off 12))
+            ht (be16 b cap (+ off 14))
+            pt (be16 b cap (+ off 16))
+            hl (u8 b cap (+ off 18))
+            pl (u8 b cap (+ off 19))
+            op (be16 b cap (+ off 20))
+            sha (get-mac-le b cap (+ off 22) 0 0 1)
+            spa (be32 b cap (+ off 28))
+            tha (get-mac-le b cap (+ off 32) 0 0 1)
+            tpa (be32 b cap (+ off 38))]
+        (cond
+          (or (not (= et 2054)) (not (= ht 1)) (not (= pt 2048))
+              (not (= hl 6)) (not (= pl 4)) (not (= op 2))) -1542
+          (or (not (= eth-dst guest-mac)) (not (= tha guest-mac))
+              (not (= eth-src sha)) (not (valid-unicast-mac? sha))) -1543
+          (or (not (= spa expect-spa)) (not (= tpa expect-tpa))) -1544
+          :else sha)))))
+
+(defn- parse-icmp-reply [b :i64 cap :i64 off :i64 eth-len :i64 ips :i64 id-seq :i64] :i64
+  (let [expect-src (u64-shift-right ips 32)
+        expect-dst (bit-and ips 4294967295)
+        expect-id (bit-and (u64-shift-right id-seq 16) 65535)
+        expect-seq (bit-and id-seq 65535)]
+    (cond
+      (or (= b 0) (< cap 0) (> cap 4096) (< off 0)
+          (< eth-len 42) (> eth-len 1514) (> (+ off eth-len) cap)) -1550
+      :else
+      (let [ihl (check-ipv4 b cap off eth-len 1)]
+        (if (< ihl 0)
+          -1551
+          (let [src-ip (be32 b cap (+ off 26))
+                dst-ip (be32 b cap (+ off 30))
+                total (be16 b cap (+ off 16))
+                l4 (+ off 14 ihl)
+                icmp-len (- total ihl)]
+            (cond
+              (or (not (= src-ip expect-src)) (not (= dst-ip expect-dst))) -1552
+              (< icmp-len 26) -1554
+              (not (= (csum-raw b cap l4 icmp-len 0) 0)) -1553
+              (not (= (u8 b cap l4) 0)) -1555
+              (not (= (u8 b cap (+ l4 1)) 0)) -1556
+              (or (not (= (be16 b cap (+ l4 4)) expect-id))
+                  (not (= (be16 b cap (+ l4 6)) expect-seq))) -1557
+              (not (check-icmp-payload b cap (+ l4 8) expect-id expect-seq)) -1558
+              :else expect-seq)))))))
+
+(defn- parse-udp-pkt [b :i64 cap :i64 off :i64 eth-len :i64 ips :i64 ports :i64] :i64
+  (let [expect-src (u64-shift-right ips 32)
+        expect-dst (bit-and ips 4294967295)
+        expect-sport (bit-and (u64-shift-right ports 16) 65535)
+        expect-dport (bit-and ports 65535)]
+    (cond
+      (or (= b 0) (< cap 0) (> cap 4096) (< off 0)
+          (< eth-len 42) (> eth-len 1514) (> (+ off eth-len) cap)) -1560
+      :else
+      (let [ihl (check-ipv4 b cap off eth-len 17)]
+        (if (< ihl 0)
+          -1561
+          (let [src-ip (be32 b cap (+ off 26))
+                dst-ip (be32 b cap (+ off 30))
+                total (be16 b cap (+ off 16))
+                l4 (+ off 14 ihl)
+                udp-len (- total ihl)
+                sport (be16 b cap l4)
+                dport (be16 b cap (+ l4 2))
+                pkt-ulen (be16 b cap (+ l4 4))
+                pkt-ucsum (be16 b cap (+ l4 6))
+                seed (l4-pseudo-seed b cap off 17 udp-len)]
+            (cond
+              (or (not (= src-ip expect-src)) (not (= dst-ip expect-dst))) -1562
+              (or (< udp-len 8) (not (= pkt-ulen udp-len))) -1563
+              (= pkt-ucsum 0) -1564
+              (not (= (csum-raw b cap l4 udp-len seed) 0)) -1565
+              (and (> expect-sport 0) (not (= sport expect-sport))) -1566
+              (and (> expect-dport 0) (not (= dport expect-dport))) -1567
+              :else (- udp-len 8))))))))
+
+(defn- parse-icmp-unreach [b :i64 cap :i64 off :i64 eth-len :i64 ips :i64 port-proto :i64] :i64
+  (let [expect-src (u64-shift-right ips 32)
+        expect-dst (bit-and ips 4294967295)
+        expect-dport (bit-and (u64-shift-right port-proto 16) 65535)
+        expect-proto (bit-and port-proto 255)]
+    (cond
+      (or (= b 0) (< cap 0) (> cap 4096) (< off 0)
+          (< eth-len 70) (> eth-len 1514) (> (+ off eth-len) cap)) -1570
+      :else
+      (let [ihl (check-ipv4 b cap off eth-len 1)]
+        (if (< ihl 0)
+          -1571
+          (let [src-ip (be32 b cap (+ off 26))
+                dst-ip (be32 b cap (+ off 30))
+                total (be16 b cap (+ off 16))
+                l4 (+ off 14 ihl)
+                icmp-len (- total ihl)
+                icmp-type (u8 b cap l4)
+                icmp-code (u8 b cap (+ l4 1))]
+            (cond
+              (or (not (= src-ip expect-src)) (not (= dst-ip expect-dst))) -1572
+              (or (< icmp-len 36) (not (= (csum-raw b cap l4 icmp-len 0) 0))) -1573
+              (not (= icmp-type 3)) -1574
+              :else
+              (let [inner-ip (+ l4 8)
+                    inner-ihl (* (bit-and (u8 b cap inner-ip) 15) 4)
+                    inner-proto (u8 b cap (+ inner-ip 9))
+                    inner-l4 (+ inner-ip inner-ihl)]
+                (if (and (>= inner-ihl 20)
+                         (<= (+ inner-l4 4) (+ l4 icmp-len))
+                         (= inner-proto expect-proto)
+                         (= (be16 b cap (+ inner-l4 2)) expect-dport))
+                  icmp-code
+                  -1575)))))))))
+
+(defn- parse-tcp-synack [b :i64 cap :i64 off :i64 eth-len :i64 ips :i64 ports :i64] :i64
+  (let [expect-src (u64-shift-right ips 32)
+        expect-dst (bit-and ips 4294967295)
+        expect-sport (bit-and (u64-shift-right ports 16) 65535)
+        expect-dport (bit-and ports 65535)]
+    (cond
+      (or (= b 0) (< cap 0) (> cap 4096) (< off 0)
+          (< eth-len 54) (> eth-len 1514) (> (+ off eth-len) cap)) -1580
+      :else
+      (let [ihl (check-ipv4 b cap off eth-len 6)]
+        (if (< ihl 0)
+          -1581
+          (let [src-ip (be32 b cap (+ off 26))
+                dst-ip (be32 b cap (+ off 30))
+                total (be16 b cap (+ off 16))
+                l4 (+ off 14 ihl)
+                tcp-len (- total ihl)
+                data-off (* (quot (u8 b cap (+ l4 12)) 16) 4)
+                flags (u8 b cap (+ l4 13))
+                sport (be16 b cap l4)
+                dport (be16 b cap (+ l4 2))
+                ack-num (be32 b cap (+ l4 8))
+                seed (l4-pseudo-seed b cap off 6 tcp-len)]
+            (cond
+              (or (not (= src-ip expect-src)) (not (= dst-ip expect-dst))) -1582
+              (or (< tcp-len 20) (< data-off 20) (> data-off tcp-len)) -1583
+              (not (= (csum-raw b cap l4 tcp-len seed) 0)) -1584
+              (or (not (= sport expect-sport)) (not (= dport expect-dport))) -1585
+              (not (= (bit-and flags 18) 18)) -1586
+              (not (= (bit-and flags 4) 0)) -1587
+              :else ack-num)))))))
+
+(defn o1_ns_parse_l234 [buf :i64 cap :i64 off :i64 eth-len :i64 kind :i64 expect-a :i64 expect-b :i64] :i64
+  (cond
+    (= kind 1) (parse-arp-reply buf cap off eth-len expect-a expect-b)
+    (= kind 2) (parse-icmp-reply buf cap off eth-len expect-a expect-b)
+    (= kind 3) (parse-udp-pkt buf cap off eth-len expect-a expect-b)
+    (= kind 4) (parse-icmp-unreach buf cap off eth-len expect-a expect-b)
+    (= kind 5) (parse-tcp-synack buf cap off eth-len expect-a expect-b)
+    :else -1599))
