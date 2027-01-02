@@ -97,7 +97,7 @@ KEKKAI_LINK_MUTATIONS={
  'kw-version':('(= (b input capacity 1) 1)', '(>= (b input capacity 1) 0)'),
  'kw-duplicate':DATAGRAM_MUTATIONS['dg-duplicate']}
 ED_MUTATIONS={
- 'ed-message-tail':('(kernel-load-u8-64k message count i)', '(kernel-load-u8-64k message count (if (= i (- count 1)) 0 i))'),
+ 'ed-message-tail':('(kernel-load-u8-16k chunk chunk-bytes i)', '(kernel-load-u8-16k chunk chunk-bytes (if (= i (- chunk-bytes 1)) 0 i))'),
  'ed-prefix':('(if (< i 32) (kernel-load-u8 signature 64 i) (kernel-load-u8 public 32 (- i 32)))', '(if (< i 32) (kernel-load-u8 public 32 i) (kernel-load-u8 signature 64 (- i 32)))'),
  'ed-order':('(if (= (e/prime-order-key (kernel-subregion work 16384 4096 1024) 1024\n                         (kernel-subregion work 16384 0 4096) 4096) 1)', '(if (>= (e/prime-order-key (kernel-subregion work 16384 4096 1024) 1024\n                         (kernel-subregion work 16384 0 4096) 4096) 0)'),
  'ed-wipe':('(if (>= i 16384)', '(if (>= i 16383)'),
