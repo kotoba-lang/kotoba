@@ -1,0 +1,303 @@
+(ns aiueos.native.o1-xhci-admit
+  ;; KOTOBA-1048 (AIUEOS O1 C-free native-drivers admission): pure-Kotoba
+  ;; Dual-ISA port of lib/kotoba.aiueos/os/aiueos/native-drivers/xhci.{h,c}.
+  ;;
+  ;; Scope & claim ceiling (KOTOBA-296):
+  ;;   Host/VM-verified pure-Kotoba xHCI admission, extended-capability walk,
+  ;;   port/ring/DMA planning, and USB HID boot keyboard report parsing logic.
+  ;;   NOT physical 7735HS hardware driver bring-up.
+  ;;   physicalScorePct=0, strictHardwareVerified=false, hardwareGateScore=0,
+  ;;   hardwareDrivers<=15.
+  ;;
+  ;; Dual-ISA ABI invariants:
+  ;;   - 8 exported symbols (<= 8), <= 6 scalar :i64 params per function
+  ;;   - zero externs, zero C, zero new assembly, zero bit-shift-left (E2101)
+  ;;   - zero internal calls to exported shims (E7106)
+  ;;   - full unsigned 64-bit semantics across [0, 2^64 - 1]
+  ;;
+  ;; Packed input/output layouts:
+  ;;   o1_xhci_capability_parse(cap_and_ver, hcsparams1, hccparams1, db_off, rt_off, mapped_len):
+  ;;     cap_and_ver: bits 0..7 capability_length (u8); bits 8..23 interface_version (u16)
+  ;;     returns -1 on reject, else >= 0:
+  ;;       bits  0..7:  capability_length
+  ;;       bits  8..23: interface_version
+  ;;       bits 24..31: max_slots
+  ;;       bits 32..42: max_interrupters (11 bits)
+  ;;       bits 43..50: max_ports
+  ;;   o1_xhci_extended_cap_next(current_offset, cap_header, mapped_length):
+  ;;     returns -1 on reject, else next offset (0 terminates chain)
+  ;;   o1_xhci_port_plan(max_ports, port_number, mapped_length):
+  ;;     returns -1 on reject, else PORTSC offset (0x400 + (port - 1) * 0x10)
+  ;;   o1_xhci_ring_plan(cmd_dma, ev_dma, erst_dma, trbs_and_tr, win_first, win_last):
+  ;;     trbs_and_tr: bits 0..15 command_trbs; bits 16..31 event_trbs; bit 32 translated
+  ;;     returns 1 on admit, 0 on reject
+  ;;   o1_usb_boot_keyboard_plan(config_val, iface_num, ep_addr, max_pkt, interval):
+  ;;     returns -1 on reject, else >= 0 packed plan (set_protocol_value = 0)
+  ;;   o1_usb_boot_report_parse(report_le, length):
+  ;;     report_le: 8-byte boot keyboard report packed little-endian into :i64
+  ;;     returns 1 on admit, 0 on reject
+  ;;   o1_usb_boot_report_event_count(prev_le, curr_le, event_capacity):
+  ;;     returns -1 if needed > event_capacity, else event count (0..20)
+  (:export [o1_xhci_pci_admit
+            o1_xhci_capability_parse
+            o1_xhci_extended_cap_next
+            o1_xhci_port_plan
+            o1_xhci_ring_plan
+            o1_usb_boot_keyboard_plan
+            o1_usb_boot_report_parse
+            o1_usb_boot_report_event_count]))
+
+(defn- u64-sign-bit [] :i64
+  (bit-not 9223372036854775807))
+
+(defn- u64-lt? [a :i64 b :i64] :bool
+  (let [s (u64-sign-bit)]
+    (< (bit-xor a s) (bit-xor b s))))
+
+(defn- u64-gt? [a :i64 b :i64] :bool
+  (u64-lt? b a))
+
+(defn- u64-le? [a :i64 b :i64] :bool
+  (not (u64-lt? b a)))
+
+(defn- u64-ge? [a :i64 b :i64] :bool
+  (not (u64-lt? a b)))
+
+(defn- dma-range-admit? [win-first :i64
+                         win-last :i64
+                         translated :i64
+                         address :i64
+                         length :i64
+                         alignment :i64] :bool
+  (cond
+    (= (bit-and translated 255) 0) false
+    (= length 0) false
+    (= alignment 0) false
+    (not (= (bit-and alignment (- alignment 1)) 0)) false
+    (not (= (bit-and address (- alignment 1)) 0)) false
+    (u64-gt? (- length 1) (bit-not address)) false
+    :else
+    (let [end (+ address (- length 1))]
+      (and (u64-ge? address win-first)
+           (u64-le? end win-last)))))
+
+(defn- dma-ranges-disjoint? [first-addr :i64
+                             first-len :i64
+                             second-addr :i64
+                             second-len :i64] :bool
+  (cond
+    (or (= first-len 0) (= second-len 0)) false
+    (u64-gt? (- first-len 1) (bit-not first-addr)) false
+    (u64-gt? (- second-len 1) (bit-not second-addr)) false
+    :else
+    (let [first-end (+ first-addr (- first-len 1))
+          second-end (+ second-addr (- second-len 1))]
+      (or (u64-lt? first-end second-addr)
+          (u64-lt? second-end first-addr)))))
+
+(defn- report-byte [rep :i64 idx :i64] :i64
+  (bit-and (u64-shift-right rep (* idx 8)) 255))
+
+(defn- report-contains? [rep :i64 usage :i64 i :i64] :bool
+  (cond
+    (>= i 8) false
+    (= (report-byte rep i) usage) true
+    :else (report-contains? rep usage (+ i 1))))
+
+(defn- report-dups? [rep :i64 i :i64 j :i64] :bool
+  (cond
+    (>= i 8) false
+    (>= j 8) (report-dups? rep (+ i 1) (+ i 2))
+    :else
+    (let [ki (report-byte rep i)
+          kj (report-byte rep j)]
+      (cond
+        (= ki 0) (report-dups? rep (+ i 1) (+ i 2))
+        (= ki kj) true
+        :else (report-dups? rep i (+ j 1))))))
+
+(defn- report-bad-keys? [rep :i64 i :i64] :bool
+  (if (>= i 8)
+    false
+    (let [k (report-byte rep i)]
+      (if (and (>= k 1) (<= k 3))
+        true
+        (report-bad-keys? rep (+ i 1))))))
+
+(defn- count-mod-diffs [diff :i64 bit :i64 acc :i64] :i64
+  (if (>= bit 8)
+    acc
+    (let [m (bit-and (u64-shift-right diff bit) 1)]
+      (count-mod-diffs diff (+ bit 1) (+ acc m)))))
+
+(defn- count-key-diffs [prev-rep :i64 curr-rep :i64 i :i64 acc :i64] :i64
+  (if (>= i 8)
+    acc
+    (let [pk (report-byte prev-rep i)
+          ck (report-byte curr-rep i)
+          d1 (if (and (not (= pk 0)) (not (report-contains? curr-rep pk 2))) 1 0)
+          d2 (if (and (not (= ck 0)) (not (report-contains? prev-rep ck 2))) 1 0)]
+      (count-key-diffs prev-rep curr-rep (+ i 1) (+ acc (+ d1 d2))))))
+
+(defn- xhci-pci-admit-core [class-code :i64 subclass :i64 prog-if :i64] :i64
+  ;; Class 0x0c (serial bus), subclass 0x03 (USB), prog-if 0x30 (xHCI).
+  (if (and (= (bit-and class-code 255) 12)
+           (= (bit-and subclass 255) 3)
+           (= (bit-and prog-if 255) 48))
+    1
+    0))
+
+(defn- xhci-cap-parse-core [cap-and-ver :i64
+                            hcsparams1 :i64
+                            hccparams1 :i64
+                            db-off :i64
+                            rt-off :i64
+                            mapped-len :i64] :i64
+  (let [cap-len (bit-and cap-and-ver 255)
+        iversion (bit-and (u64-shift-right cap-and-ver 8) 65535)
+        hcs1 (bit-and hcsparams1 4294967295)
+        hcc1 (bit-and hccparams1 4294967295)
+        max-slots (bit-and hcs1 255)
+        max-intr (bit-and (u64-shift-right hcs1 8) 2047)
+        max-ports (bit-and (u64-shift-right hcs1 24) 255)
+        ext (* (bit-and (u64-shift-right hcc1 16) 65535) 4)
+        db (bit-and (bit-and db-off 4294967295) 4294967292)
+        rt (bit-and (bit-and rt-off 4294967295) 4294967264)]
+    (cond
+      (< cap-len 32) -1
+      (or (< iversion 150) (>= iversion 512)) -1
+      (or (= max-slots 0) (= max-intr 0) (= max-ports 0)) -1
+      (or (< db cap-len) (< rt cap-len)) -1
+      (u64-gt? (+ db 4) mapped-len) -1
+      (u64-gt? (+ rt 32) mapped-len) -1
+      (and (not (= ext 0))
+           (or (u64-gt? (+ ext 4) mapped-len)
+               (< ext cap-len))) -1
+      :else
+      (bit-or cap-len
+        (bit-or (* iversion 256)
+          (bit-or (* max-slots 16777216)
+            (bit-or (* max-intr 4294967296)
+                    (* max-ports 8796093022208))))))))
+
+(defn- xhci-ext-cap-next-core [cur-off :i64 cap-hdr :i64 mapped-len :i64] :i64
+  (let [cur (bit-and cur-off 4294967295)
+        hdr (bit-and cap-hdr 4294967295)
+        delta (* (bit-and (u64-shift-right hdr 8) 255) 4)]
+    (cond
+      (not (= (bit-and cur 3) 0)) -1
+      (u64-gt? (+ cur 4) mapped-len) -1
+      (= delta 0) 0
+      (> delta (- 4294967295 cur)) -1
+      :else
+      (let [nxt (+ cur delta)]
+        (if (or (<= nxt cur) (u64-gt? (+ nxt 4) mapped-len))
+          -1
+          nxt)))))
+
+(defn- xhci-port-plan-core [max-ports :i64 port-num :i64 mapped-len :i64] :i64
+  (let [mp (bit-and max-ports 255)
+        pn (bit-and port-num 255)]
+    (cond
+      (or (= pn 0) (> pn mp)) -1
+      :else
+      (let [offset (+ 1024 (* (- pn 1) 16))]
+        (if (u64-gt? (+ offset 4) mapped-len)
+          -1
+          offset)))))
+
+(defn- xhci-ring-plan-core [cmd-dma :i64
+                            ev-dma :i64
+                            erst-dma :i64
+                            trbs-and-tr :i64
+                            win-first :i64
+                            win-last :i64] :i64
+  (let [cmd-trbs (bit-and trbs-and-tr 65535)
+        ev-trbs (bit-and (u64-shift-right trbs-and-tr 16) 65535)
+        translated (bit-and (u64-shift-right trbs-and-tr 32) 1)]
+    (cond
+      (or (< cmd-trbs 16) (< ev-trbs 16) (> cmd-trbs 4096) (> ev-trbs 4096)) 0
+      :else
+      (let [cmd-bytes (* cmd-trbs 16)
+            ev-bytes (* ev-trbs 16)]
+        (cond
+          (not (dma-range-admit? win-first win-last translated cmd-dma cmd-bytes 64)) 0
+          (not (dma-range-admit? win-first win-last translated ev-dma ev-bytes 64)) 0
+          (not (dma-range-admit? win-first win-last translated erst-dma 16 64)) 0
+          ;; 64 KiB boundary crossing guard for command and event rings.
+          (> (+ (bit-and cmd-dma 65535) cmd-bytes) 65536) 0
+          (> (+ (bit-and ev-dma 65535) ev-bytes) 65536) 0
+          (not (dma-ranges-disjoint? cmd-dma cmd-bytes ev-dma ev-bytes)) 0
+          (not (dma-ranges-disjoint? cmd-dma cmd-bytes erst-dma 16)) 0
+          (not (dma-ranges-disjoint? ev-dma ev-bytes erst-dma 16)) 0
+          :else 1)))))
+
+(defn- usb-boot-kbd-plan-core [cfg :i64 iface :i64 ep :i64 max-pkt :i64 interval :i64] :i64
+  (let [cv (bit-and cfg 255)
+        ifn (bit-and iface 255)
+        ea (bit-and ep 255)
+        mp (bit-and max-pkt 65535)
+        iv (bit-and interval 255)]
+    (cond
+      (= cv 0) -1
+      (= (bit-and ea 128) 0) -1
+      (not (= (bit-and ea 112) 0)) -1
+      (= (bit-and ea 15) 0) -1
+      (or (< mp 8) (> mp 64)) -1
+      (= iv 0) -1
+      :else
+      ;; set_protocol_value is 0 (USB HID boot protocol).
+      (bit-or cv
+        (bit-or (* ifn 256)
+          (bit-or (* ea 65536)
+            (bit-or (* mp 16777216)
+                    (* iv 1099511627776))))))))
+
+(defn- usb-boot-report-parse-core [rep :i64 length :i64] :i64
+  (cond
+    (not (= length 8)) 0
+    (not (= (report-byte rep 1) 0)) 0
+    (report-bad-keys? rep 2) 0
+    (report-dups? rep 2 3) 0
+    :else 1))
+
+(defn- usb-boot-report-event-count-core [prev-rep :i64 curr-rep :i64 cap :i64] :i64
+  (let [mod-diff (bit-xor (report-byte prev-rep 0) (report-byte curr-rep 0))
+        mod-cnt (count-mod-diffs mod-diff 0 0)
+        key-cnt (count-key-diffs prev-rep curr-rep 2 0)
+        needed (+ mod-cnt key-cnt)]
+    (if (u64-gt? needed cap) -1 needed)))
+
+(defn o1_xhci_pci_admit [class-code :i64 subclass :i64 prog-if :i64] :i64
+  (xhci-pci-admit-core class-code subclass prog-if))
+
+(defn o1_xhci_capability_parse [cap-and-ver :i64
+                                hcsparams1 :i64
+                                hccparams1 :i64
+                                db-off :i64
+                                rt-off :i64
+                                mapped-len :i64] :i64
+  (xhci-cap-parse-core cap-and-ver hcsparams1 hccparams1 db-off rt-off mapped-len))
+
+(defn o1_xhci_extended_cap_next [cur-off :i64 cap-hdr :i64 mapped-len :i64] :i64
+  (xhci-ext-cap-next-core cur-off cap-hdr mapped-len))
+
+(defn o1_xhci_port_plan [max-ports :i64 port-num :i64 mapped-len :i64] :i64
+  (xhci-port-plan-core max-ports port-num mapped-len))
+
+(defn o1_xhci_ring_plan [cmd-dma :i64
+                         ev-dma :i64
+                         erst-dma :i64
+                         trbs-and-tr :i64
+                         win-first :i64
+                         win-last :i64] :i64
+  (xhci-ring-plan-core cmd-dma ev-dma erst-dma trbs-and-tr win-first win-last))
+
+(defn o1_usb_boot_keyboard_plan [cfg :i64 iface :i64 ep :i64 max-pkt :i64 interval :i64] :i64
+  (usb-boot-kbd-plan-core cfg iface ep max-pkt interval))
+
+(defn o1_usb_boot_report_parse [rep :i64 length :i64] :i64
+  (usb-boot-report-parse-core rep length))
+
+(defn o1_usb_boot_report_event_count [prev-rep :i64 curr-rep :i64 cap :i64] :i64
+  (usb-boot-report-event-count-core prev-rep curr-rep cap))
