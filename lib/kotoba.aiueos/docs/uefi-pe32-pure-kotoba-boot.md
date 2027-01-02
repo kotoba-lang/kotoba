@@ -249,3 +249,29 @@ Merged cleanly with `#1544` (`block_io.kotoba`, 13 pure-Kotoba modules total) an
   - Pre-merge Slice 4 verification (`12`-module baseline, `BOOTX64.EFI` `303,104 B`, `sha256=4b9900aa54e91316d0b6c557e46b7cf6ce53a313f79c2ebf83c1d811aa67cdc3`): `18/18` live negative controls + `15/15` built-in `kneg` + `4/4` compile-time + `10/10` mutants killed (`M20`–`M29`, incl. `M22-elf-skip-bss-zero` caught by QMP `.bss` check).
 - **Honest remaining blockers** (`os-uefi-pe32-boot` stays `open`, `KOTOBA-296` `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareGateScore=0`, `hardwareDrivers<=15`):
   - Amu `x86_64-aiueos-uefi-v1` relocatable/`DYNAMIC_BASE` or high `ImageBase` (to avoid `0x400000` `.high_bss` collision with `BOOTX64.EFI` on unmodified `kernel/linker.ld` `KERNEL.ELF`), live `DevicePath` bytes walk (beyond `BlockIo->Media`), production update key provisioning & H1/H2/H3 write paths (`KOTOBA-1129` stays fail-closed), `uefi/main.c` (`#1538` updated) + `uefi/model_slots.{c,h}` cutover, and physical 7735HS P5 hardware verification.
+
+- **Honest remaining blockers** (`os-uefi-pe32-boot` stays `open`, `KOTOBA-296` `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareGateScore=0`, `hardwareDrivers<=15`):
+  - Amu `x86_64-aiueos-uefi-v1` relocatable/`DYNAMIC_BASE` or high `ImageBase` (to avoid `0x400000` `.high_bss` collision with `BOOTX64.EFI` on unmodified `kernel/linker.ld` `KERNEL.ELF`), live `DevicePath` bytes walk (beyond `BlockIo->Media`), production update key provisioning & H1/H2/H3 write paths (`KOTOBA-1129` stays fail-closed), `uefi/main.c` (`#1538` updated) + `uefi/model_slots.{c,h}` cutover, and physical 7735HS P5 hardware verification.
+
+## KOTOBA-1045 / KOTOBA-1048 Pure-Kotoba AVB 2.0 Verified-Boot & A/B Slot Engine in `BOOTX64.EFI` (2027-01-02)
+
+Added 14th pure-Kotoba module `os/aiueos/kotoba/aiueos/uefi/avb2_ab.kotoba` (`470 L` -> `499 L`), layered cleanly over `#1549` (`13` modules, `605ded0eab01`), `#1544` (`block_io.kotoba`), and `#1538` (`KOTOBA-1129` fail-closed `update_gate.kotoba`). Built with pinned `amu 4ca9a625ac38b53ef312ce60d9d8c11c724257a6` (`bin/amu-linux-x86_64`, `9,358,224 B`, `sha256=52235cd18ee6ad9a32f25d0a0e43e3d3ed288b7bc080b2afe8e42e96a8969f62`, `--fuel 4294967296`; zero C, zero asm, zero new `.sh`/`.mjs`, zero embedded public/test RSA keys, `KOTOBA-1129` untouched, `ADR 0400` untouched, `scripts/native-ci-inputs.json` and `lib/kotoba.awaiFs/native-inputs.json` untouched):
+
+- **Real on-ESP `AIUEAB01` + AOSP `bootloader_control` (`BCAB`) + AVB 2.0 `vbmeta` verification (`\EFI\AIUEOS\AVB2.IMG`)**:
+  - Parses real AOSP `avbtool 1.4.0` container (`fixtures/avb2-ab-disk.img`, `53,248 B`) via chunked `fs/read-into` (`<= 65,536 B` ceiling).
+  - Reuses unmodified `aiueos.uefi.model-slots/crc32-range` for `BCAB` IEEE 802.3 CRC-32 validation & recomputation on every slot transition.
+  - Shares `vbmeta-layout-reason` & `vbmeta-policy-reason` across 64 KiB and 4 KiB readers: refuses `AVB_ALGORITHM_TYPE_NONE (0)` (clause `5`), tampered `flags != 0` (clause `6`), rollback regression `rb < floor` (clause `7`), bad hash/sig/descriptor bounds (`8..9`).
+  - Reuses unmodified `aiueos.lib.sha256-stream` (`sha-init`/`sha-block`, `O(1)` stack tail calls) to verify `SHA-256(vbmeta_hdr || aux)` against `auth_hash` (clause `20`) and `AvbHashDescriptor` + `SHA-256(salt || boot_img)` against `descriptor.digest` (clause `25`).
+  - Executes live A/B `boot-select-step` (`slot_a` `rb=2` on `floor=2` -> `512`; rollback `A->B` fallback on `floor=3` -> `66305`; `mark_successful` B -> `398`; both fail on `floor=4` -> `-1450` with valid recomputed `BCAB` CRC-32).
+  - Enforces `KOTOBA-1129` via `sig-trust-gate` delegating to `ugate/update-reason`: `no-key=1`, `test-key=2`, `sig-fail=5`, `sig-ok=0`; **zero embedded RSA public or test modulus bytes** in any `uefi/*.kotoba` source or `BOOTX64.EFI`.
+  - Gates `loader-firmware.kotoba` `handoff-pre` on `live-avb-ok == 1`.
+- **Artifacts (`amu 4ca9a625ac38`)**:
+  - `BOOTX64.EFI` (`14` modules, `loader-firmware.kotoba` `782 L`): `422,912 B`, `sha256=6b36303d25c696637bff9918a468ed11c1a30bf151ed20b2f4abf0b9eadf172b` (`KOTOBA-1129` clean).
+- **Live `gad@gad` OVMF 2024.02 KVM + QMP receipt**:
+  - `tools/aiueos-uefi-avb2-ab.test.mts` (`1/1` PASS, `107.9 s`):
+    - Positive: `avb2 1 0 53248 53248 0 0 0 0 17 512 66305 -1450 398 1`, `avb2pol 1 2 5 0 5 6 2`, `handoff 1`, zero `xstat`.
+    - Live negative controls (`10/10` PASS, `handoff=0`): `avb2-missing`, `avb2-oversized`, `avb2-bad-container-magic`, `avb2-bad-bcab-crc`, `avb2-vbmeta-a-alg-none`, `avb2-vbmeta-a-flags-disabled`, `avb2-vbmeta-a-auth-hash`, `avb2-boot-a-tamper`, `avb2-boot-b-tamper`, `avb2-vbmeta-b-rb-downgrade`.
+    - Live mutant battery (`8/8` KILLED): `M30-avb-skip-bcab-crc`, `M31-avb-allow-alg-none`, `M32-avb-skip-flags-zero`, `M33-avb-skip-rollback-floor`, `M34-avb-skip-auth-sha256`, `M35-avb-skip-boot-sha256`, `M36-avb-allow-test-key`, `M37-handoff-ignores-avb`.
+  - `tools/aiueos-uefi-pe32-boot.test.mts` (`14` modules): QMP handoff `RIP=0x10104b`, `RAX=0x414955454f534f4b`, `RDI=0xd7d9a00`, `dver=1`, `initrd=0xd7da000/4194304`, `bssZero=true`, `highBssZero=true`, `18/18` live negative controls + `4/4` compile-time refusals PASS.
+- **Honest remaining `os-avb2-ab-kvm` blockers** (`KOTOBA-296` `physicalScorePct=0`, `strictHardwareVerified=false`, `hardwareDrivers<=15`):
+  - Provisioned production RSA/PQ trust anchor for UEFI `BOOTX64.EFI` (`KOTOBA-1129` stays fail-closed; RSA-2048 test-key verification remains strictly isolated in M3 `o1_avb_rsa2048.kotoba` / `tools/aiueos-avb2-ab-kvm.test.mts`), persistent NVMe/GPT `misc` partition writeback across reboots, and physical 7735HS P5 hardware verification.
