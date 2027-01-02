@@ -1,0 +1,461 @@
+(ns aiueos.native.o1-elf-dyn-linker-harness
+  ;; KOTOBA-1048 (parent KOTOBA-1045): live gad@gad KVM boot harness for
+  ;; o1_elf_dyn_linker.kotoba. Reuses unchanged m3_entry.S and m3_kernel.ld
+  ;; (zero new C, zero new asm).
+  ;;
+  ;; Stages the exact compiler-emitted ET_DYN shared object (gcc 13.3.0 /
+  ;; ld 2.42, 12304 B runtime image, sha256=10c519a457cee2d02eb46ad1a911cf56
+  ;; 7ad48731ff2abfa4de00d6ed068dd967, 126 nonzero qwords), pre-poisons the
+  ;; arena to prove .bss zeroing, relocates to non-zero base 0xC0000000,
+  ;; maps each PT_LOAD segment into PDPT[3] with strict hardware W^X 4 KiB
+  ;; PTEs derived from o1_elf_dyn_segment_info (R-X / R-- / RW-, zero RWX),
+  ;; jumps into relocated dyn_entry (0xC0001000) via IDT vector 6 (#UD),
+  ;; verifies relocated pointer dereferences and indirect call checksum,
+  ;; and runs 15+ negative controls + host symbol binding + aarch64 header
+  ;; validation live in KVM.
+  (:export [aiueos_m3_harness_main aiueos_m3_report_exception]))
+
+(defn- extern-m3_com1_out [offset value] 0)
+(defn- extern-m3_com1_put [ch] 0)
+(defn- extern-m3_idt_init [] 0)
+(defn- extern-m3_mmio_pd [] 0)
+(defn- extern-m3_qexit [code] 0)
+
+(defn- extern-o1_elf_dyn_validate_ehdr [img img-len expected-machine] 0)
+(defn- extern-o1_elf_dyn_validate_phdrs [img img-len max-arena] 0)
+(defn- extern-o1_elf_dyn_parse_dynamic [img img-len out out-len] 0)
+(defn- extern-o1_elf_dyn_bind_sym [slot name-hash value] 0)
+(defn- extern-o1_elf_dyn_clear_syms [] 0)
+(defn- extern-o1_elf_dyn_load_and_relocate [img img-len arena arena-len base-addr expected-machine] 0)
+(defn- extern-o1_elf_dyn_last_rela_count [] 0)
+(defn- extern-o1_elf_dyn_segment_info [img img-len seg-idx out out-len] 0)
+
+;; BSS buffers:
+;;   bss-0 (16384 B): staged ET_DYN ELF64 runtime image (12304 B)
+;;   bss-1 (24576 B): arena backing (contains 4 KiB-aligned 16384 B arena)
+;;   bss-2 (28672 B): 4-level W^X page table backing (6 aligned 4 KiB pages:
+;;                    pml4, pdpt, pd0, pt0, pd_dyn, pt_dyn)
+;;   bss-3 (4096 B):  [0..512) IDT, [512..560) seg_info, [640..768) dyn_out,
+;;                    [1024..1040) #UD trigger buffer
+(defn- bss-addr-0-16384 [] 0)
+(defn- bss-addr-1-24576 [] 0)
+(defn- bss-addr-2-28672 [] 0)
+(defn- bss-addr-3-4096 [] 0)
+
+(defn- put [ch]
+  (if (= ch 10)
+    (+ (extern-m3_com1_put 13) (extern-m3_com1_put 10))
+    (extern-m3_com1_put ch)))
+
+(defn- emit-word [w]
+  (if (= w 0)
+    0
+    (let [a (put (bit-and w 255))]
+      (emit-word (quot w 256)))))
+
+(defn- emit-pos [m]
+  (if (< m 10)
+    (put (+ 48 m))
+    (let [a (emit-pos (quot m 10))]
+      (put (+ 48 (rem m 10))))))
+
+(defn- emit-neg [n]
+  (if (> n -10)
+    (put (- 48 n))
+    (let [a (emit-neg (quot n 10))]
+      (put (- 48 (rem n 10))))))
+
+(defn- emit-dec [v]
+  (if (< v 0)
+    (let [a (put 45)]
+      (emit-neg v))
+    (emit-pos v)))
+
+(defn- chk [tag got want]
+  (if (= got want)
+    1
+    (let [a (emit-word 138718822726) ;; "FAIL "
+          b (emit-dec tag)
+          c (emit-word 263946463008) ;; " got="
+          d (emit-dec got)
+          e (emit-word 67570277381920) ;; " want="
+          f (emit-dec want)
+          g (put 10)]
+      0)))
+
+(defn- u64-sign-bit [] :i64
+  (bit-not 9223372036854775807))
+
+(defn- page-down [off :i64] :i64
+  (- off (bit-and off 4095)))
+
+(defn- align-up-4k-off [addr :i64] :i64
+  (let [r (bit-and addr 4095)]
+    (if (= r 0) 0 (- 4096 r))))
+
+(defn- w64 [buf :i64 blen :i64 off :i64 v :i64] :i64
+  (let [pg (page-down off)
+        avail (- blen pg)
+        wl (if (> avail 4096) 4096 avail)
+        sub (kernel-subregion buf blen pg wl)]
+    (kernel-store-u64-4k sub wl (- off pg) v)))
+
+(defn- r64 [buf :i64 blen :i64 off :i64] :i64
+  (let [pg (page-down off)
+        avail (- blen pg)
+        wl (if (> avail 4096) 4096 avail)
+        sub (kernel-subregion buf blen pg wl)]
+    (kernel-load-u64-4k sub wl (- off pg))))
+
+(defn- zero-u64s [buf :i64 blen :i64 off :i64 cnt :i64] :i64
+  (loop [k 0]
+    (if (>= k cnt)
+      0
+      (let [w (w64 buf blen (+ off (* k 8)) 0)]
+        (recur (+ k 1))))))
+
+(defn- fill-u64s [buf :i64 blen :i64 off :i64 cnt :i64 val :i64] :i64
+  (loop [k 0]
+    (if (>= k cnt)
+      0
+      (let [w (w64 buf blen (+ off (* k 8)) val)]
+        (recur (+ k 1))))))
+
+(defn- stage-q [off :i64 v :i64] :i64
+  (w64 (bss-addr-0-16384) 16384 off v))
+
+(defn- stage-fixture [] :i64
+  (let [z (zero-u64s (bss-addr-0-16384) 16384 0 2048)
+        ;; ELF64 header + 4 Phdrs (3 strict W^X PT_LOAD + 1 PT_DYNAMIC)
+        _ (stage-q 0 282584257676671)
+        _ (stage-q 16 4299030531)
+        _ (stage-q 24 4096)
+        _ (stage-q 32 64)
+        _ (stage-q 48 15762873573703680)
+        _ (stage-q 56 4194308)
+        _ (stage-q 64 21474836481)
+        _ (stage-q 72 4096)
+        _ (stage-q 80 4096)
+        _ (stage-q 88 4096)
+        _ (stage-q 96 196)
+        _ (stage-q 104 196)
+        _ (stage-q 112 4096)
+        _ (stage-q 120 17179869185)
+        _ (stage-q 128 8192)
+        _ (stage-q 136 8192)
+        _ (stage-q 144 8192)
+        _ (stage-q 152 640)
+        _ (stage-q 160 640)
+        _ (stage-q 168 4096)
+        _ (stage-q 176 25769803777)
+        _ (stage-q 184 12288)
+        _ (stage-q 192 12288)
+        _ (stage-q 200 12288)
+        _ (stage-q 208 16)
+        _ (stage-q 216 560)
+        _ (stage-q 224 4096)
+        _ (stage-q 232 17179869186)
+        _ (stage-q 240 8576)
+        _ (stage-q 248 8576)
+        _ (stage-q 256 8576)
+        _ (stage-q 264 256)
+        _ (stage-q 272 256)
+        _ (stage-q 280 8)
+        ;; PT_LOAD[0] .text (R-X, vaddr=0x1000, filesz=0xc4)
+        _ (stage-q 4096 3550336523597385715)
+        _ (stage-q 4104 4706614907117978084)
+        _ (stage-q 4112 5787777889497208144)
+        _ (stage-q 4120 361850685600072520)
+        _ (stage-q 4128 -8842817270133555166)
+        _ (stage-q 4136 35012666542272)
+        _ (stage-q 4144 5199558914451181377)
+        _ (stage-q 4152 -8410472303581592179)
+        _ (stage-q 4160 5248382402317338648)
+        _ (stage-q 4168 -4735535007614757491)
+        _ (stage-q 4176 4925053838765535281)
+        _ (stage-q 4184 5190515708398831944)
+        _ (stage-q 4192 5195010511998048905)
+        _ (stage-q 4200 7504198209747567241)
+        _ (stage-q 4208 6438555411959465986)
+        _ (stage-q 4216 6431518780624428635)
+        _ (stage-q 4224 -3510454473761662399)
+        _ (stage-q 4232 8658703)
+        _ (stage-q 4240 2532632989039202291)
+        _ (stage-q 4248 -8266132873163799518)
+        _ (stage-q 4256 1871419281271)
+        _ (stage-q 4264 18048547794452736)
+        _ (stage-q 4272 5188647612371678735)
+        _ (stage-q 4280 4127762016104927281)
+        _ (stage-q 4288 3287119358)
+        ;; PT_LOAD[1] .rodata/.dynsym/.dynstr/.hash/.rela.dyn/.dynamic (R--, vaddr=0x2000)
+        _ (stage-q 8192 4926748117297350977)
+        _ (stage-q 8200 9367097337400921)
+        _ (stage-q 8232 281552286121995)
+        _ (stage-q 8240 4096)
+        _ (stage-q 8248 136)
+        _ (stage-q 8256 2251872828129301)
+        _ (stage-q 8264 12840)
+        _ (stage-q 8272 8)
+        _ (stage-q 8280 2251872828129335)
+        _ (stage-q 8288 12800)
+        _ (stage-q 8296 40)
+        _ (stage-q 8304 281552286121985)
+        _ (stage-q 8312 4240)
+        _ (stage-q 8320 52)
+        _ (stage-q 8328 1970397851418660)
+        _ (stage-q 8336 12296)
+        _ (stage-q 8344 8)
+        _ (stage-q 8352 563022967865408)
+        _ (stage-q 8360 8192)
+        _ (stage-q 8368 16)
+        _ (stage-q 8376 1970397851418669)
+        _ (stage-q 8384 12288)
+        _ (stage-q 8392 8)
+        _ (stage-q 8400 6877671114477496320)
+        _ (stage-q 8408 7304678588266081894)
+        _ (stage-q 8416 7088497590239655022)
+        _ (stage-q 8424 7598819853287256947)
+        _ (stage-q 8432 7955150687789933934)
+        _ (stage-q 8440 7881131124539551839)
+        _ (stage-q 8448 7422058030333650803)
+        _ (stage-q 8456 32770349001437791)
+        _ (stage-q 8464 444318179175)
+        _ (stage-q 8472 34359738371)
+        _ (stage-q 8480 21474836487)
+        _ (stage-q 8488 3)
+        _ (stage-q 8504 2)
+        _ (stage-q 8512 17179869185)
+        _ (stage-q 8520 6)
+        _ (stage-q 8528 12288)
+        _ (stage-q 8536 8)
+        _ (stage-q 8544 8192)
+        _ (stage-q 8552 12296)
+        _ (stage-q 8560 8)
+        _ (stage-q 8568 4240)
+        _ (stage-q 8576 16)
+        _ (stage-q 8592 4)
+        _ (stage-q 8600 8472)
+        _ (stage-q 8608 5)
+        _ (stage-q 8616 8400)
+        _ (stage-q 8624 6)
+        _ (stage-q 8632 8208)
+        _ (stage-q 8640 10)
+        _ (stage-q 8648 70)
+        _ (stage-q 8656 11)
+        _ (stage-q 8664 24)
+        _ (stage-q 8672 7)
+        _ (stage-q 8680 8528)
+        _ (stage-q 8688 8)
+        _ (stage-q 8696 48)
+        _ (stage-q 8704 9)
+        _ (stage-q 8712 24)
+        _ (stage-q 8720 30)
+        _ (stage-q 8728 2)
+        _ (stage-q 8736 1879048185)
+        _ (stage-q 8744 2)
+        ;; PT_LOAD[2] .data + .bss (RW-, vaddr=0x3000, filesz=0x10, memsz=0x230)
+        _ (stage-q 12288 8192)
+        _ (stage-q 12296 4240)]
+    0))
+
+(defn- pte-for-flags [phys :i64 fl :i64] :i64
+  (cond
+    (= (bit-and fl 3) 3) 0
+    (not (= (bit-and fl 1) 0)) (bit-or phys 1)                           ;; R-X: P=1, W=0, NX=0
+    (not (= (bit-and fl 2) 0)) (bit-or (bit-or phys 3) (u64-sign-bit))   ;; RW-: P=1, W=1, NX=1
+    :else (bit-or (bit-or phys 1) (u64-sign-bit))))                     ;; R--: P=1, W=0, NX=1
+
+(defn- map-segment [pt :i64 pt-len :i64 arena :i64 img :i64 seg-idx :i64] :i64
+  (let [sinfo (kernel-subregion (bss-addr-3-4096) 4096 512 48)
+        rc (extern-o1_elf_dyn_segment_info img 12304 seg-idx sinfo 48)]
+    (if (< rc 0)
+      rc
+      (let [va (kernel-load-u64-4k sinfo 48 0)
+            fl (kernel-load-u64-4k sinfo 48 16)
+            pte-idx (quot va 4096)
+            pte (pte-for-flags (+ arena va) fl)]
+        (if (= pte 0)
+          -1
+          (let [w (kernel-store-u64-4k pt pt-len (* pte-idx 8) pte)]
+            fl))))))
+
+(defn- map-kernel-range [pt0 :i64 pt0-len :i64 start :i64 end :i64 flags :i64] :i64
+  (loop [va start]
+    (if (>= va end)
+      0
+      (let [idx (quot va 4096)
+            w (kernel-store-u64-4k pt0 pt0-len (* idx 8) (bit-or va flags))]
+        (recur (+ va 4096))))))
+
+(defn- build-and-load-cr3 [pt-base :i64 pt-len :i64 f0-pt :i64 text-end :i64 ro-end :i64 data-end :i64] :i64
+  ;; pt-base is 4 KiB-aligned inside bss-2 (6 * 4096 = 24576 B):
+  ;;   +0:     pml4
+  ;;   +4096:  pdpt
+  ;;   +8192:  pd0    (0..1 GiB)
+  ;;   +12288: pt0    (0..2 MiB: kernel W^X)
+  ;;   +16384: pd_dyn (3..4 GiB)
+  ;;   +20480: pt_dyn (0xC0000000..0xC01FFFFF: relocated ET_DYN strict W^X)
+  (let [pml4 (kernel-subregion pt-base pt-len 0 4096)
+        pdpt (kernel-subregion pt-base pt-len 4096 4096)
+        pd0 (kernel-subregion pt-base pt-len 8192 4096)
+        pt0 (kernel-subregion pt-base pt-len 12288 4096)
+        pd-dyn (kernel-subregion pt-base pt-len 16384 4096)
+        nx (u64-sign-bit)
+        z0 (zero-u64s pml4 4096 0 512)
+        z1 (zero-u64s pdpt 4096 0 512)
+        z2 (zero-u64s pd0 4096 0 512)
+        z3 (zero-u64s pt0 4096 0 512)
+        z4 (zero-u64s pd-dyn 4096 0 512)
+        _ (map-kernel-range pt0 4096 1048576 text-end 1)                    ;; .text: R-X
+        _ (map-kernel-range pt0 4096 text-end ro-end (bit-or 1 nx))         ;; .rodata: R--
+        _ (map-kernel-range pt0 4096 ro-end data-end (bit-or 3 nx))         ;; .data/.bss: RW-
+        _ (kernel-store-u64-4k pd0 4096 0 (bit-or pt0 3))
+        _ (kernel-store-u64-4k pd-dyn 4096 0 (bit-or f0-pt 3))
+        _ (kernel-store-u64-4k pdpt 4096 0 (bit-or pd0 3))
+        _ (kernel-store-u64-4k pdpt 4096 24 (bit-or pd-dyn 3))
+        _ (kernel-store-u64-4k pml4 4096 0 (bit-or pdpt 3))
+        _ (kernel-fence-full)]
+    (kernel-write-cr3 pml4)))
+
+(defn- install-ud-idt [handler :i64] :i64
+  (let [idt (kernel-subregion (bss-addr-3-4096) 4096 0 512)
+        z (zero-u64s idt 512 0 64)
+        ;; Vector 6 (#UD) at offset 96: 16-byte interrupt gate (sel=0x08, type=0x8e).
+        lo (bit-or
+             (bit-or (bit-and handler 65535) (* 8 65536))
+             (bit-or (* 36352 4294967296) (* (bit-and (u64-shift-right handler 16) 65535) 281474976710656)))
+        hi (bit-and (u64-shift-right handler 32) 4294967295)
+        w0 (kernel-store-u64-4k idt 512 96 lo)
+        w1 (kernel-store-u64-4k idt 512 104 hi)]
+    (kernel-lidt idt 511)))
+
+(defn- trigger-ud [bad-off :i64] :i64
+  (let [buf (kernel-subregion (bss-addr-3-4096) 4096 1024 16)]
+    (kernel-load-u8-4k buf 16 bad-off)))
+
+(defn- run-neg [img :i64 arena :i64 off :i64 val :i64 expected-mach :i64] :i64
+  (let [sf (stage-fixture)
+        p (if (>= off 0) (w64 img 16384 off val) 0)]
+    (extern-o1_elf_dyn_load_and_relocate img 12304 arena 16384 3221225472 expected-mach)))
+
+(defn aiueos_m3_harness_main []
+  (let [u0 (extern-m3_com1_out 1 0)
+        u1 (extern-m3_com1_out 3 128)
+        u2 (extern-m3_com1_out 0 1)
+        u3 (extern-m3_com1_out 1 0)
+        u4 (extern-m3_com1_out 3 3)
+        u5 (extern-m3_com1_out 2 199)
+        u6 (extern-m3_com1_out 4 11)
+        idt0 (extern-m3_idt_init)
+        img (bss-addr-0-16384)
+        aoff (align-up-4k-off (bss-addr-1-24576))
+        arena (kernel-subregion (bss-addr-1-24576) 24576 aoff 16384)
+        ptoff (align-up-4k-off (bss-addr-2-28672))
+        pt-all (kernel-subregion (bss-addr-2-28672) 28672 ptoff 24576)
+        pt (kernel-subregion pt-all 24576 20480 4096)
+        zpt (zero-u64s pt 4096 0 512)
+        ;; 1. Stage compiler-emitted ET_DYN & pre-poison arena (0xAA) to prove .bss zeroing.
+        sf (stage-fixture)
+        _ (fill-u64s arena 16384 0 2048 -6148914691236517206)
+        _ (extern-o1_elf_dyn_clear_syms)
+        base 3221225472 ;; 0xC0000000
+        entry (extern-o1_elf_dyn_load_and_relocate img 12304 arena 16384 base 62)
+        k0 (chk 0 entry 3221229568) ;; 0xC0001000
+        rcnt (extern-o1_elf_dyn_last_rela_count)
+        k1 (chk 1 rcnt 2)
+        ;; 2. Map PT_LOAD segments into PDPT[3] with strict W^X 4 KiB PTEs & switch CR3.
+        f0 (map-segment pt 4096 arena img 0)
+        f1 (map-segment pt 4096 arena img 1)
+        f2 (map-segment pt 4096 arena img 2)
+        k2 (chk 2 f0 5) ;; R-X
+        k3 (chk 3 f1 4) ;; R--
+        k4 (chk 4 f2 6) ;; RW-
+        _ (build-and-load-cr3 pt-all 24576 pt 1142784 1146880 2097152)
+        ;; 3. Jump into relocated dyn_entry (0xC0001000) via IDT vector 6 (#UD), then restore IDT.
+        _ (if (= entry 3221229568) (install-ud-idt entry) 0)
+        _ (if (= entry 3221229568) (trigger-ud 16) 0)
+        _ (extern-m3_idt_init)
+        ;; 4. Verify live execution results written to relocated .bss (0xC0003200).
+        rmagic (r64 arena 16384 12800)
+        rfn (r64 arena 16384 12808)
+        rmsg (r64 arena 16384 12816)
+        rbss (r64 arena 16384 12824)
+        rcsum (r64 arena 16384 12832)
+        k5 (chk 5 rmagic 4925053838765535281) ;; "DYN_OK01"
+        k6 (chk 6 rfn 3221229712)             ;; 0xC0001090 (relocated helper_fn)
+        k7 (chk 7 rmsg 3221233664)            ;; 0xC0002000 (relocated g_msg)
+        k8 (chk 8 rbss 1)                     ;; g_bss_sentinel was zeroed
+        k9 (chk 9 rcsum -1089651837372554456) ;; FNV-1a("AIUEOS_DYN_MSG!")
+        ;; 5. Negative controls (live on KVM against o1_elf_dyn_linker).
+        k10 (chk 10 (run-neg img arena 0 0 62) -2001)                         ;; bad ELF magic
+        k11 (chk 11 (run-neg img arena 0 282579962709375 62) -2002)           ;; ELFCLASS32
+        k12 (chk 12 (run-neg img arena -1 0 183) -2006)                       ;; wrong e_machine
+        k13 (chk 13 (run-neg img arena 16 4299030530 62) -2005)               ;; ET_EXEC
+        k14 (chk 14 (run-neg img arena 64 30064771073 62) -2020)              ;; PF_W | PF_X (W^X)
+        k15 (chk 15 (run-neg img arena 208 768 62) -2022)                     ;; p_filesz > p_memsz
+        k16 (chk 16 (run-neg img arena 72 36864 62) -2023)                    ;; p_offset+p_filesz > len
+        k17 (chk 17 (run-neg img arena 8576 22 62) -2032)                     ;; DT_TEXTREL
+        k18 (chk 18 (run-neg img arena 8728 6 62) -2032)                      ;; DF_TEXTREL
+        k19 (chk 19 (run-neg img arena 8528 4096 62) -2040)                   ;; reloc targeting RX .text
+        k20 (chk 20 (run-neg img arena 8528 12292 62) -2041)                  ;; unaligned r_offset
+        k21 (chk 21 (run-neg img arena 8528 36864 62) -2040)                  ;; OOB r_offset
+        k22 (chk 22 (run-neg img arena 8536 999 62) -2042)                    ;; unknown reloc type
+        ;; Unresolved symbol (R_X86_64_GLOB_DAT sym[7]=g_msg_ptr, st_shndx=0)
+        _ (stage-fixture)
+        _ (w64 img 16384 8536 30064771078)        ;; (7 << 32) | R_X86_64_GLOB_DAT(6)
+        _ (w64 img 16384 8376 73014444077)        ;; st_shndx=0 (preserve st_name=45, st_info=0x11)
+        _ (extern-o1_elf_dyn_clear_syms)
+        k23 (chk 23 (extern-o1_elf_dyn_load_and_relocate img 12304 arena 16384 base 62) -2043)
+        ;; Host-provided symbol binding resolves R_X86_64_GLOB_DAT cleanly.
+        _ (extern-o1_elf_dyn_bind_sym 0 4423925999699094077 3221291008)
+        bsym (extern-o1_elf_dyn_load_and_relocate img 12304 arena 16384 base 62)
+        k24 (chk 24 bsym 3221229568)
+        k25 (chk 25 (r64 arena 16384 12288) 3221291008)
+        _ (extern-o1_elf_dyn_clear_syms)
+        ;; Malformed DT_RELAENT != 24
+        k26 (chk 26 (run-neg img arena 8712 16 62) -2033)
+        ;; Zero base refused
+        _ (stage-fixture)
+        k27 (chk 27 (extern-o1_elf_dyn_load_and_relocate img 12304 arena 16384 0 62) -2050)
+        ;; Dual-ISA header acceptance: EM_AARCH64 (183)
+        _ (w64 img 16384 16 4306960387)           ;; e_type=3, e_machine=183, e_version=1
+        k28 (chk 28 (extern-o1_elf_dyn_validate_ehdr img 12304 183) 4096)
+        ok (+ (+ (+ (+ k0 k1 k2 k3 k4 k5) (+ k6 k7 k8 k9 k10 k11))
+                 (+ (+ k12 k13 k14 k15 k16 k17) (+ k18 k19 k20 k21 k22 k23)))
+              (+ k24 k25 k26 k27 k28))
+        msg (if (= ok 29)
+              (+ (emit-word 5719381651714558273)  ;; "AIUEOS_O"
+                 (emit-word 6432370923323875121)  ;; "1_ELF_DY"
+                 (emit-word 8314034277944614734)  ;; "N_OK bas"
+                 (emit-word 15717)                ;; "e="
+                 (emit-dec base)
+                 (emit-word 1030645280)           ;; " fn="
+                 (emit-dec rfn)
+                 (emit-word 263728622880)         ;; " msg="
+                 (emit-dec rmsg)
+                 (emit-word 67540331225888)       ;; " csum="
+                 (emit-dec rcsum)
+                 (emit-word 4428000933282603808)  ;; " checks="
+                 (emit-dec ok)
+                 (put 10))
+              (+ (emit-word 5719381651714558273)
+                 (emit-word 6432370923323875121)
+                 (emit-word 83877511454542)       ;; "N_FAIL"
+                 (put 10)))]
+    (extern-m3_qexit (if (= ok 29) 42 43))))
+
+(defn aiueos_m3_report_exception [vec err rip cr2]
+  (let [e0 (emit-word 5719381651714558273)
+        e1 (emit-word 6432370923323875121)
+        e2 (emit-word 102742589275982) ;; "N_EXC "
+        v (emit-dec vec)
+        _ (put 32)
+        _ (put 114)
+        _ (put 61)
+        _ (emit-dec rip)
+        _ (put 32)
+        _ (put 99)
+        _ (put 61)
+        _ (emit-dec cr2)
+        nl (put 10)]
+    (extern-m3_qexit 44)))
